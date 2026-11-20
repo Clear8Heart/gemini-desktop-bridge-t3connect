@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-// Sandbox-side stdio MCP proxy. Gemini's task mode launches this file; it has no
-// dependencies and only forwards JSON-RPC lines to the privileged host on 127.0.0.1.
-// Tools are defined by the host, so new tools never require re-adding the MCP in Gemini.
+// Sandbox-side stdio MCP proxy. Gemini's task mode launches this file; it has zero
+// npm dependencies and only forwards JSON-RPC lines to the unsandboxed host on 127.0.0.1.
 import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { request } from 'node:http'
@@ -9,11 +8,9 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
-const ENDPOINT_FILE = process.env.GCU_ENDPOINT
-  || join(homedir(), '.local', 'share', 'gemini-mcp', 'computer-use', 'endpoint.json')
-const APP_NAME = 'Gemini Computer Use'
-// Optional first argument selects a bridged server on the host, e.g. `proxy.mjs terminal`.
-const ROUTE = process.argv[2] ? `/mcp/${process.argv[2]}` : '/mcp'
+const ENDPOINT_FILE = process.env.GTB_ENDPOINT
+  || join(homedir(), '.local', 'share', 'gemini-mcp', 'terminal-bridge', 'endpoint.json')
+const APP_NAME = 'Gemini Terminal Bridge'
 let protocolVersion = null
 let triedLaunch = false
 
@@ -22,7 +19,9 @@ const write = message => process.stdout.write(JSON.stringify(message) + '\n')
 
 async function endpoint() {
   const config = JSON.parse(await readFile(ENDPOINT_FILE, 'utf8'))
-  if (!Number.isInteger(config.port) || !/^[0-9a-f]{64}$/.test(config.token)) throw new Error('bad endpoint file')
+  if (!Number.isInteger(config.port) || !/^[0-9a-f]{64}$/.test(config.token)) {
+    throw new Error('bad endpoint file')
+  }
   return config
 }
 
@@ -35,7 +34,7 @@ function post({ port, token }, body) {
       'Content-Length': Buffer.byteLength(body),
     }
     if (protocolVersion) headers['MCP-Protocol-Version'] = protocolVersion
-    const req = request({ host: '127.0.0.1', port, path: ROUTE, method: 'POST', headers }, res => {
+    const req = request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers }, res => {
       let data = ''
       res.setEncoding('utf8')
       res.on('data', chunk => { data += chunk })
@@ -77,9 +76,11 @@ async function handle(line) {
   try { message = JSON.parse(line) } catch { return }
   try {
     const response = await postWithLaunch(line)
-    if (response.status === 403) throw new Error('host rejected the token (restart Gemini Computer Use)')
+    if (response.status === 403) throw new Error('host rejected the token (restart Gemini Terminal Bridge)')
     for (const reply of parseMessages(response)) {
-      if (message.method === 'initialize' && reply.result?.protocolVersion) protocolVersion = reply.result.protocolVersion
+      if (message.method === 'initialize' && reply.result?.protocolVersion) {
+        protocolVersion = reply.result.protocolVersion
+      }
       write(reply)
     }
   } catch (error) {
@@ -87,7 +88,10 @@ async function handle(line) {
     write({
       jsonrpc: '2.0',
       id: message.id,
-      error: { code: -32000, message: `Gemini Computer Use host unavailable: ${error.message}. Open "${APP_NAME}" from ~/Applications.` },
+      error: {
+        code: -32000,
+        message: `Gemini Terminal Bridge host unavailable: ${error.message}. Open "${APP_NAME}" from ~/Applications.`,
+      },
     })
   }
 }
