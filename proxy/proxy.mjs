@@ -12,6 +12,8 @@ import { createInterface } from 'node:readline'
 const ENDPOINT_FILE = process.env.GCU_ENDPOINT
   || join(homedir(), '.local', 'share', 'gemini-mcp', 'computer-use', 'endpoint.json')
 const APP_NAME = 'Gemini Computer Use'
+// Optional first argument selects a bridged server on the host, e.g. `proxy.mjs terminal`.
+const ROUTE = process.argv[2] ? `/mcp/${process.argv[2]}` : '/mcp'
 let protocolVersion = null
 let triedLaunch = false
 
@@ -33,7 +35,7 @@ function post({ port, token }, body) {
       'Content-Length': Buffer.byteLength(body),
     }
     if (protocolVersion) headers['MCP-Protocol-Version'] = protocolVersion
-    const req = request({ host: '127.0.0.1', port, path: '/mcp', method: 'POST', headers }, res => {
+    const req = request({ host: '127.0.0.1', port, path: ROUTE, method: 'POST', headers }, res => {
       let data = ''
       res.setEncoding('utf8')
       res.on('data', chunk => { data += chunk })
@@ -41,7 +43,7 @@ function post({ port, token }, body) {
       res.on('error', reject)
     })
     req.on('error', reject)
-    req.setTimeout(180000, () => req.destroy(new Error('host timed out')))
+    req.setTimeout(11 * 60 * 1000, () => req.destroy(new Error('host timed out')))
     req.end(body)
   })
 }

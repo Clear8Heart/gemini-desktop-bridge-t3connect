@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { closeDesktop, desktop } from './desktop.mjs'
 import { INSTRUCTIONS, registerTools } from './tools.mjs'
+import { BRIDGED, bridgeServer, closeBridges } from './bridge.mjs'
 
 export const ENDPOINT_DIR = join(homedir(), '.local', 'share', 'gemini-mcp', 'computer-use')
 const ENDPOINT_FILE = join(ENDPOINT_DIR, 'endpoint.json')
@@ -41,13 +42,20 @@ const http = createServer(async (request, response) => {
     response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}')
     return
   }
-  if (request.url !== '/mcp') return void response.writeHead(404).end()
+  // /mcp = computer use; /mcp/<name> = a bridged stdio server (e.g. /mcp/terminal).
+  const route = request.url === '/mcp' ? 'computer-use' : request.url.match(/^\/mcp\/([a-z-]+)$/)?.[1]
+  if (!route || (route !== 'computer-use' && !BRIDGED[route])) return void response.writeHead(404).end()
   if (!authorized(request)) return void response.writeHead(403).end()
   if (request.method !== 'POST') return void response.writeHead(405).end()
 
   // Stateless mode: a fresh MCP server per request. Screen state lives in module scope.
-  const server = new McpServer({ name: 'gemini-computer-use', version: '2.0.0' }, { instructions: INSTRUCTIONS })
-  registerTools(server)
+  let server
+  if (route === 'computer-use') {
+    server = new McpServer({ name: 'gemini-computer-use', version: '2.0.0' }, { instructions: INSTRUCTIONS })
+    registerTools(server)
+  } else {
+    server = bridgeServer(route)
+  }
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
   response.on('close', () => { transport.close(); server.close() })
   try {
@@ -60,7 +68,7 @@ const http = createServer(async (request, response) => {
     }
   }
 })
-http.requestTimeout = 120000
+http.requestTimeout = 11 * 60 * 1000 // long terminal commands
 
 await mkdir(ENDPOINT_DIR, { recursive: true, mode: 0o700 })
 await new Promise((resolve, reject) => {
@@ -86,6 +94,7 @@ async function stop() {
     if (published.token === token) await unlink(ENDPOINT_FILE)
   } catch {}
   await closeDesktop()
+  await closeBridges()
   http.close(() => process.exit(0))
   setTimeout(() => process.exit(0), 1000).unref()
 }
