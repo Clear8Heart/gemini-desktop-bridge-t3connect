@@ -1,18 +1,21 @@
 {
   "name": "gemini-terminal-bridge",
-  "version": "1.0.0",
-  "description": "Unsandboxed local terminal MCP bridge for Gemini Mac desktop app (Task mode), powered by Desktop Commander.",
+  "version": "1.1.0",
+  "description": "Unsandboxed local terminal MCP bridge for Gemini desktop app (Task mode) on macOS and Windows, powered by Desktop Commander.",
   "type": "module",
   "license": "MIT",
   "scripts": {
     "host": "node src/host.mjs",
     "install:mac": "./scripts/install.sh",
+    "install:win": "powershell -ExecutionPolicy Bypass -File scripts/install.ps1",
+    "uninstall:win": "powershell -ExecutionPolicy Bypass -File scripts/uninstall.ps1",
     "smoke": "node scripts/smoke-terminal.mjs"
   },
   "keywords": [
     "gemini",
     "mcp",
     "macos",
+    "windows",
     "terminal",
     "desktop-commander"
   ],

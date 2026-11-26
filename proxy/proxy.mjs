@@ -1,16 +1,22 @@
 #!/usr/bin/env node
-// Sandbox-side stdio MCP proxy. Gemini's task mode launches this file; it has zero
-// npm dependencies and only forwards JSON-RPC lines to the unsandboxed host on 127.0.0.1.
-import { execFile } from 'node:child_process'
+// Sandbox-side stdio MCP proxy (macOS & Windows). Gemini's task mode launches this file;
+// it has zero npm dependencies and only forwards JSON-RPC lines to the unsandboxed host
+// on 127.0.0.1.
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
-const ENDPOINT_FILE = process.env.GTB_ENDPOINT
-  || join(homedir(), '.local', 'share', 'gemini-mcp', 'terminal-bridge', 'endpoint.json')
+const IS_WIN = process.platform === 'win32'
+const DEFAULT_DIR = IS_WIN
+  ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'gemini-mcp', 'terminal-bridge')
+  : join(homedir(), '.local', 'share', 'gemini-mcp', 'terminal-bridge')
+const ENDPOINT_FILE = process.env.GTB_ENDPOINT || join(DEFAULT_DIR, 'endpoint.json')
 const APP_NAME = 'Gemini Terminal Bridge'
+const WIN_TRAY_EXE = join(DEFAULT_DIR, 'GeminiTerminalBridge.exe')
 let protocolVersion = null
 let triedLaunch = false
 
@@ -47,13 +53,25 @@ function post({ port, token }, body) {
   })
 }
 
+function tryLaunchHostApp() {
+  try {
+    if (IS_WIN) {
+      if (!existsSync(WIN_TRAY_EXE)) return
+      const child = spawn(WIN_TRAY_EXE, [], { detached: true, stdio: 'ignore', windowsHide: true })
+      child.unref()
+    } else {
+      execFile('/usr/bin/open', ['-g', '-a', APP_NAME], () => {})
+    }
+  } catch {}
+}
+
 async function postWithLaunch(body) {
   try {
     return await post(await endpoint(), body)
   } catch (error) {
     if (triedLaunch) throw error
     triedLaunch = true
-    execFile('/usr/bin/open', ['-g', '-a', APP_NAME], () => {})
+    tryLaunchHostApp()
     for (let attempt = 0; attempt < 20; attempt++) {
       await sleep(500)
       try { return await post(await endpoint(), body) } catch {}
@@ -85,12 +103,15 @@ async function handle(line) {
     }
   } catch (error) {
     if (message.id === undefined) return
+    const hint = IS_WIN
+      ? `Launch "${APP_NAME}" from the Start Menu or run ${WIN_TRAY_EXE}.`
+      : `Open "${APP_NAME}" from ~/Applications.`
     write({
       jsonrpc: '2.0',
       id: message.id,
       error: {
         code: -32000,
-        message: `Gemini Terminal Bridge host unavailable: ${error.message}. Open "${APP_NAME}" from ~/Applications.`,
+        message: `Gemini Terminal Bridge host unavailable: ${error.message}. ${hint}`,
       },
     })
   }

@@ -1,6 +1,6 @@
-// Privileged host. Runs outside Gemini's task sandbox (started by Gemini Terminal Bridge.app)
-// and serves the bridged Desktop Commander MCP over Streamable HTTP on 127.0.0.1 with a
-// per-launch bearer token. The sandboxed stdio proxy forwards JSON-RPC requests here.
+// Privileged host. Runs outside Gemini's task sandbox (started by the macOS menu bar app
+// or Windows system tray app) and serves the bridged Desktop Commander MCP over Streamable
+// HTTP on 127.0.0.1 with a per-launch bearer token. The sandboxed stdio proxy forwards here.
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -9,8 +9,12 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { closeBridge, createBridgeServer } from './bridge.mjs'
 
-export const ENDPOINT_DIR = process.env.GTB_ENDPOINT_DIR
-  || join(homedir(), '.local', 'share', 'gemini-mcp', 'terminal-bridge')
+const IS_WIN = process.platform === 'win32'
+const DEFAULT_ENDPOINT_DIR = IS_WIN
+  ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'gemini-mcp', 'terminal-bridge')
+  : join(homedir(), '.local', 'share', 'gemini-mcp', 'terminal-bridge')
+
+export const ENDPOINT_DIR = process.env.GTB_ENDPOINT_DIR || DEFAULT_ENDPOINT_DIR
 const ENDPOINT_FILE = join(ENDPOINT_DIR, 'endpoint.json')
 const PORT = Number(process.env.GTB_PORT || 0)
 const token = process.env.GTB_TOKEN || randomBytes(32).toString('hex')
@@ -18,7 +22,8 @@ const expected = Buffer.from('Bearer ' + token)
 
 function authorized(request) {
   const given = Buffer.from(request.headers.authorization || '')
-  return request.socket.remoteAddress === '127.0.0.1'
+  const remote = request.socket.remoteAddress
+  return (remote === '127.0.0.1' || remote === '::ffff:127.0.0.1')
     && !request.headers.origin // browsers always send Origin; the stdio proxy never does
     && given.length === expected.length
     && timingSafeEqual(given, expected)
@@ -68,10 +73,17 @@ await new Promise((resolve, reject) => {
   http.listen(PORT, '127.0.0.1', resolve)
 })
 const port = http.address().port
+const payload = JSON.stringify({ port, token, pid: process.pid })
 const temporary = join(ENDPOINT_DIR, `.endpoint-${process.pid}`)
-await writeFile(temporary, JSON.stringify({ port, token, pid: process.pid }), { mode: 0o600 })
-await chmod(temporary, 0o600)
-await rename(temporary, ENDPOINT_FILE)
+await writeFile(temporary, payload, { mode: 0o600 })
+if (!IS_WIN) await chmod(temporary, 0o600)
+try {
+  await rename(temporary, ENDPOINT_FILE)
+} catch {
+  // On Windows, rename can fail if another process briefly holds the target file open.
+  await writeFile(ENDPOINT_FILE, payload, { mode: 0o600 })
+  await unlink(temporary).catch(() => {})
+}
 console.error(`[gemini-terminal-bridge] listening on 127.0.0.1:${port}`)
 
 async function stop() {
@@ -85,3 +97,4 @@ async function stop() {
 }
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)
+if (IS_WIN) process.on('SIGBREAK', stop)
