@@ -113,6 +113,17 @@ class RemoteACPTest(unittest.TestCase):
         self.assertIn("T3CODE_THREAD_ID=" + thread, command)
         self.assertIn('"$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py"', command)
 
+    def test_tailscale_host_uses_the_open_ssh_transport(self):
+        options = remote_acp.parser().parse_args([
+            "--host", "dee@deemac.example.ts.net",
+            "--port", "22",
+        ])
+        arguments = remote_acp.ssh_arguments(options)
+
+        self.assertEqual(arguments[0], remote_acp.DEFAULT_SSH)
+        self.assertIn("dee@deemac.example.ts.net", arguments)
+        self.assertEqual(arguments[arguments.index("-p") + 1], "22")
+
     def test_remote_mode_does_not_query_t3_cli(self):
         binding = "gemini-" + "3" * 24
         with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_REMOTE": "1"}, clear=False), \

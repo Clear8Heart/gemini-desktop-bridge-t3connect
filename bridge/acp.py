@@ -63,6 +63,11 @@ STOP_SETTLE_SECONDS = 45
 
 
 def remote_mode():
+    """Return whether this ACP process serves a remote client over SSH.
+
+    Remote mode avoids reading the local T3 projection.  Prompt tracking still
+    waits for the native Gemini task and returns its reply synchronously.
+    """
     return os.environ.get("GEMINI_BRIDGE_REMOTE") == "1"
 
 

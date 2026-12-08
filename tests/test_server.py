@@ -1477,6 +1477,34 @@ class ServerTest(unittest.TestCase):
         call.assert_called_once()
         self.assertEqual(frames[-1]["result"]["stopReason"], "cancelled")
 
+    def test_remote_acp_prompt_waits_for_the_terminal_native_reply(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.example",
+                "title": "Example", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+        frames = []
+        thread = acp.THREAD_PREFIX + session
+        with mock.patch.dict(
+            acp.os.environ,
+            {"GEMINI_BRIDGE_REMOTE": "1", "T3CODE_THREAD_ID": thread},
+            clear=False,
+        ), mock.patch.object(server, "call", side_effect=[
+            {"status": "running"},
+            {"status": "completed", "reply": "Remote reply"},
+        ]) as bridge:
+            acp.Agent(frames.append).prompt(
+                1, session, [{"type": "text", "text": "Wait for the remote task"}], threading.Event()
+            )
+
+        self.assertEqual(bridge.call_count, 2)
+        self.assertEqual(frames[-1]["result"], {"stopReason": "end_turn"})
+        self.assertEqual(
+            [frame["params"]["update"]["content"]["text"] for frame in frames if frame.get("method") == "session/update"
+             and frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk"],
+            ["Remote reply"],
+        )
+
     def test_cancelled_acp_turn_is_read_and_synced_by_the_background_watcher(self):
         with server.journal() as db:
             session = server.remember_conversation(db, {

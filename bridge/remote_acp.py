@@ -4,7 +4,9 @@
 The ACP client stays on the local machine.  The bridge and Gemini Desktop
 stay on the remote Mac.  Local file references are embedded before they cross
 the tunnel, while ACP notifications and elicitation callbacks are relayed
-unchanged in both directions.
+unchanged in both directions.  A normal ``session/prompt`` remains open until
+the remote Gemini task reaches a terminal state, so the remote transport is
+synchronous from the ACP client's point of view.
 """
 
 import argparse

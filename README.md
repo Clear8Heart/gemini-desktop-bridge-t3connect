@@ -148,7 +148,42 @@ provider instance ID 必须保持 `gemini-desktop-bridge`，这样现有的 `thr
 
 lamac 上的 `file://` 资源和 T3 Code 附件会在发送前编码成 ACP 内嵌资源，远端再落到 deemac 的 Bridge 临时目录并沿用原有文件上传入口。每个文件仍限制为 10 MiB，单个 prompt 最多 10 个附件，不需要共享目录或额外 SCP 会话。lamac 的 T3 状态库中已有的文件 diff 会补进交接文本，deemac 不会读取自己的 T3 状态库来猜测 lamac 的线程。
 
-SSH 的 stderr 会留在本地 stderr，ACP stdout 只保留 JSON-RPC。`elicitation/create`、同会话排队、Steer、停止和恢复会透明穿过隧道。远程模式不启用 `--watch` 自动同步，原生任务完成后在当前 ACP 会话发送 `/sync` 或 `/sync <task_id>` 即可取回回复。
+SSH 的 stderr 会留在本地 stderr，ACP stdout 只保留 JSON-RPC。正常的 `session/prompt` 是同步请求，lamac 会保持 ACP 请求打开，直到 deemac 上的 Gemini 任务进入完成或失败状态，再收到 `end_turn` 和回复。`elicitation/create`、同会话排队、Steer、停止和恢复会透明穿过隧道。远程模式不启用 `--watch`，正常完成后不需要手动发送 `/sync`。用户主动取消、跟踪超时或 SSH 断线后，可以在同一 Gemini 会话发送 `/sync` 或 `/sync <task_id>` 恢复已经提交的轮次。
+
+### 使用 Tailscale 连接 deemac
+
+远程包装器使用普通 OpenSSH 连接，因此可以直接使用 Tailscale 的 MagicDNS 名称或 `100.x.y.z` 地址，不需要增加新的传输协议。先在 lamac 确认两台设备已经进入同一个 tailnet。
+
+```sh
+tailscale status
+tailscale ip -4
+```
+
+使用 MagicDNS 时，在 lamac 的 `~/.ssh/config` 中将 `HostName` 写成 deemac 的 Tailscale 名称。
+
+```sshconfig
+Host deemac-ts
+    HostName deemac.<tailnet-name>.ts.net
+    User dee
+    IdentityFile ~/.ssh/<key>
+```
+
+也可以直接使用 Tailscale IPv4 地址。
+
+```sshconfig
+Host deemac-ts
+    HostName 100.x.y.z
+    User dee
+    IdentityFile ~/.ssh/<key>
+```
+
+远端是 macOS Desktop 时，优先使用 macOS 自带的 `sshd`，让普通 SSH 连接通过 Tailscale 的 MagicDNS 或 100.x 地址到达它。只有远端节点确实启用了 Tailscale SSH server component 时，才按对应 policy 决定是否保留 `IdentityFile`。包装器仍然调用 `ssh`，不要把 `GEMINI_BRIDGE_SSH` 设置成 `tailscale`。先验证非交互连接，再把主机别名填入 ACP Registry。
+
+```sh
+ssh -o BatchMode=yes deemac-ts true
+/usr/bin/python3 "$HOME/Library/Application Support/Gemini Desktop Bridge/remote_acp.py" \
+  --host deemac-ts
+```
 
 T3 Code 的 `delegate_task` 可以选用 `gemini-desktop-bridge`。每个子代理使用独立的 Gemini 原生 Task，完成后由 T3 Code 把结果交回父会话。多个新任务同时启动时，后续发送会等待上一条取得原生任务 ID，等待期间释放窗口，最多等待 6 分钟并可取消。任务绑定后可同时运行。Gemini 内可用的文件夹由它已授权的共享文件夹决定，T3 Code 的 worktree 路径需要单独核对。
 
