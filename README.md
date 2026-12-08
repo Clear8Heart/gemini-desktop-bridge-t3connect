@@ -1,6 +1,6 @@
 # Gemini Desktop Bridge
 
-本机 Antigravity MCP。桥接通过 macOS 辅助功能控制已登录的 Gemini Desktop，可自动启动 Gemini 并等待窗口。默认工作流是在新会话进入「任务」模式，选择用户授权的目录，提交一次并轮询结果。普通问答有单独的工具。
+本机或远程 Antigravity MCP。桥接通过 macOS 辅助功能控制已登录的 Gemini Desktop，可自动启动 Gemini 并等待窗口。默认工作流是在新会话进入「任务」模式，选择用户授权的目录，提交一次并轮询结果。普通问答有单独的工具。
 
 ## 安装与配置
 
@@ -89,6 +89,66 @@ Gemini 原生任务弹出可识别的单选卡片时，Bridge 会通过 ACP `eli
 ```
 
 在 T3 Code 的 provider 设置中添加 **ACP Registry → Local command**，名称填 **Gemini Desktop Bridge**，可执行文件填上面 `acp.py` 的绝对路径。在项目的 ACP 会话列表导入绑定的任务。手机端连接这台 Mac 后，打开导入的线程即可继续发送文本。模型选择器使用最近一次 `gemini_list_models`（`mode: task`）的结果，思考强度只在所选模型支持时出现。「Use Gemini’s current model」沿用 App 当前选择。
+
+## 在 lamac 通过 SSH 使用 deemac 上的 Gemini Bridge
+
+让 deemac 运行 Gemini Desktop 和 Bridge，让 lamac 运行 T3 Code 的 ACP 客户端。远程传输只转发 ACP stdio，Gemini 的登录状态、辅助功能控制、任务排队、停止和回答提问都留在 deemac 上。
+
+先在 deemac 完成上面的安装，并确认下面的命令可以在 deemac 本地运行。
+
+```sh
+/usr/bin/python3 "$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py"
+```
+
+在 lamac 的 SSH 配置中加入 deemac 的主机别名。使用密钥认证，避免 ACP 启动后等待交互式密码。
+
+```sshconfig
+Host deemac
+    HostName <deemac-address>
+    User dee
+    IdentityFile ~/.ssh/<key>
+```
+
+先在 lamac 上运行一次 `ssh deemac true`，确认主机指纹并验证密钥登录。远程 ACP 使用 `BatchMode=yes`，不会把密码或主机确认提示读进 ACP stdin。
+
+lamac 不需要安装 Gemini Desktop。将 `acp.py`、`server.py` 和 `remote_acp.py` 放在 lamac 的同一目录即可。若 lamac 也使用仓库的安装脚本，它会同时安装 `remote_acp.py`。手动复制时可以执行下面的命令。
+
+```sh
+support="$HOME/Library/Application Support/Gemini Desktop Bridge"
+mkdir -p "$support"
+install -m 600 bridge/server.py "$support/server.py"
+install -m 700 bridge/acp.py "$support/acp.py"
+install -m 700 bridge/remote_acp.py "$support/remote_acp.py"
+```
+
+在 **ACP Registry → Local command** 中添加或编辑 `gemini-desktop-bridge` 这个 provider instance。
+
+```text
+Name: Gemini Desktop Bridge
+Executable: /usr/bin/python3
+Arguments:
+  /Users/YOUR_USER/Library/Application Support/Gemini Desktop Bridge/remote_acp.py
+  --host
+  deemac
+  --remote-acp
+  /Users/dee/Library/Application Support/Gemini Desktop Bridge/acp.py
+```
+
+也可以用环境变量替代参数。路径是 deemac 上的路径，`GEMINI_BRIDGE_REMOTE_ACP` 默认值为 deemac 用户目录下的 `Library/Application Support/Gemini Desktop Bridge/acp.py`。
+
+```sh
+export GEMINI_BRIDGE_SSH_HOST=deemac
+export GEMINI_BRIDGE_REMOTE_ACP='/Users/dee/Library/Application Support/Gemini Desktop Bridge/acp.py'
+/usr/bin/python3 "$HOME/Library/Application Support/Gemini Desktop Bridge/remote_acp.py"
+```
+
+远程 ACP 会自动把 lamac ACP 进程收到的 `T3CODE_THREAD_ID` 原样传给 deemac，并清除远端的 `T3CODE_HOME`。不要在 SSH 配置中依赖 `SendEnv` 或给远端设置另一个线程 ID。这样从其他模型切换到 Gemini Bridge 时，`Context handoff` 会继续命中同一个 T3 线程，新的历史条目按远程 Gemini 会话去重。
+
+provider instance ID 必须保持 `gemini-desktop-bridge`，这样现有的 `thread:provider:acpRegistry:provider-instance:gemini-desktop-bridge:native-thread:` 线程前缀和交接记录仍然有效。若界面只允许通过名称生成 ID，就使用 `Gemini Desktop Bridge` 作为名称，并编辑已有条目的命令路径。一个新的 `Gemini Desktop Bridge on deemac` 条目会产生另一条线程前缀，不能接管已有线程。
+
+lamac 上的 `file://` 资源和 T3 Code 附件会在发送前编码成 ACP 内嵌资源，远端再落到 deemac 的 Bridge 临时目录并沿用原有文件上传入口。每个文件仍限制为 10 MiB，单个 prompt 最多 10 个附件，不需要共享目录或额外 SCP 会话。lamac 的 T3 状态库中已有的文件 diff 会补进交接文本，deemac 不会读取自己的 T3 状态库来猜测 lamac 的线程。
+
+SSH 的 stderr 会留在本地 stderr，ACP stdout 只保留 JSON-RPC。`elicitation/create`、同会话排队、Steer、停止和恢复会透明穿过隧道。远程模式不启用 `--watch` 自动同步，原生任务完成后在当前 ACP 会话发送 `/sync` 或 `/sync <task_id>` 即可取回回复。
 
 T3 Code 的 `delegate_task` 可以选用 `gemini-desktop-bridge`。每个子代理使用独立的 Gemini 原生 Task，完成后由 T3 Code 把结果交回父会话。多个新任务同时启动时，后续发送会等待上一条取得原生任务 ID，等待期间释放窗口，最多等待 6 分钟并可取消。任务绑定后可同时运行。Gemini 内可用的文件夹由它已授权的共享文件夹决定，T3 Code 的 worktree 路径需要单独核对。
 

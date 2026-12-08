@@ -129,6 +129,8 @@ fi
 mv "$support/server.py.new" "$support/server.py"
 /usr/bin/install -m 700 "$project/bridge/acp.py" "$support/acp.py.new"
 mv "$support/acp.py.new" "$support/acp.py"
+/usr/bin/install -m 700 "$project/bridge/remote_acp.py" "$support/remote_acp.py.new"
+mv "$support/remote_acp.py.new" "$support/remote_acp.py"
 if $open_settings; then
   /usr/bin/open -b com.apple.systempreferences
 fi
@@ -219,5 +221,5 @@ if pins_dir.is_dir():
                 pass
 PY
 
-printf 'Installed %s\n' "$app" "$support/server.py" "$support/acp.py"
+printf 'Installed %s\n' "$app" "$support/server.py" "$support/acp.py" "$support/remote_acp.py"
 printf 'Code signing identity: %s (%s)\n' "$codesign_label" "$codesign_identity"

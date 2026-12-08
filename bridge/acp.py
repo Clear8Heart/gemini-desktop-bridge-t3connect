@@ -62,6 +62,10 @@ AUTO_SYNC_LOG_MAX_BYTES = 2 * 1024 * 1024
 STOP_SETTLE_SECONDS = 45
 
 
+def remote_mode():
+    return os.environ.get("GEMINI_BRIDGE_REMOTE") == "1"
+
+
 def task_models():
     return {
         "gemini-" + hashlib.sha256(model["label"].encode()).hexdigest()[:16]: model
@@ -189,6 +193,8 @@ def t3_userdata():
 
 
 def t3_active_task(thread, *, restart_only=False):
+    if remote_mode():
+        return None
     database = t3_userdata() / "statev2.sqlite"
     unresolved = "Bridge could not verify the interrupted Gemini submission. Check the original task or recover it with /sync."
     try:
@@ -234,6 +240,8 @@ def t3_active_task(thread, *, restart_only=False):
 
 
 def t3_restart_task(message):
+    if remote_mode():
+        return None
     thread = os.environ.get("T3CODE_THREAD_ID")
     if not thread:
         return None
@@ -251,7 +259,7 @@ def recover_t3_turn(thread, binding, task_id, *, cancelled=None, retry_blocked=F
 
 
 def recover_after_reopen(thread, binding, task_id, result, cancelled):
-    if not thread or not binding or not result.get("gemini_reopened") or cancelled.is_set():
+    if remote_mode() or not thread or not binding or not result.get("gemini_reopened") or cancelled.is_set():
         return result
     try:
         recovered = recover_t3_turn(thread, binding, task_id, cancelled=cancelled)
@@ -261,6 +269,8 @@ def recover_after_reopen(thread, binding, task_id, result, cancelled):
 
 
 def handoff_diffs(matches, threads):
+    if remote_mode():
+        return {}
     ids = [item_id for kind, thread, item_id, _ in (match.groups() for match in matches)
            if kind == "file_change" and thread in threads][:256]
     if not ids:
@@ -346,6 +356,8 @@ def prompt_attachments(parts, staging):
             continue
         if kind == "resource_link":
             uri = part.get("uri")
+            if not isinstance(uri, str):
+                raise ValueError("The ACP resource is missing its URI.")
             path = local_resource(uri)
             if path is None:
                 references.append(uri)
@@ -356,8 +368,11 @@ def prompt_attachments(parts, staging):
             continue
         if kind == "resource" and isinstance(part.get("resource"), dict):
             resource = part["resource"]
-            path = local_resource(resource.get("uri"))
-            name = path.name if path else Path(unquote(urlsplit(resource["uri"]).path)).name
+            uri = resource.get("uri")
+            path = local_resource(uri) if uri is not None else None
+            name = resource.get("name")
+            if not isinstance(name, str) or not name:
+                name = path.name if path else Path(unquote(urlsplit(uri).path)).name if isinstance(uri, str) else ""
             text = resource.get("text")
             blob = resource.get("blob")
             if isinstance(text, str):
@@ -381,6 +396,8 @@ def prompt_attachments(parts, staging):
 
 
 def t3_saved_attachments(message, files):
+    if remote_mode():
+        return message
     if not T3_ATTACHMENT.search(message):
         return message
     root = (t3_userdata() / "attachments").resolve()
@@ -464,6 +481,8 @@ class Agent:
 
     @staticmethod
     def ensure_background_watch(binding):
+        if remote_mode():
+            return False
         try:
             add_watch(binding, mode="detached")
             ensure_watch_daemon()
@@ -1012,8 +1031,14 @@ class Agent:
                                 server.save(db, task)
                             else:
                                 task = None
-                        if task and task.get("status") not in server.TERMINAL and self.ensure_background_watch(binding):
-                            detail = "T3 Code stopped waiting. Bridge will keep tracking the original Gemini task in the background."
+                        if task and task.get("status") not in server.TERMINAL:
+                            if remote_mode():
+                                detail = (
+                                    "T3 Code stopped waiting. Use /sync "
+                                    f"{task_id} to retrieve the original Gemini reply."
+                                )
+                            elif self.ensure_background_watch(binding):
+                                detail = "T3 Code stopped waiting. Bridge will keep tracking the original Gemini task in the background."
                     except (OSError, RuntimeError, sqlite3.Error) as error:
                         print(f"Unable to save Gemini tracking for {task_id}: {error}", file=sys.stderr)
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
@@ -1435,6 +1460,8 @@ def stop_watch_daemon_if_empty():
 
 
 def watch(action, session):
+    if remote_mode():
+        raise ValueError("Automatic T3 sync is unavailable in remote mode. Use /sync in the ACP session.")
     if not BINDING_ID.fullmatch(session):
         raise ValueError("Use the binding ID printed by --bind.")
     if action == "--unwatch":
@@ -1453,6 +1480,8 @@ def watch(action, session):
 def t3_status(session):
     if not BINDING_ID.fullmatch(session):
         raise ValueError("Use the binding ID printed by --bind.")
+    if remote_mode():
+        return {"binding_id": session, "t3_status": "remote", "running": False, "auto_sync": False}
     thread = THREAD_PREFIX + session
     database = t3_userdata() / "statev2.sqlite"
     if database.is_file():
@@ -1499,6 +1528,8 @@ def watch_once(session):
 
 
 def sync_if_changed(session):
+    if remote_mode():
+        raise ValueError("Automatic T3 sync is unavailable in remote mode. Use /sync in the ACP session.")
     if t3_status(session)["running"]:
         return "busy"
     with server.read_journal() as db:

@@ -1,0 +1,180 @@
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
+import acp
+import remote_acp
+
+
+class RemoteACPTest(unittest.TestCase):
+    def test_rewrites_local_links_and_t3_attachment_markers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            attachments = root / "userdata" / "attachments"
+            attachments.mkdir(parents=True)
+            text_file = attachments / "notes.md"
+            text_file.write_text("hello from lamac", encoding="utf-8")
+            binary_file = attachments / "archive.zip"
+            binary_file.write_bytes(b"PK\x03\x04\x00\xff")
+            parts = [
+                {"type": "resource_link", "uri": text_file.as_uri(), "name": "notes.md"},
+                {"type": "resource_link", "uri": binary_file.as_uri(), "name": "archive.zip"},
+                {
+                    "type": "text",
+                    "text": (
+                        f'Read the files.\n\n[Attached file "notes.md" is saved at: {text_file}]\n'
+                        f'[Attached file "archive.zip" is saved at: {binary_file}]'
+                    ),
+                },
+                {"type": "resource_link", "uri": "https://example.test/reference"},
+            ]
+            with mock.patch.dict(os.environ, {"T3CODE_HOME": folder}, clear=False):
+                rewritten = remote_acp.rewrite_prompt_parts(parts, "gemini-acp-session-test")
+
+        self.assertTrue(any(part.get("type") == "resource_link" for part in rewritten))
+        self.assertEqual(rewritten[2]["text"], 'Read the files.\n\n\nZIP attachment "archive.zip" is attached.')
+        resources = [part["resource"] for part in rewritten if part.get("type") == "resource"]
+        self.assertEqual([resource["name"] for resource in resources], ["notes.md", "archive.zip"])
+        self.assertEqual(resources[0]["text"], "hello from lamac")
+        self.assertEqual(resources[1]["blob"], "UEsDBAD/")
+
+    def test_enriches_handoff_with_lamac_file_diff(self):
+        thread = acp.THREAD_PREFIX + "gemini-" + "1" * 24
+        handoff = (
+            "Context handoff (delta_since_target_last_seen):\n"
+            f"Provider context handoff. Thread: {thread}. Covered app runs: 1-2.\n\n"
+            f"[Historical assistant; file_change; thread={thread}; run=run-1; item=change-1; "
+            "provider-thread=provider-source; status=completed]\n"
+            "Updated notes.md\n\n"
+            "User message:\nContinue the review."
+        )
+        diff = "diff --git a/notes.md b/notes.md\n@@ -1 +1 @@\n-old\n+new"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(
+            os.environ,
+            {
+                "T3CODE_HOME": folder,
+                "T3CODE_THREAD_ID": thread,
+            },
+            clear=False,
+        ):
+            database = Path(folder) / "userdata" / "statev2.sqlite"
+            database.parent.mkdir()
+            import sqlite3
+
+            with sqlite3.connect(database) as db:
+                db.execute(
+                    "CREATE TABLE orchestration_v2_projection_turn_items "
+                    "(turn_item_id TEXT, thread_id TEXT, type TEXT, payload_json TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?)",
+                    ("change-1", thread, "file_change", json.dumps({"diffStr": diff})),
+                )
+            enriched = remote_acp.enrich_handoff_text(handoff, "gemini-acp-session-test")
+
+        self.assertIn(diff, enriched)
+        self.assertEqual(enriched.count(diff), 1)
+        self.assertTrue(enriched.endswith("User message:\nContinue the review."))
+
+    def test_model_switch_handoff_survives_remote_rewrite(self):
+        thread = acp.THREAD_PREFIX + "gemini-" + "4" * 24
+        handoff = (
+            "Context handoff (delta_since_target_last_seen):\n"
+            f"Provider context handoff. Thread: {thread}. Covered app runs: 4-5.\n\n"
+            "[Historical user; user_message; thread=source; run=run-1; item=user-1; "
+            "provider-thread=provider-other; status=completed]\n"
+            "The previous provider chose the safer parser.\n\n"
+            "User message:\nUse Gemini Bridge to continue."
+        )
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": thread}, clear=False):
+            rewritten = remote_acp.rewrite_prompt_parts(
+                [{"type": "text", "text": handoff}],
+                "gemini-t3-target",
+            )
+
+        self.assertEqual(rewritten[0]["text"], handoff)
+
+    def test_remote_command_carries_thread_and_clears_local_t3_home(self):
+        thread = acp.THREAD_PREFIX + "gemini-" + "2" * 24
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": thread}, clear=False):
+            options = remote_acp.parser().parse_args(["--host", "deemac"])
+            command = remote_acp.remote_command(options)
+
+        self.assertIn("-u T3CODE_HOME", command)
+        self.assertIn("-u T3CODE_THREAD_ID", command)
+        self.assertIn("GEMINI_BRIDGE_REMOTE=1", command)
+        self.assertIn("T3CODE_THREAD_ID=" + thread, command)
+        self.assertIn('"$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py"', command)
+
+    def test_remote_mode_does_not_query_t3_cli(self):
+        binding = "gemini-" + "3" * 24
+        with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_REMOTE": "1"}, clear=False), \
+             mock.patch.object(acp.subprocess, "run") as run:
+            self.assertEqual(
+                acp.t3_status(binding),
+                {"binding_id": binding, "t3_status": "remote", "running": False, "auto_sync": False},
+            )
+            with self.assertRaisesRegex(ValueError, "unavailable in remote mode"):
+                acp.watch("--watch", binding)
+            run.assert_not_called()
+
+    def test_stdio_relay_keeps_ssh_stderr_out_of_acp_stdout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fake_ssh = root / "fake-ssh.py"
+            fake_ssh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "print('ssh-stderr-marker ' + sys.argv[-1], file=sys.stderr, flush=True)\n"
+                "for line in sys.stdin:\n"
+                "    sys.stdout.write(line)\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+            attachment = root / "prompt.txt"
+            attachment.write_text("remote attachment", encoding="utf-8")
+            prompt = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": "gemini-acp-session-test",
+                    "prompt": [{"type": "resource_link", "uri": attachment.as_uri()}],
+                },
+            }
+            env = {**os.environ, "T3CODE_THREAD_ID": "remote-thread"}
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parents[1] / "bridge" / "remote_acp.py"),
+                    "--ssh",
+                    str(fake_ssh),
+                    "--host",
+                    "deemac",
+                ],
+                input=json.dumps(prompt) + "\n",
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=10,
+            )
+
+        self.assertEqual(process.returncode, 0, process.stderr)
+        stdout = json.loads(process.stdout)
+        self.assertEqual(stdout["params"]["prompt"][0]["resource"]["text"], "remote attachment")
+        self.assertIn("ssh-stderr-marker", process.stderr)
+        self.assertNotIn("ssh-stderr-marker", process.stdout)
+        self.assertIn("T3CODE_THREAD_ID=remote-thread", process.stderr)
+        self.assertIn("GEMINI_BRIDGE_REMOTE=1", process.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
