@@ -1,7 +1,13 @@
+import fcntl
+import hashlib
 import json
 from pathlib import Path
+import shutil
+import socket
+import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -10,6 +16,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 import server
+import acp
 
 
 class ServerTest(unittest.TestCase):
@@ -18,6 +25,10 @@ class ServerTest(unittest.TestCase):
         self.support = Path(self.tmp.name) / "support"
         self.work_dir = Path(self.tmp.name) / "project"
         self.work_dir.mkdir()
+        self.file_a = self.work_dir / "a.txt"
+        self.file_a.write_text("a", encoding="utf-8")
+        self.file_b = self.work_dir / "b.pdf"
+        self.file_b.write_bytes(b"%PDF-test")
         self.patch_support = mock.patch.object(server, "SUPPORT", self.support)
         self.patch_support.start()
 
@@ -48,26 +59,1546 @@ class ServerTest(unittest.TestCase):
         })
         self.assertTrue(result["isError"])
 
+    def test_native_binding_keeps_identity_and_history_across_window_changes(self):
+        native = "sidebar.conversation.example"
+        first = [{"role": "user", "text": "old prompt"}, {"role": "assistant", "text": "old answer"}]
+        newer = first + [{"role": "user", "text": "new prompt"}]
+        snapshot = {"status": "ready", "conversation_id": native, "title": "Title",
+                    "unreadable_rows": 0, "messages": first}
+        with mock.patch.object(server, "invoke", side_effect=[
+            snapshot, {"status": "not_selected"}, {**snapshot, "messages": newer},
+        ]) as helper:
+            bound = server.call("gemini_bind_conversation", {})
+            args = {"binding_id": bound["binding_id"]}
+            self.assertNotIn("conversation_id", bound)
+            self.assertEqual(server.call("gemini_read_conversation", args)["messages"], first)
+            self.assertEqual(server.call("gemini_read_conversation", args)["messages"], newer)
+            self.assertEqual(helper.call_args.kwargs["conversationID"], native)
+            self.assertEqual(helper.call_args.kwargs["conversationTitle"], "Title")
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
+            args.update(task_id="bound-test", message="next turn")
+            self.assertEqual(server.call("gemini_submit_task", args)["status"], "running")
+            self.assertEqual(server.call("gemini_submit_task", args)["status"], "running")
+            self.assertEqual(helper.call_count, 1)
+            self.assertEqual(helper.call_args.kwargs["conversationID"], native)
+            self.assertEqual(helper.call_args.kwargs["conversationTitle"], "Title")
+            self.assertIsNone(helper.call_args.kwargs["directory"])
+            pin = self.support / "conversation-pins" / "bound-test.json"
+            self.assertEqual(json.loads(pin.read_text())["conversation_id"], native)
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "done"}) as helper:
+            self.assertEqual(server.get_result("bound-test", force_lookup=True)["status"], "completed")
+            self.assertFalse(pin.exists())
+            self.assertEqual(helper.call_args.kwargs["conversationTitle"], "Title")
+
+    def test_bound_tasks_can_overlap_and_poll_their_own_conversations(self):
+        def snapshot(name):
+            return {"status": "ready", "conversation_id": "sidebar.conversation." + name,
+                    "title": name, "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", side_effect=[snapshot("first"), snapshot("second")]):
+            first, second = [server.call("gemini_bind_conversation", {})["binding_id"] for _ in range(2)]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "prior_matches": 0,
+        }) as submit:
+            for name, binding in (("first", first), ("second", second)):
+                self.assertEqual(server.call("gemini_submit_task", {
+                    "task_id": name, "binding_id": binding, "message": name,
+                })["status"], "running")
+            with mock.patch.object(server, "invoke", return_value={"status": "running"}):
+                duplicate = server.call("gemini_submit_task", {
+                    "task_id": "first-next", "binding_id": first, "message": "next",
+                })
+                self.assertEqual(duplicate["active_task_id"], "first")
+                self.assertEqual(duplicate["status"], "busy")
+            self.assertEqual(submit.call_count, 2)
+        with mock.patch.object(server, "invoke", side_effect=[
+            {"status": "attention_required"}, {"status": "completed", "reply": "second reply"},
+            {"status": "completed", "reply": "first reply"},
+        ]) as query:
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "first"})["status"], "attention_required")
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "second"})["reply"], "second reply")
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "first"})["reply"], "first reply")
+            self.assertEqual([call.kwargs["conversationID"] for call in query.call_args_list], [
+                "sidebar.conversation.first", "sidebar.conversation.second", "sidebar.conversation.first",
+            ])
+        self.assertEqual(list((self.support / "conversation-pins").glob("*.json")), [])
+
+    def test_a_slow_read_does_not_block_a_submission_to_another_task(self):
+        with server.journal() as db:
+            for name in ("first", "second"):
+                server.save_conversation(db, {
+                    "binding_id": name, "conversation_id": f"sidebar.conversation.{name}",
+                    "messages": [], "unreadable_rows": 0, "title": name, "updated_at": time.time(),
+                })
+        reading = threading.Event()
+        release = threading.Event()
+        observation = []
+
+        def query(*args, **kwargs):
+            reading.set()
+            if not release.wait(5):
+                raise TimeoutError("Timed out waiting for the concurrent submission")
+            return {"status": "completed", "reply": "first reply"}
+
+        def send(*args, **kwargs):
+            self.assertTrue(server.submission_pending())
+            self.assertEqual(real_invoke("snapshot", 1)["status"], "submission_pending")
+            return {"status": "running", "previous_prompt_id": "userMessage.anchor"}
+
+        real_invoke = server.invoke
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=send):
+            server.call("gemini_submit_task", {"task_id": "first", "binding_id": "first", "message": "ask first"})
+            with mock.patch.object(server, "invoke", side_effect=query) as helper:
+                reader = threading.Thread(target=lambda: observation.append(server.get_result("first")))
+                reader.start()
+                try:
+                    self.assertTrue(reading.wait(2))
+                    result = server.call("gemini_submit_task", {
+                        "task_id": "second", "binding_id": "second", "message": "ask second",
+                    })
+                    self.assertEqual(result["status"], "running")
+                    self.assertFalse(observation)
+                    self.assertEqual(helper.call_args.kwargs["previousPromptID"], "userMessage.anchor")
+                finally:
+                    release.set()
+                    reader.join(5)
+        self.assertEqual(observation[0]["reply"], "first reply")
+        self.assertFalse(server.submission_pending())
+
+    def test_cancelled_queued_submission_never_launches_a_second_helper(self):
+        with server.journal() as db:
+            for name in ("first", "second"):
+                server.save_conversation(db, {
+                    "binding_id": name, "conversation_id": f"sidebar.conversation.{name}",
+                    "messages": [], "unreadable_rows": 0, "title": name, "updated_at": time.time(),
+                })
+        first_launch = threading.Event()
+        release = threading.Event()
+        cancelled = threading.Event()
+        failures = []
+
+        def send(*args, **kwargs):
+            first_launch.set()
+            release.wait(5)
+            return {"status": "running"}
+
+        def submit(name, cancellation=None):
+            try:
+                server.call("gemini_submit_task", {"task_id": name, "binding_id": name, "message": name},
+                            cancelled=cancellation)
+            except server.BridgeBusy as error:
+                failures.append(str(error))
+
+        first = threading.Thread(target=submit, args=("first",))
+        second = threading.Thread(target=submit, args=("second", cancelled))
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=send) as helper:
+            first.start()
+            try:
+                self.assertTrue(first_launch.wait(2))
+                second.start()
+                second.join(0.15)
+                self.assertTrue(second.is_alive())
+                cancelled.set()
+                second.join(2)
+                self.assertFalse(second.is_alive())
+                helper.assert_called_once()
+                self.assertIn("cancelled", failures[0])
+            finally:
+                release.set()
+                first.join(5)
+        with server.read_journal() as db:
+            self.assertIsNone(server.read_task(db, "second"))
+
+    def test_stop_priority_blocks_reads_before_the_stop_reaches_the_ui(self):
+        with server.stop_priority():
+            self.assertTrue(server.submission_pending())
+            self.assertEqual(
+                server.invoke("snapshot", 1)["status"],
+                "submission_pending",
+            )
+        self.assertFalse(server.submission_pending())
+
+    def test_expired_bound_task_does_not_block_a_new_explicit_prompt(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Example", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as submit:
+            args = {"task_id": "old", "binding_id": binding, "message": "First request"}
+            server.call("gemini_submit_task", args)
+            with server.journal() as db:
+                task = json.loads(db.execute("SELECT item FROM task WHERE id='old'").fetchone()[0])
+                task.update(status="timed_out", expires_at=0)
+                server.save(db, task)
+            self.assertEqual(server.call("gemini_submit_task", args)["status"], "timed_out")
+            self.assertEqual(submit.call_count, 1)
+            self.assertEqual(server.call("gemini_submit_task", {
+                **args, "task_id": "next", "message": "Second request",
+            })["status"], "running")
+            self.assertEqual(submit.call_count, 2)
+            with server.journal() as db:
+                server.resume_tracking(db, task)
+                self.assertEqual(task["status"], "timed_out")
+
+    def test_bound_query_without_arm_record_uses_unique_prompt_for_recovery(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Example", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "helper_timeout", "may_have_submitted": True,
+        }):
+            self.assertEqual(server.call("gemini_submit_task", {
+                "task_id": "uncertain", "binding_id": binding, "message": "Unique request",
+            })["status"], "submission_unknown")
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Recovered"}) as query:
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "uncertain"})["reply"], "Recovered")
+            self.assertEqual(query.call_args.kwargs.get("message"), "Unique request")
+            self.assertEqual(query.call_args.kwargs.get("priorMatches"), 0)
+            self.assertEqual(query.call_args.args[:2], ("query", 300))
+
+    def test_bound_sidebar_wait_keeps_uncertain_submission_and_throttles_fallback(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "submission_unknown"}):
+            server.call("gemini_submit_task", {"task_id": "sidebar", "binding_id": binding, "message": "Request"})
+        with server.journal() as db:
+            item = json.loads(db.execute("SELECT item FROM task WHERE id='sidebar'").fetchone()[0])
+            item["next_sidebar_lookup"] = 0
+            server.save(db, item)
+        with mock.patch.object(server, "invoke", side_effect=[
+            {"status": "sidebar_waiting", "phase": "sidebar_not_visible"},
+            {"status": "sidebar_waiting", "phase": "awaiting_sidebar_status"},
+            {"status": "completed", "reply": "Result"},
+        ]) as helper:
+            args = {"task_id": "sidebar"}
+            missed = server.call("gemini_get_result", args)
+            self.assertEqual(missed["status"], "submission_unknown")
+            self.assertEqual(missed["phase"], "sidebar_not_visible")
+            self.assertNotIn("gemini_reopened", missed)
+            self.assertEqual(server.call("gemini_get_result", args)["phase"], "awaiting_sidebar_status")
+            self.assertEqual(server.call("gemini_get_result", args)["reply"], "Result")
+            self.assertEqual([call.kwargs["allowUnlabelledLookup"] for call in helper.call_args_list],
+                             [True, False, False])
+            self.assertEqual([call.kwargs.get("conversationTitle") for call in helper.call_args_list],
+                             ["Task", None, None])
+
+    def test_acp_sync_recovers_a_completed_reply_without_resending(self):
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-original", "binding_id": "bound", "status": "completed",
+                "reply": "Recovered", "reply_markdown": "**Recovered**",
+            })
+        frames = []
+        agent = acp.Agent(frames.append)
+        with mock.patch.object(server, "invoke") as helper, \
+             mock.patch.object(server.fcntl, "flock", side_effect=[BlockingIOError(), None]) as lock:
+            agent.prompt(1, "bound", [{"type": "text", "text": "/sync acp-original"}], acp.threading.Event())
+            helper.assert_not_called()
+            self.assertEqual(lock.call_count, 2)
+        self.assertEqual(frames[0]["params"]["update"]["content"]["text"], "**Recovered**")
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+        with server.read_journal() as db:
+            task = json.loads(db.execute("SELECT item FROM task WHERE id='acp-original'").fetchone()[0])
+            self.assertTrue(task["acp_delivered"])
+
+    def test_native_error_placeholder_is_not_delivered_as_a_reply(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.failed",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.bind_conversation()["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "prior_matches": 0,
+        }) as submit:
+            server.call("gemini_submit_task", {"task_id": "acp-error", "binding_id": binding, "message": "Request"})
+            with mock.patch.object(server, "invoke", return_value={
+                "status": "completed", "reply": "出了点问题。请稍后重试。",
+            }):
+                result = server.get_result("acp-error")
+            self.assertEqual(result["status"], "task_failed")
+            self.assertNotIn("reply", result)
+            self.assertEqual(submit.call_count, 1)
+
+    def test_native_retry_sends_a_bounded_continue_recovery(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.retry",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.bind_conversation()["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            server.call("gemini_submit_task", {"task_id": "acp-auto-retry", "binding_id": binding, "message": "Request"})
+        with mock.patch.object(server, "invoke", side_effect=[
+            {"status": "attention_required", "phase": "native_retry",
+             "code": "gemini_turn_error", "recovery_tail": "verified-tail"},
+            {"status": "running"},
+        ]) as helper:
+            with mock.patch.object(server, "submission_pending", return_value=False):
+                result = server.get_result("acp-auto-retry")
+        self.assertEqual(result["status"], "running")
+        self.assertEqual(result["native_recovery_attempts"], 1)
+        self.assertEqual(helper.call_args_list[1].args[0], "submit")
+        self.assertEqual(helper.call_args_list[1].kwargs["message"].splitlines()[-1], "继续")
+        self.assertTrue(helper.call_args_list[1].kwargs["marker"].endswith(" recovery 1]"))
+        self.assertEqual(helper.call_args_list[1].kwargs["conversationID"], snapshot["conversation_id"])
+        self.assertEqual(helper.call_args_list[1].kwargs["recoveryAfter"], "verified-tail")
+        submitted_marker = helper.call_args_list[1].kwargs["marker"]
+        with mock.patch.object(server, "invoke", side_effect=[
+            {"status": "running", "phase": "recovery_waiting"},
+            {"status": "running", "phase": "recovery_waiting", "stream_sample": {"prefix": "answer", "chars": 12}},
+            {"status": "running", "phase": "recovery_waiting", "stream_sample": {"prefix": "answer", "chars": 12}},
+            {"status": "running", "phase": "recovery_waiting", "stream_sample": {"prefix": "answer", "chars": 36}},
+            {"status": "completed", "reply": "Recovered"},
+        ]) as helper:
+            results = [server.get_result("acp-auto-retry") for _ in range(5)]
+        self.assertTrue(all("native_stream_observed" not in result for result in results[:3]))
+        self.assertEqual(results[3]["phase"], "native_recovery_streaming")
+        self.assertTrue(results[3]["native_stream_observed"])
+        self.assertEqual(results[4]["reply"], "Recovered")
+        self.assertTrue(all(call.kwargs["recoveryMarker"] == submitted_marker for call in helper.call_args_list))
+
+    def test_native_recovery_stops_after_five_verified_failures(self):
+        task_id = "acp-exhausted"
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.retry",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.bind_conversation()["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            server.call("gemini_submit_task", {"task_id": task_id, "binding_id": binding, "message": "Request"})
+        sends = []
+
+        def helper(action, budget, **request):
+            if action == "submit":
+                sends.append(request)
+                return {"status": "running"}
+            return {"status": "task_failed", "code": "gemini_turn_error", "recovery_tail": "failed-turn"}
+
+        with mock.patch.object(server, "invoke", side_effect=helper):
+            for count in range(1, 6):
+                self.assertEqual(server.get_result(task_id)["native_recovery_attempts"], count)
+                with server.journal() as db:
+                    item = server.read_task(db, task_id)
+                    item["native_recovery_next"] = 0
+                    server.save(db, item)
+            result = server.get_result(task_id)
+            self.assertEqual(result["code"], "native_recovery_exhausted")
+            self.assertEqual(server.get_result(task_id), result)
+        self.assertEqual(len(sends), 5)
+        self.assertEqual(len({request["message"] for request in sends}), 5)
+        pin = self.support / "conversation-pins" / f"{task_id}.json"
+        self.assertTrue(json.loads(pin.read_text())["bridge_handles_retry"])
+
+    def test_acp_sync_reads_original_turn_after_a_native_error_without_resending(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.retry",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.bind_conversation()["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "prior_matches": 0,
+        }) as submit:
+            server.call("gemini_submit_task", {"task_id": "acp-retry", "binding_id": binding, "message": "Request"})
+            with server.journal() as db, db:
+                task = server.read_task(db, "acp-retry")
+                task.update(status="completed", acp_delivered=True, reply="出了点问题。请稍后重试。")
+                db.execute("UPDATE task SET item=? WHERE id=?", (json.dumps(task), "acp-retry"))
+            frames = []
+            with mock.patch.object(server, "invoke", side_effect=[
+                {"status": "attention_required", "phase": "native_retry", "code": "gemini_turn_error"},
+                {"status": "completed", "reply": "Recovered"},
+            ]) as query, mock.patch.object(acp, "wait_to_poll", side_effect=[True, True]):
+                acp.Agent(frames.append).prompt(
+                    1, binding, [{"type": "text", "text": "/sync acp-retry"}], threading.Event()
+                )
+            self.assertEqual(frames[0]["params"]["update"]["content"]["text"], "Recovered")
+            self.assertEqual([call.args[0] for call in query.call_args_list], ["query", "query"])
+            self.assertTrue(all(call.kwargs["conversationID"] == snapshot["conversation_id"]
+                                and call.kwargs["priorMatches"] == 0 for call in query.call_args_list))
+            self.assertEqual(submit.call_count, 1)
+
+    def test_t3_restart_tracks_the_original_task_without_submitting_again(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.original",
+                "title": "Original task", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+        thread = acp.THREAD_PREFIX + binding
+        task_id = "acp-original"
+        database = self.work_dir / "statev2.sqlite"
+        with sqlite3.connect(database) as db:
+            db.executescript("""
+                CREATE TABLE orchestration_v2_projection_runs (
+                    run_id TEXT, thread_id TEXT, ordinal INTEGER, provider_instance_id TEXT, status TEXT, payload_json TEXT
+                );
+                CREATE TABLE orchestration_v2_projection_turn_items (
+                    run_id TEXT, thread_id TEXT, type TEXT, payload_json TEXT
+                );
+            """)
+            for ordinal, status, restart_of in [(1, "cancelled", None), (2, "cancelled", "run-1"),
+                                                (3, "running", "run-2")]:
+                db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?)",
+                           (f"run-{ordinal}", thread, ordinal, "gemini-desktop-bridge", status,
+                            json.dumps({"restartContinuationOfRunId": restart_of})))
+            db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?)",
+                       ("run-1", thread, "dynamic_tool", json.dumps({
+                           "nativeItemRef": {"driver": "acpRegistry", "nativeId": task_id, "strength": "strong"},
+                       })))
+            db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?)",
+                       ("run-2", thread, "dynamic_tool", json.dumps({
+                           "nativeItemRef": {"driver": "acpRegistry", "nativeId": "acp-blocked", "strength": "strong"},
+                       })))
+        for stored_binding, expected_reply in [(binding, "Recovered"), ("gemini-" + "b" * 24, None)]:
+            with self.subTest(stored_binding=stored_binding):
+                with server.journal() as db:
+                    server.save(db, {"task_id": task_id, "binding_id": stored_binding,
+                                     "status": "completed", "reply": "Recovered"})
+                frames = []
+                parts = [{"type": "text", "text": "Continue where you left off."}]
+                with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": thread}), \
+                     mock.patch.object(acp, "t3_userdata", return_value=self.work_dir), \
+                     mock.patch.object(server, "call") as call:
+                    acp.Agent(frames.append).prompt(1, binding, parts, threading.Event())
+                    call.assert_not_called()
+                if expected_reply:
+                    self.assertEqual(frames[0]["params"]["update"]["content"]["text"], expected_reply)
+                    self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+                else:
+                    self.assertIn("does not belong", frames[-1]["error"]["message"])
+
+    def test_t3_restart_with_no_verified_task_stops_before_sending(self):
+        frames = []
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": "thread"}), \
+             mock.patch.object(acp, "t3_userdata", return_value=self.work_dir), \
+             mock.patch.object(server, "call") as call:
+            acp.Agent(frames.append).prompt(
+                1, "bound", [{"type": "text", "text": acp.RESTART_NOTICE + ", so check it."}], threading.Event())
+        call.assert_not_called()
+        self.assertIn("could not verify", frames[-1]["error"]["message"])
+
+    def test_reopened_gemini_recovers_the_active_t3_turn_once(self):
+        with server.journal() as db:
+            binding_id = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.original",
+                "title": "Original task", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+            server.save(db, {
+                "task_id": "acp-stalled", "binding_id": binding_id, "mode": "task",
+                "conversation_id": "sidebar.conversation.original", "marker": "marker",
+                "status": "running", "expires_at": time.time() + 600, "submission_launch": 100,
+                "previous_prompt_id": "userMessage.previous", "prompt_text": "Original request",
+                "files": [str(self.file_a)],
+            })
+        thread = acp.THREAD_PREFIX + binding_id
+        cancelled = threading.Event()
+        for launch, expected in [(100, False), (200, True)]:
+            with mock.patch.object(server, "invoke", return_value={
+                "status": "conversation_not_found", "observed_launch": launch,
+            }):
+                observed = server.get_result("acp-stalled", force_lookup=True)
+            self.assertEqual(bool(observed.get("gemini_reopened")), expected)
+        with mock.patch.object(acp, "t3_active_task", return_value="acp-different"), \
+             mock.patch.object(server, "invoke_with_foreground_recovery") as helper:
+            self.assertEqual(acp.recover_after_reopen(thread, binding_id, "acp-stalled", observed, cancelled), observed)
+            helper.assert_not_called()
+        with mock.patch.object(acp, "t3_active_task", return_value="acp-stalled"), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+                 "status": "running", "submission_launch": 200, "previous_prompt_id": "userMessage.previous",
+             }) as helper:
+            for _ in range(2):
+                result = acp.recover_after_reopen(thread, binding_id, "acp-stalled", observed, cancelled)
+                self.assertEqual(result["status"], "running")
+                self.assertEqual(result["task_id"], "acp-stalled")
+            helper.assert_called_once()
+            self.assertEqual(helper.call_args.kwargs["message"], "Original request")
+            self.assertEqual(helper.call_args.kwargs["files"], [str(self.file_a)])
+            self.assertEqual(helper.call_args.kwargs["conversationID"], "sidebar.conversation.original")
+            self.assertEqual(helper.call_args.kwargs["previousPromptID"], "userMessage.previous")
+            self.assertTrue(helper.call_args.kwargs["recoverStalledTurn"])
+        with server.read_journal() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM task").fetchone()[0], 1)
+
+    def test_bound_snapshot_rejects_messages_from_another_native_task(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.expected",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            bound = server.bind_conversation()["binding_id"]
+        with mock.patch.object(server, "invoke", return_value={
+            **snapshot, "conversation_id": "sidebar.conversation.other",
+            "messages": [{"role": "user", "text": "Other conversation"}],
+        }):
+            result = server.read_conversation(bound)
+        self.assertEqual(result["status"], "not_selected")
+        self.assertEqual(result["messages"], [])
+
+    def test_recover_visible_tail_from_a_larger_virtualized_snapshot(self):
+        existing = [
+            {"role": "user", "text": "old user"},
+            {"role": "assistant", "text": "old reply"},
+            {"role": "user", "text": "anchor user"},
+            {"role": "assistant", "text": "anchor reply"},
+        ]
+        visible = [
+            *existing[:2],
+            {"role": "user", "text": "inserted earlier"},
+            *existing[2:],
+            {"role": "user", "text": "new user"},
+            {"role": "assistant", "text": "new reply"},
+        ]
+        self.assertEqual(
+            server.recover_visible_tail(existing, visible),
+            existing + visible[5:],
+        )
+        self.assertEqual(server.recover_visible_tail(existing, visible[3:]), existing + visible[5:])
+        self.assertIsNone(server.recover_visible_tail(existing, visible[3:] + visible[3:]))
+        self.assertIsNone(server.recover_visible_tail(existing, existing[:2]))
+
+    def test_acp_watch_checks_sidebar_for_unselected_completion(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.call("gemini_bind_conversation", {})["binding_id"]
+        with server.journal() as db:
+            item = server.binding(db, binding)
+            item["sync_cursor"] = []
+            server.save_conversation(db, item)
+        with mock.patch.object(acp, "t3_status", return_value={"running": False}), \
+             mock.patch.object(server, "invoke", return_value={
+                 **snapshot, "messages": [{"role": "assistant", "text": "Finished"}],
+             }) as helper, mock.patch.object(acp.subprocess, "run") as run:
+            acp.sync_if_changed(binding)
+            self.assertTrue(helper.call_args.kwargs["followSidebar"])
+            self.assertNotIn("allowUnlabelledLookup", helper.call_args.kwargs)
+            self.assertEqual(run.call_args.args[0][-2:], [acp.THREAD_PREFIX + binding, "/sync"])
+
+    def test_manual_sync_requests_the_bound_task_even_without_a_sidebar_status(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding = server.bind_conversation()["binding_id"]
+
+        def observe(action, budget, **request):
+            self.assertEqual(request["conversationID"], snapshot["conversation_id"])
+            if not request.get("allowUnlabelledLookup"):
+                return {"status": "not_selected"}
+            return {**snapshot, "messages": [{"role": "assistant", "text": "Newest native reply"}]}
+
+        with mock.patch.object(server, "invoke", side_effect=observe):
+            self.assertIn("Newest native reply", acp.Agent().sync(binding))
+            self.assertEqual(acp.Agent().sync(binding), "No new readable messages in this Gemini task.")
+
+    def test_reads_a_legacy_nested_submission_anchor(self):
+        with server.journal() as db, db:
+            legacy = {
+                "task_id": "acp-legacy", "binding_id": "bound", "status": "running", "expires_at": time.time() + 60,
+                "mode": "task", "marker": "marker", "conversation_id": "sidebar.conversation.example",
+                "prompt_text": "Next turn", "prior_matches": {"previousPromptText": "Last turn"},
+            }
+            db.execute("INSERT INTO task VALUES (?, ?, 0)", (legacy["task_id"], json.dumps(legacy)))
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Done"}) as helper:
+            self.assertEqual(server.get_result("acp-legacy")["reply"], "Done")
+        self.assertEqual(helper.call_args.kwargs["previousPromptText"], "Last turn")
+        self.assertNotIn("priorMatches", helper.call_args.kwargs)
+        with server.read_journal() as db:
+            stored = server.read_task(db, "acp-legacy")
+        self.assertEqual(stored["previous_prompt_text"], "Last turn")
+        self.assertNotIn("prior_matches", stored)
+
+    def test_generic_expand_control_is_not_a_previous_turn(self):
+        item = {
+            "task_id": "acp-expanded", "binding_id": "bound", "status": "running", "expires_at": time.time() + 60,
+            "mode": "task", "marker": "marker", "conversation_id": "sidebar.conversation.example",
+            "prompt_text": "New request", "cached_prior_matches": 0,
+            "previous_prompt_id": "userMessage.expandButton-userMessage.expandButton",
+        }
+        with server.journal() as db, db:
+            db.execute("INSERT INTO task VALUES (?, ?, 0)", (item["task_id"], json.dumps(item)))
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Original reply"}) as query:
+            self.assertEqual(server.get_result(item["task_id"])["reply"], "Original reply")
+        self.assertNotIn("previousPromptID", query.call_args.kwargs)
+        self.assertEqual(query.call_args.kwargs["message"], item["prompt_text"])
+        self.assertEqual(query.call_args.kwargs["priorMatches"], 0)
+        self.assertTrue(query.call_args.kwargs["recoverUniquePrompt"])
+
+    def test_missing_real_anchor_can_only_fall_back_for_a_new_prompt(self):
+        with server.journal() as db:
+            for prior_matches in (0, 1):
+                server.save(db, {
+                    "task_id": f"acp-anchor-{prior_matches}", "binding_id": "bound",
+                    "status": "running", "expires_at": time.time() + 60,
+                    "mode": "task", "marker": "marker", "conversation_id": "sidebar.conversation.example",
+                    "prompt_text": "Request", "cached_prior_matches": prior_matches,
+                    "previous_prompt_id": "userMessage.realPreviousTurn",
+                })
+        missing = {"status": "conversation_not_found"}
+        recovered = {"status": "completed", "reply": "Original reply", "turn_observed": True}
+        with mock.patch.object(server, "invoke", side_effect=[recovered, missing.copy()]) as query:
+            self.assertEqual(server.get_result("acp-anchor-0")["reply"], "Original reply")
+            self.assertEqual(server.get_result("acp-anchor-1")["status"], "conversation_not_found")
+        unique, repeated = [call.kwargs for call in query.call_args_list]
+        self.assertEqual(unique["previousPromptID"], "userMessage.realPreviousTurn")
+        self.assertEqual(unique["conversationID"], "sidebar.conversation.example")
+        self.assertTrue(unique.pop("recoverUniquePrompt"))
+        self.assertEqual(repeated, unique)
+
+    def test_acp_sync_resumes_an_expired_task_without_submitting_again(self):
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-expired", "binding_id": "bound", "status": "timed_out", "expires_at": 0,
+                "code": "running", "mode": "task", "marker": "marker",
+                "conversation_id": "sidebar.conversation.example", "prompt_text": "Question", "prior_matches": 0,
+            })
+        frames = []
+        cancelled = mock.Mock()
+        cancelled.is_set.return_value = False
+        cancelled.wait.return_value = False
+        with mock.patch.object(server, "invoke", side_effect=[
+            {"status": "sidebar_waiting", "phase": "generating"},
+            {"status": "completed", "reply": "Done"},
+        ]) as helper, mock.patch.object(server, "invoke_with_foreground_recovery") as submit:
+            acp.Agent(frames.append).prompt(1, "bound", [{"type": "text", "text": "/sync acp-expired"}], cancelled)
+        submit.assert_not_called()
+        self.assertEqual([call.args[0] for call in helper.call_args_list], ["query", "query"])
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+        with server.read_journal() as db:
+            stored = json.loads(db.execute("SELECT item FROM task WHERE id='acp-expired'").fetchone()[0])
+            self.assertGreater(stored["expires_at"], time.time() + 23 * 3600)
+            self.assertTrue(stored["acp_delivered"])
+        self.assertFalse((self.support / "conversation-pins" / "acp-expired.json").exists())
+
+    def test_acp_replays_bound_messages_and_syncs_after_restart(self):
+        native = "sidebar.conversation.example"
+        first = [{"role": "user", "text": "old prompt"}]
+        newer = first + [{"role": "assistant", "text": "new reply"}]
+        snapshot = {"status": "ready", "conversation_id": native, "title": "Task title",
+                    "unreadable_rows": 0, "messages": first}
+        with mock.patch.object(server, "invoke", side_effect=[snapshot, snapshot, {**snapshot, "messages": newer}]):
+            bound = server.call("gemini_bind_conversation", {})
+            session = bound["binding_id"]
+            frames = []
+            acp.Agent(frames.append).dispatch({"id": 1, "method": "session/load", "params": {"sessionId": session}})
+            self.assertEqual(frames[0]["params"]["_meta"], {"isReplay": True})
+            self.assertEqual(frames[0]["params"]["update"]["content"]["text"], "old prompt")
+            self.assertIn("new reply", acp.Agent().sync(session))
+
+    def test_acp_preserves_reply_markdown_without_resyncing_existing_messages(self):
+        question = {"role": "user", "text": "old prompt"}
+        answer = {"role": "assistant", "text": "Title\nImportant"}
+        formatted = {**answer, "markdown": "## Title\n\n**Important**", "markdown_source": "copy"}
+        flattened = {**answer, "markdown": "Title\n**Important**"}
+        new_question = {"role": "user", "text": "new prompt"}
+        new_answer = {"role": "assistant", "text": "List\nItem", "markdown": "## List\n\n- Item"}
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Task", "unreadable_rows": 0}
+        with mock.patch.object(server, "invoke", side_effect=[
+            {**snapshot, "messages": [question, answer]},
+            {**snapshot, "messages": [question, formatted]},
+            {**snapshot, "messages": [question, flattened]},
+            {**snapshot, "messages": [question, flattened, new_question, new_answer]},
+        ]) as helper:
+            bound = server.call("gemini_bind_conversation", {})
+            session = bound["binding_id"]
+            with server.journal() as db:
+                stored = server.binding(db, session)
+                stored["sync_cursor"] = [question, answer]
+                server.save_conversation(db, stored)
+            frames = []
+            agent = acp.Agent(frames.append)
+            agent.load(session, True)
+            replays = [frame["params"]["update"]["content"]["text"] for frame in frames
+                       if frame.get("params", {}).get("_meta", {}).get("isReplay")]
+            self.assertEqual(replays, [question["text"], formatted["markdown"]])
+            self.assertEqual(agent.sync(session), "No new readable messages in this Gemini task.")
+            self.assertEqual(helper.call_args.kwargs["cachedReplyText"], answer["text"])
+            with server.read_journal() as db:
+                self.assertEqual(server.binding(db, session)["messages"][-1], formatted)
+            synced = agent.sync(session)
+            self.assertIn(new_answer["markdown"], synced)
+            self.assertNotIn(formatted["markdown"], synced)
+
+    def test_acp_load_replays_cached_binding_while_bridge_is_busy(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Task", "unreadable_rows": 0,
+                    "messages": [{"role": "assistant", "text": "Cached answer", "markdown": "**Cached answer**"}]}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            session = server.call("gemini_bind_conversation", {})["binding_id"]
+        with (self.support / "server.lock").open("a") as lock, mock.patch.object(server, "invoke") as helper:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            frames = []
+            acp.Agent(frames.append).dispatch({"id": 1, "method": "session/load", "params": {"sessionId": session}})
+            self.assertEqual(frames[0]["params"]["update"]["content"]["text"], "**Cached answer**")
+            self.assertIn("result", frames[-1])
+            helper.assert_not_called()
+
+    def test_acp_new_recovers_only_the_imported_t3_threads_native_binding(self):
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            session = server.call("gemini_bind_conversation", {})["binding_id"]
+        frames = []
+        agent = acp.Agent(frames.append)
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + session}):
+            agent.dispatch({"id": 1, "method": "session/new"})
+            first = frames[-1]["result"]["sessionId"]
+            agent.dispatch({"id": 2, "method": "session/new"})
+            fresh = frames[-1]["result"]["sessionId"]
+            self.assertNotIn(fresh, {first, session})
+            self.assertEqual(acp.session_binding(fresh), session)
+            self.assertEqual(acp.session_binding(first), session)
+            with mock.patch.object(server, "invoke", return_value=snapshot):
+                agent.dispatch({"id": 3, "method": "session/load", "params": {"sessionId": fresh}})
+                self.assertIn("result", frames[-1])
+            with mock.patch.object(agent, "sync", return_value="Synced") as sync:
+                agent.prompt(4, fresh, [{"type": "text", "text": "/sync"}], acp.threading.Event())
+                sync.assert_called_once_with(session)
+                self.assertEqual(frames[-2]["params"]["sessionId"], fresh)
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + "gemini-" + "0" * 24}):
+            with self.assertRaisesRegex(ValueError, "another T3 Code thread"):
+                acp.session_binding(fresh)
+            agent.dispatch({"id": 5, "method": "session/new"})
+            self.assertIsNone(acp.session_binding(frames[-1]["result"]["sessionId"]))
+
+    def test_t3_new_session_creates_one_native_task_and_resumes_after_reconnect(self):
+        frames = []
+        first = acp.Agent(frames.append)
+        native = "sidebar.conversation.new-task"
+        self.support.mkdir()
+        (self.support / "default-shared-folder").write_text(str(self.work_dir))
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": "new-t3-thread"}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
+                 {"status": "completed", "new_conversation_id": native, "reply": "First"},
+                 {"status": "completed", "reply": "Second"},
+             ]) as helper:
+            first.dispatch({"id": 1, "method": "session/new"})
+            session = frames[-1]["result"]["sessionId"]
+            first.prompt(2, session, [{"type": "text", "text": "New task"}], threading.Event())
+            self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+            after_reconnect = acp.Agent(frames.append)
+            after_reconnect.dispatch({"id": 3, "method": "session/new"})
+            fresh = frames[-1]["result"]["sessionId"]
+            self.assertNotEqual(fresh, session)
+            self.assertEqual(acp.session_binding(fresh), acp.session_binding(session))
+            after_reconnect.prompt(4, fresh, [{"type": "text", "text": "Follow up"}], threading.Event())
+            self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+        self.assertNotIn("conversationID", helper.call_args_list[0].kwargs)
+        self.assertEqual(helper.call_args_list[0].kwargs["sharedFolder"], str(self.work_dir))
+        self.assertEqual(helper.call_args_list[1].kwargs["conversationID"], native)
+
+    def test_acp_keeps_t3_instructions_out_of_gemini_prompts(self):
+        wrapped = (
+            "<t3_code_instructions>\nUse the ACP client.\n</t3_code_instructions>\n\n"
+            "<user_request>\n[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n"
+            "/sync\n</user_request>\n<runtime_info>Host details.</runtime_info>"
+        )
+        self.assertEqual(acp.user_prompt(wrapped), "/sync")
+        self.assertEqual(acp.user_prompt("Please explain <user_request>."), "Please explain <user_request>.")
+        handoff = (
+            "Context handoff (delta_since_target_last_seen):\n"
+            f"Provider context handoff. Thread: {acp.THREAD_PREFIX}bound\n\n"
+            'User message:\n[T3 Code: the agent in T3 thread "source" sent this message, not the user.]\n\n'
+            "Continue with the selected model."
+        )
+        self.assertEqual(acp.user_prompt(handoff, "bound"), "Continue with the selected model.")
+        self.assertEqual(acp.user_prompt(handoff, "different"), handoff)
+
+    def test_acp_handoff_forwards_only_new_items_and_recorded_changes(self):
+        session = "bound"
+        thread = acp.THREAD_PREFIX + session
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
+                    "title": "Task", "unreadable_rows": 0, "messages": []}
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": session, "conversation_id": snapshot["conversation_id"],
+                "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+            })
+        database = self.work_dir / "userdata/statev2.sqlite"
+        database.parent.mkdir()
+        saved_attachment = database.parent / "attachments" / "artifact.md"
+        saved_attachment.parent.mkdir()
+        saved_attachment.write_text("T3 artifact", encoding="utf-8")
+        diff = "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-before\n+after"
+        with sqlite3.connect(database) as t3:
+            t3.execute("CREATE TABLE orchestration_v2_projection_turn_items "
+                       "(turn_item_id TEXT, thread_id TEXT, type TEXT, payload_json TEXT)")
+            t3.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?)",
+                       ("change", thread, "file_change", json.dumps({"diffStr": diff})))
+
+        def history(kind, item_id, provider, text, role="assistant"):
+            return f"[Historical {role}; {kind}; thread={thread}; run=test; item={item_id}; " \
+                   f"provider-thread={provider}; status=completed]\n{text}"
+
+        handoff = "\n\n".join([
+            f"Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: {thread}. Covered app runs: 3-4.\n"
+            "Recover an omitted item only when the request needs it.",
+            history("assistant_message", "old", "provider-" + thread, "Already in Gemini"),
+            history("user_message", "need", "sol", "Keep reranking optional.", "user"),
+            history("file_change", "change", "sol", "File change: a.txt"),
+            history("command_execution", "test", "sol", "Command: go test ./...\nExit code: 0"),
+            f'User message:\nContinue\n\n[Attached file "artifact.md" is saved at: {saved_attachment}]',
+        ])
+        frames = []
+        sent = []
+
+        def helper(*args, **kwargs):
+            sent.append(kwargs)
+            for file in kwargs["files"]:
+                self.assertTrue(Path(file).is_file())
+            return {"status": "completed", "reply": "ready"}
+
+        parts = [
+            {"type": "text", "text": "<external_workspace>Host-only context</external_workspace>"},
+            {"type": "text", "text": f"<t3_code_instructions>\nClient instructions\n</t3_code_instructions>"
+                                     f"\n\n<user_request>\n{handoff}\n</user_request>"},
+            {"type": "resource_link", "uri": self.file_a.as_uri(), "name": self.file_a.name},
+            {"type": "text", "text": "<runtime_info>In case you're asked: you are running in T3 Code...</runtime_info>"},
+        ]
+        with mock.patch.dict(acp.os.environ, {"T3CODE_HOME": str(self.work_dir)}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=helper):
+            agent = acp.Agent(frames.append)
+            agent.working_directories[session] = str(self.work_dir)
+            agent.prompt(1, session, parts, threading.Event())
+            agent.prompt(2, session, parts, threading.Event())
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["conversationID"], snapshot["conversation_id"])
+        self.assertEqual(sent[0]["files"], [str(self.file_a.resolve()), str(saved_attachment.resolve())])
+        for text in ("Keep reranking optional.", diff, "Exit code: 0", "Current request:\nContinue", str(self.work_dir)):
+            self.assertIn(text, sent[0]["message"])
+        self.assertNotIn("Already in Gemini", sent[0]["message"])
+        self.assertNotIn("Recover an omitted item", sent[0]["message"])
+        self.assertNotIn("Client instructions", sent[0]["message"])
+        self.assertNotIn("Host-only context", sent[0]["message"])
+        self.assertEqual(sent[1]["message"], "Continue")
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+    def test_acp_surfaces_gemini_question_and_delivers_original_turn(self):
+        frames = []
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": "bound", "conversation_id": "sidebar.conversation.example",
+                "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+            })
+        question = {"status": "attention_required", "phase": "user_input_required",
+                    "input_options": ["1, Switch to XML", "2, Keep JSON without examples"]}
+        with mock.patch.object(acp, "wait_to_poll", return_value=True), \
+             mock.patch.object(server, "call", side_effect=[
+                 {"status": "running"}, question, question,
+                 {"status": "running"}, {"status": "completed", "reply": "Updated the examples."},
+             ]) as call:
+            acp.Agent(frames.append).prompt(1, "bound", [{"type": "text", "text": "Update examples"}], threading.Event())
+        updates = [frame["params"]["update"] for frame in frames if frame.get("method") == "session/update"]
+        questions = [update for update in updates if update.get("title") == "Gemini Desktop is waiting for your answer"]
+        self.assertEqual(len(questions), 1)
+        self.assertIn("2, Keep JSON without examples", questions[0]["content"][0]["content"]["text"])
+        self.assertEqual(questions[0]["status"], "in_progress")
+        progress = next(update for update in updates if update.get("title") == "Gemini Desktop is running")
+        self.assertEqual(progress["content"], [])
+        self.assertEqual(call.call_args_list[0].args[0], "gemini_submit_task")
+        task_id = call.call_args_list[0].args[1]["task_id"]
+        self.assertEqual([entry.args for entry in call.call_args_list[1:]],
+                         [("gemini_get_result", {"task_id": task_id})] * 4)
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+        replies = [update["content"]["text"] for update in updates if update["sessionUpdate"] == "agent_message_chunk"]
+        self.assertEqual(replies, ["Updated the examples."])
+
+    def test_acp_native_question_submits_selected_choice_once(self):
+        question = "Which format?"
+        options = ("1, XML", "2, JSON")
+        waiting = {"status": "attention_required", "phase": "user_input_required",
+                   "input_question": question, "input_options": list(options)}
+        for response in ({"action": "accept", "content": {"choice": "1"}}, {"action": "decline"},
+                         {"action": "accept", "content": {"choice": "unknown"}}):
+            with self.subTest(response=response):
+                frames = []
+                agent = acp.Agent(frames.append)
+                agent.dispatch({"id": 1, "method": "initialize",
+                                "params": {"clientCapabilities": {"elicitation": {"form": {}}}}})
+                with server.journal() as db:
+                    server.save_conversation(db, {
+                        "binding_id": "bound", "conversation_id": "sidebar.conversation.example",
+                        "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+                    })
+
+                def write(frame):
+                    frames.append(frame)
+                    if frame.get("method") == "elicitation/create":
+                        self.assertEqual(frame["params"]["message"], question)
+                        self.assertEqual(frame["params"]["sessionId"], "bound")
+                        self.assertEqual(
+                            frame["params"]["requestedSchema"]["properties"]["choice"]["oneOf"],
+                            [{"const": "0", "title": options[0]}, {"const": "1", "title": options[1]}],
+                        )
+                results = iter([{"status": "running"}, waiting, waiting, {"status": "completed", "reply": "Done"}])
+
+                def call_server(*args, **kwargs):
+                    for frame in frames:
+                        if frame.get("method") == "elicitation/create":
+                            agent.dispatch({"id": frame["id"], "result": response})
+                    return next(results)
+
+                agent.write = write
+                with mock.patch.object(acp, "wait_to_poll", return_value=True), \
+                     mock.patch.object(server, "call", side_effect=call_server) as call, \
+                     mock.patch.object(server, "answer_task_input", return_value={"status": "input_submitted"}) as submit:
+                    agent.prompt(2, "bound", [{"type": "text", "text": "Update examples"}], threading.Event())
+                self.assertEqual(sum(frame.get("method") == "elicitation/create" for frame in frames), 1)
+                task_id = call.call_args_list[0].args[1]["task_id"]
+                if response.get("content", {}).get("choice") == "1":
+                    submit.assert_called_once_with(task_id, question, options, options[1], cancelled=mock.ANY)
+                else:
+                    submit.assert_not_called()
+                self.assertFalse(agent.elicitations)
+                self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+    def test_choice_submission_requires_original_pending_question(self):
+        options = ["1, XML", "2, JSON"]
+        with server.journal() as db:
+            server.save(db, {"task_id": "choice-qa", "status": "attention_required", "mode": "task",
+                             "phase": "user_input_required", "input_question": "Which format?",
+                             "input_options": options, "conversation_id": "sidebar.conversation.example",
+                             "binding_id": "bound", "expires_at": time.time() + 60})
+        cancelled = threading.Event()
+        with mock.patch.object(server, "invoke", return_value={"status": "input_submitted"}) as invoke:
+            stale = server.answer_task_input("choice-qa", "Old question", options, options[0], cancelled=cancelled)
+            self.assertEqual(stale["status"], "task_input_changed")
+            invoke.assert_not_called()
+            result = server.answer_task_input("choice-qa", "Which format?", options, options[1], cancelled=cancelled)
+            self.assertEqual(result["status"], "input_submitted")
+            invoke.assert_called_once_with("answer-input", 40, cancelled=cancelled, mode="task",
+                                          conversationID="sidebar.conversation.example", inputQuestion="Which format?",
+                                          inputOptions=options, inputChoice="2, JSON")
+
+    def test_acp_provides_a_local_path_for_a_t3_zip_attachment(self):
+        session = "bound"
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": session, "conversation_id": "sidebar.conversation.example",
+                "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+            })
+        saved = self.work_dir / "userdata/attachments/upload-id-zip.zip"
+        saved.parent.mkdir(parents=True)
+        saved.write_bytes(b"PK\x05\x06" + b"\0" * 18)
+        parts = [{"type": "text", "text":
+                  f'Review classroom.zip\n\n[Attached file "classroom.zip" is saved at: {saved}]'}]
+        frames = []
+        with mock.patch.dict(acp.os.environ, {"T3CODE_HOME": str(self.work_dir)}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery",
+                               return_value={"status": "completed", "reply": "ready"}) as helper:
+            acp.Agent(frames.append).prompt(1, session, parts, threading.Event())
+        request = helper.call_args.kwargs
+        self.assertEqual(request["files"], [str(saved.resolve())])
+        self.assertIn(f'ZIP attachment "classroom.zip" on this Mac: {saved.resolve()}', request["message"])
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+    def test_acp_first_handoff_keeps_moderate_history_in_the_prompt(self):
+        thread = "first-handoff"
+        history = "Earlier context for this turn. " * 250
+        prompt = (
+            f"Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: {thread}.\n\n"
+            f"[Historical assistant; assistant_message; thread={thread}; run=test; item=prior; provider-thread=sol; status=completed]\n"
+            f"{history}\n\nUser message:\nContinue"
+        )
+        frames = []
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": thread}), \
+             mock.patch.object(server, "default_shared_folder", return_value=str(self.work_dir)), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+                 "status": "completed", "new_conversation_id": "sidebar.conversation.first", "reply": "ready",
+             }) as helper:
+            agent = acp.Agent(frames.append)
+            agent.dispatch({"id": 1, "method": "session/new"})
+            session = frames[-1]["result"]["sessionId"]
+            agent.prompt(2, session, [{"type": "text", "text": prompt}], threading.Event())
+        request = helper.call_args.kwargs
+        self.assertIn(history.strip(), request["message"])
+        self.assertTrue(request["message"].endswith("Current request:\nContinue"))
+        self.assertEqual(request["files"], [])
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+    def test_acp_stages_a_long_handoff_and_an_embedded_artifact(self):
+        session = "bound"
+        thread = acp.THREAD_PREFIX + session
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": session, "conversation_id": "sidebar.conversation.example",
+                "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+            })
+        long_history = "Historical details. " * 700
+        prompt = (
+            f"Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: {thread}.\n\n"
+            f"[Historical assistant; assistant_message; thread={thread}; run=test; item=item; provider-thread=sol; status=completed]\n"
+            f"{long_history}\n\nUser message:\nContinue"
+        )
+        files = {}
+
+        def helper(*args, **kwargs):
+            self.assertEqual(kwargs["message"].splitlines()[-1], "Continue")
+            self.assertNotIn(long_history, kwargs["message"])
+            for filename in kwargs["files"]:
+                path = Path(filename)
+                files[path.name] = path.read_text()
+            return {"status": "completed", "reply": "ready"}
+
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=helper):
+            acp.Agent(lambda frame: None).prompt(1, session, [
+                {"type": "text", "text": prompt},
+                {"type": "resource", "resource": {"uri": "file:///remote/result.md", "text": "artifact"}},
+            ], threading.Event())
+        self.assertEqual(files["result.md"], "artifact")
+        self.assertIn(long_history.strip(), files["t3-code-handoff.md"])
+        self.assertEqual(list((self.support / "acp-attachments").iterdir()), [])
+
+    def test_acp_retries_a_busy_submission_with_the_same_task_id(self):
+        frames = []
+        cancelled = mock.Mock()
+        cancelled.is_set.return_value = False
+        cancelled.wait.return_value = False
+        with mock.patch.object(server, "call", side_effect=[
+            server.BridgeBusy("locked"), {"status": "not_submitted", "detail": "Target has a draft"},
+        ]) as call:
+            acp.Agent(frames.append).prompt(1, "bound", [{"type": "text", "text": "Request"}], cancelled)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(call.call_args_list[0], call.call_args_list[1])
+        self.assertEqual(frames[-1]["error"]["message"], "Target has a draft")
+
+    def test_t3_first_turn_waits_for_another_native_binding_without_holding_the_window(self):
+        frames = []
+        self.support.mkdir()
+        (self.support / "default-shared-folder").write_text(str(self.work_dir))
+        first_args = {"task_id": "first", "message": "First task"}
+        first_native = "sidebar.conversation.first"
+        second_native = "sidebar.conversation.second"
+        cancelled = mock.Mock(spec=threading.Event)
+        cancelled.is_set.return_value = False
+
+        def bind_first(_interval):
+            self.assertFalse(server.submission_pending())
+            with server.journal() as db:
+                first = server.read_task(db, first_args["task_id"])
+                first["new_conversation_id"] = first_native
+                server.save(db, first)
+            return False
+
+        cancelled.wait.side_effect = bind_first
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": "second-child"}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
+                 {"status": "running"},
+                 {"status": "completed", "new_conversation_id": second_native, "reply": "Second reply"},
+             ]) as helper:
+            server.call("gemini_submit_task", first_args, acp_session="first-child")
+            agent = acp.Agent(frames.append)
+            agent.dispatch({"id": 1, "method": "session/new"})
+            session = frames[-1]["result"]["sessionId"]
+            agent.prompt(2, session, [{"type": "text", "text": "Second task"}], cancelled)
+            self.assertEqual(frames[-1].get("result"), {"stopReason": "end_turn"}, frames[-1])
+            self.assertEqual(helper.call_count, 2)
+            with server.read_journal() as db:
+                first = server.read_task(db, first_args["task_id"])
+                second = server.acp_first_task(db, acp.pending_session(session))
+            self.assertEqual((first["status"], first["conversation_id"]), ("running", first_native))
+            self.assertEqual((second["conversation_id"], second["reply"]), (second_native, "Second reply"))
+        cancelled.wait.assert_called_once()
+
+    def test_acp_steer_waits_for_the_original_native_turn(self):
+        native = "sidebar.conversation.example"
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": native, "title": "Example",
+                "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+        frames = []
+        cancelled = mock.Mock(spec=threading.Event)
+        cancelled.is_set.return_value = False
+
+        def wait_without_holding_window(_interval):
+            self.assertFalse(server.submission_pending())
+            return False
+
+        cancelled.wait.side_effect = wait_without_holding_window
+        original = {"task_id": "acp-original", "binding_id": binding, "message": "Original request"}
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
+            {"status": "running"},
+            {"status": "completed", "reply": "Follow-up reply"},
+        ]) as submit, mock.patch.object(server, "invoke", side_effect=[
+            {"status": "running", "phase": "generating"},
+            {"status": "attention_required"},
+            {"status": "completed", "reply": "Original reply"},
+        ]) as query:
+            server.call("gemini_submit_task", original)
+            acp.Agent(frames.append).prompt(1, binding, [{"type": "text", "text": "Follow-up"}], cancelled)
+        self.assertEqual(frames[-1].get("result"), {"stopReason": "end_turn"}, frames[-1])
+        self.assertEqual(submit.call_count, 2)
+        self.assertEqual(submit.call_args.kwargs["conversationID"], native)
+        self.assertEqual(submit.call_args.kwargs["message"], "Follow-up")
+        self.assertEqual(query.call_count, 3)
+        for call in query.call_args_list:
+            self.assertEqual(call.kwargs["conversationID"], native)
+        self.assertTrue(any(
+            "needs attention in Gemini Desktop" in frame.get("params", {}).get("update", {}).get("title", "")
+            for frame in frames
+        ))
+        with server.read_journal() as db:
+            self.assertEqual(server.read_task(db, original["task_id"])["reply"], "Original reply")
+
+    def test_acp_cancelling_queued_steer_leaves_the_original_running(self):
+        frames = []
+        cancelled = mock.Mock(spec=threading.Event)
+        cancelled.is_set.return_value = False
+        cancelled.wait.return_value = True
+        with mock.patch.object(server, "call", return_value={
+            "status": "busy", "code": "bound_task_pending", "active_task_id": "acp-original",
+        }) as call:
+            acp.Agent(frames.append).prompt(1, "bound", [{"type": "text", "text": "Follow-up"}], cancelled)
+        call.assert_called_once()
+        self.assertEqual(frames[-1].get("result"), {"stopReason": "cancelled"}, frames[-1])
+
+    def test_acp_accepts_steer_before_cancelled_prompt_finishes_unwinding(self):
+        frames = []
+        agent = acp.Agent(frames.append)
+        original_started = threading.Event()
+        finish_original = threading.Event()
+        followup_started = threading.Event()
+
+        def prompt(request_id, session, parts, cancelled):
+            if request_id == 1:
+                original_started.set()
+                if finish_original.wait(3) and cancelled.is_set():
+                    agent.result(request_id, {"stopReason": "cancelled"})
+            elif request_id == 2:
+                agent.result(request_id, {"stopReason": "end_turn"})
+                followup_started.set()
+
+        params = {"sessionId": "bound", "prompt": [{"type": "text", "text": "Request"}]}
+        with mock.patch.object(agent, "prompt", side_effect=prompt), \
+             mock.patch.object(acp.threading, "Thread", wraps=threading.Thread) as workers:
+            try:
+                agent.dispatch({"id": 1, "method": "session/prompt", "params": params})
+                self.assertTrue(original_started.wait(3))
+                agent.dispatch({"method": "session/cancel", "params": params})
+                agent.dispatch({"id": 2, "method": "session/prompt", "params": params})
+                self.assertFalse(followup_started.is_set())
+            finally:
+                finish_original.set()
+            self.assertTrue(followup_started.wait(3), frames)
+            self.assertEqual(workers.call_count, 2)
+        self.assertEqual([(frame["id"], frame["result"]["stopReason"]) for frame in frames],
+                         [(1, "cancelled"), (2, "end_turn")])
+
+    def test_acp_stops_polling_when_journal_stays_busy_past_deadline(self):
+        frames = []
+        cancelled = mock.Mock()
+        cancelled.is_set.return_value = False
+        cancelled.wait.side_effect = [False, True]
+        clock = 100
+
+        def call(tool, args, **kwargs):
+            nonlocal clock
+            if tool == "gemini_submit_task":
+                return {"status": "running"}
+            clock += server.MAX_TRACKING_SECONDS
+            raise server.BridgeBusy("locked")
+
+        with mock.patch.object(acp.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(server, "call", side_effect=call) as bridge:
+            acp.Agent(frames.append).prompt(1, "bound", [{"type": "text", "text": "Request"}], cancelled)
+        self.assertEqual(bridge.call_count, 2)
+        task_id = bridge.call_args_list[0].args[1]["task_id"]
+        self.assertIn(f"/sync {task_id}", frames[-1]["error"]["message"])
+        self.assertEqual(frames[-2]["params"]["update"]["status"], "failed")
+        self.assertEqual(cancelled.wait.call_count, 1)
+
+    def test_bound_model_and_effort_are_part_of_the_request_identity(self):
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": "bound", "conversation_id": "sidebar.conversation.example",
+                "messages": [], "unreadable_rows": 0, "title": "Title", "updated_at": time.time(),
+            })
+        args = {"task_id": "selection", "binding_id": "bound", "message": "next turn",
+                "model": "Neon", "effort": "high"}
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
+            self.assertEqual(server.call("gemini_submit_task", args)["status"], "running")
+            self.assertEqual(helper.call_args.args, ("submit", 240))
+            self.assertEqual(helper.call_args.kwargs["model"], "Neon")
+            self.assertEqual(helper.call_args.kwargs["effort"], "high")
+            self.assertEqual(server.call("gemini_submit_task", args)["status"], "running")
+            with self.assertRaisesRegex(ValueError, "different request"):
+                server.call("gemini_submit_task", {**args, "effort": "low"})
+            self.assertEqual(helper.call_count, 1)
+
+    def test_model_selector_short_label_requires_an_exact_unambiguous_catalog_entry(self):
+        neon = "更深入的分析、4 Neon"
+        with server.journal() as db:
+            def save_catalog(*labels):
+                db.execute("INSERT OR REPLACE INTO model_catalog VALUES (?, ?)", (
+                    "task", json.dumps({"models": [{"label": label} for label in labels]}),
+                ))
+            save_catalog(neon, "代码和复杂工作、4 Carbon")
+            self.assertEqual(server.model_selector_label(db, "task", neon), "Neon")
+            self.assertIsNone(server.model_selector_label(db, "chat", neon))
+            self.assertIsNone(server.model_selector_label(db, "task", "4 Neon"))
+            save_catalog(neon, "实验推理、5 Neon")
+            self.assertIsNone(server.model_selector_label(db, "task", neon))
+
+    def test_shared_folder_choices_keep_duplicate_names_distinct(self):
+        first = str(self.work_dir / "first" / "shared")
+        second = str(self.work_dir / "second" / "shared")
+        listing = {"status": "ready", "folders": [{"name": "shared", "path": path} for path in (first, second)]}
+        with mock.patch.object(server, "invoke", return_value=listing):
+            server.call("gemini_list_shared_folders", {})
+        folders = acp.task_folders()
+        self.assertEqual(len(folders), 2)
+        agent = acp.Agent()
+        chosen = next(key for key, (path, _) in folders.items() if path == second)
+        agent.set_option("one", "shared_folder", chosen, {})
+        self.assertEqual(agent.configuration("one", {})[-1]["currentValue"], chosen)
+        self.assertEqual(agent.configuration("two", {})[-1]["currentValue"], "current")
+        native = {"status": "ready", "conversation_id": "sidebar.conversation.task", "title": "Task",
+                  "messages": [], "unreadable_rows": 0}
+        with server.journal() as db:
+            bound = server.remember_conversation(db, native)
+        args = {"task_id": "shared", "binding_id": bound["binding_id"], "message": "next", "shared_folder": second}
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
+            server.call("gemini_submit_task", args)
+            self.assertEqual(helper.call_args.kwargs["sharedFolder"], second)
+            with self.assertRaisesRegex(ValueError, "different request"):
+                server.call("gemini_submit_task", {**args, "shared_folder": first})
+
+    def test_configured_default_is_used_for_tasks_and_can_be_overridden(self):
+        shared = str(self.work_dir)
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "folders": [{"name": "project", "path": shared}],
+        }):
+            server.call("gemini_list_shared_folders", {})
+        self.assertEqual(server.set_default_shared_folder(shared), shared)
+        agent = acp.Agent()
+        self.assertEqual(agent.configuration("one", {})[-1]["currentValue"], next(iter(acp.task_folders())))
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "completed"}) as helper:
+            server.call("gemini_submit_task", {"task_id": "default", "message": "next"})
+            self.assertEqual(helper.call_args.kwargs["sharedFolder"], shared)
+            server.call("gemini_submit_task", {"task_id": "current", "message": "next", "shared_folder": "current"})
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
+            server.call("gemini_submit_task", {"task_id": "directory", "message": "next", "directory": shared})
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
+            server.call("gemini_submit_chat", {"task_id": "chat", "message": "next"})
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
+
+    def test_discovered_task_is_listed_and_replays_when_gemini_has_switched_away(self):
+        messages = [{"role": "user", "text": "original prompt"}, {"role": "assistant", "text": "original answer"}]
+        snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.old", "title": "Old task",
+                    "unreadable_rows": 0, "messages": messages}
+        discovery = {"status": "ready", "tasks": [snapshot], "visible": 1, "attempted": 1, "skipped": 0}
+        with mock.patch.object(server, "invoke", side_effect=[discovery, discovery,
+                                                               {"status": "task_mode_unverified"},
+                                                               {"status": "not_selected"}]):
+            task = server.call("gemini_discover_tasks", {})["tasks"][0]
+            self.assertNotIn("messages", task)
+            self.assertEqual(server.call("gemini_discover_tasks", {})["tasks"][0]["binding_id"], task["binding_id"])
+            frames = []
+            agent = acp.Agent(frames.append)
+            agent.dispatch({"id": 1, "method": "session/list", "params": {"cwd": str(self.work_dir)}})
+            self.assertEqual([item["sessionId"] for item in frames[-1]["result"]["sessions"]], [task["binding_id"]])
+            agent.dispatch({"id": 2, "method": "session/load", "params": {"sessionId": task["binding_id"]}})
+            replays = [frame["params"]["update"]["content"]["text"] for frame in frames
+                       if frame.get("params", {}).get("_meta", {}).get("isReplay")]
+            self.assertEqual(replays, ["original prompt", "original answer"])
+
+    def test_acp_exposes_effort_only_for_supported_model_and_session(self):
+        catalog = {"status": "ready", "models": [
+            {"label": "Neon", "available": True, "selected": True, "efforts": [{"value": "high", "label": "High"}]},
+            {"label": "Hydrogen", "available": True, "selected": False, "efforts": []},
+        ]}
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value=catalog):
+            server.call("gemini_list_models", {"mode": "task"})
+        models = acp.task_models()
+        neon, hydrogen = models
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.dispatch({"id": 1, "method": "session/new"})
+        model_option = frames[-1]["result"]["configOptions"][0]
+        self.assertEqual([item["value"] for item in model_option["options"]], [acp.MODEL, neon, hydrogen])
+        for key, value in [("model", neon), ("effort", "high")]:
+            agent.dispatch({"id": 2, "method": "session/set_config_option",
+                            "params": {"sessionId": "one", "configId": key, "value": value}})
+        effort_option = frames[-1]["result"]["configOptions"][1]
+        self.assertEqual((effort_option["category"], effort_option["currentValue"]), ("thought_level", "high"))
+        self.assertEqual(len(agent.configuration("two", models)), 1)
+        agent.set_option("one", "model", hydrogen, models)
+        self.assertEqual(len(agent.configuration("one", models)), 1)
+        with self.assertRaises(ValueError):
+            agent.set_option("one", "effort", "high", models)
+
+    def test_acp_preserves_bound_model_across_close_and_reconnect(self):
+        with server.journal() as db:
+            session, other = [
+                server.remember_conversation(db, {
+                    "status": "ready", "conversation_id": "sidebar.conversation." + name,
+                    "title": name, "unreadable_rows": 0, "messages": [],
+                })["binding_id"]
+                for name in ("first", "second")
+            ]
+        models = {"neon": {"label": "Neon", "efforts": [{"value": "high", "label": "High"}]}}
+        frames = []
+        with mock.patch.object(acp, "task_models", return_value=models), \
+             mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + session}):
+            agent = acp.Agent(frames.append)
+            agent.set_option(session, "model", "neon", models)
+            agent.set_option(session, "effort", "high", models)
+            agent.dispatch({"id": 1, "method": "session/close", "params": {"sessionId": session}})
+            reconnected = acp.Agent(frames.append)
+            reconnected.dispatch({"id": 2, "method": "session/new"})
+            options = frames[-1]["result"]["configOptions"]
+            self.assertEqual([option["currentValue"] for option in options], ["neon", "high"])
+            self.assertEqual(reconnected.configuration(other, models)[0]["currentValue"], acp.MODEL)
+            with mock.patch.object(server, "call", return_value={"status": "completed", "reply": "Done"}) as call:
+                reconnected.prompt(3, session, [{"type": "text", "text": "next"}], threading.Event())
+            self.assertEqual(call.call_args.args[1]["model"], "Neon")
+            self.assertEqual(call.call_args.args[1]["effort"], "high")
+            reconnected.set_option(acp.PROBE_SESSION, "model", acp.MODEL, models)
+            self.assertEqual(acp.Agent(frames.append).configuration(session, models)[0]["currentValue"], acp.MODEL)
+
+    def test_acp_sync_skips_a_delivered_turn_but_retains_an_identical_later_prompt(self):
+        turn = [{"role": "user", "text": "same"}, {"role": "assistant", "text": "reply"}]
+        with server.journal() as db:
+            server.save(db, {"task_id": "acp-delivered", "status": "completed", "binding_id": "binding",
+                             "prompt_text": "same", "prior_matches": 0, "reply": "reply", "acp_delivered": True})
+            self.assertEqual(acp.unsynced_messages(db, "binding", [], turn), [])
+            self.assertEqual(acp.unsynced_messages(db, "binding", [], turn + turn), turn)
+            earlier_history = [{"role": "user", "text": "Already in the old T3 transcript"}]
+            self.assertEqual(
+                acp.unsynced_messages(db, "binding", [], earlier_history + turn + turn, recovered_tail=True),
+                turn,
+            )
+
+    def test_acp_sync_skips_the_native_continuation_already_delivered_to_t3(self):
+        turn = [{"role": "user", "text": "重做台账"}, {"role": "user", "text": "继续"},
+                {"role": "assistant", "text": "V3 台账已生成"}]
+        with server.journal() as db:
+            task = {"task_id": "acp-continuation", "status": "completed", "binding_id": "binding",
+                    "prompt_text": turn[0]["text"], "cached_prior_matches": 0, "reply": turn[2]["text"],
+                    "reply_to_native_prompt": turn[1]["text"]}
+            server.save(db, task)
+            self.assertEqual(acp.unsynced_messages(db, "binding", [], turn), turn)
+            task["acp_delivered"] = True
+            server.save(db, task)
+            self.assertEqual(acp.unsynced_messages(db, "binding", [], turn), [])
+            self.assertEqual(acp.unsynced_messages(db, "binding", [], turn + turn), turn)
+
     def test_foreground_recovery_only_retries_known_pre_submit_failure(self):
-        for armed in (True, False, None):
-            with self.subTest(may_have_submitted=armed):
-                initial = {"status": "gemini_not_frontmost", "may_have_submitted": armed}
-                with mock.patch.object(server, "invoke", side_effect=[initial, {"status": "running"}]) as invoke, \
+        conversation = {"conversationID": "sidebar.conversation.example"}
+        for status, recoverable in (("gemini_not_frontmost", True), ("window_unavailable", True),
+                                    ("conversation_not_selected", True), ("model_menu_missing", True),
+                                    ("model_selector_missing", True), ("folder_control_missing", True),
+                                    ("folder_menu_missing", True), ("folder_menu_still_open", True),
+                                    ("attachment_menu_missing", True), ("draft_present", False)):
+            for armed in (True, False, None):
+                with self.subTest(status=status, may_have_submitted=armed):
+                    initial = {"status": status, "may_have_submitted": armed}
+                    with mock.patch.object(server, "invoke", side_effect=[initial, {"status": "running"}]) as invoke, \
+                         mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0)) as launch:
+                        result = server.invoke_with_foreground_recovery("submit", 10, **conversation)
+                    retry = recoverable and armed is False
+                    self.assertEqual(invoke.call_count, 2 if retry else 1)
+                    self.assertEqual(launch.call_count, 1 if retry else 0)
+                    self.assertEqual(result["status"], "running" if retry else status)
+                    if retry:
+                        self.assertEqual(invoke.call_args.kwargs, conversation)
+
+    def test_bound_submit_retries_up_to_three_times_and_stops_if_send_is_uncertain(self):
+        window_missing = {"status": "model_menu_missing", "may_have_submitted": False}
+        uncertain = {"status": "helper_timeout", "may_have_submitted": True}
+        for results, expected_attempts in (([window_missing] * 4, 4), ([window_missing, uncertain], 2)):
+            with self.subTest(expected_attempts=expected_attempts):
+                with mock.patch.object(server, "invoke", side_effect=results) as invoke, \
                      mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0)) as launch:
-                    result = server.invoke_with_foreground_recovery("submit", 10)
-                self.assertEqual(invoke.call_count, 2 if armed is False else 1)
-                self.assertEqual(launch.call_count, 1 if armed is False else 0)
-                self.assertEqual(result["status"], "running" if armed is False else initial["status"])
+                    result = server.invoke_with_foreground_recovery(
+                        "submit", 30, conversationID="sidebar.conversation.example",
+                    )
+                self.assertEqual(result, results[-1])
+                self.assertEqual(invoke.call_count, expected_attempts)
+                self.assertEqual(launch.call_count, expected_attempts - 1)
+
+    def test_attachment_recovery_only_replays_an_unchanged_composer(self):
+        for status in ("model_menu_missing", "gemini_not_frontmost", "attachment_menu_missing"):
+            for untouched in (True, False):
+                with self.subTest(status=status, untouched=untouched):
+                    failure = {"status": status, "may_have_submitted": False, "retry_safe": untouched}
+                    with mock.patch.object(server, "invoke", side_effect=[failure, {"status": "running"}]) as invoke, \
+                         mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                        result = server.invoke_with_foreground_recovery(
+                            "submit", 30, conversationID="sidebar.conversation.example", files=[str(self.file_a)],
+                        )
+                    self.assertEqual(invoke.call_count, 2 if untouched else 1)
+                    self.assertEqual(result["status"], "running" if untouched else status)
+
+    def test_inflight_cancellation_signals_helper_before_it_can_send(self):
+        cancelled = threading.Event()
+        helper = Path(self.tmp.name) / "fake.app"
+        helper.mkdir()
+        worker = mock.Mock()
+
+        def launch(command, **kwargs):
+            folder = Path(command[-2])
+            cancelled.set()
+
+            def finish():
+                deadline = time.monotonic() + 0.7
+                while not (folder / "cancelled").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                stopped = (folder / "cancelled").exists()
+                pending = folder / "response.tmp"
+                pending.write_text(json.dumps(
+                    {"status": "submission_cancelled", "may_have_submitted": False}
+                    if stopped else {"status": "running"}
+                ))
+                pending.replace(folder / "response.json")
+
+            worker.wait.side_effect = finish
+            return worker
+
+        with mock.patch.object(server, "HELPER", helper), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=launch):
+            result = server.invoke_with_foreground_recovery("submit", 3, cancelled=cancelled)
+        self.assertEqual(result["status"], "submission_cancelled")
+        self.assertFalse(result["may_have_submitted"])
+
+    def test_acp_reports_inflight_presend_stop_as_cancelled(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.example",
+                "title": "Example", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+        frames = []
+        cancelled = threading.Event()
+
+        def cancel_submission(name, args, **kwargs):
+            self.assertEqual(name, "gemini_submit_task")
+            self.assertIs(kwargs["cancelled"], cancelled)
+            cancelled.set()
+            return {"status": "not_submitted", "code": "submission_cancelled"}
+
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + session}), \
+             mock.patch.object(server, "call", side_effect=cancel_submission) as call:
+            acp.Agent(frames.append).prompt(8, session, [{"type": "text", "text": "hello"}], cancelled)
+        call.assert_called_once()
+        self.assertEqual(frames[-1]["result"]["stopReason"], "cancelled")
+
+    def test_cancelled_acp_turn_is_read_and_synced_by_the_background_watcher(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.example",
+                "title": "Example", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+        thread = acp.THREAD_PREFIX + session
+        cancelled = threading.Event()
+        frames = []
+
+        def submit_and_cancel(*args, **kwargs):
+            cancelled.set()
+            return {"status": "running"}
+
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": thread}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=submit_and_cancel) as submit, \
+             mock.patch.object(acp.Agent, "ensure_background_watch") as watch:
+            acp.Agent(frames.append).prompt(1, session, [{"type": "text", "text": "Inspect"}], cancelled)
+        submit.assert_called_once()
+        watch.assert_called_once_with(session)
+        self.assertEqual(frames[-1]["result"]["stopReason"], "cancelled")
+        task_id = frames[0]["params"]["update"]["toolCallId"]
+
+        with mock.patch.object(acp, "t3_status", return_value={"running": False}), \
+             mock.patch.object(server, "invoke", side_effect=[
+                 {"status": "running", "phase": "generating"},
+                 {"status": "completed", "reply": "Original Gemini reply"},
+             ]) as query, mock.patch.object(acp.subprocess, "run") as send:
+            acp.watch_once(session)
+            send.assert_not_called()
+            acp.watch_once(session)
+            send.assert_called_once_with(
+                [acp.T3, "thread", "send", thread, f"/sync {task_id}"],
+                check=True, capture_output=True, timeout=12,
+            )
+        self.assertEqual([call.args[0] for call in query.call_args_list], ["query", "query"])
+        self.assertEqual(query.call_args.kwargs["conversationID"], "sidebar.conversation.example")
+        with server.read_journal() as db:
+            self.assertEqual(server.read_task(db, task_id)["reply"], "Original Gemini reply")
+        agent = acp.Agent()
+        self.assertEqual(agent.sync(session), "Original Gemini reply")
+        with server.read_journal() as db:
+            self.assertTrue(server.read_task(db, task_id)["acp_delivered"])
+            self.assertIsNone(acp.detached_task(db, session))
 
     def test_validation_checks_message_and_timeout_boundaries(self):
         tool = next(tool for tool in server.TOOLS if tool["name"] == "gemini_submit_chat")
         good = {"task_id": "chat_1", "message": "a" * 16000, "timeout_seconds": 30}
         server.validate(tool, good)
-        for bad in ({"timeout_seconds": True}, {"timeout_seconds": 29}, {"timeout_seconds": 3601},
+        server.validate(tool, good | {"timeout_seconds": 86400})
+        for bad in ({"timeout_seconds": True}, {"timeout_seconds": 29}, {"timeout_seconds": 86401},
                     {"message": "a" * 16001}, {"message": "a\0b"}, {"task_id": "bad id"}):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     server.validate(tool, good | bad)
+
+    def test_file_attachment_validation_and_limits(self):
+        tool = next(tool for tool in server.TOOLS if tool["name"] == "gemini_submit_chat")
+        base = {"task_id": "chat-files", "message": "inspect"}
+        server.validate(tool, base | {"files": [str(self.file_a)]})
+        for bad in (
+            {"files": ["relative.txt"]},
+            {"files": [str(self.file_a), str(self.file_a)]},
+            {"files": [str(self.file_a)] * 11},
+            {"files": [str(self.file_a), 3]},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    server.validate(tool, base | bad)
+
+    def test_submit_normalizes_and_forwards_file_attachments(self):
+        link = self.work_dir / "alias.txt"
+        link.symlink_to(self.file_a)
+        args = {
+            "task_id": "chat-files",
+            "message": "inspect both",
+            "files": [str(self.file_a), str(self.file_b)],
+        }
+        with mock.patch.object(
+            server,
+            "invoke_with_foreground_recovery",
+            return_value={"status": "running"},
+        ) as mocked:
+            result = server.call("gemini_submit_chat", args | {"files": [str(link), str(self.file_b)]})
+            with self.assertRaisesRegex(ValueError, "different request"):
+                server.call("gemini_submit_chat", args | {"files": [str(self.file_a)]})
+            with self.assertRaisesRegex(ValueError, "distinct paths"):
+                server.call("gemini_submit_chat", args | {"files": [str(self.file_a), str(link)]})
+            self.file_a.unlink()
+            self.assertEqual(server.call("gemini_submit_chat", args), result)
+        mocked.assert_called_once()
+        self.assertEqual(result["status"], "running")
+        self.assertEqual(result["files"], [str(self.file_a.resolve()), str(self.file_b.resolve())])
+        _, kwargs = mocked.call_args
+        self.assertEqual(kwargs["files"], [str(self.file_a.resolve()), str(self.file_b.resolve())])
+
+    def test_submit_retry_accepts_legacy_fingerprint_without_files(self):
+        args = {"task_id": "legacy-chat", "message": "inspect"}
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": args["task_id"],
+                "status": "completed",
+                "fingerprint": hashlib.sha256(json.dumps(["chat", "inspect", None, 300]).encode()).hexdigest(),
+            })
+        with mock.patch.object(server, "invoke_with_foreground_recovery") as mocked:
+            self.assertEqual(server.call("gemini_submit_chat", args)["status"], "completed")
+            self.assertEqual(server.call("gemini_submit_chat", args | {"files": []})["status"], "completed")
+            with self.assertRaisesRegex(ValueError, "different request"):
+                server.call("gemini_submit_chat", args | {"files": [str(self.file_a)]})
+        mocked.assert_not_called()
+
+    def test_submit_rejects_missing_or_directory_attachment(self):
+        for path in (self.work_dir / "missing.txt", self.work_dir):
+            with self.subTest(path=path):
+                with mock.patch.object(server, "invoke_with_foreground_recovery") as mocked:
+                    with self.assertRaises(ValueError):
+                        server.call("gemini_submit_chat", {
+                            "task_id": f"bad-{path.name}",
+                            "message": "inspect",
+                            "files": [str(path)],
+                        })
+                mocked.assert_not_called()
 
     def test_active_task_blocks_second_submission_and_release(self):
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
@@ -83,6 +1614,22 @@ class ServerTest(unittest.TestCase):
                         server.call("gemini_get_result", {"task_id": "first"})
                 with self.assertRaises(ValueError):
                     server.call("gemini_release", {"task_id": "first", "confirmed": True})
+
+    def test_expired_unbound_task_does_not_block_another_t3_thread(self):
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
+            args = {"task_id": "first", "message": "First task", "directory": str(self.work_dir)}
+            server.call("gemini_submit_task", args, acp_session="first-thread")
+            with server.journal() as db:
+                expired = server.read_task(db, "first")
+                expired.update(status="timed_out", expires_at=0)
+                server.save(db, expired)
+                self.assertEqual(db.execute("SELECT active FROM task WHERE id='first'").fetchone()[0], 0)
+                with db:
+                    db.execute("UPDATE task SET active=1 WHERE id='first'")
+            next_args = {**args, "task_id": "second", "message": "Another task"}
+            self.assertEqual(server.call("gemini_submit_task", next_args, acp_session="first-thread")["status"], "busy")
+            self.assertEqual(server.call("gemini_submit_task", next_args, acp_session="second-thread")["status"], "running")
+            self.assertEqual(helper.call_count, 2)
 
     def test_timeout_preserves_armed_file_until_exit_and_never_resubmits(self):
         helper = Path(self.tmp.name) / "fake.app"
@@ -148,14 +1695,17 @@ server.run_helper(folder, Path(sys.argv[3]))
         self.assertFalse(folder.exists())
         self.assertEqual(server.call("gemini_submit_chat", args)["status"], "submission_unknown")
 
-    def test_swift_quota_parser_keeps_matching_percentages(self):
+    def test_swift_accessibility_parsers(self):
         project = Path(__file__).resolve().parents[1]
         source = (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
-        fixture = (project / "tests/quota/main.swift").read_text(encoding="utf-8")
-        subprocess.run(
-            ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
-            input=source + "\n" + fixture, text=True, check=True, timeout=30,
-        )
+        allow = (project / "bridge/AutomaticConfirmation.swift").read_text(encoding="utf-8")
+        for name in ("quota", "sidebar", "markdown", "allow"):
+            with self.subTest(parser=name):
+                fixture = (project / "tests" / name / "main.swift").read_text(encoding="utf-8")
+                subprocess.run(
+                    ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
+                    input=source + "\n" + allow + "\n" + fixture, text=True, check=True, timeout=30,
+                )
 
     def test_helper_exit_without_response_is_not_timeout(self):
         helper = Path(self.tmp.name) / "fake.app"
@@ -353,6 +1903,623 @@ server.run_helper(folder, Path(sys.argv[3]))
         self.assertEqual(cont["status"], "running")
         self.assertEqual(cont["directory"], str(self.work_dir.resolve()))
         self.assertEqual(cont["continue_from_task_id"], "task-a")
+
+    def test_swift_daemon_typechecks(self):
+        project = Path(__file__).resolve().parents[1]
+        main_swift = Path(self.tmp.name) / "main.swift"
+        main_swift.write_text((project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8"), encoding="utf-8")
+        subprocess.run(
+            [
+                "/usr/bin/swiftc", "-typecheck", "-warnings-as-errors",
+                str(main_swift),
+                str(project / "bridge/AutomaticConfirmation.swift"),
+                str(project / "bridge/BridgeDaemon.swift"),
+            ],
+            check=True, timeout=60,
+        )
+
+    def test_invoke_daemon_roundtrip_cancel_fallback_and_restart(self):
+        self.support.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sock_dir = tempfile.TemporaryDirectory(prefix="gbs-", dir="/tmp")
+        self.addCleanup(sock_dir.cleanup)
+        sock_path = Path(sock_dir.name) / "bridge.sock"
+
+        def run_mock_daemon(handler):
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(8)
+            srv.settimeout(5.0)
+            stop = threading.Event()
+            accepted = [0]
+
+            def loop():
+                try:
+                    while not stop.is_set():
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        accepted[0] += 1
+                        with conn:
+                            handler(conn, accepted[0])
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=loop, daemon=True)
+            t.start()
+            return stop, t, accepted, srv
+
+        # 1. Normal round-trip skips open-helper Popen
+        def ok_handler(conn, _):
+            line = conn.recv(65536)
+            req = json.loads(line.decode("utf-8"))
+            self.assertEqual(req["action"], "health")
+            conn.sendall(b'{"status":"ready","daemon":true}\n')
+
+        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
+            stop, t, _, srv = run_mock_daemon(ok_handler)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("should not spawn")):
+                    res = server.invoke("health", 5)
+                self.assertEqual(res, {"status": "ready", "daemon": True})
+            finally:
+                stop.set()
+                srv.close()
+                sock_path.unlink(missing_ok=True)
+                t.join(timeout=2)
+
+        # 2. In-flight cancel sends {"cancel":true}
+        cancel_seen = threading.Event()
+
+        def cancel_handler(conn, _):
+            conn.recv(65536)
+            conn.settimeout(2.0)
+            data = conn.recv(1024)
+            if b"cancel" in data:
+                cancel_seen.set()
+            conn.sendall(b'{"status":"submission_cancelled","may_have_submitted":false}\n')
+
+        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
+            stop, t, _, srv = run_mock_daemon(cancel_handler)
+            try:
+                cancelled = threading.Event()
+                threading.Timer(0.1, cancelled.set).start()
+                res = server.invoke("submit", 5, cancelled=cancelled)
+                self.assertTrue(cancel_seen.is_set())
+                self.assertEqual(res["status"], "submission_cancelled")
+            finally:
+                stop.set()
+                srv.close()
+                sock_path.unlink(missing_ok=True)
+                t.join(timeout=2)
+
+        # 3. keyboard_events_unavailable_in_daemon falls back to helper app
+        def no_kb_handler(conn, _):
+            conn.recv(65536)
+            conn.sendall(b'{"status":"keyboard_events_unavailable_in_daemon","may_have_submitted":false}\n')
+
+        helper = Path(self.tmp.name) / "fake.app"
+        helper.mkdir()
+
+        def fallback_popen(command, **kwargs):
+            folder = Path(command[3])
+            (folder / "response.json").write_text(json.dumps({"status": "ready", "from_helper": True}))
+            return mock.Mock()
+
+        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path), \
+             mock.patch.object(server, "HELPER", helper):
+            stop, t, _, srv = run_mock_daemon(no_kb_handler)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", side_effect=fallback_popen) as popen:
+                    res = server.invoke("quota", 5)
+                popen.assert_called_once()
+                self.assertTrue(res["from_helper"])
+            finally:
+                stop.set()
+                srv.close()
+                sock_path.unlink(missing_ok=True)
+                t.join(timeout=2)
+
+        # 4a. daemon_restarting retries attempt 0 cleanly even on submit
+        def restart_once_handler(conn, idx):
+            conn.recv(65536)
+            if idx == 1:
+                conn.sendall(b'{"status":"daemon_restarting","may_have_submitted":false}\n')
+            else:
+                conn.sendall(b'{"status":"running","retried":true}\n')
+
+        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
+            stop, t, accepted, srv = run_mock_daemon(restart_once_handler)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("should retry daemon")):
+                    res = server.invoke("submit", 5)
+                self.assertEqual(accepted[0], 2)
+                self.assertEqual(res, {"status": "running", "retried": True})
+            finally:
+                stop.set()
+                srv.close()
+                sock_path.unlink(missing_ok=True)
+                t.join(timeout=2)
+
+        # 4b. daemon_restarting on both attempts safely falls back to helper on submit
+        def restart_always_handler(conn, _):
+            conn.recv(65536)
+            conn.sendall(b'{"status":"daemon_restarting","may_have_submitted":false}\n')
+
+        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path), \
+             mock.patch.object(server, "HELPER", helper):
+            stop, t, accepted, srv = run_mock_daemon(restart_always_handler)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", side_effect=fallback_popen) as popen:
+                    res = server.invoke("submit", 5)
+                self.assertEqual(accepted[0], 2)
+                popen.assert_called_once()
+                self.assertTrue(res["from_helper"])
+            finally:
+                stop.set()
+                srv.close()
+                sock_path.unlink(missing_ok=True)
+                t.join(timeout=2)
+
+        # 5. Mid-flight EOF on submit returns helper_timeout with may_have_submitted=True and NEVER retries or falls back
+        def eof_handler(conn, _):
+            conn.recv(65536)
+
+        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
+            stop, t, accepted, srv = run_mock_daemon(eof_handler)
+            try:
+                with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("must not fall back")):
+                    res = server.invoke("submit", 5)
+                self.assertEqual(accepted[0], 1)
+                self.assertEqual(res["status"], "helper_timeout")
+                self.assertTrue(res["may_have_submitted"])
+            finally:
+                stop.set()
+                srv.close()
+                sock_path.unlink(missing_ok=True)
+                t.join(timeout=2)
+
+    def test_continuation_folder_ownership_and_persistence(self):
+        folder_a = str(self.work_dir / "folder_a")
+        folder_b = str(self.work_dir / "folder_b")
+        Path(folder_a).mkdir()
+        Path(folder_b).mkdir()
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready",
+            "folders": [{"name": "folder_a", "path": folder_a}, {"name": "folder_b", "path": folder_b}],
+        }):
+            server.call("gemini_list_shared_folders", {})
+        server.set_default_shared_folder(folder_a)
+        folders = acp.task_folders()
+        key_a = next(k for k, (p, _) in folders.items() if p == folder_a)
+        key_b = next(k for k, (p, _) in folders.items() if p == folder_b)
+
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.folder",
+                "title": "Folder Task", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+
+        agent = acp.Agent()
+        # Unbound defaults to configured default_shared_folder; bound defaults to "current"
+        self.assertEqual(agent.configuration("unbound-session", {})[-1]["currentValue"], key_a)
+        self.assertEqual(agent.configuration(bound, {})[-1]["currentValue"], "current")
+
+        frames = []
+        agent.write = frames.append
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "completed", "reply": "ok"}) as helper:
+            agent.prompt(1, bound, [{"type": "text", "text": "continue here"}], threading.Event())
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
+
+        # Persist explicit folder choice on bound session and survive restart
+        agent.set_option(bound, "shared_folder", key_b, {})
+        fresh_agent = acp.Agent(frames.append)
+        self.assertEqual(fresh_agent.configuration(bound, {})[-1]["currentValue"], key_b)
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "completed", "reply": "ok2"}) as helper:
+            fresh_agent.prompt(2, bound, [{"type": "text", "text": "switch folder"}], threading.Event())
+            self.assertEqual(helper.call_args.kwargs["sharedFolder"], folder_b)
+
+        fresh_agent.set_option(bound, "shared_folder", "current", {})
+        restarted_agent = acp.Agent(frames.append)
+        self.assertEqual(restarted_agent.configuration(bound, {})[-1]["currentValue"], "current")
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "completed", "reply": "ok3"}) as helper:
+            restarted_agent.prompt(3, bound, [{"type": "text", "text": "keep current"}], threading.Event())
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
+
+    def test_turn2_completion_updates_conversation_messages(self):
+        initial = [{"role": "user", "text": "u1"}, {"role": "assistant", "text": "a1"}]
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.t2",
+                "title": "Turn2", "messages": initial, "unreadable_rows": 0,
+            })["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            server.call("gemini_submit_task", {"task_id": "turn-2", "binding_id": bound, "message": "u2"})
+        updated = initial + [{"role": "user", "text": "u2"}, {"role": "assistant", "text": "a2"}]
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "a2", "messages": updated}):
+            res = server.call("gemini_get_result", {"task_id": "turn-2"})
+        self.assertEqual(res["status"], "completed")
+        with server.read_journal() as db:
+            stored = server.binding(db, bound)
+            self.assertEqual(stored["messages"], updated)
+            self.assertTrue(server.read_task(db, "turn-2").get("conversation_updated"))
+
+    def test_stale_and_expired_pin_cleanup(self):
+        pins = self.support / "conversation-pins"
+        pins.mkdir(mode=0o700, parents=True, exist_ok=True)
+        expired_pin = pins / "old-expired.json"
+        same_conv_pin = pins / "old-same-conv.json"
+        other_conv_pin = pins / "other-valid.json"
+        corrupt_pin = pins / "corrupt.json"
+        now = time.time()
+        expired_pin.write_text(json.dumps({"task_id": "old-expired", "conversation_id": "sidebar.c1", "expires_at": now - 10}))
+        same_conv_pin.write_text(json.dumps({"task_id": "old-same", "conversation_id": "sidebar.target", "expires_at": now + 60}))
+        other_conv_pin.write_text(json.dumps({"task_id": "other", "conversation_id": "sidebar.other", "expires_at": now + 60}))
+        corrupt_pin.write_text("{invalid")
+        server.pin_conversation({"task_id": "new-task", "conversation_id": "sidebar.target", "expires_at": now + 120})
+        self.assertFalse(expired_pin.exists())
+        self.assertFalse(same_conv_pin.exists())
+        self.assertTrue(other_conv_pin.exists())
+        self.assertTrue((pins / "new-task.json").exists())
+
+    def test_continue_native_turn_rolls_back_attempt_when_not_submitted(self):
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.rec",
+                "title": "Recover", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            server.call("gemini_submit_task", {"task_id": "rec-1", "binding_id": bound, "message": "go"})
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "task_failed", "code": server.NATIVE_TURN_ERROR, "recovery_tail": "tail-1", "detail": "err",
+        }), mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "helper_busy", "may_have_submitted": False, "detail": "Busy UI",
+        }):
+            res = server.call("gemini_get_result", {"task_id": "rec-1"})
+        self.assertEqual(res["status"], "attention_required")
+        with server.read_journal() as db:
+            task = server.read_task(db, "rec-1")
+            self.assertEqual(task.get("native_recovery_attempts", 0), 0)
+            self.assertNotIn("native_recovery_marker", task)
+
+    def test_second_elicitation_in_same_turn(self):
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": "bound", "conversation_id": "sidebar.conversation.example",
+                "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+            })
+        q1 = {"status": "attention_required", "phase": "user_input_required", "input_question": "First?", "input_options": ["A", "B"]}
+        q2 = {"status": "attention_required", "phase": "user_input_required", "input_question": "Second?", "input_options": ["X", "Y"]}
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.dispatch({"id": 1, "method": "initialize", "params": {"clientCapabilities": {"elicitation": {"form": {}}}}})
+        results = iter([{"status": "running"}, q1, q1, {"status": "running"}, q2, q2, {"status": "completed", "reply": "All done"}])
+
+        def call_server(*args, **kwargs):
+            for frame in frames:
+                if frame.get("method") == "elicitation/create":
+                    req_id = frame["id"]
+                    with agent.state_lock:
+                        pending = req_id in agent.elicitations and agent.elicitations[req_id] is None
+                    if pending:
+                        agent.dispatch({"id": req_id, "result": {"action": "accept", "content": {"choice": "1"}}})
+            return next(results)
+
+        with mock.patch.object(acp, "wait_to_poll", return_value=True), \
+             mock.patch.object(server, "call", side_effect=call_server), \
+             mock.patch.object(server, "answer_task_input", return_value={"status": "input_submitted"}) as answer_mock:
+            agent.prompt(2, "bound", [{"type": "text", "text": "Two questions"}], threading.Event())
+        elicitations = [f for f in frames if f.get("method") == "elicitation/create"]
+        self.assertEqual([f["params"]["message"] for f in elicitations], ["First?", "Second?"])
+        self.assertEqual(answer_mock.call_count, 2)
+        self.assertFalse(agent.elicitations)
+
+    def test_read_submission_anchor_runs_before_folder_cleanup(self):
+        helper = Path(self.tmp.name) / "fake.app"
+        helper.mkdir()
+
+        def fake_open(cmd, **kwargs):
+            folder = Path(cmd[7]).parent
+            (folder / "armed").write_text(json.dumps({"previousPromptID": "userMessage.99", "priorMatches": 2}))
+            (folder / "response.json").write_text(json.dumps({"status": "running"}))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def start_helper(command, **kwargs):
+            folder = Path(command[3])
+            t = threading.Thread(
+                target=lambda: server.run_helper(folder, helper),
+                daemon=True,
+            )
+            t.start()
+            return mock.Mock(wait=lambda timeout=None: t.join(timeout))
+
+        with mock.patch.object(server, "HELPER", helper), \
+             mock.patch.object(server, "daemon_socket_path", return_value=self.support / "missing.sock"), \
+             mock.patch.object(server.subprocess, "run", side_effect=fake_open), \
+             mock.patch.object(server.subprocess, "Popen", side_effect=start_helper):
+            res = server.invoke("submit", 5, conversationID="sidebar.conversation.example")
+        self.assertEqual(res["previous_prompt_id"], "userMessage.99")
+        self.assertEqual(res["prior_matches"], 2)
+
+    def test_turn1_recover_after_reopen_discovers_binding(self):
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.turn1",
+                "title": "Turn1", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        frames = []
+        agent = acp.Agent(frames.append)
+        with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": "thread-turn1"}), \
+             mock.patch.object(server, "default_shared_folder", return_value=str(self.work_dir)), \
+             mock.patch.object(acp, "wait_to_poll", return_value=True), \
+             mock.patch.object(server, "call", side_effect=[
+                 {"status": "running", "binding_id": bound},
+                 {"status": "conversation_not_found", "gemini_reopened": True},
+                 {"status": "completed", "reply": "Done after reopen"},
+             ]), \
+             mock.patch.object(acp, "recover_t3_turn", return_value={"status": "running"}) as recover:
+            session = acp.t3_session_id()
+            agent.prompt(1, session, [{"type": "text", "text": "hello"}], threading.Event())
+        recover.assert_called_once()
+        self.assertEqual(recover.call_args.args[1], bound)
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+    def test_wait_for_previous_turn_cancel_and_timed_out(self):
+        agent = acp.Agent(lambda _: None)
+        cancelled = threading.Event()
+        seen_cancelled = []
+
+        def cancelled_get_result(task_id, **kwargs):
+            seen_cancelled.append(kwargs.get("cancelled"))
+            cancelled.set()
+            return {"status": "running"}
+
+        with mock.patch.object(server, "get_result", side_effect=cancelled_get_result):
+            self.assertFalse(agent.wait_for_previous_turn(
+                "s", {"toolCallId": "t"}, "prev-1", time.monotonic() + 10, cancelled
+            ))
+        self.assertEqual(seen_cancelled, [cancelled])
+
+        with mock.patch.object(acp, "wait_to_poll", return_value=True), \
+             mock.patch.object(server, "get_result", return_value={"status": "timed_out"}):
+            self.assertTrue(agent.wait_for_previous_turn(
+                "s", {"toolCallId": "t"}, "prev-2", time.monotonic() + 10, threading.Event()
+            ))
+
+    def test_idle_without_reply_escalates_allow_scroll_reveal(self):
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.scroll",
+                "title": "Scroll", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            server.call("gemini_submit_task", {"task_id": "scroll-1", "binding_id": bound, "message": "go"})
+        now = time.time()
+        with mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply"}) as q1:
+            server.call("gemini_get_result", {"task_id": "scroll-1"})
+            self.assertNotIn("allowScrollReveal", q1.call_args.kwargs)
+        with mock.patch.object(time, "time", return_value=now + 11), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply"}) as q2:
+            server.call("gemini_get_result", {"task_id": "scroll-1"})
+            self.assertTrue(q2.call_args.kwargs.get("allowScrollReveal"))
+        with mock.patch.object(time, "time", return_value=now + 15), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply"}) as q3:
+            server.call("gemini_get_result", {"task_id": "scroll-1"})
+            self.assertNotIn("allowScrollReveal", q3.call_args.kwargs)
+        with mock.patch.object(time, "time", return_value=now + 32), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply"}) as q4:
+            server.call("gemini_get_result", {"task_id": "scroll-1"})
+            self.assertTrue(q4.call_args.kwargs.get("allowScrollReveal"))
+
+    def test_direct_statev2_t3_status_and_unified_watch(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.watchtest",
+                "title": "Watch", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        t3_home = Path(self.tmp.name) / "t3home"
+        userdata = t3_home / "userdata"
+        userdata.mkdir(parents=True)
+        statev2 = userdata / "statev2.sqlite"
+        with sqlite3.connect(statev2) as t3db:
+            t3db.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, provider_instance_id TEXT, deleted_at TEXT)")
+            t3db.execute("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT)")
+            thread_id = acp.THREAD_PREFIX + binding
+            t3db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL)", (thread_id, "gemini-desktop-bridge"))
+            t3db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r1', ?, 1, 'running')", (thread_id,))
+
+        with mock.patch.dict(acp.os.environ, {"T3CODE_HOME": str(t3_home)}), \
+             mock.patch.object(acp.subprocess, "run", side_effect=AssertionError("must not spawn t3")):
+            status = acp.t3_status(binding)
+        self.assertEqual(status, {"binding_id": binding, "t3_status": "running", "running": True, "auto_sync": False})
+
+        # Fallback when statev2.sqlite is missing
+        with mock.patch.dict(acp.os.environ, {"T3CODE_HOME": str(t3_home / "missing")}), \
+             mock.patch.object(acp.subprocess, "run", return_value=subprocess.CompletedProcess(
+                 [], 0, stdout=json.dumps({"thread": {"providerInstanceId": "gemini-desktop-bridge", "threadId": thread_id, "status": "completed"}}).encode(),
+             )) as cli:
+            fallback = acp.t3_status(binding)
+        cli.assert_called_once()
+        self.assertFalse(fallback["running"])
+
+        # Unified SQLite watch table + backoff + never downgrade manual to detached
+        acp.add_watch(binding, mode="detached")
+        self.assertEqual(acp.list_watches()[0]["mode"], "detached")
+        acp.add_watch(binding, mode="manual")
+        self.assertEqual(acp.list_watches()[0]["mode"], "manual")
+        acp.add_watch(binding, mode="detached")
+        self.assertEqual(acp.list_watches()[0]["mode"], "manual")
+        self.assertTrue(acp.is_watched(binding))
+        self.assertEqual(acp.manual_backoff_seconds(10), 8)
+        self.assertEqual(acp.manual_backoff_seconds(120), 15)
+        self.assertEqual(acp.manual_backoff_seconds(400), 30)
+        self.assertEqual(acp.manual_backoff_seconds(1000), 60)
+        self.assertTrue(acp.remove_watch(binding))
+        self.assertFalse(acp.is_watched(binding))
+
+    def test_async_dispatch_does_not_block_cancel_while_list_slow(self):
+        frames = []
+        agent = acp.Agent(frames.append)
+        list_entered = threading.Event()
+        release_list = threading.Event()
+        prompt_cancelled = threading.Event()
+
+        def slow_list(*args, **kwargs):
+            list_entered.set()
+            release_list.wait(timeout=3)
+            return {"status": "not_selected"}
+
+        def fake_prompt(req_id, session, parts, cancelled):
+            cancelled.wait(timeout=3)
+            if cancelled.is_set():
+                prompt_cancelled.set()
+            agent.result(req_id, {"stopReason": "cancelled"})
+
+        try:
+            with mock.patch.object(agent, "prompt", side_effect=fake_prompt), \
+                 mock.patch.object(server, "invoke", side_effect=slow_list):
+                agent.dispatch({"id": 1, "method": "session/prompt", "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": "hi"}]}}, async_dispatch=True)
+                agent.dispatch({"id": 2, "method": "session/list", "params": {}}, async_dispatch=True)
+                self.assertTrue(list_entered.wait(timeout=2))
+                started = time.monotonic()
+                agent.dispatch({"method": "session/cancel", "params": {"sessionId": "s1"}}, async_dispatch=True)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertTrue(prompt_cancelled.wait(timeout=2))
+        finally:
+            release_list.set()
+
+    def test_session_cancel_requests_a_native_stop_without_blocking_dispatch(self):
+        agent = acp.Agent(lambda _: None)
+        cancelled = threading.Event()
+        finished = threading.Event()
+        with agent.state_lock:
+            agent.active["session"] = (cancelled, finished)
+            agent.active_task_ids["session"] = "acp-stop-me"
+        stopped = threading.Event()
+
+        def stop(task_id):
+            self.assertEqual(task_id, "acp-stop-me")
+            stopped.set()
+            return {"task_id": task_id, "status": "task_failed", "code": "gemini_turn_stopped"}
+
+        with mock.patch.object(server, "stop_task", side_effect=stop):
+            started = time.monotonic()
+            agent.dispatch({"method": "session/cancel", "params": {"sessionId": "session"}})
+            self.assertTrue(cancelled.is_set())
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertTrue(stopped.wait(2))
+
+    def test_stopped_turn_without_reply_fails_cleanly_without_auto_recovery(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.stopped", "title": "Stopped Task",
+            "messages": [{"role": "user", "text": "older prompt"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})
+        self.assertEqual(bound["status"], "ready")
+
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "prior_matches": 0, "window_title": "Gemini - Stopped Task",
+        }):
+            submitted = server.call("gemini_submit_task", {
+                "task_id": "stopped-task-1",
+                "binding_id": bound["binding_id"],
+                "message": "分析一下",
+            })
+        self.assertEqual(submitted["status"], "running")
+
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "task_failed",
+            "code": "gemini_turn_stopped",
+            "detail": "Gemini stopped responding before producing a reply.",
+            "window_title": "Gemini - Stopped Task",
+            "recovery_tail": "deadbeef",
+        }), mock.patch.object(server, "continue_native_turn", side_effect=AssertionError("must not auto-recover stopped turn")):
+            observed = server.call("gemini_get_result", {"task_id": "stopped-task-1"})
+        self.assertEqual(observed["status"], "task_failed")
+        self.assertEqual(observed["code"], "gemini_turn_stopped")
+
+    def test_stop_task_clicks_the_native_stop_path_and_releases_the_binding(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.stop",
+                "title": "Stop Task", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
+            {"status": "running"},
+            {
+                "status": "task_failed",
+                "code": "gemini_turn_stopped",
+                "detail": "Gemini stopped responding before producing a reply.",
+                "window_title": "Gemini - Stop Task",
+            },
+            {"status": "running"},
+        ]) as stop:
+            submitted = server.call("gemini_submit_task", {
+                "task_id": "stop-task-1", "binding_id": binding, "message": "Long request",
+            })
+            self.assertEqual(submitted["status"], "running")
+            stopped = server.stop_task("stop-task-1")
+        self.assertEqual(stopped["status"], "task_failed")
+        self.assertEqual(stopped["code"], "gemini_turn_stopped")
+        self.assertEqual(stop.call_args.args[0], "stop")
+        self.assertEqual(stop.call_args.kwargs["conversationID"], "sidebar.conversation.stop")
+        with server.read_journal() as db:
+            self.assertEqual(server.read_task(db, "stop-task-1")["status"], "task_failed")
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            next_result = server.call("gemini_submit_task", {
+                "task_id": "stop-task-2", "binding_id": binding, "message": "Follow-up",
+            })
+        self.assertEqual(next_result["status"], "running")
+
+    def test_transient_status_reply_never_commits_completed(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.transient", "title": "Transient",
+            "messages": [{"role": "user", "text": "older prompt"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "prior_matches": 0, "window_title": "Gemini - Transient",
+        }):
+            server.call("gemini_submit_task", {
+                "task_id": "transient-1", "binding_id": bound, "message": "run check",
+            })
+        for banner in ("正在等待输入", "正在深入思考"):
+            with mock.patch.object(server, "invoke", return_value={
+                "status": "completed", "reply": banner, "window_title": "Gemini - Transient",
+            }):
+                observed = server.call("gemini_get_result", {"task_id": "transient-1"})
+            self.assertEqual(observed["status"], "running")
+            self.assertEqual(observed["phase"], "waiting_for_input")
+        with server.read_journal() as db:
+            conv = server.binding(db, bound)
+        self.assertEqual([m["text"] for m in conv["messages"]], ["older prompt"])
+
+    def test_unanchored_prior_matches_zero_requires_trailing_until_observed(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.trail", "title": "Trail",
+            "messages": [{"role": "user", "text": "older prompt"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "prior_matches": 0, "window_title": "Gemini - Trail",
+        }):
+            server.call("gemini_submit_task", {
+                "task_id": "trail-1", "binding_id": bound, "message": "可以",
+            })
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "running", "phase": "generating", "turn_observed": True, "window_title": "Gemini - Trail",
+        }) as first_query:
+            server.call("gemini_get_result", {"task_id": "trail-1"})
+        self.assertTrue(first_query.call_args.kwargs.get("requireTrailingPrompt"))
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "completed", "reply": "Done", "window_title": "Gemini - Trail",
+        }) as second_query:
+            done = server.call("gemini_get_result", {"task_id": "trail-1"})
+        self.assertNotIn("requireTrailingPrompt", second_query.call_args.kwargs)
+        self.assertEqual(done["status"], "completed")
 
 
 if __name__ == "__main__":

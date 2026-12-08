@@ -1,0 +1,84 @@
+let rules = ConfirmationRules(configuration: """
+SESSION_RETRY_SEC=33
+SWITCH_WAIT_MS=5000
+HEARTBEAT_TICKS=7
+""")
+precondition(rules.retrySeconds == 33)
+precondition(rules.switchSeconds == 5)
+precondition(rules.heartbeatTicks == 7)
+precondition(rules.needsAttention("“测试会话”，需要注意"))
+precondition(!rules.needsAttention("“标题里写了需要注意”，进行中"))
+precondition(rules.action(title: rules.allow, description: "", identifier: "", enabled: true) == "允许")
+precondition(rules.action(title: "不" + rules.allow, description: "", identifier: "", enabled: true) == nil)
+precondition(rules.action(title: rules.allow, description: "", identifier: "", enabled: false) == nil)
+precondition(rules.action(title: "允许", description: "", identifier: "", enabled: true) == nil)
+precondition(rules.action(title: "", description: rules.proceed, identifier: "tab_stop_继续", enabled: true) == "继续")
+precondition(rules.action(title: "", description: rules.proceed, identifier: "another-button", enabled: true) == nil)
+precondition(rules.isNativeRetry(identifier: "thinking_block_resilience_retry_button", title: "Retry",
+                                 description: "", inFailedTurn: false, enabled: true))
+precondition(rules.isNativeRetry(identifier: "chat.interruptedTurnRetryButton", title: "重试",
+                                 description: "", inFailedTurn: false, enabled: true))
+precondition(rules.isNativeRetry(identifier: "", title: "重试",
+                                 description: "", inFailedTurn: true, enabled: true))
+precondition(!rules.isNativeRetry(identifier: "", title: "重试",
+                                  description: "", inFailedTurn: false, enabled: true))
+precondition(!rules.isNativeRetry(identifier: "upload-retry", title: "重试",
+                                  description: "", inFailedTurn: true, enabled: true))
+precondition(!rules.isNativeRetry(identifier: "thinking_block_resilience_retry_button", title: "Retry",
+                                  description: "", inFailedTurn: false, enabled: false))
+
+let support = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
+defer { try? FileManager.default.removeItem(at: support) }
+try respond(["status": "running"], to: support.appendingPathComponent("allow-state.json"))
+let lock = open(support.appendingPathComponent("allow.lock").path, O_CREAT | O_WRONLY, S_IRUSR | S_IWUSR)
+precondition(lock >= 0)
+defer { close(lock) }
+precondition(AutomaticConfirmation.status(in: support) == "stopped")
+precondition(flock(lock, LOCK_EX | LOCK_NB) == 0)
+precondition(AutomaticConfirmation.status(in: support) == "running")
+precondition(flock(lock, LOCK_UN) == 0)
+precondition(AutomaticConfirmation.status(in: support) == "stopped")
+let priority = open(support.appendingPathComponent("confirmation-priority.lock").path,
+                    O_CREAT | O_WRONLY, S_IRUSR | S_IWUSR)
+precondition(priority >= 0)
+defer { close(priority) }
+precondition(!AutomaticConfirmation.waiting(in: support))
+
+precondition(shouldScanSelectedWindow(status: .attention, hasSheet: false, lastFallbackScan: 100, now: 100.1))
+precondition(shouldScanSelectedWindow(status: .failed, hasSheet: false, lastFallbackScan: 100, now: 100.1))
+precondition(shouldScanSelectedWindow(status: .ready, hasSheet: true, lastFallbackScan: 100, now: 100.1))
+precondition(!shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 102.9))
+precondition(!shouldScanSelectedWindow(status: .ready, hasSheet: false, lastFallbackScan: 100, now: 102.9))
+precondition(shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 103.0))
+precondition(flock(priority, LOCK_EX | LOCK_NB) == 0)
+precondition(AutomaticConfirmation.waiting(in: support))
+precondition(flock(priority, LOCK_UN) == 0)
+precondition(!AutomaticConfirmation.waiting(in: support))
+
+precondition(shouldScanSelectedWindow(status: .attention, hasSheet: false, lastFallbackScan: 100, now: 100.1))
+precondition(shouldScanSelectedWindow(status: .failed, hasSheet: false, lastFallbackScan: 100, now: 100.1))
+precondition(shouldScanSelectedWindow(status: .ready, hasSheet: true, lastFallbackScan: 100, now: 100.1))
+precondition(!shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 102.9))
+precondition(!shouldScanSelectedWindow(status: .ready, hasSheet: false, lastFallbackScan: 100, now: 102.9))
+precondition(shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 103.0))
+
+struct MockAXNode: Equatable {
+    let role: String
+    let id: Int
+}
+
+let mixed = (1...8).map { MockAXNode(role: "AXRow", id: $0) } + [MockAXNode(role: "AXColumn", id: 99)]
+precondition(extractRecentRows(from: mixed, limit: 6, roleOf: \.role).map(\.id) == [3, 4, 5, 6, 7, 8],
+             "Trailing AXColumn must not prevent extracting the latest 6 AXRows")
+
+let twoRows = [MockAXNode(role: "AXRow", id: 1), MockAXNode(role: "AXRow", id: 2)]
+precondition(extractRecentRows(from: twoRows, limit: 6, roleOf: \.role).map(\.id) == [1, 2])
+
+let tooManyTrailing = [MockAXNode(role: "AXRow", id: 1)] + (1...5).map { MockAXNode(role: "AXStaticText", id: $0) }
+precondition(extractRecentRows(from: tooManyTrailing, limit: 6, roleOf: \.role).isEmpty,
+             "Containers with 4+ trailing non-rows should bail out")
+
+let onlyNonRows = [MockAXNode(role: "AXStaticText", id: 1), MockAXNode(role: "AXButton", id: 2)]
+precondition(extractRecentRows(from: onlyNonRows, limit: 6, roleOf: \.role).isEmpty)
+precondition(extractRecentRows(from: [MockAXNode](), limit: 6, roleOf: \.role).isEmpty)

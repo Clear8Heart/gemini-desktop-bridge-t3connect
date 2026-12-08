@@ -1,0 +1,37 @@
+let cases: [(String, SidebarTaskStatus)] = [
+    ("“Gemini 原生任务测试”，进行中", .running),
+    ("“Gemini 原生任务测试”，准备就绪", .ready),
+    ("“任务标题里包含‘准备就绪’”，需要注意", .attention),
+    ("“任务标题有引号 ”，已完成”，进行中", .running),
+    ("\"Sample\", Failed", .failed),
+    ("标题里有进行中或需要注意", .unlabelled),
+    ("“某任务”，未知状态", .unlabelled),
+]
+
+for (description, expected) in cases {
+    precondition(SidebarTaskStatus(description: description) == expected, description)
+}
+
+var observed: [Int] = []
+func resolveLiveRow(_ row: Int) -> String? {
+    observed.append(row)
+    return row == 2 && observed.filter { $0 == row }.count == 1 ? "task" : nil
+}
+precondition(firstResolved([1, 2, 3], resolveLiveRow) == "task")
+precondition(observed == [1, 2])
+
+precondition(conversationSearchRowID(for: "sidebar.conversation.c_123") == "gemini_search_row_c_123")
+precondition(conversationSearchRowID(for: "sidebar.conversation.") == nil)
+precondition(conversationSearchRowID(for: "Gemini task title") == nil)
+precondition(isConversationSearchCandidate("gemini_search_row_another", expectedID: "gemini_search_row_native",
+                                           title: "Gemini 原生任务测试", labels: ["Gemini 原生任务测试，12 月 3 日"]))
+precondition(!isConversationSearchCandidate("unrelated_button", expectedID: "gemini_search_row_native",
+                                            title: "Gemini 原生任务测试", labels: ["Gemini 原生任务测试"]))
+
+precondition(isNativeQuestionAnswerSummary("回答了 1 个问题\n\n输出示例要哪种形式？\n只保留字段说明"))
+precondition(isNativeQuestionAnswerSummary("Answered 2 questions\n\nWhich format?\nXML\nInclude examples?\nNo"))
+precondition(!isNativeQuestionAnswerSummary("回答了 1 个问题"))
+precondition(!isNativeQuestionAnswerSummary("请修改回答了 1 个问题\n\n输出格式\nXML"))
+precondition(!isNativeQuestionAnswerSummary("请继续\n\n输出格式\nXML"))
+
+print("Sidebar status and question summary parsing passed")

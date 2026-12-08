@@ -1,0 +1,771 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+final class ClientRequest {
+    let fd: Int32
+    let request: Request
+    private let stateLock = NSLock()
+    private var cancelled = false
+    private var finished = false
+    private var recvBuffer = Data()
+    private let completion = DispatchSemaphore(value: 0)
+    private var payload: [String: Any]?
+
+    init(fd: Int32, request: Request) {
+        self.fd = fd
+        self.request = request
+    }
+
+    func isCancelled() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if cancelled { return true }
+        if finished || fd < 0 { return false }
+        var chunk = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let count = Darwin.recv(fd, &chunk, chunk.count, MSG_DONTWAIT)
+            if count > 0 {
+                recvBuffer.append(chunk, count: count)
+                if let text = String(data: recvBuffer, encoding: .utf8), text.contains("cancel") {
+                    cancelled = true
+                    return true
+                }
+                if recvBuffer.count > 8192 {
+                    recvBuffer.removeFirst(recvBuffer.count - 1024)
+                }
+            } else if count == 0 {
+                cancelled = true
+                return true
+            } else {
+                if errno != EAGAIN && errno != EWOULDBLOCK {
+                    cancelled = true
+                    return true
+                }
+                break
+            }
+        }
+        return false
+    }
+
+    func finish(with result: [String: Any]) {
+        stateLock.lock()
+        guard !finished else {
+            stateLock.unlock()
+            return
+        }
+        finished = true
+        payload = result
+        stateLock.unlock()
+        completion.signal()
+    }
+
+    func wait() -> [String: Any] {
+        completion.wait()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return payload ?? ["status": "helper_error", "detail": "Bridge daemon request finished without payload."]
+    }
+}
+
+final class BridgeDaemon {
+    private struct QueryCooldownEntry {
+        let finishedAt: TimeInterval
+        let sidebarFingerprint: String
+        let allowActionVersion: UInt64
+        let payload: [String: Any]
+    }
+
+    private let support: URL
+    private let socketURL: URL
+    private let allow: AutomaticConfirmation
+    private let condition = NSCondition()
+    private var highPriorityQueue: [ClientRequest] = []
+    private var normalQueue: [ClientRequest] = []
+    private var pendingSubmits = 0
+    private var pendingStops = 0
+    private var inFlightHighPriority = false
+    private var inFlightStop = false
+    private var draining = false
+    private var inFlightUI = false
+    private var activeHandlers = 0
+    private var latestSidebar: SidebarSnapshot = .empty
+    private var sidebarVersion: UInt64 = 0
+    private var recentNonTerminalQueries: [String: QueryCooldownEntry] = [:]
+    private var allowActionVersion: UInt64 = 0
+    private var lastScrollRevealAt: [String: TimeInterval] = [:]
+    private var lastActivityTime: TimeInterval = 0
+    private var listenFD: Int32 = -1
+    private var sigtermSource: DispatchSourceSignal?
+    private var sigintSource: DispatchSourceSignal?
+
+    init(support: URL) {
+        self.support = support
+        self.socketURL = support.appendingPathComponent("bridge.sock")
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/gemini-desktop-bridge.allow.log")
+        weak var daemonRef: BridgeDaemon?
+        self.allow = AutomaticConfirmation(support: support, logURL: logURL) {
+            daemonRef?.hasPendingAllowPreempt() ?? false
+        }
+        daemonRef = self
+    }
+
+    func hasPendingSubmits() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return draining || pendingSubmits > 0
+    }
+
+    func hasPendingStops() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return draining || pendingStops > 0 || inFlightStop
+    }
+
+    func hasPendingHighPriority() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return draining || pendingSubmits > 0 || pendingStops > 0 ||
+            !highPriorityQueue.isEmpty || inFlightHighPriority
+    }
+
+    func hasPendingAllowPreempt() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return draining || pendingSubmits > 0 || pendingStops > 0 ||
+            !highPriorityQueue.isEmpty || inFlightHighPriority || inFlightStop
+    }
+
+    private func isDraining() -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return draining
+    }
+
+    private func beginShutdown() {
+        condition.lock()
+        let alreadyDraining = draining
+        draining = true
+        let queuedHigh = highPriorityQueue
+        let queuedNormal = normalQueue
+        highPriorityQueue.removeAll()
+        normalQueue.removeAll()
+        let removedSubmits = queuedHigh.filter { $0.request.action == "submit" }.count
+        let removedStops = queuedHigh.filter { $0.request.action == "stop" }.count
+        if !inFlightUI {
+            pendingSubmits = 0
+            pendingStops = 0
+        } else {
+            pendingSubmits = max(0, pendingSubmits - removedSubmits)
+            pendingStops = max(0, pendingStops - removedStops)
+        }
+        let fdToClose = listenFD
+        listenFD = -1
+        condition.broadcast()
+        condition.unlock()
+
+        if !alreadyDraining {
+            allow.log("BridgeDaemon draining")
+            if fdToClose >= 0 { Darwin.close(fdToClose) }
+            Darwin.unlink(socketURL.path)
+            let restartPayload: [String: Any] = [
+                "status": "daemon_restarting",
+                "detail": "Bridge daemon is restarting.",
+                "may_have_submitted": false,
+                "retry_safe": true,
+            ]
+            for job in queuedHigh + queuedNormal {
+                job.finish(with: restartPayload)
+            }
+        }
+    }
+
+    private func bindSocket() throws -> Int32 {
+        Darwin.unlink(socketURL.path)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw BridgeError("daemon_socket_failed", "Could not create bridge Unix socket (errno \(errno)).")
+        }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(socketURL.path.utf8CString)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard pathBytes.count <= maxLen else {
+            Darwin.close(fd)
+            throw BridgeError("socket_path_too_long", "Bridge socket path exceeds sun_path limit.")
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { dest in
+            for idx in 0..<pathBytes.count {
+                dest[idx] = UInt8(bitPattern: pathBytes[idx])
+            }
+        }
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw BridgeError("daemon_socket_failed", "Could not bind bridge Unix socket (errno \(err)).")
+        }
+        guard Darwin.chmod(socketURL.path, 0o600) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            Darwin.unlink(socketURL.path)
+            throw BridgeError("daemon_socket_failed", "Could not set permissions on bridge Unix socket (errno \(err)).")
+        }
+        guard Darwin.listen(fd, 64) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            Darwin.unlink(socketURL.path)
+            throw BridgeError("daemon_socket_failed", "Could not listen on bridge Unix socket (errno \(err)).")
+        }
+        return fd
+    }
+
+    func run() throws {
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let lock = open(support.appendingPathComponent("allow.lock").path,
+                        O_CREAT | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard lock >= 0 else {
+            throw BridgeError("allow_lock_unavailable", "Could not open the Allow service lock.")
+        }
+        defer { close(lock) }
+
+        var acquired = false
+        for _ in 0..<15 {
+            if flock(lock, LOCK_EX | LOCK_NB) == 0 {
+                acquired = true
+                break
+            }
+            if errno != EWOULDBLOCK { break }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        guard acquired else { return }
+
+        let priority = open(support.appendingPathComponent("confirmation-priority.lock").path,
+                            O_CREAT | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard priority >= 0 else {
+            throw BridgeError("allow_lock_unavailable", "Could not open the confirmation priority lock.")
+        }
+        defer { close(priority) }
+
+        let fd = try bindSocket()
+        condition.lock()
+        listenFD = fd
+        condition.unlock()
+        defer {
+            condition.lock()
+            let remainingFD = listenFD
+            listenFD = -1
+            condition.unlock()
+            if remainingFD >= 0 { Darwin.close(remainingFD) }
+            Darwin.unlink(socketURL.path)
+        }
+
+        Darwin.signal(SIGTERM, SIG_IGN)
+        Darwin.signal(SIGINT, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+        term.setEventHandler { [weak self] in self?.beginShutdown() }
+        term.resume()
+        sigtermSource = term
+
+        let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        intr.setEventHandler { [weak self] in self?.beginShutdown() }
+        intr.resume()
+        sigintSource = intr
+
+        allow.log("BridgeDaemon started pid=\(getpid())")
+        Thread.detachNewThread { [weak self] in
+            self?.acceptLoop()
+        }
+
+        uiWorkerLoop(priorityLock: priority)
+
+        let drainDeadline = Date(timeIntervalSinceNow: 15.0)
+        condition.lock()
+        while activeHandlers > 0 && Date() < drainDeadline {
+            condition.wait(until: drainDeadline)
+        }
+        condition.unlock()
+        allow.log("BridgeDaemon stopped")
+    }
+
+    private func acceptLoop() {
+        while true {
+            condition.lock()
+            let fd = listenFD
+            let stop = draining
+            condition.unlock()
+            if stop || fd < 0 { break }
+
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let polled = Darwin.poll(&pfd, 1, 200)
+            if polled <= 0 { continue }
+
+            var addr = sockaddr_un()
+            var len = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let clientFD = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(fd, sockPtr, &len)
+                }
+            }
+            if clientFD < 0 { continue }
+
+            var noSigPipe: Int32 = 1
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            var euid: uid_t = 0
+            var egid: gid_t = 0
+            guard Darwin.getpeereid(clientFD, &euid, &egid) == 0, euid == Darwin.geteuid() else {
+                Darwin.close(clientFD)
+                continue
+            }
+
+            condition.lock()
+            if draining {
+                condition.unlock()
+                sendJSON([
+                    "status": "daemon_restarting",
+                    "detail": "Bridge daemon is restarting.",
+                    "may_have_submitted": false,
+                    "retry_safe": true,
+                ], to: clientFD)
+                Darwin.close(clientFD)
+                continue
+            }
+            activeHandlers += 1
+            condition.unlock()
+
+            Thread.detachNewThread { [weak self] in
+                self?.handleClient(clientFD)
+            }
+        }
+    }
+
+    private func readLine(from fd: Int32, timeoutMs: Int32 = 2000) -> Data? {
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        let deadline = Date().timeIntervalSince1970 + TimeInterval(timeoutMs) / 1000.0
+        while Date().timeIntervalSince1970 < deadline {
+            let remainingMs = max(1, Int32((deadline - Date().timeIntervalSince1970) * 1000))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, remainingMs)
+            if ready <= 0 { return nil }
+            let count = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if count <= 0 { return nil }
+            if let newline = chunk[..<count].firstIndex(of: 0x0A) {
+                buffer.append(contentsOf: chunk[..<newline])
+                return buffer
+            }
+            buffer.append(contentsOf: chunk[..<count])
+            if buffer.count > 16 * 1024 * 1024 { return nil }
+        }
+        return nil
+    }
+
+    private func sendJSON(_ payload: [String: Any], to fd: Int32) {
+        guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        data.append(0x0A)
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let written = Darwin.send(fd, base.advanced(by: offset), data.count - offset, 0)
+                if written <= 0 { break }
+                offset += written
+            }
+        }
+    }
+
+    private func requiresKeyboardEvents(_ request: Request) -> Bool {
+        if request.action == "quota" { return true }
+        if request.action == "submit" {
+            if request.directory != nil { return true }
+            if !(request.files ?? []).isEmpty { return true }
+        }
+        return false
+    }
+
+    private func sidebarFingerprint(for convID: String) -> String {
+        guard let entry = latestSidebar.entries[convID] else { return "missing" }
+        return "\(entry.selected)|\(entry.status)|\(entry.description)"
+    }
+
+    private func cachedSidebarQueryResponse(_ request: Request) -> [String: Any]? {
+        guard request.action == "query", let convID = request.conversationID else { return nil }
+        let age = Date().timeIntervalSince1970 - latestSidebar.updatedAt
+        guard latestSidebar.windowFound, age < 1.5, let entry = latestSidebar.entries[convID] else {
+            return nil
+        }
+        if entry.status == .running && (request.recoveryMarker == nil || (!entry.selected && request.allowUnlabelledLookup == false)) {
+            return ["status": "sidebar_waiting", "phase": "generating"]
+        }
+        if !entry.selected && !entry.status.hasResult && entry.status != .attention && request.allowUnlabelledLookup == false {
+            return ["status": "sidebar_waiting", "phase": "awaiting_sidebar_status"]
+        }
+        return nil
+    }
+
+    private func handleClient(_ fd: Int32) {
+        defer {
+            Darwin.close(fd)
+            condition.lock()
+            activeHandlers = max(0, activeHandlers - 1)
+            condition.broadcast()
+            condition.unlock()
+        }
+        guard let line = readLine(from: fd),
+              let request = try? JSONDecoder().decode(Request.self, from: line) else {
+            sendJSON(["status": "invalid_request", "detail": "Malformed daemon request.", "may_have_submitted": false], to: fd)
+            return
+        }
+        if request.action == "health" {
+            let state = !AXIsProcessTrusted() ? "accessibility_required" : (allow.paused ? "paused" : "running")
+            sendJSON([
+                "status": "ready",
+                "keyboard_events": CGPreflightPostEventAccess(),
+                "allow": state,
+                "daemon": true,
+                "pid": getpid(),
+            ], to: fd)
+            return
+        }
+        guard AXIsProcessTrusted() else {
+            sendJSON([
+                "status": "accessibility_required",
+                "detail": "Enable Gemini Desktop Bridge in System Settings → Privacy & Security → Accessibility.",
+                "may_have_submitted": false,
+                "retry_safe": true,
+            ], to: fd)
+            return
+        }
+        if requiresKeyboardEvents(request) && !CGPreflightPostEventAccess() {
+            sendJSON([
+                "status": "keyboard_events_unavailable_in_daemon",
+                "detail": "Bridge daemon lacks keyboard event access; falling back to helper app.",
+                "may_have_submitted": false,
+                "retry_safe": true,
+            ], to: fd)
+            return
+        }
+        let job = ClientRequest(fd: fd, request: request)
+        if request.action == "query", let convID = request.conversationID {
+            let longPollSecs = TimeInterval(min(max(request.longPollMs ?? 0, 0), 5000)) / 1000.0
+            let pollUntil = min(request.deadline - 0.5, Date().timeIntervalSince1970 + longPollSecs)
+            condition.lock()
+            lastActivityTime = Date().timeIntervalSince1970
+            while true {
+                if draining {
+                    condition.unlock()
+                    sendJSON([
+                        "status": "daemon_restarting",
+                        "detail": "Bridge daemon is restarting.",
+                        "may_have_submitted": false,
+                        "retry_safe": true,
+                    ], to: fd)
+                    return
+                }
+                if job.isCancelled() {
+                    condition.unlock()
+                    sendJSON([
+                        "status": "submission_cancelled",
+                        "detail": "Gemini operation cancelled.",
+                        "may_have_submitted": false,
+                    ], to: fd)
+                    return
+                }
+                if pendingStops > 0 {
+                    condition.unlock()
+                    sendJSON([
+                        "status": "stop_pending",
+                        "detail": "A Gemini stop request is waiting for the window.",
+                    ], to: fd)
+                    return
+                }
+                if pendingSubmits > 0 {
+                    condition.unlock()
+                    sendJSON([
+                        "status": "submission_pending",
+                        "detail": "A Gemini submission is waiting for the window.",
+                    ], to: fd)
+                    return
+                }
+                if let fast = cachedSidebarQueryResponse(request) {
+                    if Date().timeIntervalSince1970 >= pollUntil {
+                        condition.unlock()
+                        sendJSON(fast, to: fd)
+                        return
+                    }
+                    let slice = Date(timeIntervalSinceNow: min(0.05, max(0.01, pollUntil - Date().timeIntervalSince1970)))
+                    condition.wait(until: slice)
+                    continue
+                }
+                let now = Date().timeIntervalSince1970
+                let cooldownSecs: TimeInterval = 2.0
+                if longPollSecs > 0,
+                   let recent = recentNonTerminalQueries[convID],
+                   now - recent.finishedAt < cooldownSecs,
+                   recent.sidebarFingerprint == sidebarFingerprint(for: convID),
+                   recent.allowActionVersion == allowActionVersion {
+                    let cooldownUntil = recent.finishedAt + cooldownSecs
+                    if now >= pollUntil {
+                        condition.unlock()
+                        sendJSON(recent.payload, to: fd)
+                        return
+                    }
+                    let waitTarget = min(cooldownUntil, pollUntil)
+                    let slice = Date(timeIntervalSinceNow: min(0.05, max(0.01, waitTarget - now)))
+                    condition.wait(until: slice)
+                    continue
+                }
+                break
+            }
+            condition.unlock()
+        }
+
+        let isHigh = ["submit", "answer-input", "stop"].contains(request.action)
+        let isSubmit = request.action == "submit"
+        let isStop = request.action == "stop"
+        condition.lock()
+        if draining {
+            condition.unlock()
+            sendJSON([
+                "status": "daemon_restarting",
+                "detail": "Bridge daemon is restarting.",
+                "may_have_submitted": false,
+                "retry_safe": true,
+            ], to: fd)
+            return
+        }
+        lastActivityTime = Date().timeIntervalSince1970
+        if isHigh {
+            if isSubmit { pendingSubmits += 1 }
+            if isStop {
+                pendingStops += 1
+                highPriorityQueue.insert(job, at: 0)
+            } else {
+                highPriorityQueue.append(job)
+            }
+        } else {
+            normalQueue.append(job)
+        }
+        condition.broadcast()
+        condition.unlock()
+
+        let result = job.wait()
+        sendJSON(result, to: fd)
+    }
+
+    private func uiWorkerLoop(priorityLock: Int32) {
+        var previousState = ""
+        var ticks = 0
+        var lastAllowScanAt: TimeInterval = 0
+        while true {
+            condition.lock()
+            if draining && highPriorityQueue.isEmpty && normalQueue.isEmpty {
+                condition.unlock()
+                break
+            }
+            var nextJob: ClientRequest?
+            var isHigh = false
+            var isSubmit = false
+            let allowDue = !draining && (ProcessInfo.processInfo.systemUptime - lastAllowScanAt) >= 0.6
+            if !highPriorityQueue.isEmpty {
+                nextJob = highPriorityQueue.removeFirst()
+                isHigh = true
+                isSubmit = nextJob?.request.action == "submit"
+                inFlightStop = nextJob?.request.action == "stop"
+                inFlightHighPriority = true
+            } else if !normalQueue.isEmpty && !draining && !allowDue {
+                nextJob = normalQueue.removeFirst()
+            }
+            if nextJob != nil {
+                inFlightUI = true
+                lastActivityTime = Date().timeIntervalSince1970
+            }
+            condition.unlock()
+
+            if let job = nextJob {
+                let result = runQueuedJob(job)
+                condition.lock()
+                if isSubmit { pendingSubmits = max(0, pendingSubmits - 1) }
+                if job.request.action == "stop" { pendingStops = max(0, pendingStops - 1) }
+                if job.request.action == "stop" { inFlightStop = false }
+                if isHigh { inFlightHighPriority = false }
+                inFlightUI = false
+                lastActivityTime = Date().timeIntervalSince1970
+                if let convID = job.request.conversationID {
+                    if job.request.action == "query" {
+                        let status = result["status"] as? String ?? ""
+                        if ["running", "attention_required", "result_unavailable", "conversation_not_found"].contains(status) {
+                            recentNonTerminalQueries[convID] = QueryCooldownEntry(
+                                finishedAt: Date().timeIntervalSince1970,
+                                sidebarFingerprint: sidebarFingerprint(for: convID),
+                                allowActionVersion: allowActionVersion,
+                                payload: result
+                            )
+                        } else {
+                            recentNonTerminalQueries.removeValue(forKey: convID)
+                            lastScrollRevealAt.removeValue(forKey: convID)
+                        }
+                    } else if ["submit", "answer-input"].contains(job.request.action) {
+                        recentNonTerminalQueries.removeValue(forKey: convID)
+                        if job.request.action == "submit" {
+                            lastScrollRevealAt.removeValue(forKey: convID)
+                        }
+                    }
+                }
+                condition.broadcast()
+                condition.unlock()
+                job.finish(with: result)
+                continue
+            }
+
+            let trusted = AXIsProcessTrusted()
+            let kbAccess = CGPreflightPostEventAccess()
+            let state = !trusted ? "accessibility_required" : (allow.paused ? "paused" : "running")
+            if state != previousState {
+                try? respond([
+                    "status": state, "pid": getpid(), "daemon": true,
+                    "socket": socketURL.path, "keyboard_events": kbAccess,
+                ], to: support.appendingPathComponent("allow-state.json"))
+                allow.log("Allow \(state)")
+                previousState = state
+            }
+            if state == "running" {
+                let snap = autoreleasepool { allow.scanCycle(priority: priorityLock) }
+                lastAllowScanAt = ProcessInfo.processInfo.systemUptime
+                ticks += 1
+                if ticks % allow.rules.heartbeatTicks == 0 { allow.log("Allow heartbeat") }
+                let allowActions = allow.actionCount
+                condition.lock()
+                var notifyClients = false
+                if allowActions != allowActionVersion {
+                    allowActionVersion = allowActions
+                    recentNonTerminalQueries.removeAll()
+                    notifyClients = true
+                }
+                if snap.windowFound {
+                    latestSidebar = snap
+                    sidebarVersion &+= 1
+                    notifyClients = true
+                }
+                if notifyClients {
+                    condition.broadcast()
+                }
+                condition.unlock()
+            } else {
+                allow.resetState(priority: priorityLock)
+                lastAllowScanAt = ProcessInfo.processInfo.systemUptime
+            }
+
+            let now = Date().timeIntervalSince1970
+            let hasPins = allow.hasActivePins()
+            let pendingSwitch = allow.hasPendingSwitch
+            condition.lock()
+            let recentActivity = (now - lastActivityTime < 10)
+            let hasFlagged = latestSidebar.entries.values.contains { $0.status == .attention || $0.status == .failed }
+            let activeRecent = recentActivity || hasPins || pendingSwitch || hasFlagged
+            let sleepSecs: TimeInterval
+            if state != "running" {
+                sleepSecs = 2.0
+            } else if pendingSwitch {
+                sleepSecs = 0.12
+            } else if activeRecent {
+                sleepSecs = 0.40
+            } else {
+                sleepSecs = 2.0
+            }
+            if !draining && highPriorityQueue.isEmpty && normalQueue.isEmpty {
+                condition.wait(until: Date(timeIntervalSinceNow: sleepSecs))
+            }
+            condition.unlock()
+        }
+    }
+
+    private func runQueuedJob(_ job: ClientRequest) -> [String: Any] {
+        let folder = support.appendingPathComponent("daemon-call-\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            return ["status": "helper_error", "detail": String(describing: error), "may_have_submitted": false, "retry_safe": true]
+        }
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let isHigh = ["submit", "answer-input", "stop"].contains(job.request.action)
+        if !isHigh && hasPendingStops() {
+            return ["status": "stop_pending", "detail": "A Gemini stop request is waiting for the window."]
+        }
+        if !isHigh && hasPendingSubmits() {
+            return ["status": "submission_pending", "detail": "A Gemini submission is waiting for the window."]
+        }
+
+        let lockFD = open(support.appendingPathComponent("helper.lock").path,
+                          O_CREAT | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        guard lockFD >= 0 else {
+            return ["status": "helper_busy", "detail": "Could not open the shared Gemini UI lock.", "may_have_submitted": false, "retry_safe": true]
+        }
+        defer { close(lockFD) }
+
+        let lockDeadline = job.request.action == "submit" ? job.request.deadline : min(job.request.deadline, Date().timeIntervalSince1970 + 8)
+        var locked = false
+        while Date().timeIntervalSince1970 < lockDeadline && !job.isCancelled() {
+            if !isHigh && hasPendingStops() {
+                return ["status": "stop_pending", "detail": "A Gemini stop request is waiting for the window."]
+            }
+            if !isHigh && hasPendingSubmits() {
+                return ["status": "submission_pending", "detail": "A Gemini submission is waiting for the window."]
+            }
+            if flock(lockFD, LOCK_EX | LOCK_NB) == 0 {
+                locked = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        guard !job.isCancelled() else {
+            return ["status": "submission_cancelled", "detail": "Gemini submission cancelled before sending.", "may_have_submitted": false, "retry_safe": true]
+        }
+        guard locked else {
+            return ["status": "helper_busy", "detail": "Gemini Allow or another bridge operation is using the UI.", "may_have_submitted": false, "retry_safe": true]
+        }
+        defer { flock(lockFD, LOCK_UN) }
+
+        var effectiveRequest = job.request
+        if effectiveRequest.action == "query", effectiveRequest.allowScrollReveal == true,
+           let convID = effectiveRequest.conversationID {
+            let now = Date().timeIntervalSince1970
+            condition.lock()
+            if let prev = lastScrollRevealAt[convID], now - prev < 20.0 {
+                effectiveRequest.allowScrollReveal = false
+            } else {
+                lastScrollRevealAt[convID] = now
+            }
+            condition.unlock()
+        }
+        let support = self.support
+        var lastExternalCheck: TimeInterval = 0
+        var cachedExternalSubmit = false
+        return executeBridgeAction(
+            request: effectiveRequest,
+            callFolder: folder,
+            supportURL: support,
+            yieldCheck: { [weak self] in
+                if self?.hasPendingHighPriority() == true { return true }
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastExternalCheck >= 0.05 {
+                    lastExternalCheck = now
+                    cachedExternalSubmit = submissionPending(in: support)
+                }
+                return cachedExternalSubmit
+            },
+            cancelCheck: { job.isCancelled() }
+        )
+    }
+}

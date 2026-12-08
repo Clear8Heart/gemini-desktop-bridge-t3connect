@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -16,10 +18,23 @@ import tempfile
 import threading
 import time
 
-SUPPORT = Path.home() / "Library/Application Support/Gemini Desktop Bridge"
+_DEFAULT_SUPPORT = Path.home() / "Library/Application Support/Gemini Desktop Bridge"
+SUPPORT = _DEFAULT_SUPPORT
+DAEMON_SOCK = SUPPORT / "bridge.sock"
 HELPER = Path.home() / "Applications/Gemini Desktop Bridge.app"
 TERMINAL = {"completed", "task_failed", "not_submitted", "released"}
 OBSERVED = {"running", "completed", "task_failed", "conversation_not_found", "result_unavailable", "attention_required"}
+NATIVE_TURN_ERROR = "gemini_turn_error"
+NATIVE_RECOVERY_LIMIT = 5
+NATIVE_RECOVERY_SECONDS = 45
+NATIVE_BINDING_PENDING = "native_binding_pending"
+BOUND_TASK_PENDING = "bound_task_pending"
+SIDEBAR_FALLBACK_SECONDS = 30
+EXPAND_CONTROL_IDS = {"userMessage.expandButton", "userMessage.expandButton-userMessage.expandButton"}
+MAX_TRACKING_SECONDS = 24 * 60 * 60
+MAX_MESSAGE_CHARS = 16_000
+BOUND_READ_SECONDS = 5 * 60
+READ_ACTIONS = {"query", "snapshot", "answer-input"}
 TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,80}\Z")
 PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 
@@ -35,33 +50,73 @@ def schema(properties, required=()):
 
 ID = {"type": "string", "description": "Unique caller-provided ID. Reuse it for retries of the same request."}
 MESSAGE = {"type": "string", "description": "Message or task for the signed-in Gemini Desktop app."}
-TIMEOUT = {"type": "integer", "minimum": 30, "maximum": 3600, "default": 300}
+FILES = {
+    "type": "array",
+    "description": "Absolute paths of regular files on the Mac running Gemini Desktop. Only include files the user wants to attach.",
+    "items": {"type": "string"},
+    "maxItems": 10,
+    "uniqueItems": True,
+}
+TIMEOUT = {"type": "integer", "minimum": 30, "maximum": MAX_TRACKING_SECONDS, "default": 300}
 MODEL = {
     "type": "string",
     "description": "Optional exact model label returned by gemini_list_models for the same mode. Use the entire label.",
+}
+EFFORT = {
+    "type": "string",
+    "description": "Optional thinking level from the selected model's efforts in gemini_list_models. Omit to use Gemini's current setting.",
 }
 CONTINUE_FROM = {
     "type": "string",
     "description": "Optional prior task_id to continue in the same Gemini conversation instead of starting a new one.",
 }
+BINDING = {"type": "string", "description": "ID returned by gemini_bind_conversation for a native Gemini task."}
+SHARED_FOLDER = {"type": "string", "description": "Exact absolute path from gemini_list_shared_folders, or 'current' to keep the app's selection for this turn."}
 TOOLS = [
     {
         "name": "gemini_submit_task",
-        "description": "Start a fresh Gemini Desktop Task with a user-authorized local directory, or continue an existing task conversation via continue_from_task_id. Submit once and return a task ID. Poll gemini_get_result for completion.",
+        "description": "Start a fresh Gemini Desktop Task with a user-authorized local directory and optional file attachments, or continue an existing task conversation via continue_from_task_id. Submit once and return a task ID. Poll gemini_get_result for completion.",
         "inputSchema": schema({
             "task_id": ID, "message": MESSAGE,
             "directory": {"type": "string", "description": "Absolute path of a directory the user authorized Gemini to access. Required for a new task; optional when continuing."},
-            "timeout_seconds": TIMEOUT, "model": MODEL, "continue_from_task_id": CONTINUE_FROM,
+            "files": FILES,
+            "timeout_seconds": TIMEOUT, "model": MODEL, "effort": EFFORT, "continue_from_task_id": CONTINUE_FROM,
+            "binding_id": BINDING, "shared_folder": SHARED_FOLDER,
         }, ["task_id", "message"]),
     },
     {
+        "name": "gemini_bind_conversation",
+        "description": "Bind the currently selected native Gemini conversation after the user explicitly opens the task they want to share.",
+        "inputSchema": schema({}),
+    },
+    {
+        "name": "gemini_list_shared_folders",
+        "description": "Read folders already shared in Gemini Desktop's Task composer. Open an idle Gemini task first.",
+        "inputSchema": schema({}),
+    },
+    {
+        "name": "gemini_discover_tasks",
+        "description": "Visit recent conversations in the Gemini Desktop sidebar, cache verified Task histories for T3 Code import, and return to the original conversation. Run with an idle Gemini window and an empty draft.",
+        "inputSchema": schema({"limit": {"type": "integer", "minimum": 1, "maximum": 25}}),
+    },
+    {
+        "name": "gemini_read_conversation",
+        "description": "Read visible messages in a bound native Gemini task without switching the current conversation.",
+        "inputSchema": schema({"binding_id": BINDING}, ["binding_id"]),
+    },
+    {
+        "name": "gemini_get_conversation_status",
+        "description": "Read an imported Gemini task's T3 Code run status without activating Gemini or sending messages.",
+        "inputSchema": schema({"binding_id": BINDING}, ["binding_id"]),
+    },
+    {
         "name": "gemini_submit_chat",
-        "description": "Start a fresh regular Gemini Desktop conversation, or continue an existing chat conversation via continue_from_task_id, and submit one message. Poll gemini_get_result for the reply.",
-        "inputSchema": schema({"task_id": ID, "message": MESSAGE, "timeout_seconds": TIMEOUT, "model": MODEL, "continue_from_task_id": CONTINUE_FROM}, ["task_id", "message"]),
+        "description": "Start a fresh regular Gemini Desktop conversation with optional local file attachments, or continue an existing chat conversation via continue_from_task_id and attach more files. Submit one message and poll gemini_get_result for the reply.",
+        "inputSchema": schema({"task_id": ID, "message": MESSAGE, "files": FILES, "timeout_seconds": TIMEOUT, "model": MODEL, "continue_from_task_id": CONTINUE_FROM}, ["task_id", "message"]),
     },
     {
         "name": "gemini_list_models",
-        "description": "List only models available to the signed-in account in the specified Gemini Desktop mode. Use while the bridge is idle.",
+        "description": "List models available to the signed-in account and their thinking levels in the specified Gemini Desktop mode. Use while the bridge is idle.",
         "inputSchema": schema({"mode": {"type": "string", "enum": ["chat", "task"]}}, ["mode"]),
     },
     {
@@ -89,17 +144,31 @@ TOOLS = [
 ]
 
 
+def daemon_socket_path():
+    if DAEMON_SOCK.parent != _DEFAULT_SUPPORT:
+        return DAEMON_SOCK
+    return SUPPORT / "bridge.sock"
+
+
 def run_helper(folder, helper):
     """Own the request directory until both the app and its caller finish."""
     with (folder / "caller.lock").open("r+") as caller:
         try:
+            request = ["--request", str(folder / "request.json")]
             launch = subprocess.run(
-                ["/usr/bin/open", "-W", "-g", "-n", str(helper), "--args",
-                 "--request", str(folder / "request.json")],
+                ["/usr/bin/open", "-W", "-g", "-n", str(helper), "--args", *request],
                 capture_output=True, text=True,
             )
+            response = folder / "response.json"
+            if launch.returncode == 0 and response.is_file():
+                payload = json.loads(response.read_text(encoding="utf-8"))
+                if payload.get("status") == "accessibility_required":
+                    launch = subprocess.run(
+                        [str(helper / "Contents/MacOS/GeminiDesktopBridge"), *request],
+                        capture_output=True, text=True,
+                    )
             result = {"returncode": launch.returncode, "detail": launch.stderr.strip()}
-        except OSError as error:
+        except (OSError, ValueError) as error:
             result = {"returncode": -1, "detail": str(error)}
         try:
             pending = folder / "exit.tmp"
@@ -111,7 +180,141 @@ def run_helper(folder, helper):
             shutil.rmtree(folder)
 
 
-def invoke(action, budget, **request):
+def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
+    sock_path = daemon_socket_path()
+    if not sock_path.exists():
+        return None
+    payload_dict = dict(request, action=action, deadline=time.time() + budget)
+    if long_poll_ms:
+        payload_dict["longPollMs"] = int(long_poll_ms)
+    line = (json.dumps(payload_dict, ensure_ascii=False) + "\n").encode("utf-8")
+
+    for attempt in range(2):
+        sent_request = False
+        restarting = False
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(min(5.0, max(1.0, budget)))
+            sock.connect(str(sock_path))
+            sock.setblocking(False)
+            view = memoryview(line)
+            while view:
+                if cancelled is not None and cancelled.is_set():
+                    return {
+                        "status": "submission_cancelled",
+                        "detail": "Gemini submission cancelled before sending.",
+                        "may_have_submitted": False,
+                    }
+                _, writable, _ = select.select([], [sock], [], 0.05)
+                if writable:
+                    written = sock.send(view)
+                    if written <= 0:
+                        raise OSError("Unix socket closed during write")
+                    view = view[written:]
+            sent_request = True
+            cancel_sent = False
+            buf = bytearray()
+            wait_until = payload_dict["deadline"] + 2
+            while time.time() < wait_until:
+                if cancelled is not None and cancelled.is_set() and not cancel_sent:
+                    try:
+                        sock.sendall(b'{"cancel":true}\n')
+                    except OSError:
+                        pass
+                    cancel_sent = True
+                remaining = max(0.01, min(0.05, wait_until - time.time()))
+                readable, _, _ = select.select([sock], [], [], remaining)
+                if not readable:
+                    continue
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if b"\n" in buf:
+                    raw_line, _, _ = buf.partition(b"\n")
+                    result = json.loads(raw_line.decode("utf-8"))
+                    if result.get("status") == "daemon_restarting":
+                        restarting = True
+                        break
+                    if (result.get("status") in {"keyboard_events_unavailable_in_daemon", "accessibility_required"}
+                            and result.get("may_have_submitted") is False):
+                        return None
+                    return result
+            else:
+                if action in {"submit", "answer-input"} and not cancel_sent:
+                    try:
+                        sock.sendall(b'{"cancel":true}\n')
+                    except OSError:
+                        pass
+                return {
+                    "status": "helper_timeout",
+                    "detail": (
+                        "No response from the Accessibility helper. Query the same task ID before attempting any new submission."
+                        if action == "submit"
+                        else "Gemini's Accessibility helper did not return before the read deadline. Query the same task ID to recover its reply."
+                    ),
+                    "may_have_submitted": action == "submit",
+                }
+            if restarting:
+                if attempt == 0:
+                    time.sleep(0.25)
+                    continue
+                return None
+            if buf:
+                result = json.loads(buf.decode("utf-8"))
+                if result.get("status") == "daemon_restarting":
+                    if attempt == 0:
+                        time.sleep(0.25)
+                        continue
+                    return None
+                if (result.get("status") in {"keyboard_events_unavailable_in_daemon", "accessibility_required"}
+                        and result.get("may_have_submitted") is False):
+                    return None
+                return result
+            if attempt == 0 and (not sent_request or not buf):
+                if sent_request and action == "submit":
+                    return {
+                        "status": "helper_timeout",
+                        "detail": "Bridge daemon disconnected mid-submission. Query the same task ID before attempting any new submission.",
+                        "may_have_submitted": True,
+                    }
+                time.sleep(0.25)
+                continue
+            if sent_request and action == "submit":
+                return {
+                    "status": "helper_timeout",
+                    "detail": "Bridge daemon disconnected mid-submission. Query the same task ID before attempting any new submission.",
+                    "may_have_submitted": True,
+                }
+            return None
+        except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError, ValueError):
+            if not sent_request:
+                if attempt == 0 and sock_path.exists():
+                    time.sleep(0.25)
+                    continue
+                return None
+            if action == "submit":
+                return {
+                    "status": "helper_timeout",
+                    "detail": "Bridge daemon disconnected mid-submission. Query the same task ID before attempting any new submission.",
+                    "may_have_submitted": True,
+                }
+            return None
+        finally:
+            sock.close()
+    return None
+
+
+def invoke(action, budget, *, cancelled=None, long_poll_ms=0, **request):
+    if cancelled is not None and cancelled.is_set():
+        return {"status": "submission_cancelled", "detail": "Gemini submission cancelled before sending.",
+                "may_have_submitted": False}
+    if action in READ_ACTIONS and submission_pending():
+        return {"status": "submission_pending", "detail": "A Gemini submission is waiting for the window."}
+    if not request.pop("_skip_daemon", False):
+        daemon_result = invoke_daemon(action, budget, cancelled=cancelled, long_poll_ms=long_poll_ms, **request)
+        if daemon_result is not None:
+            return daemon_result
     if not HELPER.is_dir():
         return {"status": "helper_missing", "detail": f"Install the helper at {HELPER}.", "may_have_submitted": False}
     SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -135,14 +338,35 @@ def invoke(action, budget, **request):
             threading.Thread(target=worker.wait, daemon=True).start()
             response = folder / "response.json"
             exit_status = folder / "exit.json"
+            cancel_file = folder / "cancelled"
+
+            def load_response():
+                try:
+                    result = json.loads(response.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return None
+                if action == "submit" and request.get("conversationID"):
+                    result.update(read_submission_anchor(folder))
+                return result
+
+            wait_step = 0.03
             while time.time() < deadline + 2:
+                if cancelled is not None and cancelled.is_set() and not cancel_file.exists():
+                    cancel_file.touch()
                 if response.is_file():
-                    return json.loads(response.read_text(encoding="utf-8"))
+                    result = load_response()
+                    if result is not None and (result.get("status") != "accessibility_required" or exit_status.is_file()):
+                        return result
                 if exit_status.is_file():
                     # The response can appear between the first check and the exit record.
                     if response.is_file():
-                        return json.loads(response.read_text(encoding="utf-8"))
-                    exit_result = json.loads(exit_status.read_text(encoding="utf-8"))
+                        result = load_response()
+                        if result is not None:
+                            return result
+                    try:
+                        exit_result = json.loads(exit_status.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        exit_result = {"returncode": -1, "detail": "The Accessibility helper exited with unreadable status."}
                     if exit_result["returncode"]:
                         return {
                             "status": "helper_launch_failed", "detail": exit_result["detail"],
@@ -153,66 +377,624 @@ def invoke(action, budget, **request):
                         "detail": "The Accessibility helper exited without writing a response.",
                         "may_have_submitted": action == "submit" and (folder / "armed").is_file(),
                     }
-                time.sleep(0.12)
-        return {
-            "status": "helper_timeout",
-            "detail": (
-                "No response from the Accessibility helper. Query the same task ID before attempting any new submission."
-                if action == "submit"
-                else "No response from the Accessibility helper. Check that the Mac is unlocked before retrying."
-            ),
-            "may_have_submitted": action == "submit",
-        }
+                time.sleep(wait_step)
+                wait_step = min(0.12, wait_step * 1.5)
+            if action in {"submit", "answer-input"}:
+                cancel_file.touch()
+            result = {
+                "status": "helper_timeout",
+                "detail": (
+                    "No response from the Accessibility helper. Query the same task ID before attempting any new submission."
+                    if action == "submit"
+                    else "Gemini's Accessibility helper did not return before the read deadline. Query the same task ID to recover its reply."
+                ),
+                "may_have_submitted": action == "submit",
+            }
+            if action == "submit" and request.get("conversationID"):
+                result.update(read_submission_anchor(folder))
+            return result
     finally:
         if worker is None:
             shutil.rmtree(folder)
 
 
-def invoke_with_foreground_recovery(action, budget, **request):
-    started = time.monotonic()
-    result = invoke(action, budget, **request)
-    if result.get("status") != "gemini_not_frontmost" or result.get("may_have_submitted") is not False:
-        return result
-    # Launch Services can activate an app when a background helper's activation
-    # request is ignored. Retry only a failure proven to precede submission.
+def read_submission_anchor(folder):
     try:
-        opened = subprocess.run(
-            ["/usr/bin/open", "-b", "com.google.GeminiMacOS"],
-            capture_output=True, text=True, timeout=4,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return result
-    if opened.returncode == 0:
-        remaining = max(1.0, budget - (time.monotonic() - started))
-        return invoke(action, remaining, **request)
-    return result
+        anchor = json.loads((folder / "armed").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return submission_anchor_fields(anchor)
+
+
+def submission_anchor_fields(anchor):
+    if type(anchor) is int:
+        return {"prior_matches": anchor}
+    if not isinstance(anchor, dict):
+        return {}
+    return {
+        stored: anchor[key] for key, stored, kind in (
+            ("previousPromptID", "previous_prompt_id", str),
+            ("previousPromptText", "previous_prompt_text", str),
+            ("previousReplyHash", "previous_reply_hash", str),
+            ("priorMatches", "prior_matches", int),
+        ) if type(anchor.get(key)) is kind
+    }
+
+
+def normalize_task_anchor(item):
+    if isinstance(item.get("prior_matches"), dict):
+        anchor = submission_anchor_fields(item.pop("prior_matches"))
+        for key, value in anchor.items():
+            item.setdefault(key, value)
+    if item.get("previous_prompt_id") in EXPAND_CONTROL_IDS:
+        item.pop("previous_prompt_id")
 
 
 @contextlib.contextmanager
-def journal():
+def submission_priority(cancelled=None, *, wait_seconds=360):
     SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (SUPPORT / "server.lock").open("a") as lock:
+    with ((SUPPORT / "stop-priority.lock").open("a") as stop_gate,
+          (SUPPORT / "send-priority.lock").open("a") as pending,
+          (SUPPORT / "send-window.lock").open("a") as admission):
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            if cancelled is not None and cancelled.is_set():
+                raise BridgeBusy("The queued Gemini submission was cancelled.")
+            try:
+                fcntl.flock(stop_gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(pending, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                try:
+                    fcntl.flock(pending, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    fcntl.flock(stop_gate, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    raise BridgeBusy("The queued Gemini submission could not acquire the window.") from error
+                if cancelled is None:
+                    time.sleep(0.08)
+                else:
+                    cancelled.wait(0.08)
+        yield
+
+
+@contextlib.contextmanager
+def stop_priority(*, wait_seconds=20):
+    SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with ((SUPPORT / "stop-priority.lock").open("a") as stop_gate,
+          (SUPPORT / "send-window.lock").open("a") as admission):
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                fcntl.flock(stop_gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if time.monotonic() >= deadline:
+                    raise BridgeBusy("The Gemini stop request could not acquire priority.") from error
+                time.sleep(0.04)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise RuntimeError("The bridge is busy. Retry the same operation and task ID shortly.") from error
-        with contextlib.closing(sqlite3.connect(SUPPORT / "tasks.sqlite3")) as db:
-            db.execute("PRAGMA synchronous=FULL")
+            while True:
+                try:
+                    fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as error:
+                    if time.monotonic() >= deadline:
+                        raise BridgeBusy("The Gemini stop request could not acquire the window.") from error
+                    time.sleep(0.04)
+            yield
+        finally:
+            try:
+                fcntl.flock(stop_gate, fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def lock_is_held(path):
+    try:
+        with path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def submission_pending():
+    return lock_is_held(SUPPORT / "stop-priority.lock") or lock_is_held(SUPPORT / "send-priority.lock")
+
+
+def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request):
+    deadline = time.monotonic() + budget
+    if cancelled is not None:
+        request["cancelled"] = cancelled
+    result = invoke(action, budget, **request)
+    for _ in range(3 if action == "submit" else 1):
+        status = result.get("status")
+        recoverable = status == "gemini_not_frontmost" or (
+            action == "submit" and status in {
+                "window_unavailable", "conversation_not_selected", "gemini_main_window_not_focused",
+                "model_menu_missing", "model_selector_missing", "picker_still_open",
+                "folder_control_missing", "folder_menu_missing", "folder_menu_still_open",
+                "attachment_menu_missing", "file_picker_missing", "keyboard_unavailable",
+                "composer_changed", "ax_control_unavailable",
+            }
+        )
+        if (not recoverable or result.get("may_have_submitted") is not False
+                or not result.get("retry_safe", not request.get("files"))):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (cancelled is not None and cancelled.is_set()):
+            break
+        try:
+            opened = subprocess.run(
+                ["/usr/bin/open", "-b", "com.google.GeminiMacOS"],
+                capture_output=True, text=True, timeout=min(4, remaining),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            break
+        remaining = deadline - time.monotonic()
+        if opened.returncode != 0 or remaining <= 0 or (cancelled is not None and cancelled.is_set()):
+            break
+        result = invoke(action, remaining, **request)
+    return result
+
+
+class BridgeBusy(RuntimeError):
+    pass
+
+
+@contextlib.contextmanager
+def journal(*, wait_seconds=0):
+    SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    deadline = time.monotonic() + wait_seconds
+    with (SUPPORT / "server.lock").open("a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BridgeBusy("The bridge is busy. Retry the same operation and task ID shortly.") from error
+                time.sleep(min(0.12, remaining))
+        with contextlib.closing(sqlite3.connect(SUPPORT / "tasks.sqlite3", timeout=5.0)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("PRAGMA busy_timeout=5000")
             db.execute("CREATE TABLE IF NOT EXISTS task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active ON task(active) WHERE active = 1")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_task_binding ON task(json_extract(item, '$.binding_id'))")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_task_conv ON task(json_extract(item, '$.conversation_id'))")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_task_acp_session ON task(json_extract(item, '$.acp_session'))")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_task_status ON task(json_extract(item, '$.status'))")
+            db.execute("CREATE TABLE IF NOT EXISTS conversation (id TEXT PRIMARY KEY, item TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS model_catalog (mode TEXT PRIMARY KEY, item TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS shared_folder (path TEXT PRIMARY KEY, name TEXT NOT NULL)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS watch ("
+                "binding_id TEXT PRIMARY KEY, mode TEXT NOT NULL, created_at REAL NOT NULL, "
+                "last_checked_at REAL NOT NULL DEFAULT 0, last_changed_at REAL NOT NULL DEFAULT 0, "
+                "next_check_at REAL NOT NULL DEFAULT 0)"
+            )
             yield db
 
 
+def model_catalog(db, mode):
+    row = db.execute("SELECT item FROM model_catalog WHERE mode=?", (mode,)).fetchone()
+    return json.loads(row[0])["models"] if row else []
+
+
+def model_selector_label(db, mode, requested):
+    labels = {option["label"] for option in model_catalog(db, mode)}
+    if requested not in labels:
+        return None
+    def short_label(label):
+        return re.split(r"[\s、，,]+", label.strip())[-1]
+    short = short_label(requested)
+    return short if short and sum(short_label(label) == short for label in labels) == 1 else None
+
+
+@contextlib.contextmanager
+def read_journal():
+    path = SUPPORT / "tasks.sqlite3"
+    if not path.is_file():
+        yield None
+        return
+    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=5.0, uri=True)) as db:
+        db.execute("PRAGMA busy_timeout=5000")
+        yield db
+
+
+def shared_folder_label(db, path):
+    row = db.execute("SELECT name FROM shared_folder WHERE path=?", (path,)).fetchone()
+    if not row:
+        return None
+    name = row[0]
+    count = db.execute("SELECT count(*) FROM shared_folder WHERE name=?", (name,)).fetchone()[0]
+    return name if count == 1 else None
+
+
+def read_model_catalog(mode):
+    with read_journal() as db:
+        if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_catalog'").fetchone():
+            return []
+        return model_catalog(db, mode)
+
+
+def read_shared_folders():
+    with read_journal() as db:
+        if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_folder'").fetchone():
+            return {}
+        return dict(db.execute("SELECT path, name FROM shared_folder ORDER BY name COLLATE NOCASE, path"))
+
+
+def read_bindings():
+    with read_journal() as db:
+        if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").fetchone():
+            return []
+        return [json.loads(row[0]) for row in db.execute("SELECT item FROM conversation")]
+
+
+def default_shared_folder():
+    try:
+        return (SUPPORT / "default-shared-folder").read_text(encoding="utf-8").rstrip("\n")
+    except FileNotFoundError:
+        return None
+
+
+def set_default_shared_folder(path):
+    path = os.path.normpath(str(Path(path).expanduser()))
+    if path not in read_shared_folders():
+        raise ValueError("Choose an exact path returned by --folders before setting a default.")
+    with tempfile.NamedTemporaryFile(dir=SUPPORT, mode="w", encoding="utf-8", delete=False) as file:
+        file.write(path + "\n")
+    Path(file.name).replace(SUPPORT / "default-shared-folder")
+    return path
+
+
+def failure_placeholder(text):
+    normalized = " ".join(text.replace("\ufffc", "").replace("\u2060", "").split())
+    compact = re.sub(r"[，。！？,.!?]", "", normalized)
+    return (compact == "Something went wrong Please try again later"
+            or compact.replace(" ", "") == "出了点问题请稍后重试")
+
+
+TRANSIENT_STATUS_REPLIES = {
+    "正在等待输入", "等待输入", "正在深入思考", "正在思考", "思考中", "正在运行", "正在启动",
+    "waiting for input", "waiting for your input", "thinking", "deep thinking", "running", "starting",
+}
+
+
+def transient_status_reply(text):
+    if not isinstance(text, str) or len(text.encode("utf-8")) >= 128:
+        return False
+    normalized = " ".join(text.replace("\ufffc", "").replace("\u2060", "").split())
+    compact = re.sub(r"[，。！？,.!?…]", "", normalized)
+    return compact.lower() in TRANSIENT_STATUS_REPLIES or compact.replace(" ", "") in TRANSIENT_STATUS_REPLIES
+
+
+def normalize_failed_reply(item):
+    if item["status"] == "completed" and failure_placeholder(item.get("reply", "")):
+        item.update(status="task_failed", code=NATIVE_TURN_ERROR, detail=item.pop("reply"))
+        item.pop("reply_markdown", None)
+        item.pop("acp_delivered", None)
+    if item.get("code") == NATIVE_TURN_ERROR:
+        item["native_failure_observed"] = True
+
+
 def save(db, item):
+    normalize_task_anchor(item)
+    normalize_failed_reply(item)
+    native_id = item.pop("new_conversation_id", None)
+    if native_id and item.get("acp_session") and not item.get("binding_id"):
+        created = remember_conversation(db, {
+            "status": "ready", "conversation_id": native_id,
+            "title": item.get("window_title", "Gemini Task").removeprefix("Gemini - "),
+            "messages": [{"role": "user", "text": item["acp_first_prompt"]}], "unreadable_rows": 0,
+        })
+        item.update(binding_id=created["binding_id"], conversation_id=native_id)
+        if item["status"] not in TERMINAL | {"timed_out"}:
+            pin_conversation(item)
+    if item.get("acp_session") and item.get("binding_id") and item["status"] == "completed":
+        reply = {"role": "assistant", "text": item["reply"]}
+        if item.get("reply_markdown"):
+            reply["markdown"] = item["reply_markdown"]
+        stored = binding(db, item["binding_id"])
+        update_conversation(db, stored, {
+            "status": "ready", "title": item.get("window_title", stored["title"]).removeprefix("Gemini - "),
+            "conversation_id": item["conversation_id"],
+            "messages": [{"role": "user", "text": item["acp_first_prompt"]}, reply], "unreadable_rows": 0,
+        })
+    if (item.get("binding_id") and item["status"] == "completed" and item.get("prompt_text")
+            and not item.get("acp_session") and not item.get("conversation_updated")):
+        try:
+            stored = binding(db, item["binding_id"])
+        except ValueError:
+            stored = None
+        if stored is not None:
+            user_msg = {"role": "user", "text": item["prompt_text"]}
+            reply_msg = {"role": "assistant", "text": item["reply"]}
+            if item.get("reply_markdown"):
+                reply_msg["markdown"] = item["reply_markdown"]
+            tail = stored["messages"][-2:]
+            if list(map(message_identity, tail)) != list(map(message_identity, [user_msg, reply_msg])):
+                new_messages = stored["messages"] + [user_msg, reply_msg]
+            else:
+                new_messages = stored["messages"]
+            title = item.get("window_title", stored["title"]).removeprefix("Gemini - ")
+            if new_messages != stored["messages"] or title != stored["title"]:
+                stored.update(messages=new_messages, title=title, updated_at=time.time())
+                save_conversation(db, stored)
+            item["conversation_updated"] = True
+    transcript = item.pop("bound_transcript", None)
+    if transcript and transcript["conversation_id"] == item.get("conversation_id"):
+        update_conversation(db, binding(db, item["binding_id"]), transcript)
     with db:
         db.execute(
             "INSERT INTO task VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET item=excluded.item, active=excluded.active",
-            (item["task_id"], json.dumps(item, ensure_ascii=False), item["status"] not in TERMINAL),
+            (item["task_id"], json.dumps(item, ensure_ascii=False),
+             item["status"] not in TERMINAL | {"timed_out"} and not item.get("binding_id")),
         )
+    if item["status"] in TERMINAL and item.get("files") and item["task_id"].startswith("acp-"):
+        shutil.rmtree(SUPPORT / "acp-attachments" / item["task_id"], ignore_errors=True)
+    if (item.get("conversation_id") and item["status"] in TERMINAL | {"timed_out"}
+            and item.get("code") != "native_recovery_exhausted"):
+        (SUPPORT / "conversation-pins" / (item["task_id"] + ".json")).unlink(missing_ok=True)
+        pin = SUPPORT / "conversation-pin.json"
+        try:
+            if json.loads(pin.read_text(encoding="utf-8"))["task_id"] == item["task_id"]:
+                pin.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def pin_conversation(item):
+    if not item.get("conversation_id"):
+        return
+    pins = SUPPORT / "conversation-pins"
+    pins.mkdir(mode=0o700, exist_ok=True)
+    now = time.time()
+    conv_id = item["conversation_id"]
+    task_id = item["task_id"]
+    for existing in pins.glob("*.json"):
+        try:
+            data = json.loads(existing.read_text(encoding="utf-8"))
+            if (data.get("expires_at", 0) <= now
+                    or (data.get("conversation_id") == conv_id and data.get("task_id") != task_id)):
+                existing.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+    pin = pins / (task_id + ".json")
+    pending = pin.with_suffix(".tmp")
+    fields = {key: item[key] for key in ("task_id", "conversation_id", "expires_at")}
+    if item.get("native_recovery_attempts"):
+        fields["bridge_handles_retry"] = True
+    pending.write_text(json.dumps(fields), encoding="utf-8")
+    pending.replace(pin)
+
+
+def resume_tracking(db, item, *, recheck_failure=False):
+    normalize_failed_reply(item)
+    recheck = (recheck_failure and item["status"] == "task_failed"
+               and item.get("native_failure_observed") and item.get("conversation_id"))
+    now = time.time()
+    if not recheck and (item["status"] in TERMINAL or item["expires_at"] > now):
+        return
+    scope = "binding_id" if item.get("binding_id") else "acp_session"
+    newer = db.execute(
+        "SELECT 1 FROM task WHERE rowid > (SELECT rowid FROM task WHERE id=?) "
+        f"AND json_extract(item, '$.{scope}')=? "
+        "AND json_extract(item, '$.status') NOT IN ('not_submitted', 'released') LIMIT 1",
+        (item["task_id"], item.get(scope)),
+    ).fetchone()
+    if newer:
+        return
+    if not item.get("binding_id"):
+        with db:
+            db.execute("UPDATE task SET active=0 WHERE active=1 AND json_extract(item, '$.status')='timed_out'")
+        other = db.execute("SELECT id FROM task WHERE active=1 AND id != ?", (item["task_id"],)).fetchone()
+        if other:
+            raise BridgeBusy("The bridge is busy. Another Gemini task is currently active.")
+    item.update(status="result_unavailable" if recheck else "submission_unknown",
+                expires_at=now + MAX_TRACKING_SECONDS)
+    for key in ("code", "detail", "phase", "next_sidebar_lookup", "input_question", "input_options"):
+        item.pop(key, None)
+    save(db, item)
+    pin_conversation(item)
 
 
 def expose(item):
-    return {key: val for key, val in item.items() if key not in {"fingerprint", "marker", "window_title", "expires_at"}}
+    item = item.copy()
+    normalize_failed_reply(item)
+    return {key: val for key, val in item.items() if key not in {
+        "fingerprint", "marker", "window_title", "expires_at", "conversation_id", "prompt_text", "prior_matches",
+        "cached_prior_matches", "acp_delivered", "next_sidebar_lookup", "previous_prompt_id", "previous_prompt_text",
+        "previous_reply_hash", "handoff_items", "turn_observed", "conversation_updated", "idle_without_reply_since",
+        "next_scroll_reveal", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
+        "native_failure_observed",
+        "native_recovery_marker", "native_recovery_until", "native_recovery_next", "native_stream_sample", "recovery_tail",
+        "stop_requested",
+    }}
+
+
+def binding(db, binding_id):
+    row = db.execute("SELECT item FROM conversation WHERE id=?", (binding_id,)).fetchone()
+    if row is None:
+        raise ValueError("Unknown Gemini conversation binding. Bind a selected task on the Mac first.")
+    item = json.loads(row[0])
+    for key in ("messages", "sync_cursor"):
+        if key in item:
+            item[key] = [message for message in item[key]
+                         if message["role"] != "assistant" or not failure_placeholder(message["text"])]
+    return item
+
+
+def save_conversation(db, item):
+    with db:
+        db.execute(
+            "INSERT INTO conversation VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET item=excluded.item",
+            (item["binding_id"], json.dumps(item, ensure_ascii=False)),
+        )
+
+
+def bind_conversation():
+    snapshot = invoke("snapshot", 12, mode="task")
+    with journal(wait_seconds=4) as db:
+        return remember_conversation(db, snapshot)
+
+
+def remember_conversation(db, snapshot):
+    if snapshot.get("status") not in {"ready", "running"}:
+        return snapshot
+    native_id = snapshot["conversation_id"]
+    binding_id = "gemini-" + hashlib.sha256(native_id.encode()).hexdigest()[:24]
+    existing = db.execute("SELECT 1 FROM conversation WHERE id=?", (binding_id,)).fetchone()
+    if existing:
+        return update_conversation(db, binding(db, binding_id), snapshot)
+    item = {
+        "binding_id": binding_id, "conversation_id": native_id,
+        "title": snapshot["title"], "messages": visible_messages(snapshot),
+        "unreadable_rows": snapshot["unreadable_rows"], "updated_at": time.time(),
+    }
+    save_conversation(db, item)
+    return expose_conversation(item, snapshot["status"])
+
+
+def visible_messages(snapshot):
+    messages = []
+    for message in snapshot["messages"]:
+        text = message["text"]
+        if message["role"] == "user":
+            text = re.sub(r"^\[Gemini Bridge [a-f0-9]{20}\]\s*", "", text)
+        elif message["role"] == "assistant" and failure_placeholder(text):
+            continue
+        if text:
+            item = {"role": message["role"], "text": text}
+            if item["role"] == "assistant" and message.get("markdown"):
+                item["markdown"] = message["markdown"]
+                if message.get("markdown_source") == "copy":
+                    item["markdown_source"] = "copy"
+            messages.append(item)
+    return messages
+
+
+def message_identity(message):
+    return message["role"], message["text"]
+
+
+def prompt_matches(messages, prompt):
+    normalized = " ".join(prompt.split())
+    return sum(message["role"] == "user" and " ".join(message["text"].split()) == normalized for message in messages)
+
+
+def merge_messages(existing, visible, running):
+    if not visible:
+        return existing
+    if not existing:
+        return visible
+    old_text = list(map(message_identity, existing))
+    new_text = list(map(message_identity, visible))
+
+    def overlay(offset, overlap):
+        updated = [
+            previous if previous.get("markdown_source") == "copy" and current.get("markdown_source") != "copy"
+            else {**previous, **current}
+            for previous, current in zip(existing[offset:], visible[:overlap])
+        ]
+        remaining = existing[offset + overlap:] if overlap == len(visible) else visible[overlap:]
+        return existing[:offset] + updated + remaining
+
+    if len(visible) >= len(existing) and new_text[:len(existing)] == old_text:
+        return overlay(0, len(existing))
+    if old_text[-len(visible):] == new_text:
+        return overlay(len(existing) - len(visible), len(visible))
+    for offset in range(len(existing) - len(visible)):
+        if old_text[offset:offset + len(visible)] == new_text:
+            return overlay(offset, len(visible))
+    for overlap in range(min(len(existing), len(visible)), 0, -1):
+        if old_text[-overlap:] == new_text[:overlap]:
+            return overlay(len(existing) - overlap, overlap)
+    if (not running and len(visible) == len(existing) and len(visible) > 1
+            and new_text[:-1] == old_text[:-1] and visible[-1]["role"] == existing[-1]["role"] == "assistant"):
+        return overlay(0, len(visible) - 1)
+    return None
+
+
+def recover_visible_tail(existing, visible):
+    """Append content exposed after a verified suffix of the stored history.
+
+    Gemini can expose a virtualized history with inserted rows and gaps.
+    A unique recent suffix is enough to anchor the unread tail without accepting
+    an unrelated partial snapshot.
+    """
+    if len(existing) < 2 or len(visible) < 2:
+        return None
+    old_text = list(map(message_identity, existing))
+    new_text = list(map(message_identity, visible))
+    maximum = min(12, len(existing))
+    for size in range(maximum, 1, -1):
+        suffix = old_text[-size:]
+        if any(old_text[index:index + size] == suffix for index in range(len(old_text) - size)):
+            continue
+        positions = [index for index in range(len(new_text) - size + 1)
+                     if new_text[index:index + size] == suffix]
+        if len(positions) == 1:
+            end = positions[0] + size
+            return existing + visible[end:]
+    return None
+
+
+def expose_conversation(item, status):
+    public = {key: value for key, value in item.items()
+              if key not in {"conversation_id", "sync_cursor", "sync_tail_recovered", "acp_selection"}}
+    public["status"] = status
+    return public
+
+
+def read_conversation(binding_id, *, follow_sidebar=False, select_bound=False, budget=12, wait_seconds=0):
+    with journal(wait_seconds=wait_seconds) as db:
+        item = binding(db, binding_id)
+    latest = item["messages"][-1] if item["messages"] else {}
+    snapshot = invoke("snapshot", budget, mode="task", conversationID=item["conversation_id"],
+                      conversationTitle=item["title"],
+                      **({"followSidebar": True} if follow_sidebar else {}),
+                      **({"allowUnlabelledLookup": True} if select_bound else {}),
+                      **({"cachedReplyText": latest["text"]} if latest.get("markdown_source") == "copy" else {}))
+    with journal(wait_seconds=4) as db:
+        current = binding(db, binding_id)
+        if current["updated_at"] != item["updated_at"]:
+            return expose_conversation(current, "history_changed")
+        return update_conversation(db, current, snapshot)
+
+
+def update_conversation(db, item, snapshot):
+    status = snapshot.get("status")
+    if status not in {"ready", "running"}:
+        return {**expose_conversation(item, status), "detail": snapshot.get("detail")}
+    if snapshot.get("conversation_id") != item["conversation_id"]:
+        return expose_conversation(item, "not_selected")
+    visible = visible_messages(snapshot)
+    messages = merge_messages(item["messages"], visible, status == "running")
+    if messages is None:
+        messages = recover_visible_tail(item["messages"], visible)
+        if messages is not None and len(messages) > len(item["messages"]):
+            item["sync_tail_recovered"] = True
+    if messages is None:
+        return {**expose_conversation(item, "history_gap"),
+                "detail": "Gemini exposed only part of the conversation. Bridge kept the last verified history."}
+    changes = {"messages": messages, "title": snapshot["title"], "unreadable_rows": snapshot["unreadable_rows"]}
+    if any(item[key] != value for key, value in changes.items()):
+        item.update(changes, updated_at=time.time())
+        save_conversation(db, item)
+    return expose_conversation(item, status)
 
 
 def validate(tool, args):
@@ -224,7 +1006,12 @@ def validate(tool, args):
     types = {"string": str, "integer": int, "boolean": bool}
     for key, val in args.items():
         prop = spec["properties"][key]
-        if type(val) is not types[prop["type"]]:
+        if prop["type"] == "array":
+            if type(val) is not list or any(type(item) is not str for item in val):
+                raise ValueError(f"Invalid type for {key}")
+            if len(val) > prop.get("maxItems", len(val)):
+                raise ValueError(f"Too many items for {key}")
+        elif type(val) is not types[prop["type"]]:
             raise ValueError(f"Invalid type for {key}")
         if "enum" in prop and val not in prop["enum"]:
             raise ValueError(f"Invalid value for {key}: choose from {', '.join(prop['enum'])}")
@@ -235,43 +1022,109 @@ def validate(tool, args):
             raise ValueError("continue_from_task_id must contain 1–80 ASCII letters, numbers, hyphens or underscores")
         if args["continue_from_task_id"] == args.get("task_id"):
             raise ValueError("continue_from_task_id must differ from task_id")
-    if tool["name"] == "gemini_submit_task" and "continue_from_task_id" not in args and "directory" not in args:
-        raise ValueError("directory is required when starting a new task")
-    if "message" in args and (not args["message"].strip() or len(args["message"]) > 16000 or "\0" in args["message"]):
-        raise ValueError("message must contain 1–16000 valid characters")
+    if "binding_id" in args and not TASK_ID.fullmatch(args["binding_id"]):
+        raise ValueError("Invalid binding_id")
+    if "binding_id" in args and ("directory" in args or "continue_from_task_id" in args):
+        raise ValueError("binding_id uses the existing conversation and directory")
+    if tool["name"] == "gemini_submit_task" and not (
+        {"continue_from_task_id", "binding_id", "directory", "shared_folder"}.intersection(args) or default_shared_folder()
+    ):
+        raise ValueError("directory or shared_folder is required when starting a new task")
+    if "shared_folder" in args:
+        path = args["shared_folder"]
+        if "directory" in args or (path != "current" and (
+            not Path(path).is_absolute() or "\0" in path or os.path.normpath(path) == "/"
+        )):
+            raise ValueError("shared_folder must be an absolute path from Gemini's folder menu and cannot be combined with directory")
+    if "limit" in args and not 1 <= args["limit"] <= 25:
+        raise ValueError("limit must be between 1 and 25")
+    if "message" in args and (not args["message"].strip() or len(args["message"]) > MAX_MESSAGE_CHARS or "\0" in args["message"]):
+        raise ValueError(f"message must contain 1–{MAX_MESSAGE_CHARS} valid characters")
     if "model" in args and (not args["model"].strip() or len(args["model"]) > 512 or "\0" in args["model"]):
         raise ValueError("model must be an exact label returned by gemini_list_models")
-    if "timeout_seconds" in args and not 30 <= args["timeout_seconds"] <= 3600:
-        raise ValueError("timeout_seconds must be between 30 and 3600")
+    if "effort" in args and (not args["effort"].strip() or len(args["effort"]) > 512 or "\0" in args["effort"]):
+        raise ValueError("effort must be a thinking level returned by gemini_list_models")
+    if "files" in args:
+        if len(set(args["files"])) != len(args["files"]):
+            raise ValueError("files must not contain duplicate paths")
+        for file_path in args["files"]:
+            if not Path(file_path).is_absolute() or "\0" in file_path:
+                raise ValueError("files must contain absolute paths without NUL characters")
+    if "timeout_seconds" in args and not TIMEOUT["minimum"] <= args["timeout_seconds"] <= TIMEOUT["maximum"]:
+        raise ValueError(f"timeout_seconds must be between {TIMEOUT['minimum']} and {TIMEOUT['maximum']}")
 
 
-def submit(db, mode, args, existing):
+def prepare_submission(db, mode, args, handoff_items, acp_session=None):
     raw_directory = args.get("directory")
     normalized_directory = None
     if raw_directory is not None:
         if not Path(raw_directory).is_absolute():
             raise ValueError("directory must be an absolute path")
         normalized_directory = str(Path(raw_directory).resolve(strict=False))
-    identity = [mode, args["message"], normalized_directory, args.get("timeout_seconds", 300)]
+    raw_files = args.get("files")
+    normalized_files = None
+    if raw_files is not None:
+        normalized_files = []
+        for raw_file in raw_files:
+            try:
+                resolved_file = Path(raw_file).resolve(strict=False)
+            except (OSError, RuntimeError) as error:
+                raise ValueError(f"Attachment file cannot be resolved: {raw_file}") from error
+            normalized_files.append(str(resolved_file))
+    files = normalized_files or []
+    if len(set(files)) != len(files):
+        raise ValueError("files must identify distinct paths after resolving symbolic links")
     model = args.get("model")
-    if model is not None:
-        identity.append(model)
+    effort = args.get("effort")
+    requested_folder = os.path.normpath(args["shared_folder"]) if "shared_folder" in args else None
     continue_from = args.get("continue_from_task_id")
-    if continue_from is not None:
-        identity.append({"continue_from_task_id": continue_from})
-    fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    binding_id = args.get("binding_id")
+
+    def fingerprint_for(files_value, include_files=True):
+        identity = [mode, args["message"], normalized_directory]
+        if include_files:
+            identity.append(files_value)
+        identity.append(args.get("timeout_seconds", 300))
+        if model is not None:
+            identity.append(model)
+        if effort is not None:
+            identity.append({"effort": effort})
+        if requested_folder is not None:
+            identity.append({"shared_folder": requested_folder})
+        if continue_from is not None:
+            identity.append({"continue_from_task_id": continue_from})
+        if binding_id is not None:
+            identity.append({"binding_id": binding_id})
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+    fingerprint = fingerprint_for(normalized_files)
+    accepted_fingerprints = {fingerprint}
+    if not files:
+        accepted_fingerprints.update({
+            fingerprint_for(None),
+            fingerprint_for([]),
+            fingerprint_for(None, include_files=False),
+        })
+    existing = read_task(db, args["task_id"])
     if existing:
-        if existing["fingerprint"] != fingerprint:
+        if existing["fingerprint"] not in accepted_fingerprints or existing.get("acp_session") != acp_session:
             raise ValueError("This task_id already identifies a different request")
-        return expose(existing)
+        return expose(existing), None
+    if acp_session:
+        previous = acp_first_task(db, acp_session)
+        if previous:
+            prior_id = previous["task_id"]
+            return {"status": "busy", "active_task_id": prior_id,
+                    "detail": f"Gemini already has a first turn for this thread. Use /sync {prior_id} to track it."}, None
+    native = binding(db, binding_id) if binding_id is not None else None
+    for file in files:
+        if not Path(file).is_file():
+            raise ValueError(f"Attachment path must identify an existing regular file: {file}")
     directory = None
     if normalized_directory is not None:
         directory = str(Path(raw_directory).resolve(strict=True))
         if not Path(directory).is_dir() or directory == "/":
             raise ValueError("directory must identify a local folder other than the root")
-    active = db.execute("SELECT id FROM task WHERE active=1").fetchone()
-    if active:
-        return {"status": "busy", "active_task_id": active[0], "detail": "Query the active task before submitting another."}
     parent = None
     if continue_from is not None:
         parent_row = db.execute("SELECT item FROM task WHERE id=?", (continue_from,)).fetchone()
@@ -287,12 +1140,39 @@ def submit(db, mode, args, existing):
                 directory = parent.get("directory")
             elif directory != parent.get("directory"):
                 raise ValueError("Cannot change directory when continuing an existing task")
+    shared_folder = requested_folder if requested_folder != "current" else None
+    if mode == "task" and requested_folder is None and directory is None and not binding_id and not continue_from:
+        shared_folder = default_shared_folder()
+    bound_id = binding_id or (parent.get("binding_id") if parent else None)
+    if bound_id:
+        row = db.execute(
+            "SELECT id FROM task WHERE json_extract(item, '$.binding_id')=? AND "
+            "json_extract(item, '$.status') NOT IN ('completed', 'task_failed', 'not_submitted', 'released', 'timed_out') "
+            "ORDER BY rowid DESC LIMIT 1",
+            (bound_id,),
+        ).fetchone()
+        if row:
+            return {"status": "busy", "code": BOUND_TASK_PENDING, "active_task_id": row[0],
+                    "detail": f"Gemini is still tracking {row[0]}. Query that task first."}, None
+    else:
+        with db:
+            db.execute("UPDATE task SET active=0 WHERE active=1 AND json_extract(item, '$.status')='timed_out'")
+        active = db.execute(
+            "SELECT id, json_extract(item, '$.acp_session') FROM task WHERE active=1"
+        ).fetchone()
+        if active:
+            if acp_session and active[1] and active[1] != acp_session:
+                return {"status": "busy", "code": NATIVE_BINDING_PENDING, "active_task_id": active[0],
+                        "detail": f"Gemini has not exposed the native task for {active[0]} yet."}, None
+            return {"status": "busy", "active_task_id": active[0],
+                    "detail": "Query the active task before submitting another."}, None
     task_id = args["task_id"]
     marker = "[Gemini Bridge " + hashlib.sha256(task_id.encode()).hexdigest()[:20] + "]"
     item = {
         "task_id": task_id,
         "mode": mode,
         "directory": directory,
+        "files": files,
         "fingerprint": fingerprint,
         "marker": marker,
         "status": "submission_unknown",
@@ -300,35 +1180,430 @@ def submit(db, mode, args, existing):
     }
     if model is not None:
         item["model"] = model
+    if effort is not None:
+        item["effort"] = effort
+    if shared_folder is not None:
+        item["shared_folder"] = shared_folder
     if parent is not None:
         item["continue_from_task_id"] = continue_from
         if parent.get("window_title"):
             item["window_title"] = parent["window_title"]
+    if native is not None:
+        item.update(binding_id=binding_id, conversation_id=native["conversation_id"])
+    elif parent is not None and parent.get("conversation_id"):
+        item.update(binding_id=parent["binding_id"], conversation_id=parent["conversation_id"])
+    if item.get("conversation_id"):
+        native = native or binding(db, bound_id)
+        item["prompt_text"] = args["message"].replace("\r\n", "\n").replace("\r", "\n")
+        item["cached_prior_matches"] = prompt_matches(native["messages"], item["prompt_text"])
+        item["next_sidebar_lookup"] = time.time() + SIDEBAR_FALLBACK_SECONDS
+    if handoff_items:
+        item["handoff_items"] = handoff_items
+    if acp_session:
+        item.update(acp_session=acp_session, acp_first_prompt=args["message"])
     save(db, item)
-    result = invoke_with_foreground_recovery(
-        "submit", 38, mode=mode, model=model, directory=directory,
-        message=args["message"], marker=marker,
+    pin_conversation(item)
+    request = dict(
+        mode=mode, model=model, directory=directory,
+        files=files, message=args["message"], marker=marker,
         continueMarker=parent["marker"] if parent else None,
         windowTitle=parent.get("window_title") if parent else None,
+        **({"effort": effort} if effort is not None else {}),
+        **({"sharedFolder": shared_folder} if shared_folder is not None else {}),
+        **({"conversationID": item["conversation_id"], "conversationTitle": native["title"]} if native else {}),
+        **({"captureConversation": True} if acp_session else {}),
     )
-    submitted = result.pop("may_have_submitted", None)
-    if submitted is not None:
-        result["code"] = result["status"]
-        result["status"] = "submission_unknown" if submitted else "not_submitted"
-    item.update(result)
-    save(db, item)
-    return expose(item)
+    if shared_folder is not None:
+        folder_label = shared_folder_label(db, shared_folder)
+        if folder_label:
+            request["sharedFolderLabel"] = folder_label
+    if model is not None and effort is None:
+        request["modelSelectorLabel"] = model_selector_label(db, mode, model)
+    return item, request
 
 
-def get_result(db, item):
-    if item["status"] in TERMINAL:
+def submit(mode, args, handoff_items=(), cancelled=None, acp_session=None):
+    result = submit_to_window(mode, args, handoff_items, cancelled, acp_session)
+    if result["status"] == "busy" and (args.get("binding_id") or args.get("continue_from_task_id")):
+        known = get_result(result["active_task_id"], cancelled=cancelled)
+        if known["status"] in TERMINAL | {"timed_out"}:
+            return submit_to_window(mode, args, handoff_items, cancelled, acp_session)
+    return result
+
+
+def submit_to_window(mode, args, handoff_items, cancelled, acp_session=None):
+    queued_at = time.monotonic()
+    with submission_priority(cancelled):
+        dispatch_at = time.monotonic()
+        with journal(wait_seconds=2) as db:
+            item, request = prepare_submission(db, mode, args, handoff_items, acp_session)
+        if request is None:
+            return item
+        files = request["files"]
+        budget = 240 if request.get("conversationID") else 120
+        budget += 45 * (len(files) + ("sharedFolder" in request)) + (300 if files else 0)
+        result = invoke_with_foreground_recovery(
+            "submit", budget, cancelled=cancelled, **request,
+        )
+        result.pop("retry_safe", None)
+        submitted = result.pop("may_have_submitted", None)
+        if submitted is not None:
+            result["code"] = result["status"]
+            result["status"] = "submission_unknown" if submitted else "not_submitted"
+        result["queue_wait_ms"] = round((dispatch_at - queued_at) * 1000)
+        result["ui_submit_ms"] = round((time.monotonic() - dispatch_at) * 1000)
+        item.update(result)
+        with journal(wait_seconds=4) as db:
+            save(db, item)
         return expose(item)
-    observed = invoke("query", 20, mode=item["mode"], marker=item["marker"], windowTitle=item.get("window_title"))
+
+
+def stop_task(task_id, *, cancelled=None):
+    request = None
+    item = None
+    anchor_deadline = time.monotonic() + 3
+    while request is None:
+        with read_journal() as db:
+            item = read_task(db, task_id)
+            if item is None:
+                return {"task_id": task_id, "status": "unknown_task"}
+            if item["status"] in TERMINAL:
+                return expose(item)
+            conversation_id = item.get("conversation_id")
+            if conversation_id:
+                title = item.get("window_title")
+                if not title and item.get("binding_id"):
+                    row = db.execute(
+                        "SELECT json_extract(item, '$.title') FROM conversation WHERE id=?",
+                        (item["binding_id"],),
+                    ).fetchone()
+                    title = row[0] if row else None
+                request = {
+                    "mode": item["mode"],
+                    "conversationID": conversation_id,
+                    "conversationTitle": title,
+                    "marker": item.get("marker"),
+                }
+                if item.get("prompt_text"):
+                    request["message"] = item["prompt_text"]
+                if item.get("cached_prior_matches") is not None:
+                    request["priorMatches"] = item["cached_prior_matches"]
+                for field, key in (
+                    ("previousPromptID", "previous_prompt_id"),
+                    ("previousPromptText", "previous_prompt_text"),
+                    ("previousReplyHash", "previous_reply_hash"),
+                ):
+                    if item.get(key):
+                        request[field] = item[key]
+                if item.get("allow_unlabelled_lookup"):
+                    request["allowUnlabelledLookup"] = True
+        if request is None:
+            if time.monotonic() >= anchor_deadline:
+                return expose(item)
+            time.sleep(0.05)
+
+    with journal(wait_seconds=4) as db:
+        current = read_task(db, task_id)
+        if current is None:
+            return {"task_id": task_id, "status": "unknown_task"}
+        if current["status"] in TERMINAL:
+            return expose(current)
+        current["stop_requested"] = True
+        save(db, current)
+
+    with stop_priority(wait_seconds=20):
+        result = invoke_with_foreground_recovery("stop", 20, cancelled=cancelled, **request)
+    with journal(wait_seconds=4) as db:
+        current = read_task(db, task_id)
+        if current is None:
+            return {"task_id": task_id, "status": "unknown_task"}
+        if current["status"] in TERMINAL:
+            return expose(current)
+        observed = result.get("status")
+        if observed in TERMINAL:
+            current.update(result)
+            current.pop("stop_requested", None)
+            save(db, current)
+        elif observed == "stopped":
+            current.update(
+                status="task_failed",
+                code="gemini_turn_stopped",
+                detail=result.get("detail") or "Gemini stopped responding before producing a reply.",
+                window_title=result.get("window_title", current.get("window_title", "")),
+            )
+            current.pop("stop_requested", None)
+            save(db, current)
+        return expose(current)
+
+
+def read_task(db, task_id):
+    row = db.execute("SELECT item FROM task WHERE id=?", (task_id,)).fetchone() if db is not None else None
+    return json.loads(row[0]) if row else None
+
+
+def acp_first_task(db, session):
+    row = db.execute(
+        "SELECT item FROM task WHERE json_extract(item, '$.acp_session')=? "
+        "AND json_extract(item, '$.status') NOT IN ('not_submitted', 'released') ORDER BY rowid DESC LIMIT 1",
+        (session,),
+    ).fetchone() if db is not None else None
+    return json.loads(row[0]) if row else None
+
+
+def get_result(task_id, *, force_lookup=False, cancelled=None, long_poll_ms=0):
+    with read_journal() as db:
+        item = read_task(db, task_id)
+        if item is None:
+            return {"task_id": task_id, "status": "unknown_task"}
+        if item["status"] in TERMINAL or item.get("native_recovery_until", 0) > time.time():
+            return expose(item)
+        original = item.copy()
+        normalize_task_anchor(item)
+        target = {}
+        if item.get("conversation_id"):
+            target = {"conversationID": item["conversation_id"],
+                      "allowUnlabelledLookup": force_lookup or time.time() >= item.get("next_sidebar_lookup", 0)}
+            now = time.time()
+            if (item.get("idle_without_reply_since")
+                    and now - item["idle_without_reply_since"] >= 10
+                    and now >= item.get("next_scroll_reveal", 0)):
+                target["allowScrollReveal"] = True
+            if target["allowUnlabelledLookup"] and item.get("binding_id"):
+                title = db.execute("SELECT json_extract(item, '$.title') FROM conversation WHERE id=?",
+                                   (item["binding_id"],)).fetchone()
+                if title and title[0]:
+                    target["conversationTitle"] = title[0]
+        elif item.get("acp_session"):
+            target = {"captureConversation": True}
+        recovery_marker = item.get("native_recovery_marker")
+        if not recovery_marker and "previous_reply_hash" in item:
+            target["previousReplyHash"] = item["previous_reply_hash"]
+        if recovery_marker:
+            target["recoveryMarker"] = recovery_marker
+        elif "previous_prompt_id" in item:
+            target.update(message=item["prompt_text"], previousPromptID=item["previous_prompt_id"])
+        elif "previous_prompt_text" in item:
+            target.update(message=item["prompt_text"], previousPromptText=item["previous_prompt_text"])
+        elif "prior_matches" in item:
+            target.update(message=item["prompt_text"], priorMatches=item["prior_matches"])
+        elif item.get("prompt_text") and item.get("binding_id"):
+            cached = item.get("cached_prior_matches")
+            if cached is None:
+                cached = prompt_matches(binding(db, item["binding_id"])["messages"], item["prompt_text"])
+            if cached == 0:
+                target.update(message=item["prompt_text"], priorMatches=0, recoverUniquePrompt=True)
+        if item.get("cached_prior_matches") == 0 and ("previousPromptID" in target or "previousPromptText" in target):
+            target["recoverUniquePrompt"] = True
+        if target.get("priorMatches") == 0 and not item.get("turn_observed") and not target.get("recoverUniquePrompt"):
+            target["requireTrailingPrompt"] = True
+    query = dict(mode=item["mode"], marker=item["marker"], windowTitle=item.get("window_title"))
+    budget = BOUND_READ_SECONDS if target else 60
+    extra = {"long_poll_ms": long_poll_ms} if long_poll_ms > 0 else {}
+    observed = invoke("query", budget, **query, **target, **extra)
+    observed_launch = observed.pop("observed_launch", None)
+    recovery_tail = observed.pop("recovery_tail", None)
+    can_recover = (recovery_tail and observed.get("code") == NATIVE_TURN_ERROR
+                   and item.get("mode") == "task" and item.get("binding_id")
+                   and (cancelled is None or not cancelled.is_set()))
+    with journal(wait_seconds=4) as db:
+        current = read_task(db, task_id)
+        if current != original:
+            if (not target.get("recoveryMarker") or current.get("native_recovery_marker") != target["recoveryMarker"]
+                    or current["status"] in TERMINAL
+                    or not (recovery_tail or observed.get("stream_sample") or observed["status"] == "completed")):
+                return expose(current)
+            item = current
+        item.pop("recovery_tail", None)
+        if can_recover:
+            observed.update(status="attention_required", phase="native_recovery_waiting")
+        result = record_observation(db, item, target, observed)
+        if (result["status"] == "conversation_not_found" and not item.get("recovery_attempted")
+                and not item.get("native_failure_observed")
+                and item.get("submission_launch") is not None
+                and observed_launch is not None and observed_launch != item["submission_launch"]):
+            result["gemini_reopened"] = True
+    if can_recover and result["status"] == "attention_required":
+        return continue_native_turn(item, recovery_tail, cancelled=cancelled)
+    return result
+
+
+def continue_native_turn(observed, recovery_tail, *, cancelled):
+    task_id = observed["task_id"]
+    if time.time() < observed.get("native_recovery_next", 0) or submission_pending():
+        return expose(observed)
+    try:
+        with submission_priority(cancelled, wait_seconds=0):
+            with journal(wait_seconds=4) as db:
+                item = read_task(db, task_id)
+                if item != observed:
+                    return expose(item)
+                if db.execute(
+                    "SELECT 1 FROM task WHERE rowid > (SELECT rowid FROM task WHERE id=?) "
+                    "AND json_extract(item, '$.conversation_id')=? "
+                    "AND json_extract(item, '$.status') NOT IN ('not_submitted', 'released') LIMIT 1",
+                    (task_id, item["conversation_id"]),
+                ).fetchone():
+                    return expose(item)
+                attempt = item.get("native_recovery_attempts", 0)
+                if attempt >= NATIVE_RECOVERY_LIMIT:
+                    item.update(status="task_failed", code="native_recovery_exhausted", phase="native_recovery_exhausted",
+                                detail=f"Gemini still shows an error after {attempt} recovery attempts.")
+                    save(db, item)
+                    return expose(item)
+                previous_marker = item.get("native_recovery_marker")
+                attempt += 1
+                marker = f"{item['marker'][:-1]} recovery {attempt}]"
+                title = binding(db, item["binding_id"])["title"]
+                item.update(native_recovery_attempts=attempt, native_recovery_marker=marker,
+                            native_recovery_until=time.time() + NATIVE_RECOVERY_SECONDS + 3,
+                            status="running", phase="native_recovery_sending")
+                for key in ("native_stream_sample", "native_stream_observed", "detail"):
+                    item.pop(key, None)
+                save(db, item)
+                pin_conversation(item)
+            result = invoke_with_foreground_recovery(
+                "submit", NATIVE_RECOVERY_SECONDS, cancelled=cancelled,
+                mode="task", conversationID=item["conversation_id"], conversationTitle=title,
+                message=marker + "\n继续", marker=marker, recoveryAfter=recovery_tail,
+            )
+            with journal(wait_seconds=4) as db:
+                current = read_task(db, task_id)
+                if current.get("native_recovery_marker") != marker or current["status"] in TERMINAL:
+                    return expose(current)
+                current.pop("native_recovery_until", None)
+                current["native_recovery_next"] = time.time() + 5
+                if result.get("may_have_submitted") is False:
+                    current["native_recovery_attempts"] = max(0, current.get("native_recovery_attempts", 1) - 1)
+                    if previous_marker:
+                        current["native_recovery_marker"] = previous_marker
+                    else:
+                        current.pop("native_recovery_marker", None)
+                    current.update(status="attention_required", phase="native_recovery_waiting",
+                                   detail=result.get("detail") or "Gemini did not submit the recovery message.")
+                else:
+                    current.update(status="running", phase="native_recovery_waiting")
+                save(db, current)
+                return expose(current)
+    except BridgeBusy:
+        return expose(observed)
+
+
+def answer_task_input(task_id, question, options, choice, *, cancelled):
+    with read_journal() as db:
+        item = read_task(db, task_id)
+        if (not item or item.get("status") != "attention_required"
+                or item.get("phase") != "user_input_required" or not item.get("conversation_id")
+                or item.get("input_question") != question or item.get("input_options") != list(options)
+                or choice not in options or time.time() >= item["expires_at"]):
+            return {"status": "task_input_changed"}
+    return invoke("answer-input", 40, cancelled=cancelled, mode=item["mode"],
+                  conversationID=item["conversation_id"], inputQuestion=question,
+                  inputOptions=list(options), inputChoice=choice)
+
+
+def recover_bound_turn(task_id, binding_id, owns_turn, *, cancelled=None, retry_blocked=False):
+    if cancelled is not None and cancelled.is_set():
+        return {"status": "submission_cancelled"}
+    with submission_priority(cancelled):
+        if not owns_turn():
+            raise ValueError("T3 Code no longer has this Gemini turn active.")
+        with journal(wait_seconds=4) as db:
+            item = read_task(db, task_id)
+            if not item or item.get("binding_id") != binding_id:
+                raise ValueError("The T3 Code turn does not belong to this Gemini task.")
+            normalize_task_anchor(item)
+            can_retry = not item.get("recovery_attempted") or (retry_blocked and item.get("recovery_retry_safe"))
+            if item["status"] != "conversation_not_found" or not can_retry or item.get("native_failure_observed"):
+                return expose(item)
+            native = binding(db, binding_id)
+            if native["conversation_id"] != item.get("conversation_id"):
+                raise ValueError("The Gemini binding changed before recovery.")
+            if db.execute(
+                "SELECT 1 FROM task WHERE json_extract(item, '$.binding_id')=? "
+                "AND rowid > (SELECT rowid FROM task WHERE id=?) "
+                "AND json_extract(item, '$.status') NOT IN ('not_submitted', 'released')",
+                (binding_id, task_id),
+            ).fetchone():
+                raise ValueError("There is a newer turn in the same Gemini task.")
+            anchors = {
+                field: item[key] for field, key in (
+                    ("previousPromptID", "previous_prompt_id"), ("previousPromptText", "previous_prompt_text"),
+                ) if item.get(key)
+            }
+            if not anchors or not item.get("prompt_text"):
+                raise ValueError("Bridge could not verify the previous Gemini turn for recovery.")
+            files = item.get("files", [])
+            if any(not Path(path).is_file() for path in files):
+                raise ValueError("An attachment from the interrupted T3 turn is no longer available.")
+            request = {
+                "mode": item["mode"], "conversationID": item["conversation_id"], "message": item["prompt_text"],
+                "conversationTitle": native["title"],
+                "marker": item["marker"], "files": files, "recoverStalledTurn": True, **anchors,
+            }
+            if item.get("model"):
+                request["model"] = item["model"]
+                label = model_selector_label(db, item["mode"], item["model"])
+                if label and not item.get("effort"):
+                    request["modelSelectorLabel"] = label
+            if item.get("effort"):
+                request["effort"] = item["effort"]
+            if item.get("shared_folder"):
+                request["sharedFolder"] = item["shared_folder"]
+                folder_label = shared_folder_label(db, item["shared_folder"])
+                if folder_label:
+                    request["sharedFolderLabel"] = folder_label
+            item["recovery_attempted"] = True
+            item.pop("recovery_retry_safe", None)
+            save(db, item)
+        budget = 240 + 45 * (len(files) + ("sharedFolder" in request)) + (300 if files else 0)
+        result = invoke_with_foreground_recovery("submit", budget, cancelled=cancelled, **request)
+        submitted = result.pop("may_have_submitted", None)
+        safe = result.pop("retry_safe", False)
+        with journal(wait_seconds=4) as db:
+            current = read_task(db, task_id)
+            if current["status"] in TERMINAL:
+                return expose(current)
+            if submitted is False:
+                current["recovery_retry_safe"] = safe
+                save(db, current)
+                return {"status": "recovery_blocked", "detail": result.get("detail"), "code": result["status"]}
+            for key in ("phase", "code", "detail", "next_sidebar_lookup", "input_question", "input_options"):
+                current.pop(key, None)
+            if any(key in result for key in ("prior_matches", "previous_prompt_id", "previous_prompt_text")):
+                for key in ("prior_matches", "previous_prompt_id", "previous_prompt_text", "previous_reply_hash"):
+                    current.pop(key, None)
+            if submitted is True:
+                result.update(code=result["status"], status="submission_unknown")
+            current.update(result)
+            save(db, current)
+            return expose(current)
+
+
+def record_observation(db, item, target, observed):
     observed.pop("may_have_submitted", None)
+    if observed.get("status") == "completed" and transient_status_reply(observed.get("reply", "")):
+        observed = {
+            "status": "running",
+            "phase": "waiting_for_input",
+            **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
+        }
+    sample = observed.pop("stream_sample", None)
+    if sample and item.get("native_recovery_marker") == target.get("recoveryMarker") and target.get("recoveryMarker"):
+        previous = item.get("native_stream_sample")
+        if previous and previous["prefix"] == sample["prefix"] and previous["chars"] < sample["chars"]:
+            item["native_stream_observed"] = True
+        item["native_stream_sample"] = sample
+    if item.get("native_stream_observed") and observed.get("phase") == "recovery_waiting":
+        observed["phase"] = "native_recovery_streaming"
     status = observed.get("status")
+    if status == "sidebar_waiting":
+        status = "running"
+        observed["status"] = item["status"] if item["status"] == "submission_unknown" else status
+    if target.get("allowUnlabelledLookup") and status in OBSERVED:
+        item["next_sidebar_lookup"] = time.time() + SIDEBAR_FALLBACK_SECONDS
     expired = time.time() >= item["expires_at"]
     if status not in OBSERVED:
-        if expired:
+        if expired and status not in {"submission_pending", "confirmation_pending"}:
             item.pop("phase", None)
             item.update(
                 status="timed_out",
@@ -344,9 +1619,23 @@ def get_result(db, item):
         if "detail" in observed:
             response["detail"] = observed["detail"]
         return response
+    if observed.get("phase") == "sidebar_attention" and item.get("phase") == "user_input_required":
+        observed.update(phase="user_input_required", input_options=item["input_options"])
+        if item.get("input_question"):
+            observed["input_question"] = item["input_question"]
+    item.pop("input_question", None)
+    item.pop("input_options", None)
     item.pop("detail", None)
     item.pop("phase", None)
     item.pop("code", None)
+    if observed.get("phase") == "idle_without_reply" and observed.get("status") == "running":
+        now = time.time()
+        item.setdefault("idle_without_reply_since", now)
+        if target.get("allowScrollReveal"):
+            item["next_scroll_reveal"] = now + 20
+    else:
+        item.pop("idle_without_reply_since", None)
+        item.pop("next_scroll_reveal", None)
     if item["status"] == "submission_unknown" and status == "conversation_not_found":
         observed["status"] = "submission_unknown"
     if expired and observed["status"] not in TERMINAL:
@@ -357,7 +1646,7 @@ def get_result(db, item):
     return expose(item)
 
 
-def call(name, args):
+def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long_poll_ms=0):
     tool = next((entry for entry in TOOLS if entry["name"] == name), None)
     if not tool:
         raise ValueError("Unknown tool")
@@ -366,24 +1655,67 @@ def call(name, args):
         result = invoke("health", 5)
         result.pop("may_have_submitted", None)
         return result
-    with journal() as db:
-        if name in {"gemini_list_models", "gemini_get_weekly_quota"}:
-            active = db.execute("SELECT id FROM task WHERE active=1").fetchone()
-            if active:
-                return {"status": "busy", "active_task_id": active[0], "detail": "Query the active task first."}
-            action = "models" if name == "gemini_list_models" else "quota"
-            result = invoke_with_foreground_recovery(action, 28, mode=args.get("mode"))
-            result.pop("may_have_submitted", None)
-            return result
+    if name.startswith("gemini_submit_"):
+        return submit(name.removeprefix("gemini_submit_"), args, handoff_items, cancelled, acp_session)
+    if name == "gemini_get_result":
+        return get_result(args["task_id"], cancelled=cancelled, long_poll_ms=long_poll_ms)
+    if name == "gemini_bind_conversation":
+        return bind_conversation()
+    if name == "gemini_read_conversation":
+        return read_conversation(args["binding_id"], wait_seconds=4)
+    if name == "gemini_get_conversation_status":
+        from acp import t3_status
+        try:
+            return t3_status(args["binding_id"])
+        except subprocess.SubprocessError as error:
+            return {"status": "t3_unavailable", "detail": str(error)}
+    if name == "gemini_list_shared_folders":
+        result = invoke("shared-folders", 20, mode="task")
+        result.pop("may_have_submitted", None)
+        if result["status"] == "ready":
+            with journal(wait_seconds=4) as db, db:
+                db.execute("DELETE FROM shared_folder")
+                db.executemany("INSERT OR IGNORE INTO shared_folder VALUES (?, ?)",
+                               ((folder["path"], folder["name"]) for folder in result["folders"]))
+        return result
+    if name == "gemini_discover_tasks":
+        result = invoke("discover", 60, mode="task", limit=args.get("limit", 8))
+        result.pop("may_have_submitted", None)
+        if result["status"] == "ready":
+            with journal(wait_seconds=4) as db:
+                tasks = [remember_conversation(db, snapshot) for snapshot in result["tasks"]]
+            result = {**result, "tasks": [
+                {key: task[key] for key in ("binding_id", "status", "title", "unreadable_rows")}
+                for task in tasks if "binding_id" in task
+            ]}
+        return result
+    if name in {"gemini_list_models", "gemini_get_weekly_quota"}:
+        action = "models" if name == "gemini_list_models" else "quota"
+        with journal(wait_seconds=4) as db:
+            active = db.execute(
+                "SELECT id FROM task WHERE active=1 AND (? != 'models' OR json_extract(item, '$.status') != 'timed_out')",
+                (action,),
+            ).fetchone()
+        if active:
+            return {"status": "busy", "active_task_id": active[0], "detail": "Query the active task first."}
+        result = invoke_with_foreground_recovery(action, 44 if action == "models" else 28, mode=args.get("mode"))
+        result.pop("may_have_submitted", None)
+        if action == "models" and result["status"] == "ready":
+            with journal(wait_seconds=4) as db, db:
+                previous = {model["label"]: model.get("efforts", []) for model in model_catalog(db, args["mode"])}
+                for model in result["models"]:
+                    if not model["selected"] and model["label"] in previous:
+                        model["efforts"] = previous[model["label"]]
+                db.execute("INSERT INTO model_catalog VALUES (?, ?) ON CONFLICT(mode) DO UPDATE SET item=excluded.item",
+                           (args["mode"], json.dumps(result, ensure_ascii=False)))
+        return result
+    with journal(wait_seconds=4) as db:
         task_id = args["task_id"]
-        row = db.execute("SELECT item FROM task WHERE id=?", (task_id,)).fetchone()
-        item = json.loads(row[0]) if row else None
-        if name.startswith("gemini_submit_"):
-            return submit(db, name.removeprefix("gemini_submit_"), args, item)
+        item = read_task(db, task_id)
         if item is None:
             return {"task_id": task_id, "status": "unknown_task"}
-        if name == "gemini_get_result":
-            return get_result(db, item)
+        if submission_pending():
+            raise BridgeBusy("A Gemini submission is in progress. Retry releasing this task shortly.")
         if not args["confirmed"] or item["status"] not in {
             "timed_out", "submission_unknown", "conversation_not_found", "result_unavailable", "attention_required"
         }:

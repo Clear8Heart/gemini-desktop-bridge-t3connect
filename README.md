@@ -5,7 +5,7 @@
 ## 安装与配置
 
 1. 安装 Gemini Desktop 并登录。安装 Apple Command Line Tools 或 Xcode，以便使用系统 Swift 编译器和 Python 3。
-2. 在仓库运行 `./script/build_and_run.sh --request-access`。
+2. 在仓库运行 `./script/build_and_run.sh`。
 3. 在「系统设置 → 隐私与安全性 → 辅助功能」启用 **Gemini Desktop Bridge**。如果列表里没有它，可手动添加 `~/Applications/Gemini Desktop Bridge.app`。
 4. 在 Antigravity 的全局 `~/.gemini/config/mcp_config.json` 的 `mcpServers` 中合并下面的条目。将示例路径里的用户名换成本机用户名。打开新的 Antigravity 会话或重新加载 MCP。
 
@@ -29,29 +29,96 @@ agy mcp list
 
 应用和服务端安装在固定的用户路径，可从其他项目使用。运行时使用系统 Python 和 Swift 编译产物。重新运行安装脚本时，辅助应用源码不变就保留现有签名。更新辅助应用后 macOS 可能要求重新开启权限。终端中的安装环境需要有效的 GUI 登录会话，运行时 Mac 要解锁。
 
+运行 `./script/build_and_run.sh --enable-allow` 可启用内置的自动确认。后台服务登录后自动启动，使用 **Gemini Desktop Bridge** 的辅助功能授权，并读取 `~/.gemini-allow.conf` 的匹配规则。Bridge 只检查已有权限，授权在「系统设置」手动管理。创建 `~/.gemini-allow.STOP` 可暂停，移走该文件可恢复。`gemini_health` 的 `allow` 字段报告服务状态，操作日志在 `~/Library/Logs/gemini-desktop-bridge.allow.log`。
+
+Bridge 确认已绑定任务的最后一轮出现 Gemini 原生错误后，会在原会话发送「继续」，并沿用原任务 ID 跟踪，最多尝试五次，每次间隔至少五秒。连续观察到模型正文增长时，T3 Code 才显示模型正在流式输出。成功读到最终正文后，Bridge 将它交付给原轮。未接管的原生错误卡片仍由内置 Allow 处理。待发送消息优先使用窗口，错误提示不会作为聊天正文导入或交付。
+
+Gemini 原生任务弹出可识别的单选卡片时，Bridge 会通过 ACP `elicitation/create` 把问题和选项交给 T3 Code 的内置提问界面。Bridge 将你的选择交给原 Gemini 任务，并继续跟踪同一轮。若客户端未声明支持表单，或原生卡片无法识别或已变化，仍可在 Gemini 中回答。
+
 ## 工具
 
 | 工具 | 参数 | 行为 |
 | --- | --- | --- |
-| `gemini_submit_task` | `task_id`、`message`，新建时必填 `directory`，可选 `continue_from_task_id`、`timeout_seconds`、`model` | 新建任务并选择真实目录，或通过 `continue_from_task_id` 在原任务会话中继续追问。仅传入用户已同意交给 Gemini 的最小必要目录。 |
-| `gemini_submit_chat` | `task_id`、`message`，可选 `continue_from_task_id`、`timeout_seconds`、`model` | 以普通对话模式新建会话，或通过 `continue_from_task_id` 在原对话中继续发送消息。 |
-| `gemini_list_models` | `mode`（`chat` 或 `task`） | 空闲时实时打开该模式的模型菜单，只返回当前账号可切换到的模型及其完整标签，并标记当前选中项。 |
+| `gemini_submit_task` | `task_id`、`message`，可选 `directory`、`shared_folder`、`files`、`continue_from_task_id`、`binding_id`、`timeout_seconds`、`model`、`effort` | 新建或继续原生任务。`shared_folder` 使用 Gemini 菜单中已共享的完整路径，也可以与 `binding_id` 一起用于下一轮。若未配置默认目录，新任务须给出 `directory` 或 `shared_folder`。 |
+| `gemini_list_shared_folders` | 无 | 读取当前 Gemini 任务输入区的共享文件夹菜单，更新 T3 Code 的目录选项。 |
+| `gemini_discover_tasks` | 可选 `limit`（默认 8，最大 25） | 逐个检查 Gemini 侧栏当前能读取的会话，将已确认的任务及可读历史加入 T3 Code 的导入列表。 |
+| `gemini_submit_chat` | `task_id`、`message`，可选 `files`、`continue_from_task_id`、`timeout_seconds`、`model` | 以普通对话模式新建会话，可通过 `files` 附加本地文件，或通过 `continue_from_task_id` 在原对话中继续发送消息并追加文件。 |
+| `gemini_list_models` | `mode`（`chat` 或 `task`） | 空闲时读取模型菜单与完整标签。任务模式同时读取当前模型的思考强度，并沿用其他模型先前读取到的档位。 |
 | `gemini_get_result` | `task_id` | 返回当前状态或完整回复。建议每隔 3–5 秒查询。 |
 | `gemini_get_weekly_quota` | 无 | 读取 Gemini 设置中的五小时与每周用量、剩余比例及重置时间。 |
-| `gemini_health` | 无 | 检查本机辅助功能、键盘权限和辅助应用。 |
+| `gemini_health` | 无 | 检查本机辅助功能、键盘权限和内置 Allow 的运行状态。 |
 | `gemini_release` | `task_id`、`confirmed: true` | 用户检查旧任务已结束后，解除超时或未确认任务的占用。旧任务 ID 仍会被记录。 |
 
-`task_id` 可使用 1 至 80 位 ASCII 字母、数字、连字符和下划线。为每个不同的动作使用新 ID。重复提交同一 ID 和相同参数只返回已有状态，参数不同会报错。一次只执行一个 Gemini 会话。常规任务默认超时 300 秒，可设为 30 到 3600 秒。
+`task_id` 可使用 1 至 80 位 ASCII 字母、数字、连字符和下划线。为每个不同的动作使用新 ID。重复提交同一 ID 和相同参数只返回已有状态，参数不同会报错。MCP 调用默认跟踪 300 秒，可设为 30 到 86400 秒。T3 Code 跟踪每轮原生任务最多 24 小时，单次回读最多 5 分钟。已超时的最新任务可在原 T3 线程使用 `/sync <task_id>` 继续跟踪。
+
+窗口或菜单临时不可用时，Bridge 在确认仍可安全发送的情况下最多自动重试三次。多个附件逐个打开，菜单恢复只重试当前文件。点击 T3 Code 的停止按钮会取消排队或仍在准备的发送，已提交的原生轮次会在同一任务中点击 Gemini 的停止控件。停止完成前，同一会话的新 prompt 会留在队列里，避免新轮抢占旧轮的窗口焦点。已尝试点击「提交」的任务可通过同一个 `task_id` 查询。
+
+在 T3 Code 对运行中的 Gemini 任务使用 Steer 时，补充指令会等原轮结束，再发到同一个 Gemini 会话。等待原轮期间，其他会话可以发送或回读。原轮回复仍可用 `/sync <task_id>` 读取。
 
 `running` 时继续查询，`completed` 携带 `reply`。收到 `timed_out` 或 `submission_unknown` 时，仍按原 ID 查询。客户端或服务重启后状态可恢复。若返回 `conversation_not_found`，先在 Gemini 打开原会话，然后继续用同一 ID 查询。收到 `not_submitted` 时可查看 `code` 和 `detail`，处理后以新 ID 发起一次明确的重试。登录、系统授权及未知弹窗须在 Mac 上处理。桥接只确认预期目录的访问提示。
+
+`files` 是可选的本地绝对路径数组，最多 10 个文件。Bridge 会逐个打开 Gemini 的「附加 → 文件」选择器，使用 macOS 的「前往文件夹」定位到精确路径，再点击「打开」。文件必须在提交时存在且是普通文件。文件选择器完成后，Bridge 才会填写并发送消息。普通对话的文件提交会暂时将 Gemini 置于前台，这是 macOS 键盘事件权限和原生文件选择器所要求的。
+
+示例：
+
+```json
+{
+  "task_id": "review-1",
+  "message": "阅读附件并列出三条关键结论。",
+  "files": [
+    "/Users/YOUR_USER/Downloads/report.pdf",
+    "/Users/YOUR_USER/Downloads/data.csv"
+  ]
+}
+```
 
 普通对话优先在后台通过辅助功能填写和提交，Antigravity 可以留在前台。若 Gemini 无法直接填写，桥接会尝试自动切到 Gemini 进行粘贴。目录选择仍使用系统前台选择器。
 
 额度工具返回 `five_hour` 与 `weekly`，两个对象各自报告状态、用量、剩余比例和界面显示的重置时间。顶层字段继续对应周额度，兼容原有调用。界面只显示已使用百分比时，剩余比例按 `100 - 已使用百分比` 计算，并用 `remaining_source` 标明来源。缺失值返回 `null`。查询使用 Gemini 原生设置页。调用结束时会尝试关闭本次查询打开的设置窗口，已打开的设置窗口会保留。Google 将「当前用量」对应的短周期说明为五小时。[Gemini 官方额度说明](https://support.google.com/gemini/answer/16275805)
 
-指定模型时先调用 `gemini_list_models`，再将可用条目的完整 `label` 填为 `model`。提交时通过 Gemini 的「下一个模型」快捷键切换，跳过带锁的升级入口。不可用的标签会在附加目录和发送前返回 `model_unavailable`。省略模型时先确认 Gemini 的当前选择可用。模型列表会随账户和模式变化。查询会切换到一个新的空白输入页，且不会发送消息。
+先调用 `gemini_list_models`，再将可用条目的完整 `label` 填入 `model`，将 `efforts` 中的 `value` 填入 `effort`。空的 `efforts` 表示 Bridge 尚未观察到可选档位。提交前 Bridge 会核对实际的选择，验证失败时返回错误。省略参数时沿用 Gemini 当前设置。Bridge 会优先在可用的任务输入区读取菜单，必要时打开空白输入页。
 
 任务提示中会带一个短标记供桥接核对会话。任务记录和已完成回复保存在 `~/Library/Application Support/Gemini Desktop Bridge/tasks.sqlite3`，其父目录仅本用户有访问权。Gemini Desktop 的注册目录和历史由 Gemini 自身管理。桥接依赖 Gemini 当前的辅助功能控件，中文界面已实测。Gemini 界面变化可能导致控件诊断状态，修改配置前可先运行 `gemini_health`。
+
+## 在 T3 Code 继续手动创建的任务
+
+在 Gemini Desktop 打开要同步的「任务」，展开侧栏，然后在同一台 Mac 上绑定。
+
+```sh
+/usr/bin/python3 "$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py" --bind
+```
+
+在 T3 Code 的 provider 设置中添加 **ACP Registry → Local command**，名称填 **Gemini Desktop Bridge**，可执行文件填上面 `acp.py` 的绝对路径。在项目的 ACP 会话列表导入绑定的任务。手机端连接这台 Mac 后，打开导入的线程即可继续发送文本。模型选择器使用最近一次 `gemini_list_models`（`mode: task`）的结果，思考强度只在所选模型支持时出现。「Use Gemini’s current model」沿用 App 当前选择。
+
+T3 Code 的 `delegate_task` 可以选用 `gemini-desktop-bridge`。每个子代理使用独立的 Gemini 原生 Task，完成后由 T3 Code 把结果交回父会话。多个新任务同时启动时，后续发送会等待上一条取得原生任务 ID，等待期间释放窗口，最多等待 6 分钟并可取消。任务绑定后可同时运行。Gemini 内可用的文件夹由它已授权的共享文件夹决定，T3 Code 的 worktree 路径需要单独核对。
+
+打开 Gemini App 中的旧任务，再打开 T3 Code 项目的 **ACP 会话列表 → Gemini Desktop Bridge**。列表读取当前任务，导入时回放 Gemini 中可读的消息。要批量加入侧栏里的任务，可在 Gemini 空闲时运行 `--discover`。同一个 Gemini 任务重复发现仍使用同一个会话 ID。
+
+```bash
+bridge="$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py"
+"$bridge" --folders
+"$bridge" --discover 8
+```
+
+`--folders` 从当前任务的菜单刷新 **Gemini 共享文件夹** 选项。用 `"$bridge" --default-folder /path/to/shared-folder` 将列表中的一个目录设为任务默认目录。在 T3 Code 的模型选项里换目录时，Bridge 会在下一轮发送前核对菜单中的完整路径及选中状态。「沿用 Gemini 当前文件夹」保留 App 当时的选择。新增共享目录请先在 Gemini App 操作。
+
+导入读取辅助功能当前暴露的消息。长历史、折叠的任务详情和附件可能只暴露一部分。T3 Code 的 `/sync` 会打开对应的原生任务，并从可验证的历史位置读取新消息。开启自动同步需要 T3 CLI 位于 `~/.local/bin/t3`，且 provider ID 为 `gemini-desktop-bridge`。
+
+Gemini 重开后，如果 T3 Code 还在等待同一轮，Bridge 会先读取原生任务。若该轮已丢失，且原生会话仍停在发送前记录的上一轮，Bridge 会用同一个任务 ID 补发原请求并继续跟踪。对于升级前就卡住的轮次，可运行 `acp.py --recover-turn <binding_id> <task_id>`，它也会核对 T3 Code 的活跃轮次和原生会话。
+
+```sh
+/usr/bin/python3 "$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py" --watch <binding_id>
+```
+
+自动同步每隔 8 秒检查一次绑定任务。侧栏显示「准备就绪」或失败时，Bridge 可以切到对应任务读取，再通过 T3 Code 线程的 `/sync` 取回增量。把 `--watch` 换成 `--unwatch` 可关闭该任务的自动同步。
+
+在已导入的 Gemini 原生任务线程中，若提交后 T3 Code 停止等待，Bridge 会启用该会话的后台同步并保留原任务 ID。原生任务完成后，后台通过 `/sync <task_id>` 将回复同步到原线程。
+
+用 `--status <binding_id>` 查看 T3 Code 的 `t3_status` 和 `running`。`running` 包含排队、准备、启动、运行和等待状态。多个已绑定任务可以同时运行，同一会话一次处理一轮。提交优先使用 Gemini 窗口，发出后释放窗口，回复随后轮询。Bridge 从侧栏读到「进行中」时留在当前窗口内容，读到「准备就绪」或失败时回到对应会话取结果。轮询中的任务若仍在侧栏但没有状态标记，每 30 秒最多补查一次。内置 Allow 与提交和回读共用辅助功能锁。「需要注意」由 Allow 核对会话 ID 后处理。未发送草稿和对话框会阻止自动切换。
+
+续聊、活动任务回读和手动 `/sync` 找不到已绑定的侧栏行时，会尝试 Gemini 原生搜索，再尝试展开或向下翻页。搜索标题用于找候选，Bridge 以打开后实际选中的原生会话 ID 为准。回读暂时未定位到任务时继续跟踪原轮，找到等待确认的任务后由内置 Allow 处理。
+
+从其他提供方切回已绑定的 Gemini 任务时，Bridge 会发送 T3 Code 交接中新增的需求、回复、改动路径和执行结果。T3 本机记录里有对应的 diff 时会一并带上。短交接随新消息发送，长交接使用 Markdown 附件。已有的 Gemini 历史和已确认交接的条目按会话去重。ACP 提供的本机文件引用和内嵌资源沿用文件上传入口。
 
 ## Antigravity 分工
 
