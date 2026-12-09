@@ -714,7 +714,7 @@ def prune_media_outputs(root, now):
         pass
 
 
-def collect_generated_media(task_id, since, until, *, cache=None, output=None):
+def collect_generated_media(task_id, since, until, *, cache=None, output=None, skip_digests=None):
     """Save images Gemini rendered for a turn from its URL cache.
 
     Gemini draws generated images inline, so Accessibility and the copy button expose
@@ -754,7 +754,7 @@ def collect_generated_media(task_id, since, until, *, cache=None, output=None):
             continue
         kind = sniff_media(data) if 0 < len(data) <= MAX_MEDIA_BYTES else None
         digest = hashlib.sha256(data).hexdigest()
-        if kind is None or digest in seen:
+        if kind is None or digest in seen or digest in (skip_digests or ()):
             continue
         seen.add(digest)
         found.append((data, kind, request_key))
@@ -799,26 +799,52 @@ def delivered_media_digests(db, item):
         ).fetchall()
     except sqlite3.Error:
         return digests
+    backfill = []
     for (encoded,) in rows:
         try:
             previous = json.loads(encoded)
         except (TypeError, ValueError):
             continue
+        changed = False
         for entry in previous.get("media") or []:
-            digest = entry.get("digest") if isinstance(entry, dict) else None
+            if not isinstance(entry, dict):
+                continue
+            digest = entry.get("digest")
             if not digest:
-                path = entry.get("path") if isinstance(entry, dict) else None
+                path = entry.get("path")
                 try:
                     digest = hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
                 except OSError:
                     digest = None
+                if digest:
+                    entry["digest"] = digest
+                    changed = True
             if digest:
                 digests.add(digest)
+        if changed and previous.get("task_id"):
+            backfill.append((json.dumps(previous, ensure_ascii=False), previous["task_id"]))
+    if backfill:
+        try:
+            with db:
+                db.executemany("UPDATE task SET item=? WHERE id=?", backfill)
+        except sqlite3.Error:
+            pass
     return digests
 
 
 def fresh_turn_media(db, item, media):
     seen = delivered_media_digests(db, item)
+    return [entry for entry in media if entry.get("digest") not in seen]
+
+
+def turn_media(db, item, since, until):
+    """Collect only media this turn produced.
+
+    Gemini re-downloads pictures from earlier turns, so the cache scan skips
+    anything this conversation already delivered before the item cap applies.
+    """
+    seen = delivered_media_digests(db, item)
+    media = collect_generated_media(item["task_id"], since, until, skip_digests=seen)
     return [entry for entry in media if entry.get("digest") not in seen]
 
 
@@ -1815,8 +1841,7 @@ def record_observation(db, item, target, observed):
         observed.setdefault("detail", "The task exceeded its polling deadline. It may still be running. You can keep querying the same task ID.")
     if (observed.get("status") == "completed" and item.get("submitted_at") and "media" not in item
             and observed.get("reply")):
-        media = collect_generated_media(item["task_id"], item["submitted_at"], time.time())
-        media = fresh_turn_media(db, item, media)
+        media = turn_media(db, item, item["submitted_at"], time.time())
         if media:
             observed["media"] = media
     item.update(observed)

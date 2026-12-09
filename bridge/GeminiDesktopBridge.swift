@@ -646,6 +646,7 @@ final class Gemini {
     private var callFolder: URL { armedURL.deletingLastPathComponent() }
     private var app: NSRunningApplication!
     private var root: AXUIElement!
+    private var pickerCopies: [URL] = []
     private var submissionCheckpoint = ProcessInfo.processInfo.systemUptime
     private var submissionTimings: [String: Int] = [:]
 
@@ -1247,6 +1248,13 @@ final class Gemini {
         }
     }
 
+    private func removePickerCopies() {
+        for copy in pickerCopies {
+            try? FileManager.default.removeItem(at: copy)
+        }
+        pickerCopies.removeAll()
+    }
+
     private func writePickerDump(_ reason: String) {
         var lines = ["# \(reason)", "time: \(Date())"]
         let windows = attr(root, "AXWindows") as? [AXUIElement] ?? []
@@ -1378,9 +1386,8 @@ final class Gemini {
                 index += 1
             }
             try FileManager.default.copyItem(at: url, to: target)
+            pickerCopies.append(target)
             targetNames = [target.lastPathComponent]
-            try? target.path.write(to: support.appendingPathComponent("picker-copy.txt"),
-                                   atomically: true, encoding: .utf8)
         }
         let row: AXUIElement
         do {
@@ -2396,6 +2403,7 @@ final class Gemini {
         guard let message = request.message, let marker = request.marker else {
             throw BridgeError("invalid_request", "The message and task marker are required.")
         }
+        defer { removePickerCopies() }
         let continuing = request.continueMarker != nil || request.conversationID != nil
         if let conversationID = request.conversationID {
             try selectTaskForTracking(conversationID, in: focusMainWindow())

@@ -2777,9 +2777,14 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             "status": "running", "prior_matches": 0, "window_title": "Gemini - Media",
         }):
             server.call("gemini_submit_task", {"task_id": "media-1", "binding_id": bound, "message": "draw"})
-        saved = [{"path": "/tmp/out/gemini-image-1.png", "name": "gemini-image-1.png",
-                  "mime_type": "image/png", "bytes": 3},
-                 {"path": "/tmp/out/report.pdf", "name": "report.pdf", "mime_type": "application/pdf", "bytes": 4}]
+        output = Path(self.tmp.name) / "out"
+        output.mkdir()
+        image = output / "gemini-image-1.png"
+        image.write_bytes(b"png")
+        report = output / "report.pdf"
+        report.write_bytes(b"%PDF")
+        saved = [{"path": str(image), "name": image.name, "mime_type": "image/png", "bytes": 3},
+                 {"path": str(report), "name": report.name, "mime_type": "application/pdf", "bytes": 4}]
         with mock.patch.object(server, "collect_generated_media", return_value=saved) as collect, \
              mock.patch.object(server, "invoke", return_value={
                  "status": "completed", "reply": "Here you go", "window_title": "Gemini - Media"}):
@@ -2789,8 +2794,8 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertGreater(collect.call_args.args[1], 0)
         text = acp.reply_with_media(result)
         self.assertIn("Here you go", text)
-        self.assertIn("![Gemini 生成的图片 1](</tmp/out/gemini-image-1.png>)", text)
-        self.assertIn("[report.pdf](</tmp/out/report.pdf>)", text)
+        self.assertIn(f"![Gemini 生成的图片 1](<{image}>)", text)
+        self.assertIn(f"[report.pdf](<{report}>)", text)
         self.assertEqual(acp.reply_with_media({"reply": "plain"}), "plain")
         self.assertEqual(acp.media_markdown([{"path": "relative.png", "mime_type": "image/png"},
                                              {"path": "/tmp/a>b.png", "mime_type": "image/png"}]), "")
@@ -2812,12 +2817,47 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         other = {"task_id": "other", "conversation_id": "sidebar.conversation.other", "binding_id": "gemini-c"}
         self.assertEqual(server.fresh_turn_media(db, other, media), media)
 
+    def test_fresh_turn_media_persists_digests_so_pruned_history_stays_filtered(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
+        old_file = Path(self.tmp.name) / "old.png"
+        old_file.write_bytes(b"pixels")
+        previous = {"task_id": "older", "conversation_id": "sidebar.conversation.x",
+                    "media": [{"path": str(old_file)}]}
+        db.execute("INSERT INTO task VALUES ('older', ?, 0)", (json.dumps(previous),))
+        digest = hashlib.sha256(b"pixels").hexdigest()
+        item = {"task_id": "new", "conversation_id": "sidebar.conversation.x"}
+        media = [{"path": str(Path(self.tmp.name) / "new.png"), "digest": digest}]
+        self.assertEqual(server.fresh_turn_media(db, item, media), [])
+        stored = json.loads(db.execute("SELECT item FROM task WHERE id='older'").fetchone()[0])
+        self.assertEqual(stored["media"][0]["digest"], digest)
+        old_file.unlink()
+        self.assertEqual(server.fresh_turn_media(db, item, media), [])
+
+    def test_media_markdown_skips_pruned_files_and_numbers_images_sequentially(self):
+        first = Path(self.tmp.name) / "gemini-image-1.png"
+        second = Path(self.tmp.name) / "gemini-image-2.png"
+        report = Path(self.tmp.name) / "report.pdf"
+        for path, data in ((first, b"one"), (second, b"two"), (report, b"%PDF")):
+            path.write_bytes(data)
+        media = [
+            {"path": str(first), "name": first.name, "mime_type": "image/png"},
+            {"path": str(Path(self.tmp.name) / "gone.png"), "name": "gone.png", "mime_type": "image/png"},
+            {"path": str(report), "name": report.name, "mime_type": "application/pdf"},
+            {"path": str(second), "name": second.name, "mime_type": "image/png"},
+        ]
+        self.assertEqual(
+            acp.media_markdown(media),
+            f"![Gemini 生成的图片 1](<{first}>)\n\n[report.pdf](<{report}>)\n\n![Gemini 生成的图片 2](<{second}>)",
+        )
+
     def test_acp_reply_sends_generated_media_as_markdown_text_only(self):
         frames = []
+        image = Path(self.tmp.name) / "gemini-image-1.jpg"
+        image.write_bytes(b"\xff\xd8\xff")
         result = {
             "reply": "Here you go",
-            "media": [{"path": "/tmp/gemini-image-1.jpg", "name": "gemini-image-1.jpg",
-                       "mime_type": "image/jpeg"}],
+            "media": [{"path": str(image), "name": image.name, "mime_type": "image/jpeg"}],
         }
         acp.Agent(frames.append).reply("session", result)
 
@@ -2825,8 +2865,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
                    if frame.get("method") == "session/update"]
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0]["content"]["type"], "text")
-        self.assertIn("![Gemini 生成的图片 1](</tmp/gemini-image-1.jpg>)",
-                      updates[0]["content"]["text"])
+        self.assertIn(f"![Gemini 生成的图片 1](<{image}>)", updates[0]["content"]["text"])
 
 
 if __name__ == "__main__":

@@ -147,12 +147,16 @@ def updated_selection(selection, option, value, models):
 
 def media_markdown(media):
     lines = []
-    for index, entry in enumerate(media or [], 1):
+    images = 0
+    for entry in media or []:
         path = entry.get("path")
         if not isinstance(path, str) or not path.startswith("/") or any(c in path for c in "<>\n"):
             continue
+        if not Path(path).is_file():
+            continue
         if str(entry.get("mime_type", "")).startswith("image/"):
-            lines.append(f"![Gemini 生成的图片 {index}](<{path}>)")
+            images += 1
+            lines.append(f"![Gemini 生成的图片 {images}](<{path}>)")
         else:
             lines.append(f"[{entry.get('name') or Path(path).name}](<{path}>)")
     return "\n\n".join(lines)
