@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,7 @@ import remote_acp
 
 
 class RemoteACPTest(unittest.TestCase):
-    def test_output_resources_exposes_files_mentioned_by_reply(self):
+    def test_reply_with_media_appends_t3_previewable_file_links(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             report = root / "ui-polish-9-standards-showcase.html"
@@ -23,48 +22,17 @@ class RemoteACPTest(unittest.TestCase):
             image = root / "screen.png"
             image.write_bytes(b"\x89PNG\r\n\x1a\n")
             result = {
-                "reply": (
-                    f"已生成报告：[{report.name}](<{report}>)\n"
-                    f"图片：{image}\n"
-                    f"备用链接：{image.as_uri()}"
-                ),
-            }
-            resources = acp.output_resources(result)
-
-        self.assertEqual([item["name"] for item in resources], [report.name, image.name])
-        self.assertEqual(resources[0]["type"], "resource_link")
-        self.assertEqual(resources[0]["uri"], report.resolve().as_uri())
-        self.assertEqual(resources[0]["mimeType"], "text/html")
-        self.assertEqual(resources[1]["mimeType"], "image/png")
-        self.assertEqual(resources[1]["size"], 8)
-
-    def test_output_resources_deduplicates_media_and_markdown_paths(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "report.pdf"
-            path.write_bytes(b"%PDF")
-            resources = acp.output_resources({
-                "reply": f"[report]({path.as_uri()})\n{path}",
-                "media": [{"path": str(path), "name": "report.pdf", "mime_type": "application/pdf"}],
-            })
-        self.assertEqual(len(resources), 1)
-        self.assertEqual(resources[0]["mimeType"], "application/pdf")
-
-    def test_output_content_blocks_inline_images_and_link_other_files(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            image = root / "screen.png"
-            image.write_bytes(b"\x89PNG\r\n\x1a\n")
-            report = root / "report.html"
-            report.write_text("<html></html>", encoding="utf-8")
-            blocks = acp.output_content_blocks({
+                "reply": "已生成文件。",
                 "media": [
                     {"path": str(image), "name": image.name, "mime_type": "image/png"},
                     {"path": str(report), "name": report.name, "mime_type": "text/html"},
                 ],
-            })
-        self.assertEqual([block["type"] for block in blocks], ["image", "resource_link"])
-        self.assertEqual(base64.b64decode(blocks[0]["data"]), b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(blocks[1]["mimeType"], "text/html")
+            }
+            text = acp.reply_with_media(result)
+
+        self.assertIn("已生成文件。", text)
+        self.assertIn(f"![Gemini 生成的图片 1](<{image}>)", text)
+        self.assertIn(f"[{report.name}](<{report}>)", text)
 
     def test_rewrites_local_links_and_t3_attachment_markers(self):
         with tempfile.TemporaryDirectory() as folder:

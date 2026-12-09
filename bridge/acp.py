@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
-import mimetypes
 import os
 from pathlib import Path
 import plistlib
@@ -159,109 +158,10 @@ def media_markdown(media):
     return "\n\n".join(lines)
 
 
-OUTPUT_PATH = re.compile(
-    r'(?<![\w])(?P<path>/(?:[^\s<>()[\]{}"\']|\\ )+)(?=$|[\s<>()[\]{}"\'])'
-)
-OUTPUT_MARKDOWN_PATH = re.compile(r'\]\(<(?P<path>(?:/|file://)[^<>]+)>\)')
-OUTPUT_FILE_URI = re.compile(r'(?P<path>file://(?:localhost)?/[^\s<>()[\]{}"\']+)')
-OUTPUT_MARKER_PATH = re.compile(
-    r'(?m)^\[Attached (?:file|image) "[^\n"]+" is saved at: (?P<path>/[^\n]+?)(?: \([^)]*\))?\]$'
-)
-OUTPUT_MAX_BYTES = 100 * 1024 * 1024
-
-
-def output_resources(result):
-    """Return ACP resource links for files mentioned by a Gemini reply."""
-    candidates = []
-    for entry in result.get("media") or []:
-        if isinstance(entry, dict):
-            candidates.append((entry.get("path"), entry.get("name"), entry.get("mime_type")))
-    text = result.get("reply_markdown", result.get("reply", ""))
-    if isinstance(text, str):
-        matches = list(OUTPUT_MARKDOWN_PATH.finditer(text))
-        matches.extend(OUTPUT_FILE_URI.finditer(text))
-        matches.extend(OUTPUT_MARKER_PATH.finditer(text))
-        matches.extend(OUTPUT_PATH.finditer(text))
-        candidates.extend((match.group("path"), None, None) for match in matches)
-
-    resources = []
-    seen = set()
-    for raw_path, name, mime_type in candidates:
-        if not isinstance(raw_path, str) or any(char in raw_path for char in "\0<>\n"):
-            continue
-        raw_path = raw_path.replace("\\ ", " ")
-        if raw_path.startswith("file://"):
-            parsed = urlsplit(raw_path)
-            if parsed.netloc not in {"", "localhost"}:
-                continue
-            path = Path(unquote(parsed.path)).expanduser()
-        elif raw_path.startswith("/"):
-            path = Path(raw_path).expanduser()
-        else:
-            continue
-        try:
-            resolved = path.resolve(strict=True)
-            stat = resolved.stat()
-        except (OSError, RuntimeError):
-            continue
-        if not resolved.is_file() or stat.st_size > OUTPUT_MAX_BYTES or str(resolved) in seen:
-            continue
-        seen.add(str(resolved))
-        guessed = mime_type if isinstance(mime_type, str) and mime_type else mimetypes.guess_type(
-            resolved.name
-        )[0]
-        resources.append({
-            "type": "resource_link",
-            "uri": resolved.as_uri(),
-            "name": name if isinstance(name, str) and name else resolved.name,
-            **({"mimeType": guessed} if guessed else {}),
-            "size": stat.st_size,
-        })
-    return resources
-
-
 def reply_with_media(result):
-    return result.get("reply_markdown", result["reply"])
-
-
-def output_content_blocks(result):
-    """Return native ACP blocks for files produced or named by Gemini."""
-    blocks = []
-    emitted_paths = set()
-    for entry in result.get("media") or []:
-        if not isinstance(entry, dict):
-            continue
-        path = entry.get("path")
-        mime_type = entry.get("mime_type")
-        if not isinstance(path, str) or not isinstance(mime_type, str):
-            continue
-        try:
-            resolved = Path(path).resolve(strict=True)
-            if not resolved.is_file() or resolved.stat().st_size > OUTPUT_MAX_BYTES:
-                continue
-            data = resolved.read_bytes()
-        except (OSError, RuntimeError):
-            continue
-        emitted_paths.add(str(resolved))
-        if mime_type.startswith("image/") and len(data) <= 8 * 1024 * 1024:
-            blocks.append({
-                "type": "image",
-                "data": base64.b64encode(data).decode("ascii"),
-                "mimeType": mime_type,
-            })
-        else:
-            resources = output_resources({"media": [entry]})
-            if resources:
-                blocks.append(resources[0])
-    known = {
-        block.get("uri")
-        for block in blocks
-        if block.get("type") == "resource_link"
-    }
-    for resource in output_resources(result):
-        if resource.get("uri") not in known and str(Path(unquote(urlsplit(resource["uri"]).path)).resolve()) not in emitted_paths:
-            blocks.append(resource)
-    return blocks
+    text = result.get("reply_markdown", result["reply"])
+    extra = media_markdown(result.get("media"))
+    return f"{text}\n\n{extra}" if extra else text
 
 
 def wait_to_poll(task_id, deadline, cancelled, interval=2):
@@ -666,13 +566,8 @@ class Agent:
         }, **({"_meta": {"isReplay": True}} if replay else {}))
 
     def reply(self, session, result):
-        """Deliver text plus native ACP resource links for local output files."""
+        """Deliver Gemini text with markdown links for generated files."""
         self.text(session, "assistant", reply_with_media(result))
-        for resource in output_content_blocks(result):
-            self.update(session, {
-                "sessionUpdate": "agent_message_chunk",
-                "content": resource,
-            })
 
     def ask_task_input(self, session, task_id, question, options):
         request_id = "gemini-input-" + uuid.uuid4().hex

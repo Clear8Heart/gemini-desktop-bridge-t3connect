@@ -1096,16 +1096,8 @@ final class Gemini {
         }
         ownedPanel = panel
         try key(5, flags: [.maskCommand, .maskShift])
-        let pathField = try waitFor("path_input_missing", "The open panel did not show Go to Folder.", seconds: 4) {
-            nodes(panel).first {
-                label($0, "AXRole") == "AXSheet" && label($0, "AXIdentifier") == "GoToWindow"
-            }
-        }
         try key(0, flags: .maskCommand)
         try paste(path)
-        guard nodes(pathField).contains(where: { label($0, "AXValue") == path }) else {
-            throw BridgeError("path_verification_failed", "The native directory picker did not accept the exact requested path.")
-        }
         try key(36)
         let choose = try waitFor("directory_not_selected", "The open panel did not navigate to the requested directory.", seconds: 5) {
             guard let current = self.window(), CFEqual(current, panel) else { return nil as AXUIElement? }
@@ -1254,48 +1246,11 @@ final class Gemini {
                 throw BridgeError("file_picker_missing", "Gemini's file picker lost focus.")
             }
         }
-        try checkPanelFocus()
-        let pathCode = "path_input_missing"
-        let pathDetail = "The file picker did not show Go to Folder."
-        func pathFieldInPanel() -> AXUIElement? {
-            guard openPanel().map({ CFEqual($0, panel) }) == true else { return nil }
-            if let focused = asAXElement(attr(root, "AXFocusedUIElement")),
-               label(focused, "AXIdentifier") == "PathTextField" {
-                return focused
-            }
-            return nodes(panel).first { label($0, "AXIdentifier") == "PathTextField" }
-        }
         let shortcut: CGEventFlags = [.maskCommand, .maskShift]
+        try? checkPanelFocus()
         try key(5, flags: shortcut)
-        let pathField: AXUIElement
-        do {
-            pathField = try waitFor(pathCode, pathDetail, seconds: 1, pathFieldInPanel)
-        } catch let error as BridgeError where error.code == pathCode {
-            if let field = pathFieldInPanel() {
-                pathField = field
-            } else {
-                try checkPanelFocus()
-                if !nodes(panel).contains(where: { label($0, "AXRole") == "AXSheet" }) {
-                    _ = AXUIElementPerformAction(panel, "AXRaise" as CFString)
-                    try checkPanelFocus()
-                    if pathFieldInPanel() == nil {
-                        try key(5, flags: shortcut, tap: .cgSessionEventTap)
-                    }
-                }
-                pathField = try waitFor(pathCode, pathDetail, seconds: 4, pathFieldInPanel)
-            }
-        }
-        let set = AXUIElementSetAttributeValue(pathField, "AXValue" as CFString, normalizedPath as CFString)
-        if set != .success || label(pathField, "AXValue") != normalizedPath {
-            _ = AXUIElementSetAttributeValue(pathField, "AXFocused" as CFString, kCFBooleanTrue)
-            try checkPanelFocus(pathField)
-            try key(0, flags: .maskCommand)
-            try paste(normalizedPath)
-        }
-        guard label(pathField, "AXValue") == normalizedPath else {
-            throw BridgeError("path_verification_failed", "The file picker did not accept the exact attachment path.")
-        }
-        try checkPanelFocus(pathField)
+        try key(0, flags: .maskCommand)
+        try paste(normalizedPath)
         try key(36)
         let choose = try waitFor("file_not_selected", "The file picker did not select the requested attachment.", seconds: 6) {
             guard let current = self.openPanel(), CFEqual(current, panel) else { return nil as AXUIElement? }
