@@ -2795,6 +2795,22 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertEqual(acp.media_markdown([{"path": "relative.png", "mime_type": "image/png"},
                                              {"path": "/tmp/a>b.png", "mime_type": "image/png"}]), "")
 
+    def test_acp_reply_sends_generated_media_as_markdown_text_only(self):
+        frames = []
+        result = {
+            "reply": "Here you go",
+            "media": [{"path": "/tmp/gemini-image-1.jpg", "name": "gemini-image-1.jpg",
+                       "mime_type": "image/jpeg"}],
+        }
+        acp.Agent(frames.append).reply("session", result)
+
+        updates = [frame["params"]["update"] for frame in frames
+                   if frame.get("method") == "session/update"]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["content"]["type"], "text")
+        self.assertIn("![Gemini 生成的图片 1](</tmp/gemini-image-1.jpg>)",
+                      updates[0]["content"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
