@@ -1380,7 +1380,8 @@ class ServerTest(unittest.TestCase):
 
     def test_foreground_recovery_only_retries_known_pre_submit_failure(self):
         conversation = {"conversationID": "sidebar.conversation.example"}
-        for status, recoverable in (("gemini_not_frontmost", True), ("window_unavailable", True),
+        for status, recoverable in (("accessibility_required", True), ("gemini_not_frontmost", True),
+                                    ("window_unavailable", True),
                                     ("conversation_not_selected", True), ("model_menu_missing", True),
                                     ("model_selector_missing", True), ("folder_control_missing", True),
                                     ("folder_menu_missing", True), ("folder_menu_still_open", True),

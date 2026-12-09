@@ -520,6 +520,7 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
         status = result.get("status")
         recoverable = status == "gemini_not_frontmost" or (
             action == "submit" and status in {
+                "accessibility_required",
                 "window_unavailable", "conversation_not_selected", "gemini_main_window_not_focused",
                 "model_menu_missing", "model_selector_missing", "picker_still_open",
                 "folder_control_missing", "folder_menu_missing", "folder_menu_still_open",
