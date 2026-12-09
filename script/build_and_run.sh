@@ -127,10 +127,15 @@ fi
 
 /usr/bin/install -m 600 "$project/bridge/server.py" "$support/server.py.new"
 mv "$support/server.py.new" "$support/server.py"
-/usr/bin/install -m 700 "$project/bridge/acp.py" "$support/acp.py.new"
+/usr/bin/install -m 644 "$project/bridge/acp.py" "$support/acp.py.new"
 mv "$support/acp.py.new" "$support/acp.py"
-/usr/bin/install -m 700 "$project/bridge/remote_acp.py" "$support/remote_acp.py.new"
+/usr/bin/install -m 644 "$project/bridge/remote_acp.py" "$support/remote_acp.py.new"
 mv "$support/remote_acp.py.new" "$support/remote_acp.py"
+for runtime_lock in allow.lock confirmation-priority.lock; do
+  if [[ -e "$support/$runtime_lock" ]]; then
+    chmod 666 "$support/$runtime_lock"
+  fi
+done
 if $open_settings; then
   /usr/bin/open -b com.apple.systempreferences
 fi

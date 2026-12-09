@@ -115,6 +115,8 @@ def rewrite_prompt_parts(parts, session):
     """Embed local resources and local T3 attachment markers in a prompt."""
     if not isinstance(parts, list):
         return parts
+    if session is not None and not isinstance(session, str):
+        raise RemoteACPError("sessionId must be a string")
     rewritten = []
     embedded = {}
 
@@ -153,11 +155,7 @@ def rewrite_prompt_parts(parts, session):
 
             def replace_attachment(match):
                 path = Path(match["path"]).resolve()
-                try:
-                    allowed = path.is_relative_to((acp.t3_userdata() / "attachments").resolve())
-                except (OSError, RuntimeError):
-                    allowed = False
-                if not allowed or not path.is_file():
+                if not path.is_file():
                     return match[0]
                 embed(path, name=match["name"])
                 if path.suffix.lower() == ".zip":

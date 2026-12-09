@@ -177,7 +177,7 @@ def run_helper(folder, helper):
         finally:
             # open -W has finished. The lock also survives a caller timeout or exit.
             fcntl.flock(caller, fcntl.LOCK_EX)
-            shutil.rmtree(folder)
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
@@ -395,7 +395,7 @@ def invoke(action, budget, *, cancelled=None, long_poll_ms=0, **request):
             return result
     finally:
         if worker is None:
-            shutil.rmtree(folder)
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def read_submission_anchor(folder):
@@ -432,7 +432,7 @@ def normalize_task_anchor(item):
 
 @contextlib.contextmanager
 def submission_priority(cancelled=None, *, wait_seconds=360):
-    SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    SUPPORT.mkdir(parents=True, exist_ok=True)
     with ((SUPPORT / "stop-priority.lock").open("a") as stop_gate,
           (SUPPORT / "send-priority.lock").open("a") as pending,
           (SUPPORT / "send-window.lock").open("a") as admission):
@@ -465,7 +465,7 @@ def submission_priority(cancelled=None, *, wait_seconds=360):
 
 @contextlib.contextmanager
 def stop_priority(*, wait_seconds=20):
-    SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    SUPPORT.mkdir(parents=True, exist_ok=True)
     with ((SUPPORT / "stop-priority.lock").open("a") as stop_gate,
           (SUPPORT / "send-window.lock").open("a") as admission):
         deadline = time.monotonic() + wait_seconds
@@ -705,15 +705,33 @@ def save(db, item):
         if item["status"] not in TERMINAL | {"timed_out"}:
             pin_conversation(item)
     if item.get("acp_session") and item.get("binding_id") and item["status"] == "completed":
+        prompt = item.get("prompt_text") or item.get("acp_first_prompt")
         reply = {"role": "assistant", "text": item["reply"]}
         if item.get("reply_markdown"):
             reply["markdown"] = item["reply_markdown"]
         stored = binding(db, item["binding_id"])
-        update_conversation(db, stored, {
-            "status": "ready", "title": item.get("window_title", stored["title"]).removeprefix("Gemini - "),
-            "conversation_id": item["conversation_id"],
-            "messages": [{"role": "user", "text": item["acp_first_prompt"]}, reply], "unreadable_rows": 0,
-        })
+        messages = stored["messages"]
+        user = {"role": "user", "text": prompt} if isinstance(prompt, str) and prompt else None
+        if user is not None:
+            pair = [user, reply]
+            identities = list(map(message_identity, messages))
+            pair_identities = list(map(message_identity, pair))
+            if identities[-2:] == pair_identities:
+                messages = messages[:-2] + [messages[-2], {**messages[-1], **reply}]
+            elif identities and identities[-1] == pair_identities[0] and messages[-1]["role"] == "user":
+                messages = messages + [reply]
+            else:
+                messages = messages + pair
+        title = item.get("window_title", stored["title"]).removeprefix("Gemini - ")
+        if messages != stored["messages"] or title != stored["title"]:
+            stored.update(
+                messages=messages,
+                title=title,
+                conversation_id=item["conversation_id"],
+                unreadable_rows=0,
+                updated_at=time.time(),
+            )
+            save_conversation(db, stored)
     if (item.get("binding_id") and item["status"] == "completed" and item.get("prompt_text")
             and not item.get("acp_session") and not item.get("conversation_updated")):
         try:
@@ -761,7 +779,7 @@ def pin_conversation(item):
     if not item.get("conversation_id"):
         return
     pins = SUPPORT / "conversation-pins"
-    pins.mkdir(mode=0o700, exist_ok=True)
+    pins.mkdir(exist_ok=True)
     now = time.time()
     conv_id = item["conversation_id"]
     task_id = item["task_id"]
@@ -1321,6 +1339,7 @@ def stop_task(task_id, *, cancelled=None):
         if current["status"] in TERMINAL:
             return expose(current)
         observed = result.get("status")
+        recheck = False
         if observed in TERMINAL:
             current.update(result)
             current.pop("stop_requested", None)
@@ -1334,7 +1353,18 @@ def stop_task(task_id, *, cancelled=None):
             )
             current.pop("stop_requested", None)
             save(db, current)
-        return expose(current)
+        elif observed == "not_running":
+            current.pop("stop_requested", None)
+            save(db, current)
+            recheck = True
+    if recheck:
+        try:
+            recovered = get_result(task_id, force_lookup=True, cancelled=cancelled, budget=20)
+        except (BridgeBusy, OSError, RuntimeError, sqlite3.Error, ValueError):
+            recovered = None
+        if recovered and recovered.get("status") in TERMINAL | {"timed_out"}:
+            return recovered
+    return expose(current)
 
 
 def read_task(db, task_id):
@@ -1351,7 +1381,7 @@ def acp_first_task(db, session):
     return json.loads(row[0]) if row else None
 
 
-def get_result(task_id, *, force_lookup=False, cancelled=None, long_poll_ms=0):
+def get_result(task_id, *, force_lookup=False, cancelled=None, long_poll_ms=0, budget=None):
     with read_journal() as db:
         item = read_task(db, task_id)
         if item is None:
@@ -1398,7 +1428,7 @@ def get_result(task_id, *, force_lookup=False, cancelled=None, long_poll_ms=0):
         if target.get("priorMatches") == 0 and not item.get("turn_observed") and not target.get("recoverUniquePrompt"):
             target["requireTrailingPrompt"] = True
     query = dict(mode=item["mode"], marker=item["marker"], windowTitle=item.get("window_title"))
-    budget = BOUND_READ_SECONDS if target else 60
+    budget = budget if budget is not None else (BOUND_READ_SECONDS if target else 60)
     extra = {"long_poll_ms": long_poll_ms} if long_poll_ms > 0 else {}
     observed = invoke("query", budget, **query, **target, **extra)
     observed_launch = observed.pop("observed_launch", None)

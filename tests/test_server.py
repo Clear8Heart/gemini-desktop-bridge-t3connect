@@ -781,6 +781,51 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(helper.call_args_list[0].kwargs["sharedFolder"], str(self.work_dir))
         self.assertEqual(helper.call_args_list[1].kwargs["conversationID"], native)
 
+    def test_acp_completion_appends_to_existing_binding_history(self):
+        binding = "gemini-" + "a" * 24
+        native = "sidebar.conversation.acp-history"
+        previous = [
+            {"role": "user", "text": "First request"},
+            {"role": "assistant", "text": "First reply"},
+        ]
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": binding,
+                "conversation_id": native,
+                "title": "Task",
+                "messages": previous,
+                "unreadable_rows": 0,
+                "updated_at": time.time(),
+            })
+            server.save(db, {
+                "task_id": "acp-history-follow-up",
+                "acp_session": "acp-history-session",
+                "binding_id": binding,
+                "conversation_id": native,
+                "acp_first_prompt": "Second request",
+                "prompt_text": "Second request",
+                "status": "completed",
+                "reply": "Second reply",
+                "window_title": "Gemini - Task",
+            })
+            server.save(db, {
+                "task_id": "acp-history-follow-up",
+                "acp_session": "acp-history-session",
+                "binding_id": binding,
+                "conversation_id": native,
+                "acp_first_prompt": "Second request",
+                "prompt_text": "Second request",
+                "status": "completed",
+                "reply": "Second reply",
+                "reply_markdown": "**Second reply**",
+                "window_title": "Gemini - Task",
+            })
+            stored = server.binding(db, binding)
+        self.assertEqual(stored["messages"], previous + [
+            {"role": "user", "text": "Second request"},
+            {"role": "assistant", "text": "Second reply", "markdown": "**Second reply**"},
+        ])
+
     def test_acp_keeps_t3_instructions_out_of_gemini_prompts(self):
         wrapped = (
             "<t3_code_instructions>\nUse the ACP client.\n</t3_code_instructions>\n\n"
@@ -1016,6 +1061,18 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(request["files"], [str(saved.resolve())])
         self.assertIn(f'ZIP attachment "classroom.zip" on this Mac: {saved.resolve()}', request["message"])
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+    def test_acp_accepts_a_t3_attachment_marker_outside_default_userdata(self):
+        outside = self.work_dir / "explicitly-shared.zip"
+        outside.write_bytes(b"PK\x05\x06" + b"\0" * 18)
+        files = []
+        message = f'[Attached file "shared.zip" is saved at: {outside}]'
+
+        with mock.patch.dict(acp.os.environ, {"T3CODE_HOME": str(self.work_dir)}):
+            rewritten = acp.t3_saved_attachments(message, files)
+
+        self.assertEqual(files, [str(outside.resolve())])
+        self.assertIn(f'ZIP attachment "shared.zip" on this Mac: {outside.resolve()}', rewritten)
 
     def test_acp_first_handoff_keeps_moderate_history_in_the_prompt(self):
         thread = "first-handoff"
@@ -2608,6 +2665,25 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
                 "task_id": "stop-task-2", "binding_id": binding, "message": "Follow-up",
             })
         self.assertEqual(next_result["status"], "running")
+
+    def test_stop_task_recovers_a_native_turn_that_finished_before_stop(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.stop-race",
+                "title": "Stop Race", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
+            {"status": "running"},
+            {"status": "not_running", "conversation_id": "sidebar.conversation.stop-race"},
+        ]), mock.patch.object(server, "invoke", return_value={
+            "status": "completed", "reply": "Finished before cancellation", "window_title": "Gemini - Stop Race",
+        }):
+            server.call("gemini_submit_task", {
+                "task_id": "stop-race-task", "binding_id": binding, "message": "Long request",
+            })
+            stopped = server.stop_task("stop-race-task")
+        self.assertEqual(stopped["status"], "completed")
+        self.assertEqual(stopped["reply"], "Finished before cancellation")
 
     def test_transient_status_reply_never_commits_completed(self):
         with mock.patch.object(server, "invoke", return_value={

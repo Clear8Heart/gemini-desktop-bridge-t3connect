@@ -244,15 +244,15 @@ final class AutomaticConfirmation {
     }
 
     func run() throws {
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let lock = open(support.appendingPathComponent("allow.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW,
-                        S_IRUSR | S_IWUSR)
+                        S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard lock >= 0 else { throw BridgeError("allow_lock_unavailable", "Could not open the Allow service lock.") }
         defer { close(lock) }
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
         let priority = open(support.appendingPathComponent("confirmation-priority.lock").path,
-                            O_CREAT | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+                            O_CREAT | O_WRONLY | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard priority >= 0 else { throw BridgeError("allow_lock_unavailable", "Could not open the confirmation priority lock.") }
         defer { close(priority) }
         var previous = ""
@@ -555,7 +555,7 @@ final class AutomaticConfirmation {
             return .empty
         }
         let lock = open(support.appendingPathComponent("helper.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW,
-                        S_IRUSR | S_IWUSR)
+                        S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard lock >= 0 else {
             flock(priority, LOCK_UN)
             return .empty

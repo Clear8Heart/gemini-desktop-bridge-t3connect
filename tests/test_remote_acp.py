@@ -45,6 +45,25 @@ class RemoteACPTest(unittest.TestCase):
         self.assertEqual(resources[0]["text"], "hello from lamac")
         self.assertEqual(resources[1]["blob"], "UEsDBAD/")
 
+    def test_rewrites_t3_attachment_marker_outside_default_userdata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shared = root / "shared.zip"
+            shared.write_bytes(b"PK\x03\x04\x00\xff")
+            parts = [{
+                "type": "text",
+                "text": f'[Attached file "shared.zip" is saved at: {shared}]',
+            }]
+            with mock.patch.dict(os.environ, {"T3CODE_HOME": str(root)}, clear=False):
+                rewritten = remote_acp.rewrite_prompt_parts(parts, "gemini-acp-session-test")
+
+        self.assertEqual(
+            rewritten[0]["text"],
+            'ZIP attachment "shared.zip" is attached.',
+        )
+        resources = [part["resource"] for part in rewritten if part.get("type") == "resource"]
+        self.assertEqual(resources[0]["name"], "shared.zip")
+
     def test_enriches_handoff_with_lamac_file_diff(self):
         thread = acp.THREAD_PREFIX + "gemini-" + "1" * 24
         handoff = (
@@ -195,6 +214,49 @@ class RemoteACPTest(unittest.TestCase):
         self.assertNotIn("ssh-stderr-marker", process.stdout)
         self.assertIn("T3CODE_THREAD_ID=remote-thread", process.stderr)
         self.assertIn("GEMINI_BRIDGE_REMOTE=1", process.stderr)
+
+    def test_invalid_prompt_session_id_returns_json_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            fake_ssh = root / "fake-ssh.py"
+            fake_ssh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "for line in sys.stdin:\n"
+                "    sys.stdout.write(line)\n"
+                "    sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+            prompt = {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": 7,
+                    "prompt": [{"type": "text", "text": "Continue"}],
+                },
+            }
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parents[1] / "bridge" / "remote_acp.py"),
+                    "--ssh",
+                    str(fake_ssh),
+                    "--host",
+                    "deemac",
+                ],
+                input=json.dumps(prompt) + "\n",
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+
+        self.assertEqual(process.returncode, 0, process.stderr)
+        error = json.loads(process.stdout)
+        self.assertEqual(error["id"], 7)
+        self.assertEqual(error["error"]["code"], -32000)
+        self.assertIn("sessionId", error["error"]["message"])
 
 
 if __name__ == "__main__":

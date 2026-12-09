@@ -226,12 +226,6 @@ final class BridgeDaemon {
             Darwin.close(fd)
             throw BridgeError("daemon_socket_failed", "Could not bind bridge Unix socket (errno \(err)).")
         }
-        guard Darwin.chmod(socketURL.path, 0o600) == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            Darwin.unlink(socketURL.path)
-            throw BridgeError("daemon_socket_failed", "Could not set permissions on bridge Unix socket (errno \(err)).")
-        }
         guard Darwin.listen(fd, 64) == 0 else {
             let err = errno
             Darwin.close(fd)
@@ -243,10 +237,10 @@ final class BridgeDaemon {
 
     func run() throws {
         Darwin.signal(SIGPIPE, SIG_IGN)
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         let lock = open(support.appendingPathComponent("allow.lock").path,
-                        O_CREAT | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+                        O_CREAT | O_WRONLY | O_NOFOLLOW,
+                        S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard lock >= 0 else {
             throw BridgeError("allow_lock_unavailable", "Could not open the Allow service lock.")
         }
@@ -264,7 +258,8 @@ final class BridgeDaemon {
         guard acquired else { return }
 
         let priority = open(support.appendingPathComponent("confirmation-priority.lock").path,
-                            O_CREAT | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+                            O_CREAT | O_WRONLY | O_NOFOLLOW,
+                            S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard priority >= 0 else {
             throw BridgeError("allow_lock_unavailable", "Could not open the confirmation priority lock.")
         }
@@ -334,13 +329,6 @@ final class BridgeDaemon {
 
             var noSigPipe: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            var euid: uid_t = 0
-            var egid: gid_t = 0
-            guard Darwin.getpeereid(clientFD, &euid, &egid) == 0, euid == Darwin.geteuid() else {
-                Darwin.close(clientFD)
-                continue
-            }
-
             condition.lock()
             if draining {
                 condition.unlock()
@@ -709,8 +697,7 @@ final class BridgeDaemon {
     private func runQueuedJob(_ job: ClientRequest) -> [String: Any] {
         let folder = support.appendingPathComponent("daemon-call-\(UUID().uuidString)")
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
             return ["status": "helper_error", "detail": String(describing: error), "may_have_submitted": false, "retry_safe": true]
         }
@@ -725,7 +712,8 @@ final class BridgeDaemon {
         }
 
         let lockFD = open(support.appendingPathComponent("helper.lock").path,
-                          O_CREAT | O_WRONLY | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+                          O_CREAT | O_WRONLY | O_NOFOLLOW,
+                          S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard lockFD >= 0 else {
             return ["status": "helper_busy", "detail": "Could not open the shared Gemini UI lock.", "may_have_submitted": false, "retry_safe": true]
         }

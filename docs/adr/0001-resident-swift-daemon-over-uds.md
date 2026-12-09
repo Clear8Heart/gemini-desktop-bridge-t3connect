@@ -1,6 +1,6 @@
 # Merge Allow and Helper Execution into a Resident Swift Daemon over UDS
 
-Cold-launching a fresh Swift `.app` helper via `/usr/bin/open -W -g -n` for every submit and poll adds multi-second latency per submission, triggers LaunchServices overhead under concurrent polling, and contends on cross-process locks against the `--allow-daemon` process. We merged confirmation scanning and UI execution into one resident Swift LaunchAgent (`--daemon`) serving requests over a `0600` Unix Domain Socket (`bridge.sock`) with coalesced sidebar observation, in-process priority scheduling, and graceful `SIGTERM` draining, falling back to `open -W -g -n` only when the daemon or keyboard event access is unavailable.
+Cold-launching a fresh Swift `.app` helper via `/usr/bin/open -W -g -n` for every submit and poll adds multi-second latency per submission, triggers LaunchServices overhead under concurrent polling, and contends on cross-process locks against the `--allow-daemon` process. We merged confirmation scanning and UI execution into one resident Swift LaunchAgent (`--daemon`) serving requests over the `bridge.sock` Unix Domain Socket with coalesced sidebar observation, in-process priority scheduling, and graceful `SIGTERM` draining, falling back to `open -W -g -n` only when the daemon or keyboard event access is unavailable.
 
 ## Considered Options
 

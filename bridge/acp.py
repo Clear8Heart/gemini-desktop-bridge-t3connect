@@ -357,9 +357,9 @@ def prompt_attachments(parts, staging):
     references = []
 
     def ensure_staging_directory():
-        staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staging.mkdir(parents=True, exist_ok=True)
         if staging.is_symlink() or not staging.is_dir():
-            raise ValueError("The ACP attachment staging path is not a private directory.")
+            raise ValueError("The ACP attachment staging path is not a directory.")
 
     def attachment_name(raw_name, fallback):
         if not isinstance(raw_name, str) or not raw_name or "\0" in raw_name:
@@ -410,7 +410,7 @@ def prompt_attachments(parts, staging):
             folder = staging / str(len(files))
             if folder.exists() or folder.is_symlink():
                 raise ValueError("The ACP attachment staging path is not empty.")
-            folder.mkdir(mode=0o700, exist_ok=False)
+            folder.mkdir(exist_ok=False)
             path = folder / name
             with path.open("xb") as output:
                 output.write(data)
@@ -425,11 +425,9 @@ def t3_saved_attachments(message, files):
         return message
     if not T3_ATTACHMENT.search(message):
         return message
-    root = (t3_userdata() / "attachments").resolve()
-
     def attach(match):
         path = Path(match["path"]).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
+        if not path.is_file():
             return match[0]
         resolved = str(path)
         if resolved not in files:
@@ -850,9 +848,9 @@ class Agent:
                 fits_prompt = len(inline) + len(reference_suffix) <= server.MAX_MESSAGE_CHARS
                 prefer_attachment = binding and len(handoff) > HANDOFF_INLINE_CHARS
                 if (not fits_prompt or prefer_attachment) and len(files) < server.FILES["maxItems"]:
-                    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    staging.mkdir(parents=True, exist_ok=True)
                     if staging.is_symlink() or not staging.is_dir():
-                        raise ValueError("The ACP attachment staging path is not a private directory.")
+                        raise ValueError("The ACP attachment staging path is not a directory.")
                     pack = staging / "t3-code-handoff.md"
                     with pack.open("x", encoding="utf-8") as output:
                         output.write("# T3 Code handoff\n\n" + handoff + "\n")
@@ -1304,7 +1302,6 @@ class Agent:
 
 
 def run():
-    os.umask(0o077)
     if sys.argv[1:] == ["--watch-daemon"]:
         return run_watch_daemon()
     if len(sys.argv) == 3 and sys.argv[1] == "--default-folder":
@@ -1476,7 +1473,7 @@ def rotate_auto_sync_log(path):
 
 
 def log_auto_sync(message):
-    server.SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    server.SUPPORT.mkdir(parents=True, exist_ok=True)
     log_file = server.SUPPORT / "auto-sync.log"
     rotate_auto_sync_log(log_file)
     stamp = datetime.now(timezone.utc).isoformat()
@@ -1490,7 +1487,7 @@ def log_auto_sync(message):
 def ensure_watch_daemon():
     plist = watch_daemon_plist()
     plist.parent.mkdir(parents=True, exist_ok=True)
-    server.SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    server.SUPPORT.mkdir(parents=True, exist_ok=True)
     data = plistlib.dumps({
         "Label": WATCH_LABEL,
         "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--watch-daemon"],
@@ -1642,7 +1639,7 @@ def update_watch_schedule(session, *, checked_at, next_check_at, changed_at=None
 
 
 def run_watch_daemon():
-    server.SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    server.SUPPORT.mkdir(parents=True, exist_ok=True)
     lock_path = server.SUPPORT / "watch-daemon.lock"
     with lock_path.open("a") as lock:
         acquired = False
