@@ -2795,6 +2795,23 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertEqual(acp.media_markdown([{"path": "relative.png", "mime_type": "image/png"},
                                              {"path": "/tmp/a>b.png", "mime_type": "image/png"}]), "")
 
+    def test_fresh_turn_media_skips_pictures_already_delivered_in_the_conversation(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
+        previous = {
+            "task_id": "older", "conversation_id": "sidebar.conversation.media",
+            "binding_id": "gemini-a", "media": [{"path": "/tmp/old.png", "digest": "old-digest"}],
+        }
+        db.execute("INSERT INTO task VALUES ('older', ?, 0)", (json.dumps(previous),))
+        item = {"task_id": "new", "conversation_id": "sidebar.conversation.media", "binding_id": "gemini-b"}
+        media = [
+            {"path": "/tmp/a.png", "digest": "old-digest"},
+            {"path": "/tmp/b.png", "digest": "new-digest"},
+        ]
+        self.assertEqual(server.fresh_turn_media(db, item, media), [media[1]])
+        other = {"task_id": "other", "conversation_id": "sidebar.conversation.other", "binding_id": "gemini-c"}
+        self.assertEqual(server.fresh_turn_media(db, other, media), media)
+
     def test_acp_reply_sends_generated_media_as_markdown_text_only(self):
         frames = []
         result = {
