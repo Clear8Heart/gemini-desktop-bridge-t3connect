@@ -1177,6 +1177,94 @@ final class Gemini {
         }
     }
 
+    private func panelFolder(_ panel: AXUIElement) -> URL? {
+        let manager = FileManager.default
+        if let raw = attr(panel, "AXDocument"), CFGetTypeID(raw) == CFURLGetTypeID() {
+            let url = unsafeBitCast(raw, to: CFURL.self) as URL
+            var isDirectory: ObjCBool = false
+            if manager.fileExists(atPath: url.path, isDirectory: &isDirectory) {
+                return isDirectory.boolValue ? url : url.deletingLastPathComponent()
+            }
+        }
+        guard let popup = nodes(panel, skipSidebar: false).first(where: { label($0, "AXIdentifier") == "where popup" }) else {
+            return nil
+        }
+        let name = label(popup, "AXValue")
+        guard !name.isEmpty else { return nil }
+        let localized: [String: FileManager.SearchPathDirectory] = [
+            "文稿": .documentDirectory, "下载": .downloadsDirectory, "桌面": .desktopDirectory,
+            "应用程序": .applicationDirectory, "音乐": .musicDirectory, "图片": .picturesDirectory,
+            "照片": .picturesDirectory, "影片": .moviesDirectory,
+        ]
+        let directories: [FileManager.SearchPathDirectory] = [
+            .documentDirectory, .downloadsDirectory, .desktopDirectory, .applicationDirectory,
+            .picturesDirectory, .moviesDirectory, .musicDirectory,
+        ]
+        if name == manager.displayName(atPath: NSHomeDirectory()) || name == (NSHomeDirectory() as NSString).lastPathComponent {
+            return URL(fileURLWithPath: NSHomeDirectory())
+        }
+        if let directory = localized[name],
+           let url = manager.urls(for: directory, in: .userDomainMask).first {
+            return url
+        }
+        for directory in directories {
+            if let url = manager.urls(for: directory, in: .userDomainMask).first,
+               manager.displayName(atPath: url.path) == name ||
+                (url.path as NSString).lastPathComponent == name {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private func describeElement(_ element: AXUIElement) -> String {
+        let role = label(element, "AXRole")
+        let parts: [(String, String)] = [
+            ("id", label(element, "AXIdentifier")),
+            ("title", label(element, "AXTitle")),
+            ("desc", label(element, "AXDescription")),
+            ("value", label(element, "AXValue")),
+            ("help", label(element, "AXHelp")),
+        ]
+        var fields = [role]
+        for (name, value) in parts where !value.isEmpty {
+            fields.append("\(name)=\(value)")
+        }
+        if let selected = attr(element, "AXSelected") as? Bool, selected {
+            fields.append("selected")
+        }
+        if let enabled = attr(element, "AXEnabled") as? Bool, !enabled {
+            fields.append("disabled")
+        }
+        return fields.joined(separator: " | ")
+    }
+
+    private func appendTree(_ element: AXUIElement, depth: Int, into lines: inout [String]) {
+        guard depth < 26 else { return }
+        lines.append(String(repeating: "  ", count: depth) + describeElement(element))
+        for child in attr(element, "AXChildren") as? [AXUIElement] ?? [] {
+            appendTree(child, depth: depth + 1, into: &lines)
+        }
+    }
+
+    private func writePickerDump(_ reason: String) {
+        var lines = ["# \(reason)", "time: \(Date())"]
+        let windows = attr(root, "AXWindows") as? [AXUIElement] ?? []
+        lines.append("windows: \(windows.count)")
+        if let focused = asAXElement(attr(root, "AXFocusedWindow")) {
+            lines.append("focused: \(describeElement(focused))")
+        }
+        for window in windows {
+            lines.append("window: \(describeElement(window))")
+        }
+        for window in windows {
+            lines.append("--- tree for \(label(window, "AXIdentifier")) ---")
+            appendTree(window, depth: 0, into: &lines)
+        }
+        try? lines.joined(separator: "\n").write(
+            to: support.appendingPathComponent("picker-dump.txt"), atomically: true, encoding: .utf8)
+    }
+
     private func openAttachmentMenu() throws -> (menu: AXUIElement, file: AXUIElement) {
         let code = "attachment_menu_missing"
         let detail = "Gemini did not expose the file attachment option."
@@ -1215,10 +1303,11 @@ final class Gemini {
         }
         let normalizedPath = url.resolvingSymlinksInPath().path
         let names = displayNames(for: normalizedPath)
+        var targetNames = names
         func attachmentCount(in items: [AXUIElement]) -> Int {
             items.filter { element in
                 ["AXImage", "AXStaticText", "AXBusyIndicator"].contains(label(element, "AXRole")) &&
-                    !Set(labels(element) + [label(element, "AXHelp")]).isDisjoint(with: names)
+                    !Set(labels(element) + [label(element, "AXHelp")]).isDisjoint(with: targetNames)
             }.count
         }
         let initialAttachmentCount = attachmentCount(in: items(skipRows: true))
@@ -1246,30 +1335,90 @@ final class Gemini {
                 throw BridgeError("file_picker_missing", "Gemini's file picker lost focus.")
             }
         }
-        let shortcut: CGEventFlags = [.maskCommand, .maskShift]
-        try? checkPanelFocus()
-        try key(5, flags: shortcut)
-        try key(0, flags: .maskCommand)
-        try paste(normalizedPath)
-        try key(36)
-        let choose = try waitFor("file_not_selected", "The file picker did not select the requested attachment.", seconds: 6) {
-            guard let current = self.openPanel(), CFEqual(current, panel) else { return nil as AXUIElement? }
+        // Gemini's open panel is a column browser hosted by AppKit, and keyboard
+        // events posted by the helper never reach it. Select the attachment through
+        // the panel's own accessibility tree instead, copying the file into the
+        // folder the panel shows when the folder cannot be set directly.
+        func listItem(in current: AXUIElement) -> AXUIElement? {
+            nodes(current, skipSidebar: false).first { element in
+                label(element, "AXRole") == "AXGroup" &&
+                    nodes(element, skipSidebar: false).contains {
+                        label($0, "AXRole") == "AXTextField" && label($0, "AXValue") == targetNames[0]
+                    }
+            }
+        }
+        func openButton(in current: AXUIElement) -> AXUIElement? {
             let controls = nodes(current, skipSidebar: false)
-            guard !controls.contains(where: { label($0, "AXRole") == "AXSheet" }),
-                  controls.contains(where: {
-                      (attr($0, "AXSelected") as? Bool) == true &&
-                      !Set(labels($0)).isDisjoint(with: names)
-                  }),
-                  let candidate = button(controls, ["OKButton", "OpenButton", "打开", "Open"]),
+            guard let candidate = button(controls, ["OKButton", "OpenButton", "打开", "Open"]),
                   (attr(candidate, "AXEnabled") as? Bool) == true else { return nil }
             return candidate
+        }
+        var navigated = false
+        let directory = url.deletingLastPathComponent()
+        if AXUIElementSetAttributeValue(panel, "AXDocument" as CFString, directory as CFURL) == .success {
+            sleepBriefly()
+            if let current = openPanel(), CFEqual(current, panel),
+               nodes(current, skipSidebar: false).contains(where: {
+                   label($0, "AXRole") == "AXTextField" && label($0, "AXValue") == targetNames[0]
+               }) {
+                navigated = true
+            }
+        }
+        if !navigated {
+            guard let folder = panelFolder(panel) else {
+                writePickerDump("unknown panel folder")
+                throw BridgeError("file_picker_folder_unknown", "The file picker did not report its current folder.")
+            }
+            var target = folder.appendingPathComponent(targetNames[0])
+            var index = 1
+            while FileManager.default.fileExists(atPath: target.path) {
+                let copied = folder.appendingPathComponent(targetNames[0])
+                let stem = copied.deletingPathExtension().lastPathComponent
+                target = folder.appendingPathComponent("\(stem)-\(index).\(copied.pathExtension)")
+                index += 1
+            }
+            try FileManager.default.copyItem(at: url, to: target)
+            targetNames = [target.lastPathComponent]
+            try? target.path.write(to: support.appendingPathComponent("picker-copy.txt"),
+                                   atomically: true, encoding: .utf8)
+        }
+        let row: AXUIElement
+        do {
+            row = try waitFor("file_list_missing", "The file picker did not list the attachment.", seconds: 8) {
+                guard let current = self.openPanel(), CFEqual(current, panel) else { return nil as AXUIElement? }
+                return listItem(in: current)
+            }
+        } catch {
+            writePickerDump("attachment missing from list")
+            throw error
+        }
+        var choose: AXUIElement?
+        if let current = openPanel(), CFEqual(current, panel),
+           let list = nodes(current, skipSidebar: false).first(where: { label($0, "AXRole") == "AXList" }) {
+            _ = AXUIElementSetAttributeValue(list, "AXSelectedChildren" as CFString, [row] as CFArray)
+        }
+        sleepBriefly()
+        if let current = openPanel(), CFEqual(current, panel) {
+            choose = openButton(in: current)
+        }
+        if choose == nil {
+            _ = AXUIElementPerformAction(row, "AXPress" as CFString)
+            sleepBriefly()
+            choose = (try? waitFor("file_not_selected", "The file picker did not select the requested attachment.", seconds: 3) {
+                guard let current = self.openPanel(), CFEqual(current, panel) else { return nil as AXUIElement? }
+                return openButton(in: current)
+            }) ?? nil
+        }
+        guard let choose else {
+            writePickerDump("attachment not selected")
+            throw BridgeError("file_not_selected", "The file picker did not select the requested attachment.")
         }
         try checkTarget()
         guard openPanel().map({ CFEqual($0, panel) }) == true else {
             throw BridgeError("file_picker_missing", "Gemini's file picker changed before opening the attachment.")
         }
         try press(choose, verifyEffect: true, beforeAction: beforeAttach)
-        _ = try waitFor("file_not_attached", "Gemini did not show the attachment in the composer: \(names[0])", seconds: 8) {
+        _ = try waitFor("file_not_attached", "Gemini did not show the attachment in the composer: \(targetNames[0])", seconds: 8) {
             guard self.openPanel() == nil else { return nil as Bool? }
             let current = self.items(skipRows: true)
             return self.composer(current) != nil &&
