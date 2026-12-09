@@ -189,6 +189,7 @@ def output_resources(result):
     for raw_path, name, mime_type in candidates:
         if not isinstance(raw_path, str) or any(char in raw_path for char in "\0<>\n"):
             continue
+        raw_path = raw_path.replace("\\ ", " ")
         if raw_path.startswith("file://"):
             parsed = urlsplit(raw_path)
             if parsed.netloc not in {"", "localhost"}:
@@ -220,9 +221,47 @@ def output_resources(result):
 
 
 def reply_with_media(result):
-    text = result.get("reply_markdown", result["reply"])
-    extra = media_markdown(result.get("media"))
-    return f"{text}\n\n{extra}" if extra else text
+    return result.get("reply_markdown", result["reply"])
+
+
+def output_content_blocks(result):
+    """Return native ACP blocks for files produced or named by Gemini."""
+    blocks = []
+    emitted_paths = set()
+    for entry in result.get("media") or []:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        mime_type = entry.get("mime_type")
+        if not isinstance(path, str) or not isinstance(mime_type, str):
+            continue
+        try:
+            resolved = Path(path).resolve(strict=True)
+            if not resolved.is_file() or resolved.stat().st_size > OUTPUT_MAX_BYTES:
+                continue
+            data = resolved.read_bytes()
+        except (OSError, RuntimeError):
+            continue
+        emitted_paths.add(str(resolved))
+        if mime_type.startswith("image/") and len(data) <= 8 * 1024 * 1024:
+            blocks.append({
+                "type": "image",
+                "data": base64.b64encode(data).decode("ascii"),
+                "mimeType": mime_type,
+            })
+        else:
+            resources = output_resources({"media": [entry]})
+            if resources:
+                blocks.append(resources[0])
+    known = {
+        block.get("uri")
+        for block in blocks
+        if block.get("type") == "resource_link"
+    }
+    for resource in output_resources(result):
+        if resource.get("uri") not in known and str(Path(unquote(urlsplit(resource["uri"]).path)).resolve()) not in emitted_paths:
+            blocks.append(resource)
+    return blocks
 
 
 def wait_to_poll(task_id, deadline, cancelled, interval=2):
@@ -629,7 +668,7 @@ class Agent:
     def reply(self, session, result):
         """Deliver text plus native ACP resource links for local output files."""
         self.text(session, "assistant", reply_with_media(result))
-        for resource in output_resources(result):
+        for resource in output_content_blocks(result):
             self.update(session, {
                 "sessionUpdate": "agent_message_chunk",
                 "content": resource,

@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,23 @@ class RemoteACPTest(unittest.TestCase):
             })
         self.assertEqual(len(resources), 1)
         self.assertEqual(resources[0]["mimeType"], "application/pdf")
+
+    def test_output_content_blocks_inline_images_and_link_other_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            image = root / "screen.png"
+            image.write_bytes(b"\x89PNG\r\n\x1a\n")
+            report = root / "report.html"
+            report.write_text("<html></html>", encoding="utf-8")
+            blocks = acp.output_content_blocks({
+                "media": [
+                    {"path": str(image), "name": image.name, "mime_type": "image/png"},
+                    {"path": str(report), "name": report.name, "mime_type": "text/html"},
+                ],
+            })
+        self.assertEqual([block["type"] for block in blocks], ["image", "resource_link"])
+        self.assertEqual(base64.b64decode(blocks[0]["data"]), b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(blocks[1]["mimeType"], "text/html")
 
     def test_rewrites_local_links_and_t3_attachment_markers(self):
         with tempfile.TemporaryDirectory() as folder:

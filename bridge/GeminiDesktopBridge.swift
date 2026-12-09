@@ -3223,6 +3223,7 @@ final class Gemini {
         }
         guard let card, let submit else { return nil }
         var headings: [String] = []
+        var questionTexts: [String] = []
         var choices: [(text: String, button: AXUIElement)] = []
         var numbers = Set<Int>()
         for element in nodes(card, skipRows: true, deadline: deadline, interrupted: shouldYield) {
@@ -3234,6 +3235,16 @@ final class Gemini {
                     !$0.isEmpty
                 }), !headings.contains(heading) {
                     headings.append(heading)
+                }
+            }
+            if role == "AXStaticText" {
+                for text in labels(element)
+                    .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                    where !text.isEmpty
+                        && !isGeminiTransientStatusText(text)
+                        && text.range(of: #"^\d+,\s+\S"#, options: .regularExpression) == nil
+                        && !questionTexts.contains(text) {
+                    questionTexts.append(text)
                 }
             }
             if role == "AXButton",
@@ -3253,6 +3264,10 @@ final class Gemini {
             }.joined(separator: ", ")
             question = heading.hasSuffix(suffix) ? String(heading.dropLast(suffix.count)) : heading
         }
+        if question.isEmpty {
+            question = questionTexts.first ?? ""
+        }
+        guard !question.isEmpty else { return nil }
         return TaskInputCard(submit: submit, question: question, choices: choices)
     }
 
