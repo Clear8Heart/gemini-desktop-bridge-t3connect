@@ -145,6 +145,25 @@ def updated_selection(selection, option, value, models):
     raise ValueError(f"The Gemini task does not expose this {option} value.")
 
 
+def media_markdown(media):
+    lines = []
+    for index, entry in enumerate(media or [], 1):
+        path = entry.get("path")
+        if not isinstance(path, str) or not path.startswith("/") or any(c in path for c in "<>\n"):
+            continue
+        if str(entry.get("mime_type", "")).startswith("image/"):
+            lines.append(f"![Gemini 生成的图片 {index}](<{path}>)")
+        else:
+            lines.append(f"[{entry.get('name') or Path(path).name}](<{path}>)")
+    return "\n\n".join(lines)
+
+
+def reply_with_media(result):
+    text = result.get("reply_markdown", result["reply"])
+    extra = media_markdown(result.get("media"))
+    return f"{text}\n\n{extra}" if extra else text
+
+
 def wait_to_poll(task_id, deadline, cancelled, interval=2):
     if cancelled.is_set():
         return False
@@ -715,7 +734,7 @@ class Agent:
             if item["status"] == "completed":
                 item["acp_delivered"] = True
                 server.save(db, item)
-                return item.get("reply_markdown", item["reply"])
+                return reply_with_media(item)
         deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
         interval = 0
         while wait_to_poll(task_id, deadline, cancelled, interval):
@@ -741,7 +760,7 @@ class Agent:
                         return "This Gemini reply was already delivered."
                     item["acp_delivered"] = True
                     server.save(db, item)
-                return result.get("reply_markdown", result["reply"])
+                return reply_with_media(result)
             if cancelled.is_set():
                 break
             if result["status"] not in TRACKING_STATES:
@@ -1075,7 +1094,7 @@ class Agent:
                 return
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
-            self.text(session, "assistant", result.get("reply_markdown", result["reply"]))
+            self.text(session, "assistant", reply_with_media(result))
             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed",
                                   **({"content": []} if prior_progress[1] else {})})
             binding = binding or result.get("binding_id")

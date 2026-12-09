@@ -127,7 +127,7 @@ fi
 
 /usr/bin/install -m 600 "$project/bridge/server.py" "$support/server.py.new"
 mv "$support/server.py.new" "$support/server.py"
-/usr/bin/install -m 644 "$project/bridge/acp.py" "$support/acp.py.new"
+/usr/bin/install -m 755 "$project/bridge/acp.py" "$support/acp.py.new"
 mv "$support/acp.py.new" "$support/acp.py"
 /usr/bin/install -m 644 "$project/bridge/remote_acp.py" "$support/remote_acp.py.new"
 mv "$support/remote_acp.py.new" "$support/remote_acp.py"
@@ -228,3 +228,6 @@ PY
 
 printf 'Installed %s\n' "$app" "$support/server.py" "$support/acp.py" "$support/remote_acp.py"
 printf 'Code signing identity: %s (%s)\n' "$codesign_label" "$codesign_identity"
+if [[ "$codesign_identity" == "-" ]]; then
+  printf "WARNING: ad hoc signature in use; macOS Accessibility must be re-granted after every rebuild.\n" >&2
+fi

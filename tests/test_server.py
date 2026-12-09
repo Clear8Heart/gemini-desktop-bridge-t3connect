@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shutil
@@ -2731,6 +2732,68 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             done = server.call("gemini_get_result", {"task_id": "trail-1"})
         self.assertNotIn("requireTrailingPrompt", second_query.call_args.kwargs)
         self.assertEqual(done["status"], "completed")
+
+    def test_collect_generated_media_saves_deduplicated_images_from_gemini_cache(self):
+        cache = Path(self.tmp.name) / "gemini-cache"
+        (cache / "fsCachedData").mkdir(parents=True)
+        png = b"\x89PNG\r\n\x1a\n" + b"pixels-one"
+        jpg = b"\xff\xd8\xff\xe0" + b"pixels-two"
+        outside = b"\x89PNG\r\n\x1a\n" + b"older-turn"
+        files = {"A" * 36: png, "B" * 36: png, "C" * 36: jpg, "D" * 36: outside, "E" * 36: b"not media"}
+        for name, data in files.items():
+            (cache / "fsCachedData" / name).write_bytes(data)
+        start = time.time()
+        stamp = lambda offset: datetime.fromtimestamp(start + offset, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with sqlite3.connect(cache / "Cache.db") as db:
+            db.execute("CREATE TABLE cfurl_cache_response (entry_ID INTEGER PRIMARY KEY, request_key TEXT, time_stamp TEXT)")
+            db.execute("CREATE TABLE cfurl_cache_receiver_data (entry_ID INTEGER, isDataOnFS INTEGER, receiver_data BLOB)")
+            rows = [
+                (1, "https://lh3.googleusercontent.com/gg-dl/one", stamp(5), "A" * 36),
+                (2, "https://lh3.googleusercontent.com/gg-dl/two", stamp(6), "C" * 36),
+                (3, "https://lh3.googleusercontent.com/gg/one", stamp(12), "B" * 36),
+                (4, "https://lh3.googleusercontent.com/gg/old", stamp(-3600), "D" * 36),
+                (5, "https://lh3.googleusercontent.com/a/avatar", stamp(7), "A" * 36),
+                (6, "https://lh3.googleusercontent.com/gg/notmedia", stamp(8), "E" * 36),
+            ]
+            for entry, url, when, name in rows:
+                db.execute("INSERT INTO cfurl_cache_response VALUES (?, ?, ?)", (entry, url, when))
+                db.execute("INSERT INTO cfurl_cache_receiver_data VALUES (?, 1, ?)", (entry, name.encode()))
+        output = Path(self.tmp.name) / "outputs"
+        media = server.collect_generated_media("acp-media", start, start + 20, cache=cache, output=output)
+        self.assertEqual([item["name"] for item in media], ["gemini-image-1.png", "gemini-image-2.jpg"])
+        self.assertEqual([item["mime_type"] for item in media], ["image/png", "image/jpeg"])
+        self.assertEqual(Path(media[0]["path"]).read_bytes(), png)
+        self.assertEqual(Path(media[1]["path"]).read_bytes(), jpg)
+        self.assertEqual(server.collect_generated_media("acp-media", start - 7200, start - 7100, cache=cache, output=output), [])
+        self.assertEqual(server.collect_generated_media("../escape", start, start + 20, cache=cache, output=output), [])
+
+    def test_completed_turn_records_generated_media_and_acp_renders_markdown(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.media", "title": "Media",
+            "messages": [{"role": "user", "text": "older prompt"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "prior_matches": 0, "window_title": "Gemini - Media",
+        }):
+            server.call("gemini_submit_task", {"task_id": "media-1", "binding_id": bound, "message": "draw"})
+        saved = [{"path": "/tmp/out/gemini-image-1.png", "name": "gemini-image-1.png",
+                  "mime_type": "image/png", "bytes": 3},
+                 {"path": "/tmp/out/report.pdf", "name": "report.pdf", "mime_type": "application/pdf", "bytes": 4}]
+        with mock.patch.object(server, "collect_generated_media", return_value=saved) as collect, \
+             mock.patch.object(server, "invoke", return_value={
+                 "status": "completed", "reply": "Here you go", "window_title": "Gemini - Media"}):
+            result = server.call("gemini_get_result", {"task_id": "media-1"})
+        self.assertEqual(result["media"], saved)
+        self.assertEqual(collect.call_args.args[0], "media-1")
+        self.assertGreater(collect.call_args.args[1], 0)
+        text = acp.reply_with_media(result)
+        self.assertIn("Here you go", text)
+        self.assertIn("![Gemini 生成的图片 1](</tmp/out/gemini-image-1.png>)", text)
+        self.assertIn("[report.pdf](</tmp/out/report.pdf>)", text)
+        self.assertEqual(acp.reply_with_media({"reply": "plain"}), "plain")
+        self.assertEqual(acp.media_markdown([{"path": "relative.png", "mime_type": "image/png"},
+                                             {"path": "/tmp/a>b.png", "mime_type": "image/png"}]), "")
 
 
 if __name__ == "__main__":

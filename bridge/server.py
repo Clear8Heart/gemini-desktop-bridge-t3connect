@@ -2,6 +2,7 @@
 """Local MCP stdio transport and durable Gemini submission journal."""
 
 import contextlib
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -682,6 +683,98 @@ def transient_status_reply(text):
     return compact.lower() in TRANSIENT_STATUS_REPLIES or compact.replace(" ", "") in TRANSIENT_STATUS_REPLIES
 
 
+GEMINI_CACHE = Path.home() / "Library/Caches/com.google.GeminiMacOS"
+GEMINI_MEDIA_URLS = ("https://lh3.googleusercontent.com/gg-dl/", "https://lh3.googleusercontent.com/gg/")
+MAX_MEDIA_ITEMS = 12
+MAX_MEDIA_BYTES = 40 * 1024 * 1024
+MEDIA_RETENTION_SECONDS = 14 * 24 * 3600
+CACHE_FILE = re.compile(r"[0-9A-Fa-f-]{36}")
+
+
+def sniff_media(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg", "jpg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif", "gif"
+    if data.startswith(b"%PDF-"):
+        return "application/pdf", "pdf"
+    return None
+
+
+def prune_media_outputs(root, now):
+    try:
+        for folder in root.iterdir():
+            if folder.is_dir() and now - folder.stat().st_mtime > MEDIA_RETENTION_SECONDS:
+                shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def collect_generated_media(task_id, since, until, *, cache=None, output=None):
+    """Save images Gemini rendered for a turn from its URL cache.
+
+    Gemini draws generated images inline, so Accessibility and the copy button expose
+    only an object-replacement character. The pixels are in Gemini's own URLCache.
+    """
+    cache = Path(cache) if cache else GEMINI_CACHE
+    database = cache / "Cache.db"
+    if not database.is_file() or not TASK_ID.fullmatch(task_id):
+        return []
+    fmt = "%Y-%m-%d %H:%M:%S"
+    low = datetime.fromtimestamp(since - 3, timezone.utc).strftime(fmt)
+    high = datetime.fromtimestamp(until + 8, timezone.utc).strftime(fmt)
+    clauses = " OR ".join("r.request_key LIKE ?" for _ in GEMINI_MEDIA_URLS)
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=1, uri=True)) as db:
+            rows = db.execute(
+                "SELECT r.entry_ID, d.isDataOnFS, d.receiver_data FROM cfurl_cache_response r "
+                "JOIN cfurl_cache_receiver_data d ON d.entry_ID=r.entry_ID "
+                f"WHERE r.time_stamp BETWEEN ? AND ? AND ({clauses}) ORDER BY r.entry_ID",
+                (low, high, *(url + "%" for url in GEMINI_MEDIA_URLS)),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    found = []
+    seen = set()
+    for _, on_disk, payload in rows:
+        try:
+            if on_disk:
+                name = payload.decode() if isinstance(payload, bytes) else str(payload)
+                path = cache / "fsCachedData" / name
+                if not CACHE_FILE.fullmatch(name) or not path.is_file() or path.stat().st_size > MAX_MEDIA_BYTES:
+                    continue
+                data = path.read_bytes()
+            else:
+                data = bytes(payload or b"")
+        except OSError:
+            continue
+        kind = sniff_media(data) if 0 < len(data) <= MAX_MEDIA_BYTES else None
+        digest = hashlib.sha256(data).hexdigest()
+        if kind is None or digest in seen:
+            continue
+        seen.add(digest)
+        found.append((data, kind))
+        if len(found) >= MAX_MEDIA_ITEMS:
+            break
+    if not found:
+        return []
+    root = Path(output) if output else SUPPORT / "outputs"
+    folder = root / task_id
+    folder.mkdir(parents=True, exist_ok=True)
+    prune_media_outputs(root, time.time())
+    media = []
+    for index, (data, (mime, ext)) in enumerate(found, 1):
+        kind_name = "image" if mime.startswith("image/") else "file"
+        target = folder / f"gemini-{kind_name}-{index}.{ext}"
+        target.write_bytes(data)
+        media.append({"path": str(target), "name": target.name, "mime_type": mime, "bytes": len(data)})
+    return media
+
+
 def normalize_failed_reply(item):
     if item["status"] == "completed" and failure_placeholder(item.get("reply", "")):
         item.update(status="task_failed", code=NATIVE_TURN_ERROR, detail=item.pop("reply"))
@@ -837,7 +930,7 @@ def expose(item):
         "fingerprint", "marker", "window_title", "expires_at", "conversation_id", "prompt_text", "prior_matches",
         "cached_prior_matches", "acp_delivered", "next_sidebar_lookup", "previous_prompt_id", "previous_prompt_text",
         "previous_reply_hash", "handoff_items", "turn_observed", "conversation_updated", "idle_without_reply_since",
-        "next_scroll_reveal", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
+        "next_scroll_reveal", "submitted_at", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
         "native_failure_observed",
         "native_recovery_marker", "native_recovery_until", "native_recovery_next", "native_stream_sample", "recovery_tail",
         "stop_requested",
@@ -1196,6 +1289,7 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
         "marker": marker,
         "status": "submission_unknown",
         "expires_at": time.time() + args.get("timeout_seconds", 300),
+        "submitted_at": time.time(),
     }
     if model is not None:
         item["model"] = model
@@ -1672,6 +1766,11 @@ def record_observation(db, item, target, observed):
     if expired and observed["status"] not in TERMINAL:
         observed.update(code=observed["status"], status="timed_out")
         observed.setdefault("detail", "The task exceeded its polling deadline. It may still be running. You can keep querying the same task ID.")
+    if (observed.get("status") == "completed" and item.get("submitted_at") and "media" not in item
+            and observed.get("reply")):
+        media = collect_generated_media(item["task_id"], item["submitted_at"], time.time())
+        if media:
+            observed["media"] = media
     item.update(observed)
     save(db, item)
     return expose(item)
