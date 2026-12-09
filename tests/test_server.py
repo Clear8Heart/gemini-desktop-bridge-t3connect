@@ -867,6 +867,37 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(sent[1]["message"], "Continue")
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
+    def test_acp_embedded_attachment_name_cannot_escape_staging(self):
+        staging = self.support / "acp-attachments" / "acp-path-test"
+        escaped = self.support / "escaped.txt"
+        files, references = acp.prompt_attachments(
+            [{
+                "type": "resource",
+                "resource": {"name": str(escaped), "text": "contained"},
+            }],
+            staging,
+        )
+
+        self.assertEqual(references, [])
+        self.assertEqual(Path(files[0]).parent, staging / "0")
+        self.assertEqual(Path(files[0]).name, "escaped.txt")
+        self.assertEqual(Path(files[0]).read_text(encoding="utf-8"), "contained")
+        self.assertFalse(escaped.exists())
+
+    def test_acp_attachment_staging_rejects_symlinked_subdirectories(self):
+        staging = self.support / "acp-attachments" / "acp-symlink-test"
+        outside = self.support / "outside"
+        outside.mkdir(parents=True)
+        staging.mkdir(parents=True)
+        (staging / "0").symlink_to(outside, target_is_directory=True)
+
+        with self.assertRaises(ValueError):
+            acp.prompt_attachments(
+                [{"type": "resource", "resource": {"name": "safe.txt", "text": "contained"}}],
+                staging,
+            )
+        self.assertFalse((outside / "safe.txt").exists())
+
     def test_acp_surfaces_gemini_question_and_delivers_original_turn(self):
         frames = []
         with server.journal() as db:
@@ -1947,6 +1978,57 @@ server.run_helper(folder, Path(sys.argv[3]))
             check=True, timeout=60,
         )
 
+    def test_swift_daemon_preserves_buffered_cancel_and_keyboard_fallback(self):
+        project = Path(__file__).resolve().parents[1]
+        source = (
+            (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
+            + "\n"
+            + (project / "bridge/AutomaticConfirmation.swift").read_text(encoding="utf-8")
+            + "\n"
+            + (project / "bridge/BridgeDaemon.swift").read_text(encoding="utf-8")
+        )
+        harness = r'''
+extension BridgeDaemon {
+    func testReadLine(from fd: Int32) -> (line: Data, remainder: Data)? {
+        readLine(from: fd)
+    }
+
+    func testRequiresKeyboardEvents(_ request: Request) -> Bool {
+        requiresKeyboardEvents(request)
+    }
+}
+
+let requestData = Data("{\"action\":\"submit\",\"deadline\":9999999999}\n{\"cancel\":true}\n".utf8)
+var sockets = [Int32](repeating: 0, count: 2)
+precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+defer { close(sockets[0]); close(sockets[1]) }
+requestData.withUnsafeBytes { raw in
+    _ = send(sockets[0], raw.baseAddress, requestData.count, 0)
+}
+let daemon = BridgeDaemon(support: URL(fileURLWithPath: NSTemporaryDirectory()))
+let frame = daemon.testReadLine(from: sockets[1])!
+precondition(String(data: frame.line, encoding: .utf8) == "{\"action\":\"submit\",\"deadline\":9999999999}")
+precondition(String(data: frame.remainder, encoding: .utf8) == "{\"cancel\":true}\n")
+let request = try! JSONDecoder().decode(Request.self, from: frame.line)
+let client = ClientRequest(fd: sockets[1], request: request, initialBuffer: frame.remainder)
+precondition(client.isCancelled())
+let textClient = ClientRequest(
+    fd: -1,
+    request: request,
+    initialBuffer: Data("{\"note\":\"cancel appears as text\"}\n".utf8)
+)
+precondition(!textClient.isCancelled())
+precondition(daemon.testRequiresKeyboardEvents(request))
+print("daemon_buffer_cancel_and_keyboard_fallback_ok")
+'''
+        subprocess.run(
+            ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
+            input=source + "\n" + harness,
+            text=True,
+            check=True,
+            timeout=60,
+        )
+
     def test_invoke_daemon_roundtrip_cancel_fallback_and_restart(self):
         self.support.mkdir(mode=0o700, parents=True, exist_ok=True)
         sock_dir = tempfile.TemporaryDirectory(prefix="gbs-", dir="/tmp")
@@ -2419,6 +2501,30 @@ server.run_helper(folder, Path(sys.argv[3]))
                 self.assertTrue(prompt_cancelled.wait(timeout=2))
         finally:
             release_list.set()
+
+    def test_acp_rejects_non_object_requests_without_crashing(self):
+        frames = []
+        agent = acp.Agent(frames.append)
+
+        agent.dispatch(["invalid"])
+        self.assertEqual(frames[-1]["id"], None)
+        self.assertEqual(frames[-1]["error"]["code"], -32600)
+
+        agent.dispatch({"id": 1, "method": "session/new", "params": []})
+        self.assertEqual(frames[-1]["id"], 1)
+        self.assertEqual(frames[-1]["error"]["code"], -32602)
+
+        agent.dispatch({"id": 2, "method": "session/load", "params": {"sessionId": 1}})
+        self.assertEqual(frames[-1]["id"], 2)
+        self.assertEqual(frames[-1]["error"]["code"], -32602)
+
+        agent.dispatch({"id": 3, "method": "initialize", "params": {"clientCapabilities": "bad"}})
+        self.assertEqual(frames[-1]["id"], 3)
+        self.assertEqual(frames[-1]["error"]["code"], -32602)
+
+        agent.dispatch({"id": 4, "method": "session/prompt", "params": {"prompt": "bad"}})
+        self.assertEqual(frames[-1]["id"], 4)
+        self.assertEqual(frames[-1]["error"]["code"], -32602)
 
     def test_session_cancel_requests_a_native_stop_without_blocking_dispatch(self):
         agent = acp.Agent(lambda _: None)

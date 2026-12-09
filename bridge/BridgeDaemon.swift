@@ -2,32 +2,46 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+private func containsCancelFrame(_ data: Data) -> Bool {
+    data.split(separator: 0x0A, omittingEmptySubsequences: true).contains { line in
+        guard let payload = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else {
+            return false
+        }
+        return payload["cancel"] as? Bool == true
+    }
+}
+
 final class ClientRequest {
     let fd: Int32
     let request: Request
     private let stateLock = NSLock()
     private var cancelled = false
     private var finished = false
-    private var recvBuffer = Data()
+    private var recvBuffer: Data
     private let completion = DispatchSemaphore(value: 0)
     private var payload: [String: Any]?
 
-    init(fd: Int32, request: Request) {
+    init(fd: Int32, request: Request, initialBuffer: Data = Data()) {
         self.fd = fd
         self.request = request
+        self.recvBuffer = initialBuffer
     }
 
     func isCancelled() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         if cancelled { return true }
+        if containsCancelFrame(recvBuffer) {
+            cancelled = true
+            return true
+        }
         if finished || fd < 0 { return false }
         var chunk = [UInt8](repeating: 0, count: 1024)
         while true {
             let count = Darwin.recv(fd, &chunk, chunk.count, MSG_DONTWAIT)
             if count > 0 {
                 recvBuffer.append(chunk, count: count)
-                if let text = String(data: recvBuffer, encoding: .utf8), text.contains("cancel") {
+                if containsCancelFrame(recvBuffer) {
                     cancelled = true
                     return true
                 }
@@ -348,7 +362,7 @@ final class BridgeDaemon {
         }
     }
 
-    private func readLine(from fd: Int32, timeoutMs: Int32 = 2000) -> Data? {
+    private func readLine(from fd: Int32, timeoutMs: Int32 = 2000) -> (line: Data, remainder: Data)? {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
         let deadline = Date().timeIntervalSince1970 + TimeInterval(timeoutMs) / 1000.0
@@ -361,7 +375,8 @@ final class BridgeDaemon {
             if count <= 0 { return nil }
             if let newline = chunk[..<count].firstIndex(of: 0x0A) {
                 buffer.append(contentsOf: chunk[..<newline])
-                return buffer
+                let remainderStart = chunk.index(after: newline)
+                return (buffer, Data(chunk[remainderStart..<count]))
             }
             buffer.append(contentsOf: chunk[..<count])
             if buffer.count > 16 * 1024 * 1024 { return nil }
@@ -386,8 +401,10 @@ final class BridgeDaemon {
     private func requiresKeyboardEvents(_ request: Request) -> Bool {
         if request.action == "quota" { return true }
         if request.action == "submit" {
-            if request.directory != nil { return true }
-            if !(request.files ?? []).isEmpty { return true }
+            // Any submission can fall back to paste or keyboard shortcuts.
+            // Let the Python caller use the helper app when this daemon lacks
+            // keyboard-event permission.
+            return true
         }
         return false
     }
@@ -420,8 +437,8 @@ final class BridgeDaemon {
             condition.broadcast()
             condition.unlock()
         }
-        guard let line = readLine(from: fd),
-              let request = try? JSONDecoder().decode(Request.self, from: line) else {
+        guard let frame = readLine(from: fd),
+              let request = try? JSONDecoder().decode(Request.self, from: frame.line) else {
             sendJSON(["status": "invalid_request", "detail": "Malformed daemon request.", "may_have_submitted": false], to: fd)
             return
         }
@@ -454,7 +471,7 @@ final class BridgeDaemon {
             ], to: fd)
             return
         }
-        let job = ClientRequest(fd: fd, request: request)
+        let job = ClientRequest(fd: fd, request: request, initialBuffer: frame.remainder)
         if request.action == "query", let convID = request.conversationID {
             let longPollSecs = TimeInterval(min(max(request.longPollMs ?? 0, 0), 5000)) / 1000.0
             let pollUntil = min(request.deadline - 0.5, Date().timeIntervalSince1970 + longPollSecs)

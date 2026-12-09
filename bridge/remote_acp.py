@@ -195,8 +195,14 @@ def parser():
 
 def shell_path(value):
     if value.startswith("~/"):
-        suffix = value[2:].replace('"', '\\"')
-        return f'"$HOME/{suffix}"'
+        suffix = value[2:]
+        escaped = (
+            suffix.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        )
+        return f'"$HOME/{escaped}"'
     return shlex.quote(value)
 
 

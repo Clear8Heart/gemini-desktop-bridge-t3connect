@@ -113,6 +113,16 @@ class RemoteACPTest(unittest.TestCase):
         self.assertIn("T3CODE_THREAD_ID=" + thread, command)
         self.assertIn('"$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py"', command)
 
+    def test_remote_command_escapes_shell_metacharacters_in_home_paths(self):
+        options = remote_acp.parser().parse_args([
+            "--remote-acp", r'~/bridge/$(touch /tmp/pwn)`echo`"q\path.py',
+        ])
+        command = remote_acp.remote_command(options)
+
+        self.assertIn(r"\$(touch /tmp/pwn)", command)
+        self.assertIn(r"\`echo\`", command)
+        self.assertIn(r"\"q\\path.py", command)
+
     def test_tailscale_host_uses_the_open_ssh_transport(self):
         options = remote_acp.parser().parse_args([
             "--host", "dee@deemac.example.ts.net",

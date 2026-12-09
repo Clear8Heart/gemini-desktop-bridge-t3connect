@@ -355,6 +355,20 @@ def local_resource(uri):
 def prompt_attachments(parts, staging):
     files = []
     references = []
+
+    def ensure_staging_directory():
+        staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if staging.is_symlink() or not staging.is_dir():
+            raise ValueError("The ACP attachment staging path is not a private directory.")
+
+    def attachment_name(raw_name, fallback):
+        if not isinstance(raw_name, str) or not raw_name or "\0" in raw_name:
+            return fallback
+        leaf = Path(raw_name).name
+        if not leaf or leaf in {".", ".."} or leaf.startswith("."):
+            return fallback
+        return leaf
+
     for part in parts:
         kind = part.get("type")
         if kind == "text" and isinstance(part.get("text"), str):
@@ -375,9 +389,9 @@ def prompt_attachments(parts, staging):
             resource = part["resource"]
             uri = resource.get("uri")
             path = local_resource(uri) if uri is not None else None
-            name = resource.get("name")
-            if not isinstance(name, str) or not name:
-                name = path.name if path else Path(unquote(urlsplit(uri).path)).name if isinstance(uri, str) else ""
+            raw_name = resource.get("name")
+            if not isinstance(raw_name, str) or not raw_name:
+                raw_name = path.name if path else Path(unquote(urlsplit(uri).path)).name if isinstance(uri, str) else ""
             text = resource.get("text")
             blob = resource.get("blob")
             if isinstance(text, str):
@@ -388,12 +402,18 @@ def prompt_attachments(parts, staging):
                 raise ValueError("The ACP attachment has no supported embedded content.")
             if len(data) > MAX_EMBEDDED_BYTES:
                 raise ValueError("The embedded ACP attachment exceeds 10 MiB.")
-            if not name or name.startswith("."):
-                name = "resource.txt" if isinstance(text, str) else "resource.bin"
+            name = attachment_name(
+                raw_name,
+                "resource.txt" if isinstance(text, str) else "resource.bin",
+            )
+            ensure_staging_directory()
             folder = staging / str(len(files))
-            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if folder.exists() or folder.is_symlink():
+                raise ValueError("The ACP attachment staging path is not empty.")
+            folder.mkdir(mode=0o700, exist_ok=False)
             path = folder / name
-            path.write_bytes(data)
+            with path.open("xb") as output:
+                output.write(data)
             files.append(str(path))
             continue
         raise ValueError(f"Gemini Desktop ACP does not support the {kind!r} prompt block.")
@@ -831,8 +851,11 @@ class Agent:
                 prefer_attachment = binding and len(handoff) > HANDOFF_INLINE_CHARS
                 if (not fits_prompt or prefer_attachment) and len(files) < server.FILES["maxItems"]:
                     staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    if staging.is_symlink() or not staging.is_dir():
+                        raise ValueError("The ACP attachment staging path is not a private directory.")
                     pack = staging / "t3-code-handoff.md"
-                    pack.write_text("# T3 Code handoff\n\n" + handoff + "\n", encoding="utf-8")
+                    with pack.open("x", encoding="utf-8") as output:
+                        output.write("# T3 Code handoff\n\n" + handoff + "\n")
                     files.append(str(pack))
                     message = "Read the attached t3-code-handoff.md for the work since this Gemini task last ran." \
                               + "\n\nCurrent request:\n" + message
@@ -1084,7 +1107,7 @@ class Agent:
             except (OSError, RuntimeError, sqlite3.Error) as error:
                 print(f"Unable to record ACP delivery for {task_id}: {error}", file=sys.stderr)
             self.result(request_id, {"stopReason": "end_turn"})
-        except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+        except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
             if tool:
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
             self.error(request_id, str(error))
@@ -1107,21 +1130,58 @@ class Agent:
         def runner():
             try:
                 work()
-            except (KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+            except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
                 self.error(request_id, str(error))
 
         threading.Thread(target=runner, daemon=True).start()
 
     def dispatch(self, request, *, async_dispatch=False):
+        if not isinstance(request, dict):
+            self.error(None, "Invalid request", -32600)
+            return
         method = request.get("method")
-        params = request.get("params") or {}
         request_id = request.get("id")
-        session = params.get("sessionId")
+        def reject(message="Invalid params", code=-32602):
+            if "id" in request:
+                self.error(request_id, message, code)
+
         if method is None:
             if isinstance(request_id, str):
                 with self.state_lock:
                     if request_id in self.elicitations:
                         self.elicitations[request_id] = request
+            return
+        if not isinstance(method, str):
+            reject("Invalid request", -32600)
+            return
+        raw_params = request.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            reject()
+            return
+        params = raw_params or {}
+        session = params.get("sessionId")
+        if session is not None and not isinstance(session, str):
+            reject()
+            return
+        if method == "initialize":
+            capabilities = params.get("clientCapabilities")
+            if capabilities is not None and not isinstance(capabilities, dict):
+                reject()
+                return
+        if method in {"session/new", "session/load", "session/list"}:
+            cwd = params.get("cwd")
+            if cwd is not None and not isinstance(cwd, str):
+                reject()
+                return
+        if method == "session/prompt" and not isinstance(params.get("prompt"), list):
+            reject()
+            return
+        if method == "session/set_config_option":
+            if not isinstance(params.get("configId"), str) or not isinstance(params.get("value"), str):
+                reject()
+                return
+        if method == "session/set_model" and not isinstance(params.get("modelId"), str):
+            reject()
             return
         if method == "session/cancel":
             settled = None
@@ -1308,7 +1368,7 @@ def run():
         try:
             request = json.loads(line)
             agent.dispatch(request, async_dispatch=True)
-        except (KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+        except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
             if isinstance(request, dict) and "id" in request:
                 agent.error(request["id"], str(error))
     return 0
