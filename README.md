@@ -90,6 +90,39 @@ Gemini 原生任务弹出可识别的单选卡片时，Bridge 会通过 ACP `eli
 
 在 T3 Code 的 provider 设置中添加 **ACP Registry → Local command**，名称填 **Gemini Desktop Bridge**，可执行文件填上面 `acp.py` 的绝对路径。在项目的 ACP 会话列表导入绑定的任务。手机端连接这台 Mac 后，打开导入的线程即可继续发送文本。模型选择器使用最近一次 `gemini_list_models`（`mode: task`）的结果，思考强度只在所选模型支持时出现。「Use Gemini’s current model」沿用 App 当前选择。
 
+## 通过 T3 Connect 让 lamac 使用 deemac 上的 Gemini Bridge
+
+T3 Connect 是跨设备使用 Gemini Bridge 的主链路。lamac 作为 T3 Code 客户端选择 deemac 环境，ACP 进程、Gemini 登录状态、辅助功能控制、任务队列、停止和回复读取都在 deemac 的 T3 Code 服务中运行。当前 Gemini Bridge 的 provider instance ID 保持为 `gemini-desktop-bridge`。
+
+先在 deemac 启用 T3 Connect，并确认 Bridge 的 ACP 可以在本机启动。
+
+```sh
+t3 up --connect
+/usr/bin/python3 "$HOME/Library/Application Support/Gemini Desktop Bridge/acp.py"
+```
+
+在 lamac 启用 T3 Connect，然后在 T3 Code 的 **Settings → Sharing & access → Environments** 中确认 deemac 已连接。环境的访问级别需要保持 `full-access`，状态应显示为 reachable。
+
+```sh
+t3 up --connect
+t3 environment list --json
+```
+
+打开 lamac 上的项目，在环境选择器中选择 deemac，再选择 **Gemini Desktop Bridge**。T3 Code 会在 deemac 环境启动已有的 `acp.py`。lamac 的 provider 列表不需要复制本地 Gemini Desktop 安装，也不需要复制 deemac 的 Gemini 登录状态。
+
+同一个 deemac 环境中的多个 lamac 线程共享 Bridge 的任务日志、队列和 UI 锁。不同 T3 Code 客户端通过同一个 deemac 环境提交时，队列会按 Bridge 的任务顺序处理。停止、Steer、`elicitation/create` 和 `/sync` 都通过 T3 Connect 的线程链路回到 deemac。
+
+模型切换和上下文交接继续使用 `gemini-desktop-bridge` 这个 provider instance ID。T3 Connect 负责把线程上下文、附件和状态请求送到 deemac，Bridge 只读取 deemac 上的 T3 状态和 Gemini 状态。deemac 的本地 `T3CODE_HOME` 不需要暴露给 lamac。
+
+可以在 deemac 上检查环境和连接状态。
+
+```sh
+t3 connect status --json
+t3 environment list --json
+```
+
+如果 lamac 的 CLI 提示 `ServerOwnsDatabaseError`，说明运行中的 T3 Code 服务和 CLI 版本不同。通过 T3 Code 桌面设置检查环境连接，待两者版本一致后再使用 CLI 查询。不要为了执行查询停止正在运行的 T3 Code 服务。
+
 ## 在 lamac 通过 SSH 使用 deemac 上的 Gemini Bridge
 
 让 deemac 运行 Gemini Desktop 和 Bridge，让 lamac 运行 T3 Code 的 ACP 客户端。远程传输只转发 ACP stdio，Gemini 的登录状态、辅助功能控制、任务排队、停止和回答提问都留在 deemac 上。
@@ -148,7 +181,7 @@ provider instance ID 必须保持 `gemini-desktop-bridge`，这样现有的 `thr
 
 lamac 上的 `file://` 资源和 T3 Code 附件会在发送前编码成 ACP 内嵌资源，远端再落到 deemac 的 Bridge 临时目录并沿用原有文件上传入口。每个文件仍限制为 10 MiB，单个 prompt 最多 10 个附件，不需要共享目录或额外 SCP 会话。lamac 的 T3 状态库中已有的文件 diff 会补进交接文本，deemac 不会读取自己的 T3 状态库来猜测 lamac 的线程。
 
-SSH 的 stderr 会留在本地 stderr，ACP stdout 只保留 JSON-RPC。正常的 `session/prompt` 是同步请求，lamac 会保持 ACP 请求打开，直到 deemac 上的 Gemini 任务进入完成或失败状态，再收到 `end_turn` 和回复。`elicitation/create`、同会话排队、Steer、停止和恢复会透明穿过隧道。远程模式不启用 `--watch`，正常完成后不需要手动发送 `/sync`。用户主动取消、跟踪超时或 SSH 断线后，可以在同一 Gemini 会话发送 `/sync` 或 `/sync <task_id>` 恢复已经提交的轮次。
+SSH 的 stderr 会留在本地 stderr，ACP stdout 只保留 JSON-RPC。正常的 `session/prompt` 是同步请求，lamac 会保持 ACP 请求打开，直到 deemac 上的 Gemini 任务进入完成或失败状态，再收到 `end_turn` 和回复。`elicitation/create`、同会话排队、Steer、停止和恢复会透明穿过隧道。远程模式不启用 `--watch`，正常完成后不需要手动发送 `/sync`。用户主动取消、跟踪超时或 SSH 断线后，可以在同一 Gemini 会话发送 `/sync` 或 `/sync <task_id>` 恢复已经提交的轮次。这个模式适用于没有 T3 Connect 的安装。
 
 ### 使用 Tailscale 连接 deemac
 
