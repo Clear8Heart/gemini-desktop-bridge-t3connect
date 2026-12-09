@@ -14,6 +14,40 @@ import remote_acp
 
 
 class RemoteACPTest(unittest.TestCase):
+    def test_output_resources_exposes_files_mentioned_by_reply(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            report = root / "ui-polish-9-standards-showcase.html"
+            report.write_text("<!doctype html><html><body>preview</body></html>", encoding="utf-8")
+            image = root / "screen.png"
+            image.write_bytes(b"\x89PNG\r\n\x1a\n")
+            result = {
+                "reply": (
+                    f"已生成报告：[{report.name}](<{report}>)\n"
+                    f"图片：{image}\n"
+                    f"备用链接：{image.as_uri()}"
+                ),
+            }
+            resources = acp.output_resources(result)
+
+        self.assertEqual([item["name"] for item in resources], [report.name, image.name])
+        self.assertEqual(resources[0]["type"], "resource_link")
+        self.assertEqual(resources[0]["uri"], report.resolve().as_uri())
+        self.assertEqual(resources[0]["mimeType"], "text/html")
+        self.assertEqual(resources[1]["mimeType"], "image/png")
+        self.assertEqual(resources[1]["size"], 8)
+
+    def test_output_resources_deduplicates_media_and_markdown_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "report.pdf"
+            path.write_bytes(b"%PDF")
+            resources = acp.output_resources({
+                "reply": f"[report]({path.as_uri()})\n{path}",
+                "media": [{"path": str(path), "name": "report.pdf", "mime_type": "application/pdf"}],
+            })
+        self.assertEqual(len(resources), 1)
+        self.assertEqual(resources[0]["mimeType"], "application/pdf")
+
     def test_rewrites_local_links_and_t3_attachment_markers(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

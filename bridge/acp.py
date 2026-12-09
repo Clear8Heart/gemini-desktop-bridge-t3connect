@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
 import plistlib
@@ -156,6 +157,66 @@ def media_markdown(media):
         else:
             lines.append(f"[{entry.get('name') or Path(path).name}](<{path}>)")
     return "\n\n".join(lines)
+
+
+OUTPUT_PATH = re.compile(
+    r'(?<![\w])(?P<path>/(?:[^\s<>()[\]{}"\']|\\ )+)(?=$|[\s<>()[\]{}"\'])'
+)
+OUTPUT_MARKDOWN_PATH = re.compile(r'\]\(<(?P<path>(?:/|file://)[^<>]+)>\)')
+OUTPUT_FILE_URI = re.compile(r'(?P<path>file://(?:localhost)?/[^\s<>()[\]{}"\']+)')
+OUTPUT_MARKER_PATH = re.compile(
+    r'(?m)^\[Attached (?:file|image) "[^\n"]+" is saved at: (?P<path>/[^\n]+?)(?: \([^)]*\))?\]$'
+)
+OUTPUT_MAX_BYTES = 100 * 1024 * 1024
+
+
+def output_resources(result):
+    """Return ACP resource links for files mentioned by a Gemini reply."""
+    candidates = []
+    for entry in result.get("media") or []:
+        if isinstance(entry, dict):
+            candidates.append((entry.get("path"), entry.get("name"), entry.get("mime_type")))
+    text = result.get("reply_markdown", result.get("reply", ""))
+    if isinstance(text, str):
+        matches = list(OUTPUT_MARKDOWN_PATH.finditer(text))
+        matches.extend(OUTPUT_FILE_URI.finditer(text))
+        matches.extend(OUTPUT_MARKER_PATH.finditer(text))
+        matches.extend(OUTPUT_PATH.finditer(text))
+        candidates.extend((match.group("path"), None, None) for match in matches)
+
+    resources = []
+    seen = set()
+    for raw_path, name, mime_type in candidates:
+        if not isinstance(raw_path, str) or any(char in raw_path for char in "\0<>\n"):
+            continue
+        if raw_path.startswith("file://"):
+            parsed = urlsplit(raw_path)
+            if parsed.netloc not in {"", "localhost"}:
+                continue
+            path = Path(unquote(parsed.path)).expanduser()
+        elif raw_path.startswith("/"):
+            path = Path(raw_path).expanduser()
+        else:
+            continue
+        try:
+            resolved = path.resolve(strict=True)
+            stat = resolved.stat()
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_file() or stat.st_size > OUTPUT_MAX_BYTES or str(resolved) in seen:
+            continue
+        seen.add(str(resolved))
+        guessed = mime_type if isinstance(mime_type, str) and mime_type else mimetypes.guess_type(
+            resolved.name
+        )[0]
+        resources.append({
+            "type": "resource_link",
+            "uri": resolved.as_uri(),
+            "name": name if isinstance(name, str) and name else resolved.name,
+            **({"mimeType": guessed} if guessed else {}),
+            "size": stat.st_size,
+        })
+    return resources
 
 
 def reply_with_media(result):
@@ -564,6 +625,15 @@ class Agent:
             "sessionUpdate": "user_message_chunk" if role == "user" else "agent_message_chunk",
             "content": {"type": "text", "text": text},
         }, **({"_meta": {"isReplay": True}} if replay else {}))
+
+    def reply(self, session, result):
+        """Deliver text plus native ACP resource links for local output files."""
+        self.text(session, "assistant", reply_with_media(result))
+        for resource in output_resources(result):
+            self.update(session, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": resource,
+            })
 
     def ask_task_input(self, session, task_id, question, options):
         request_id = "gemini-input-" + uuid.uuid4().hex
@@ -1094,7 +1164,7 @@ class Agent:
                 return
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
-            self.text(session, "assistant", reply_with_media(result))
+            self.reply(session, result)
             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed",
                                   **({"content": []} if prior_progress[1] else {})})
             binding = binding or result.get("binding_id")
