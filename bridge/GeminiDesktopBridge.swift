@@ -2431,11 +2431,21 @@ final class Gemini {
             }
             return sidebarSelection(until: until) == originalSelection
         }
+        func stopButtonPresent() -> Bool {
+            button(pickerElements(in: main), ["stop_button"]) != nil
+        }
+        if stopButtonPresent() {
+            // A long Gemini turn can still be streaming while the bridge has no task to
+            // track. Wait for it to finish instead of failing the new message outright.
+            let idleSeconds = min(600, max(0, request.deadline - Date().timeIntervalSince1970 - 5))
+            _ = try? waitFor("composer_busy", "Gemini is still running in the target conversation.",
+                             seconds: idleSeconds) { stopButtonPresent() ? nil : true }
+            guard !stopButtonPresent() else {
+                throw BridgeError("composer_busy", "Gemini is still running in the target conversation.")
+            }
+        }
         let before = pickerElements(in: main)
         try checkForSheet(before)
-        guard button(before, ["stop_button"]) == nil else {
-            throw BridgeError("composer_busy", "Gemini is still running in the target conversation.")
-        }
         let originalInput = try waitFor("composer_changed", "Gemini did not expose the target task composer.", seconds: 12) {
             conversationMatches() ? self.composer(self.pickerElements(in: main)) : nil
         }

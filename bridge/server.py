@@ -1426,7 +1426,7 @@ def submit_to_window(mode, args, handoff_items, cancelled, acp_session=None):
         if request is None:
             return item
         files = request["files"]
-        budget = 240 if request.get("conversationID") else 120
+        budget = 840 if request.get("conversationID") else 120
         budget += 45 * (len(files) + ("sharedFolder" in request)) + (300 if files else 0)
         result = invoke_with_foreground_recovery(
             "submit", budget, cancelled=cancelled, **request,
