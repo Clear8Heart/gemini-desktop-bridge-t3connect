@@ -1301,7 +1301,7 @@ class ServerTest(unittest.TestCase):
                 "model": "Neon", "effort": "high"}
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
             self.assertEqual(server.call("gemini_submit_task", args)["status"], "running")
-            self.assertEqual(helper.call_args.args, ("submit", 240))
+            self.assertEqual(helper.call_args.args, ("submit", server.BOUND_SUBMIT_SECONDS))
             self.assertEqual(helper.call_args.kwargs["model"], "Neon")
             self.assertEqual(helper.call_args.kwargs["effort"], "high")
             self.assertEqual(server.call("gemini_submit_task", args)["status"], "running")

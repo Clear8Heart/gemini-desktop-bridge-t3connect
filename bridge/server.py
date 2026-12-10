@@ -35,6 +35,10 @@ EXPAND_CONTROL_IDS = {"userMessage.expandButton", "userMessage.expandButton-user
 MAX_TRACKING_SECONDS = 24 * 60 * 60
 MAX_MESSAGE_CHARS = 16_000
 BOUND_READ_SECONDS = 5 * 60
+
+# Long Gemini turns keep streaming after the bridge task finished; a new bound
+# submission waits for that turn before typing, so its budget covers the wait.
+BOUND_SUBMIT_SECONDS = 840
 READ_ACTIONS = {"query", "snapshot", "answer-input"}
 TASK_ID = re.compile(r"[A-Za-z0-9_-]{1,80}\Z")
 PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
@@ -1426,7 +1430,7 @@ def submit_to_window(mode, args, handoff_items, cancelled, acp_session=None):
         if request is None:
             return item
         files = request["files"]
-        budget = 840 if request.get("conversationID") else 120
+        budget = BOUND_SUBMIT_SECONDS if request.get("conversationID") else 120
         budget += 45 * (len(files) + ("sharedFolder" in request)) + (300 if files else 0)
         result = invoke_with_foreground_recovery(
             "submit", budget, cancelled=cancelled, **request,
