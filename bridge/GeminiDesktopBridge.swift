@@ -19,6 +19,7 @@ struct Request: Decodable {
     let continueMarker: String?
     let recoveryMarker: String?
     let recoveryAfter: String?
+    let restartNativeRecovery: Bool?
     let conversationID: String?
     let conversationTitle: String?
     let captureConversation: Bool?
@@ -756,6 +757,38 @@ final class Gemini {
         guard launch.terminationStatus == 0 else {
             throw BridgeError("launch_failed", "Launch Services could not open Gemini Desktop.")
         }
+    }
+
+    private func restartGeminiForRecovery(in main: AXUIElement, conversationID: String) throws {
+        guard !conversationButtons(main).contains(where: {
+            label($0, "AXIdentifier") != conversationID &&
+                SidebarTaskStatus(description: label($0, "AXDescription")) == .running
+        }) else {
+            throw BridgeError("recovery_restart_deferred", "Waiting for other Gemini tasks before restarting.")
+        }
+        try checkCancellation()
+        let originalPID = app.processIdentifier
+        guard Date().timeIntervalSince1970 + 15 < request.deadline, app.terminate() else {
+            throw BridgeError("recovery_restart_failed", "Gemini did not accept the restart request.")
+        }
+        let quitDeadline = Date().timeIntervalSince1970 + 8
+        while NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).contains(where: {
+            $0.processIdentifier == originalPID
+        }) {
+            guard Date().timeIntervalSince1970 < quitDeadline else {
+                throw BridgeError("recovery_restart_failed", "Gemini did not finish quitting.")
+            }
+            sleepBriefly()
+        }
+        try openGemini(inBackground: true)
+        app = try waitFor("launch_failed", "Gemini did not start after restarting.", seconds: 25) {
+            NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first
+        }
+        root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 1.3)
+        _ = try waitFor("window_unavailable", "Gemini did not reopen its window.", seconds: 25) {
+            self.mainWindow()
+        } as AXUIElement
     }
 
     private func waitFor<T>(_ code: String, _ detail: String, seconds: TimeInterval, _ probe: () -> T?) throws -> T {
@@ -2485,6 +2518,12 @@ final class Gemini {
         let continuing = request.continueMarker != nil || request.conversationID != nil
         if let conversationID = request.conversationID {
             try selectTaskForTracking(conversationID, in: focusMainWindow())
+            if request.restartNativeRecovery == true, request.recoveryAfter != nil {
+                try verifyNativeRecovery()
+                try restartGeminiForRecovery(in: focusMainWindow(), conversationID: conversationID)
+                try selectTaskForTracking(conversationID, in: focusMainWindow())
+                recordSubmissionStage("recovery_restart")
+            }
         } else if let continueMarker = request.continueMarker {
             try prepareContinuation(continueMarker)
         } else {
@@ -2655,12 +2694,9 @@ final class Gemini {
                 }
             }
         }
-        try Data().write(to: draftURL, options: .atomic)
-        try checkCancellation()
-        if AXUIElementSetAttributeValue(input, "AXValue" as CFString, prompt as CFString) != .success ||
-            label(input, "AXValue") != prompt {
+        func pasteDraft(replacingBridgeDraft: Bool = false) throws {
             try activateGemini()
-            let controls = pickerElements
+            let controls = pickerElements(in: main)
             try checkForSheet(controls)
             guard composer(controls).map({ CFEqual($0, input) }) == true, conversationMatches(),
                   let current = attr(input, "AXValue") as? String, isBlankComposerText(current) || current == prompt else {
@@ -2670,19 +2706,20 @@ final class Gemini {
             _ = try waitFor("composer_changed", "The Gemini composer could not be focused for pasting.", seconds: 1) {
                 self.isFocused(input) && conversationMatches() ? true : nil
             } as Bool
-            if label(input, "AXValue") != prompt {
-                let current = label(input, "AXValue")
-                guard isBlankComposerText(current) else {
-                    throw BridgeError("composer_changed", "Gemini's draft changed before pasting.")
-                }
-                if !current.isEmpty {
-                    _ = AXUIElementSetAttributeValue(input, "AXValue" as CFString, "" as CFString)
-                    if !label(input, "AXValue").isEmpty {
-                        try key(0, flags: .maskCommand)
-                    }
-                }
-                try paste(prompt)
+            let focusedText = label(input, "AXValue")
+            if focusedText == prompt && !replacingBridgeDraft { return }
+            guard focusedText == prompt || isBlankComposerText(focusedText) else {
+                throw BridgeError("composer_changed", "Gemini's draft changed before pasting.")
             }
+            if !focusedText.isEmpty { try key(0, flags: .maskCommand) }
+            try checkTarget()
+            try paste(prompt)
+        }
+        try Data().write(to: draftURL, options: .atomic)
+        try checkCancellation()
+        if AXUIElementSetAttributeValue(input, "AXValue" as CFString, prompt as CFString) != .success ||
+            label(input, "AXValue") != prompt {
+            try pasteDraft()
         }
         func attachmentElement(_ target: String, role: String, in items: [AXUIElement]) -> AXUIElement? {
             items.first { element in
@@ -2781,18 +2818,7 @@ final class Gemini {
             }
         }
 
-        var send: AXUIElement?
-        if stagedAttachments.isEmpty {
-            send = try waitFor(
-                "composer_not_ready",
-                "Gemini did not enable Submit.",
-                seconds: 20
-            ) {
-                guard let control = button(self.pickerElements, ["send_button"]),
-                      (attr(control, "AXEnabled") as? Bool) == true else { return nil as AXUIElement? }
-                return control
-            }
-        } else {
+        func waitForAttachmentSubmit() throws -> AXUIElement {
             let uploadDeadline = min(request.deadline - 2, Date().timeIntervalSince1970 + 300)
             var attempts: [String: Int] = [:]
             while true {
@@ -2834,8 +2860,7 @@ final class Gemini {
                     attachmentElement($0.target, role: "AXBusyIndicator", in: controls) != nil
                 }), let control = button(controls, ["send_button"]),
                     (attr(control, "AXEnabled") as? Bool) == true {
-                    send = control
-                    break
+                    return control
                 }
                 guard Date().timeIntervalSince1970 < uploadDeadline else {
                     throw BridgeError(
@@ -2846,8 +2871,25 @@ final class Gemini {
                 Thread.sleep(forTimeInterval: 0.25)
             }
         }
-        guard let send else {
-            throw BridgeError("composer_not_ready", "Gemini did not enable Submit after its attachments were ready.")
+        let send: AXUIElement
+        if stagedAttachments.isEmpty {
+            let detail = "Gemini did not enable Submit for the current draft."
+            let canPaste = CGPreflightPostEventAccess()
+            func enabledSubmit() -> AXUIElement? {
+                guard let control = button(self.pickerElements(in: main), ["send_button"]),
+                      (attr(control, "AXEnabled") as? Bool) == true else { return nil }
+                return control
+            }
+            do {
+                send = try waitFor("composer_not_ready", detail, seconds: canPaste ? 1 : 20, enabledSubmit)
+            } catch let error as BridgeError where error.code == "composer_not_ready" && canPaste {
+                // Some composers update AXValue before Gemini processes the text edit.
+                try pasteDraft(replacingBridgeDraft: true)
+                recordSubmissionStage("composer_paste")
+                send = try waitFor("composer_not_ready", detail, seconds: 19, enabledSubmit)
+            }
+        } else {
+            send = try waitForAttachmentSubmit()
         }
         if request.recoverStalledTurn == true {
             try verifyRecoveryTail(in: self.items(skipRows: true), prompt: matchText, until: countDeadline)
@@ -2942,7 +2984,8 @@ final class Gemini {
             if labels(heading).contains(where: isNativeQuestionAnswerSummary) { continue }
             if firstHeading {
                 let id = label(heading, "AXIdentifier")
-                if id.hasPrefix("userMessage."), id.count > "userMessage.".count {
+                if id.hasPrefix("userMessage."), id.count > "userMessage.".count,
+                   !["userMessage.expandButton", "userMessage.expandButton-userMessage.expandButton"].contains(id) {
                     return ["previousPromptID": id]
                 }
                 if !matchesBoundPrompt(heading, prompt: prompt),

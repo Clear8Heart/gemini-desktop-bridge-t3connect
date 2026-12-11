@@ -1173,7 +1173,9 @@ class Agent:
                     label = "Gemini Desktop completed. Reading the reply"
                 if result.get("phase") == "native_retry":
                     label = "Gemini Desktop showed a retry button. Tracking the original turn"
-                if result.get("phase") in {"native_recovery_sending", "native_recovery_waiting", "recovery_waiting"}:
+                if result.get("phase") == "native_recovery_sending":
+                    label = "Restarting Gemini Desktop and resuming the original turn"
+                elif result.get("phase") in {"native_recovery_waiting", "recovery_waiting"}:
                     attempt = result.get("native_recovery_attempts", 0)
                     label = (f"Gemini recovery {attempt}/{server.NATIVE_RECOVERY_LIMIT}: waiting for model output"
                              if attempt else "Gemini showed an error. Preparing to continue the original task")

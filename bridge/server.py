@@ -26,7 +26,7 @@ TERMINAL = {"completed", "task_failed", "not_submitted", "released"}
 OBSERVED = {"running", "completed", "task_failed", "conversation_not_found", "result_unavailable", "attention_required"}
 NATIVE_TURN_ERROR = "gemini_turn_error"
 NATIVE_RECOVERY_LIMIT = 5
-NATIVE_RECOVERY_SECONDS = 45
+NATIVE_RECOVERY_SECONDS = 90
 NATIVE_BINDING_PENDING = "native_binding_pending"
 BOUND_TASK_PENDING = "bound_task_pending"
 SIDEBAR_FALLBACK_SECONDS = 30
@@ -520,6 +520,8 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
     if cancelled is not None:
         request["cancelled"] = cancelled
     result = invoke(action, budget, **request)
+    if request.get("restartNativeRecovery"):
+        return result
     for _ in range(3 if action == "submit" else 1):
         status = result.get("status")
         recoverable = status == "gemini_not_frontmost" or (
@@ -964,6 +966,9 @@ def resume_tracking(db, item, *, recheck_failure=False):
 def expose(item):
     item = item.copy()
     normalize_failed_reply(item)
+    restart_base = item.pop("native_recovery_restart_base", None)
+    if restart_base is not None:
+        item["native_recovery_attempts"] -= restart_base
     if media := item.pop("media", None):
         urls = set(owned_reply_media_urls(item))
         owned = [entry for entry in media if entry.get("url") in urls]
@@ -1617,16 +1622,47 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
                 ).fetchone():
                     return expose(item)
                 attempt = item.get("native_recovery_attempts", 0)
-                if attempt >= NATIVE_RECOVERY_LIMIT:
+                restart_base = item.get("native_recovery_restart_base", attempt)
+                recovery_attempts = attempt - restart_base
+                if recovery_attempts >= NATIVE_RECOVERY_LIMIT:
                     item.update(status="task_failed", code="native_recovery_exhausted", phase="native_recovery_exhausted",
-                                detail=f"Gemini still shows an error after {attempt} recovery attempts.")
+                                detail=f"Gemini still shows an error after {recovery_attempts} recovery attempts.")
                     save(db, item)
+                    return expose(item)
+                if db.execute(
+                    "SELECT 1 FROM task WHERE id != ? AND json_extract(item, '$.expires_at') > ? "
+                    "AND json_extract(item, '$.status') IN "
+                    "('running', 'submission_unknown', 'result_unavailable', 'conversation_not_found', 'attention_required') "
+                    "AND NOT (json_extract(item, '$.status') = 'attention_required' "
+                    "AND coalesce(json_extract(item, '$.code'), '') = ?) LIMIT 1",
+                    (task_id, time.time(), NATIVE_TURN_ERROR),
+                ).fetchone():
                     return expose(item)
                 previous_marker = item.get("native_recovery_marker")
                 attempt += 1
                 marker = f"{item['marker'][:-1]} recovery {attempt}]"
                 title = binding(db, item["binding_id"])["title"]
-                item.update(native_recovery_attempts=attempt, native_recovery_marker=marker,
+                recovery_message = marker + "\n继续"
+                if item.get("prompt_text"):
+                    instructions = (
+                        "\nContinue the original request below. Check previous work before repeating completed actions.\n\n"
+                    )
+                    original_prompt = item["prompt_text"]
+                    if len(marker) + len(instructions) + len(original_prompt) <= MAX_MESSAGE_CHARS:
+                        recovery_message = marker + instructions + original_prompt
+                options = {}
+                if folder := item.get("shared_folder"):
+                    options["sharedFolder"] = folder
+                    if folder_label := shared_folder_label(db, folder):
+                        options["sharedFolderLabel"] = folder_label
+                if model := item.get("model") or item.get("selected_model"):
+                    options["model"] = model
+                    if item.get("effort"):
+                        options["effort"] = item["effort"]
+                    elif model_label := model_selector_label(db, item["mode"], model):
+                        options["modelSelectorLabel"] = model_label
+                item.update(native_recovery_attempts=attempt, native_recovery_restart_base=restart_base,
+                            native_recovery_marker=marker,
                             native_recovery_until=time.time() + NATIVE_RECOVERY_SECONDS + 3,
                             status="running", phase="native_recovery_sending")
                 for key in ("native_stream_sample", "native_stream_observed", "detail"):
@@ -1636,7 +1672,8 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
             result = invoke_with_foreground_recovery(
                 "submit", NATIVE_RECOVERY_SECONDS, cancelled=cancelled,
                 mode="task", conversationID=item["conversation_id"], conversationTitle=title,
-                message=marker + "\n继续", marker=marker, recoveryAfter=recovery_tail,
+                message=recovery_message, marker=marker, recoveryAfter=recovery_tail,
+                restartNativeRecovery=True, **options,
             )
             with journal(wait_seconds=4) as db:
                 current = read_task(db, task_id)
@@ -1645,7 +1682,8 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
                 current.pop("native_recovery_until", None)
                 current["native_recovery_next"] = time.time() + 5
                 if result.get("may_have_submitted") is False:
-                    current["native_recovery_attempts"] = max(0, current.get("native_recovery_attempts", 1) - 1)
+                    if result.get("status") not in {"recovery_restart_failed", "launch_failed", "window_unavailable"}:
+                        current["native_recovery_attempts"] = attempt - 1
                     if previous_marker:
                         current["native_recovery_marker"] = previous_marker
                     else:

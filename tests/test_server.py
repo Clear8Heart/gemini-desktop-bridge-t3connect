@@ -339,10 +339,11 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(result["status"], "running")
         self.assertEqual(result["native_recovery_attempts"], 1)
         self.assertEqual(helper.call_args_list[1].args[0], "submit")
-        self.assertEqual(helper.call_args_list[1].kwargs["message"].splitlines()[-1], "继续")
+        self.assertEqual(helper.call_args_list[1].kwargs["message"].splitlines()[-1], "Request")
         self.assertTrue(helper.call_args_list[1].kwargs["marker"].endswith(" recovery 1]"))
         self.assertEqual(helper.call_args_list[1].kwargs["conversationID"], snapshot["conversation_id"])
         self.assertEqual(helper.call_args_list[1].kwargs["recoveryAfter"], "verified-tail")
+        self.assertIs(helper.call_args_list[1].kwargs["restartNativeRecovery"], True)
         submitted_marker = helper.call_args_list[1].kwargs["marker"]
         with mock.patch.object(server, "invoke", side_effect=[
             {"status": "running", "phase": "recovery_waiting"},
@@ -357,6 +358,38 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(results[3]["native_stream_observed"])
         self.assertEqual(results[4]["reply"], "Recovered")
         self.assertTrue(all(call.kwargs["recoveryMarker"] == submitted_marker for call in helper.call_args_list))
+
+    def test_restart_recovery_waits_for_other_turns_and_can_resume_legacy_failures(self):
+        failed_id = "acp-legacy-retry"
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.retry",
+                "title": "Retry", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+            server.save(db, {
+                "task_id": failed_id, "binding_id": bound, "conversation_id": "sidebar.conversation.retry",
+                "mode": "task", "marker": "[Gemini Bridge legacy]", "status": "attention_required",
+                "code": server.NATIVE_TURN_ERROR, "expires_at": time.time() + 60,
+                "native_recovery_attempts": 5, "native_recovery_marker": "[Gemini Bridge legacy recovery 5]",
+            })
+            server.save(db, {
+                "task_id": "acp-unrelated", "conversation_id": "sidebar.conversation.other",
+                "status": "running", "expires_at": time.time() + 60,
+            })
+
+        failure = {"status": "attention_required", "code": server.NATIVE_TURN_ERROR, "recovery_tail": "verified-tail"}
+        with mock.patch.object(server, "invoke", side_effect=lambda *_args, **_kwargs: failure.copy()), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as restart:
+            self.assertEqual(server.get_result(failed_id)["status"], "attention_required")
+            restart.assert_not_called()
+            with server.journal() as db:
+                other = server.read_task(db, "acp-unrelated")
+                other["status"] = "released"
+                server.save(db, other)
+            self.assertEqual(server.get_result(failed_id)["native_recovery_attempts"], 1)
+            restart.assert_called_once()
+            self.assertTrue(restart.call_args.kwargs["marker"].endswith(" recovery 6]"))
+            self.assertIs(restart.call_args.kwargs["restartNativeRecovery"], True)
 
     def test_native_recovery_stops_after_five_verified_failures(self):
         task_id = "acp-exhausted"
