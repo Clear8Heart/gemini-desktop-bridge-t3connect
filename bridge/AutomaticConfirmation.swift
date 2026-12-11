@@ -3,8 +3,10 @@ import ApplicationServices
 
 struct ConfirmationRules {
     static let failedTurnID = "chat.failedTurnErrorView"
+    private static let allowShortcut = "，键盘快捷键为 Command Return"
+    private static let defaultAllow = "允许" + allowShortcut
 
-    var allow = "允许，键盘快捷键为 Command Return"
+    var allow = Self.defaultAllow
     var proceed = "继续，键盘快捷键为 Command Return"
     var attention = "需要注意"
     var retrySeconds: TimeInterval = 5
@@ -35,7 +37,9 @@ struct ConfirmationRules {
         let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
         let denied = ["拒绝", "不允许", "取消", "删除", "安装", "Don't Allow", "Deny", "Cancel", "Delete",
                       "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
-        if name.contains(allow), !denied.contains(where: { name.localizedCaseInsensitiveContains($0) }) {
+        let englishAllow = allow == Self.defaultAllow && enabled == true &&
+            identifier == "tab_stop_Allow" && name == "Allow" + Self.allowShortcut
+        if (name.contains(allow) || englishAllow), !denied.contains(where: { name.localizedCaseInsensitiveContains($0) }) {
             return "允许"
         }
         let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -12,6 +12,16 @@ precondition(rules.action(title: rules.allow, description: "", identifier: "", e
 precondition(rules.action(title: "不" + rules.allow, description: "", identifier: "", enabled: true) == nil)
 precondition(rules.action(title: rules.allow, description: "", identifier: "", enabled: false) == nil)
 precondition(rules.action(title: "允许", description: "", identifier: "", enabled: true) == nil)
+let englishAllow = "Allow，键盘快捷键为 Command Return"
+precondition(rules.action(title: "", description: englishAllow, identifier: "tab_stop_Allow", enabled: true) == "允许",
+             "The mixed-language Gemini approval card should use the existing Allow action")
+precondition(rules.action(title: "", description: englishAllow, identifier: "other-button", enabled: true) == nil)
+precondition(rules.action(title: "", description: englishAllow, identifier: "tab_stop_Allow", enabled: false) == nil)
+precondition(rules.action(title: "Allow", description: "", identifier: "tab_stop_Allow", enabled: true) == nil)
+precondition(rules.action(title: "", description: "Deny，键盘快捷键为 Escape", identifier: "tab_stop_Deny", enabled: true) == nil)
+let customRules = ConfirmationRules(configuration: "ALLOW_NEEDLE=Custom approval")
+precondition(customRules.action(title: "", description: englishAllow, identifier: "tab_stop_Allow", enabled: true) == nil)
+precondition(customRules.action(title: "Custom approval", description: "", identifier: "", enabled: true) == "允许")
 precondition(rules.action(title: "", description: rules.proceed, identifier: "tab_stop_继续", enabled: true) == "继续")
 precondition(rules.action(title: "", description: rules.proceed, identifier: "another-button", enabled: true) == nil)
 precondition(rules.isNativeRetry(identifier: "thinking_block_resilience_retry_button", title: "Retry",
