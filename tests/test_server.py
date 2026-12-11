@@ -1817,7 +1817,7 @@ server.run_helper(folder, Path(sys.argv[3]))
         project = Path(__file__).resolve().parents[1]
         source = (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
         allow = (project / "bridge/AutomaticConfirmation.swift").read_text(encoding="utf-8")
-        for name in ("quota", "sidebar", "markdown", "allow"):
+        for name in ("quota", "sidebar", "markdown", "allow", "attachments"):
             with self.subTest(parser=name):
                 fixture = (project / "tests" / name / "main.swift").read_text(encoding="utf-8")
                 subprocess.run(

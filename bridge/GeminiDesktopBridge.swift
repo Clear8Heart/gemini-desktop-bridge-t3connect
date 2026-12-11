@@ -87,6 +87,17 @@ func label(_ item: AXUIElement, _ key: String = "AXTitle") -> String {
     attr(item, key) as? String ?? ""
 }
 
+func isAttachmentUploadRetry(role: String, description: String, help: String, target: String) -> Bool {
+    let description = description.lowercased()
+    return role == "AXButton" && help == target &&
+        (description.contains("重新尝试上传") || description.contains("retry upload"))
+}
+
+func isAttachmentUploadWarning(role: String, value: String, help: String, target: String) -> Bool {
+    let value = value.lowercased()
+    return role == "AXStaticText" && help == target && (value == "warning" || value == "警告")
+}
+
 func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool) -> AXUIElement? {
     var level = [window]
     for _ in 0...depthLimit {
@@ -790,6 +801,40 @@ final class Gemini {
         }
     }
 
+    private func hover(_ item: AXUIElement) throws {
+        guard Date().timeIntervalSince1970 < request.deadline else {
+            throw BridgeError("ui_deadline", "The desktop operation ran out of time.")
+        }
+        try checkCancellation()
+        guard app.isActive, CGPreflightPostEventAccess() else {
+            throw BridgeError(
+                "keyboard_unavailable",
+                "Gemini must be active and the bridge must have keyboard event permission."
+            )
+        }
+        guard let rawPosition = attr(item, "AXPosition"),
+              let rawSize = attr(item, "AXSize"),
+              CFGetTypeID(rawPosition) == AXValueGetTypeID(),
+              CFGetTypeID(rawSize) == AXValueGetTypeID() else {
+            throw BridgeError("ax_control_unavailable", "Gemini did not expose the attachment bounds.")
+        }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(rawPosition as! AXValue, .cgPoint, &position),
+              AXValueGetValue(rawSize as! AXValue, .cgSize, &size) else {
+            throw BridgeError("ax_control_unavailable", "Gemini did not expose usable attachment bounds.")
+        }
+        let center = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+        CGWarpMouseCursorPosition(center)
+        CGEvent(
+            mouseEventSource: nil,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: center,
+            mouseButton: .left
+        )?.post(tap: .cghidEventTap)
+        sleepBriefly()
+    }
+
     private func key(_ code: CGKeyCode, flags: CGEventFlags = [],
                      tap: CGEventTapLocation = .cghidEventTap) throws {
         try checkCancellation()
@@ -1301,7 +1346,7 @@ final class Gemini {
     }
 
     private func selectFile(_ path: String, checkTarget: () throws -> Void,
-                            beforeAttach: () throws -> Void) throws {
+                            beforeAttach: () throws -> Void) throws -> String {
         let url = URL(fileURLWithPath: path)
         guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
             throw BridgeError("file_not_found", "Attachment must be an existing regular file: \(path)")
@@ -1431,6 +1476,7 @@ final class Gemini {
             return self.composer(current) != nil &&
                 attachmentCount(in: current) > initialAttachmentCount ? true : nil
         } as Bool
+        return targetNames[0]
     }
 
     private func isSettingsWindow(_ window: AXUIElement) -> Bool {
@@ -2403,7 +2449,10 @@ final class Gemini {
         guard let message = request.message, let marker = request.marker else {
             throw BridgeError("invalid_request", "The message and task marker are required.")
         }
-        defer { removePickerCopies() }
+        var retainPickerCopies = false
+        defer {
+            if !retainPickerCopies { removePickerCopies() }
+        }
         let continuing = request.continueMarker != nil || request.conversationID != nil
         if let conversationID = request.conversationID {
             try selectTaskForTracking(conversationID, in: focusMainWindow())
@@ -2525,6 +2574,7 @@ final class Gemini {
             applied["selected_effort"] = choice
         }
         let attachmentsStarted = callFolder.appendingPathComponent("attachments-started")
+        var stagedAttachments: [(source: String, target: String)] = []
         for file in request.files ?? [] {
             try checkTarget()
             var openedFile = false
@@ -2533,10 +2583,11 @@ final class Gemini {
                  "keyboard_unavailable", "ax_control_unavailable"],
                 canRetry: { !openedFile }, restore: restoreComposer
             ) {
-                try selectFile(file, checkTarget: checkTarget) {
+                let target = try selectFile(file, checkTarget: checkTarget) {
                     try Data().write(to: attachmentsStarted, options: .atomic)
                     openedFile = true
                 }
+                stagedAttachments.append((source: file, target: target))
             }
         }
         recordSubmissionStage("options")
@@ -2604,14 +2655,129 @@ final class Gemini {
                 try paste(prompt)
             }
         }
-        let send = try waitFor(
-            "composer_not_ready",
-            "Gemini did not enable Submit. Check whether its attachments are still uploading or need a retry.",
-            seconds: (request.files ?? []).isEmpty ? 20 : 300
-        ) {
-            guard let control = button(self.pickerElements, ["send_button"]),
-                  (attr(control, "AXEnabled") as? Bool) == true else { return nil as AXUIElement? }
-            return control
+        func attachmentElement(_ target: String, role: String, in items: [AXUIElement]) -> AXUIElement? {
+            items.first {
+                label($0, "AXRole") == role && label($0, "AXHelp") == target
+            }
+        }
+        func uploadRetryButton(_ target: String, in items: [AXUIElement]) -> AXUIElement? {
+            items.first {
+                isAttachmentUploadRetry(
+                    role: label($0, "AXRole"),
+                    description: label($0, "AXDescription"),
+                    help: label($0, "AXHelp"),
+                    target: target
+                )
+            }
+        }
+        func uploadFailed(_ target: String, in items: [AXUIElement]) -> Bool {
+            if uploadRetryButton(target, in: items) != nil { return true }
+            return items.contains {
+                isAttachmentUploadWarning(
+                    role: label($0, "AXRole"),
+                    value: label($0, "AXValue"),
+                    help: label($0, "AXHelp"),
+                    target: target
+                )
+            }
+        }
+        func removeAttachment(_ target: String) throws {
+            let controls = pickerElements
+            guard let image = attachmentElement(target, role: "AXImage", in: controls) else { return }
+            try hover(image)
+            let remove = try waitFor(
+                "attachment_remove_missing",
+                "Gemini did not expose the remove control for the failed attachment.",
+                seconds: 3
+            ) {
+                self.pickerElements.first {
+                    let role = label($0, "AXRole")
+                    let description = label($0, "AXDescription").lowercased()
+                    return role == "AXButton" && label($0, "AXHelp") == target &&
+                        (description == "移除附件" || description == "remove attachment")
+                }
+            }
+            try press(remove, verifyEffect: true)
+            _ = try waitFor(
+                "attachment_remove_failed",
+                "Gemini did not remove the failed attachment.",
+                seconds: 4
+            ) {
+                let current = self.pickerElements
+                return attachmentElement(target, role: "AXImage", in: current) == nil ? true : nil
+            } as Bool
+        }
+        func reattach(_ source: String) throws -> String {
+            try selectFile(source, checkTarget: checkTarget) {
+                try Data().write(to: attachmentsStarted, options: .atomic)
+            }
+        }
+
+        var send: AXUIElement?
+        if stagedAttachments.isEmpty {
+            send = try waitFor(
+                "composer_not_ready",
+                "Gemini did not enable Submit.",
+                seconds: 20
+            ) {
+                guard let control = button(self.pickerElements, ["send_button"]),
+                      (attr(control, "AXEnabled") as? Bool) == true else { return nil as AXUIElement? }
+                return control
+            }
+        } else {
+            let uploadDeadline = min(request.deadline - 2, Date().timeIntervalSince1970 + 300)
+            var attempts: [String: Int] = [:]
+            while true {
+                let controls = pickerElements
+                if let control = button(controls, ["send_button"]),
+                   (attr(control, "AXEnabled") as? Bool) == true {
+                    send = control
+                    break
+                }
+                if let index = stagedAttachments.firstIndex(where: {
+                    uploadFailed($0.target, in: controls)
+                }) {
+                    let attachment = stagedAttachments[index]
+                    let attempt = attempts[attachment.source, default: 0]
+                    if attempt < 2 {
+                        attempts[attachment.source] = attempt + 1
+                        if let retry = uploadRetryButton(attachment.target, in: controls) {
+                            try press(retry, verifyEffect: true)
+                        } else {
+                            try removeAttachment(attachment.target)
+                            let replacement = try reattach(attachment.source)
+                            stagedAttachments[index].target = replacement
+                        }
+                        recordSubmissionStage("attachment_retry_\(attempt + 1)")
+                        let pause = Double(attempt + 1) * 2
+                        Thread.sleep(forTimeInterval: pause)
+                        continue
+                    }
+                    do {
+                        try removeAttachment(attachment.target)
+                    } catch {
+                        retainPickerCopies = true
+                    }
+                    let name = URL(fileURLWithPath: attachment.source).lastPathComponent
+                    throw BridgeError(
+                        "attachment_upload_failed",
+                        "Gemini could not upload \(name) after retrying. " +
+                            (retainPickerCopies
+                                ? "The attachment was left in the composer for a manual retry."
+                                : "The failed attachment was removed; resend the task.")
+                    )
+                }
+                guard Date().timeIntervalSince1970 < uploadDeadline else {
+                    throw BridgeError(
+                        "composer_not_ready",
+                        "Gemini did not finish uploading its attachments before the submission deadline."
+                    )
+                }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+        }
+        guard let send else {
+            throw BridgeError("composer_not_ready", "Gemini did not enable Submit after its attachments were ready.")
         }
         if request.recoverStalledTurn == true {
             try verifyRecoveryTail(in: self.items(skipRows: true), prompt: matchText, until: countDeadline)
