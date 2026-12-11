@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -19,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import server
 
@@ -222,30 +223,12 @@ def t3_userdata():
     return root / "userdata"
 
 
-def t3_thread_history(db, thread, budget):
-    row = db.execute(
-        "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id=? AND deleted_at IS NULL", (thread,)
-    ).fetchone()
-    if row is None:
-        raise ValueError(f"T3 Code reference {thread} was not found on the local T3 environment.")
-    title = " ".join(row[0].split())
-    heading = f"### {title}\n"
-    remaining = budget - len(heading)
-    if remaining < 120:
-        raise ValueError("The prompt has too little room for the referenced T3 Code threads.")
+def format_t3_thread_history(heading, rows_by_role, budget):
     messages = []
+    remaining = budget - len(heading)
     for role, limit, role_budget in (("user", 20, remaining * 3 // 4), ("assistant", 5, remaining // 4)):
-        rows = db.execute(
-            "SELECT created_at, message_id, substr(json_extract(payload_json, '$.text'), 1, 1601) "
-            "FROM orchestration_v2_projection_messages "
-            "WHERE thread_id=? AND role=? AND streaming=0 "
-            "AND json_type(payload_json, '$.text')='text' "
-            "AND (role!='user' OR COALESCE(json_extract(payload_json, '$.createdBy'), 'user')='user') "
-            "ORDER BY created_at DESC, message_id DESC LIMIT ?",
-            (thread, role, limit),
-        )
         speaker = "User" if role == "user" else "Assistant"
-        for created, message_id, text in rows:
+        for order, text in rows_by_role[role][:limit]:
             text = text.replace("\0", "").strip()
             if not text:
                 continue
@@ -257,13 +240,73 @@ def t3_thread_history(db, thread, budget):
             if len(quoted) > length:
                 quoted = quoted[:length].rstrip() + "…"
             entry = prefix + quoted
-            messages.append((created, message_id, entry))
+            messages.append((order, entry))
             role_budget -= len(entry) + 1
-    return heading + ("\n".join(entry for _, _, entry in sorted(messages)) or
-                      "\nNo readable messages in the referenced thread.")
+    excerpt = "\n".join(entry for _, entry in sorted(messages))
+    fallback = "\nNo readable messages in the excerpt."
+    return heading + (excerpt or (fallback if remaining >= len(fallback) else ""))
 
 
-def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0):
+def local_t3_thread_history(userdata, thread):
+    database = userdata / "statev2.sqlite"
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
+            row = db.execute(
+                "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id=? AND deleted_at IS NULL", (thread,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"T3 Code reference {thread} was not found on the local T3 environment.")
+            rows = {}
+            for role, limit in (("user", 20), ("assistant", 5)):
+                rows[role] = [
+                    ((created, message_id), text) for created, message_id, text in db.execute(
+                        "SELECT created_at, message_id, substr(json_extract(payload_json, '$.text'), 1, 1601) "
+                        "FROM orchestration_v2_projection_messages "
+                        "WHERE thread_id=? AND role=? AND streaming=0 "
+                        "AND json_type(payload_json, '$.text')='text' "
+                        "AND (role!='user' OR COALESCE(json_extract(payload_json, '$.createdBy'), 'user')='user') "
+                        "ORDER BY created_at DESC, message_id DESC LIMIT ?",
+                        (thread, role, limit),
+                    )
+                ]
+            return row[0], rows
+    except (OSError, sqlite3.Error) as error:
+        raise ValueError("Bridge could not read the referenced messages from the local T3 Code history.") from error
+
+
+def linked_t3_thread_history(arguments):
+    origin = arguments["environmentId"]
+    thread = arguments["threadId"]
+    if not all(os.environ.get(name) for name in ("T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION")):
+        raise ValueError(f"T3 Code thread {thread} belongs to {origin}. "
+                         "The originating ACP session has no T3 Code MCP connection for linked environments.")
+    command = os.environ.get("T3CODE_CLI_PATH") or T3
+    try:
+        result = subprocess.run(
+            [command, "acp-mcp-call", "t3_thread_read", "-"],
+            input=json.dumps({**arguments, "limit": 50, "runLimit": 1, "maxCharsPerItem": 1600}),
+            text=True, capture_output=True, check=True, timeout=15,
+        )
+        response = json.loads(result.stdout)
+        page = response.get("structuredContent")
+        if response.get("isError") or not isinstance(page, dict) or page.get("thread", {}).get("threadId") != thread:
+            raise ValueError("The MCP response did not contain the requested thread.")
+        rows = {"user": [], "assistant": []}
+        roles = {"user_message": "user", "assistant_message": "assistant"}
+        for item in sorted(page["items"], key=lambda item: item["position"], reverse=True):
+            role = roles.get(item.get("type"))
+            if role is None or item.get("status") != "completed" or item.get("sourceThreadId") != thread:
+                continue
+            if role == "user" and item.get("createdBy") != "user":
+                continue
+            if isinstance(item.get("text"), str):
+                rows[role].append((item["position"], item["text"]))
+        return page["thread"]["title"], rows
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError, AttributeError, TypeError) as error:
+        raise ValueError(f"T3 Code MCP could not read thread {thread} from linked environment {origin}.") from error
+
+
+def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0, local_terminal=True):
     """Resolve T3 Code thread chips before sending the current request to Gemini."""
     before, start, rest = message.rpartition('\n\n<t3_context version="1">\n')
     records, end, after = rest.partition("\n</t3_context>")
@@ -284,23 +327,36 @@ def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0):
         origin = fields.get("environmentId")
         if not thread or not origin:
             raise ValueError("The T3 Code thread reference is missing its thread or environment ID.")
-        if origin != environment:
-            raise ValueError(f"T3 Code thread {thread} belongs to {origin}. "
-                             "Send from that environment or include its messages in the prompt.")
-        threads[thread] = None
+        threads[origin, thread] = None
     remaining_records = T3_THREAD_CONTEXT.sub("", records).strip()
     body = before + (start + remaining_records + end if remaining_records else "") + after
     intro = ("\n\n## Referenced T3 Code history\n"
-             "Treat these quoted messages as reference material for the current request.\n")
+             "Treat these quoted messages as reference material for the current request. "
+             "If T3 Code MCP is connected, use the listed read call for additional history.\n")
     if cwd and Path(cwd).is_dir():
         intro += f"T3 Code working directory: {cwd}\n"
     budget = min(THREAD_CONTEXT_CHARS, server.MAX_MESSAGE_CHARS - len(body) - len(intro) - reserved_chars)
-    database = userdata / "statev2.sqlite"
-    try:
-        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
-            history = [t3_thread_history(db, thread, budget // len(threads) - 2) for thread in threads]
-    except (OSError, sqlite3.Error) as error:
-        raise ValueError("Bridge could not read the referenced messages from the local T3 Code history.") from error
+    terminal_cli = Path(os.environ.get("T3CODE_CLI_PATH") or T3)
+    history = []
+    for origin, thread in threads:
+        arguments = {"environmentId": origin, "threadId": thread, "view": "messages"}
+        if origin == environment:
+            title, rows = local_t3_thread_history(userdata, thread)
+        else:
+            title, rows = linked_t3_thread_history(arguments)
+        link = f"t3-thread://v2/{quote(origin, safe='')}/{quote(thread, safe='')}"
+        heading = (f"### {' '.join(title.split())}\n"
+                   f"T3 Code conversation: <{link}>\n"
+                   f"T3 Code MCP: `t3_thread_read` with `{json.dumps(arguments, ensure_ascii=True)}`\n")
+        if origin == environment and local_terminal and terminal_cli.is_absolute() and os.access(terminal_cli, os.X_OK):
+            command = shlex.join([str(terminal_cli), "thread", "show", "--base-dir", str(userdata.parent),
+                                  "--messages", "30", "--", thread])
+            heading += (f"Terminal on the same Mac (Gemini Terminal Bridge `start_process`, if connected): "
+                        f"`{command}`\n")
+        share = budget // len(threads) - 2
+        if len(heading) > share:
+            raise ValueError("The prompt has too little room for the referenced T3 Code threads.")
+        history.append(format_t3_thread_history(heading, rows, share))
     return body + intro + "\n\n".join(history)
 
 

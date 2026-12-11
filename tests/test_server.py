@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -955,16 +956,45 @@ class ServerTest(unittest.TestCase):
             self.assertIn("Keep the existing motion and verify all three screens.", forwarded)
             self.assertIn("The desktop layout clipped the upload button.", forwarded)
             self.assertIn(str(self.work_dir), forwarded)
-            self.assertNotIn("t3_thread_read", forwarded)
+            self.assertIn("t3-thread://v2/local-environment/ui-thread", forwarded)
+            self.assertIn('`t3_thread_read` with `{"environmentId": "local-environment", "threadId": "ui-thread", '
+                          '"view": "messages"}`', forwarded)
             self.assertNotIn("Unfinished response", forwarded)
             self.assertNotIn("Unrelated message", forwarded)
             self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
             submit.reset_mock()
             remote_prompt = prompt.replace("environmentId: local-environment", "environmentId: another-machine")
-            agent.prompt(2, session, [{"type": "text", "text": remote_prompt}], threading.Event())
+            with mock.patch.dict(os.environ, {"T3_ACP_MCP_ENDPOINT": "", "T3_ACP_MCP_AUTHORIZATION": ""}):
+                agent.prompt(2, session, [{"type": "text", "text": remote_prompt}], threading.Event())
             submit.assert_not_called()
             self.assertIn("another-machine", frames[-1]["error"]["message"])
+
+    def test_linked_t3_thread_uses_session_mcp_and_forwards_the_read_reference(self):
+        (self.work_dir / "environment-id").write_text("local-environment\n", encoding="utf-8")
+        prompt = (
+            'Use the linked conversation.\n\n<t3_context version="1">\n'
+            '<context kind="thread" id="ref">\nthreadId: linked-thread\nenvironmentId: linked-environment\n'
+            '</context>\n</t3_context>'
+        )
+        item = {"position": 4, "sourceThreadId": "linked-thread", "status": "completed",
+                "type": "user_message", "createdBy": "user", "text": "Include the latest linked prompt."}
+        response = {"structuredContent": {"thread": {"threadId": "linked-thread", "title": "Linked review"},
+                                          "items": [item, {**item, "position": 5, "sourceThreadId": "different",
+                                                           "text": "Unrelated prompt"}]}}
+        with mock.patch.dict(os.environ, {"T3_ACP_MCP_ENDPOINT": "https://t3.example.invalid/mcp",
+                                         "T3_ACP_MCP_AUTHORIZATION": "session-credential"}), \
+             mock.patch.object(acp, "t3_userdata", return_value=self.work_dir), \
+             mock.patch.object(acp.subprocess, "run", return_value=mock.Mock(stdout=json.dumps(response))) as cli:
+            forwarded = acp.expand_t3_thread_references(prompt)
+        self.assertIn("t3-thread://v2/linked-environment/linked-thread", forwarded)
+        self.assertIn("Include the latest linked prompt.", forwarded)
+        self.assertNotIn("Unrelated prompt", forwarded)
+        self.assertNotIn("Terminal on the same Mac", forwarded)
+        self.assertNotIn("session-credential", forwarded)
+        self.assertNotIn("t3.example.invalid", forwarded)
+        self.assertEqual(cli.call_args.args[0][1:], ["acp-mcp-call", "t3_thread_read", "-"])
+        self.assertEqual(json.loads(cli.call_args.kwargs["input"])["environmentId"], "linked-environment")
 
     def test_acp_embedded_attachment_name_cannot_escape_staging(self):
         staging = self.support / "acp-attachments" / "acp-path-test"

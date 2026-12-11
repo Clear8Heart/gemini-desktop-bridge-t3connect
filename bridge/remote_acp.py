@@ -165,7 +165,7 @@ def rewrite_prompt_parts(parts, session):
             text = acp.T3_ATTACHMENT.sub(replace_attachment, text)
             inner = acp.unwrap_t3_prompt(text)
             _, body = acp.split_handoff(inner, session)
-            expanded = acp.expand_t3_thread_references(body)
+            expanded = acp.expand_t3_thread_references(body, local_terminal=False)
             if expanded != body:
                 text = text.replace(inner, inner[:-len(body)] + expanded, 1)
             rewritten.append({**part, "text": text})

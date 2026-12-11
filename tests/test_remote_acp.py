@@ -155,7 +155,7 @@ class RemoteACPTest(unittest.TestCase):
                                return_value="Use the referenced thread.\n\n> Recent user message") as expand:
             rewritten = remote_acp.rewrite_prompt_parts([{"type": "text", "text": text}], "session")
 
-        expand.assert_called_once_with("Use the referenced thread.")
+        expand.assert_called_once_with("Use the referenced thread.", local_terminal=False)
         self.assertEqual(rewritten[0]["text"], text.replace("\n</user_request>", "\n\n> Recent user message\n</user_request>"))
 
     def test_remote_command_carries_thread_and_clears_local_t3_home(self):
