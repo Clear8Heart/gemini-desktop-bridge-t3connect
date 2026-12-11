@@ -882,7 +882,7 @@ class Agent:
             if item["status"] == "completed":
                 item["acp_delivered"] = True
                 server.save(db, item)
-                return reply_with_media(item)
+                return reply_with_media(server.expose(item))
         deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
         interval = 0
         while wait_to_poll(task_id, deadline, cancelled, interval):

@@ -441,15 +441,24 @@ enum ReplyBody {
 }
 
 enum MarkdownReply {
+    static func imageSource(_ value: Any?) -> String? {
+        let source = (value as? URL)?.absoluteString ?? value as? String
+        guard let source, source.hasPrefix("https://lh3.googleusercontent.com/gg/") ||
+                source.hasPrefix("https://lh3.googleusercontent.com/gg-dl/") else { return nil }
+        return source
+    }
+
     static func cleanAX(_ text: String) -> String {
         text.replacingOccurrences(of: "\u{FFFC}", with: "").replacingOccurrences(of: "\u{2060}", with: "")
     }
 
-    static func fromHTML(_ html: String) -> String? {
+    static func fromHTML(_ html: String) -> (markdown: String?, mediaURLs: [String])? {
         guard let document = try? XMLDocument(xmlString: html, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
               let body = try? document.nodes(forXPath: "//*[local-name()='body']").first else { return nil }
         let text = render(body).trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+        let images = (try? body.nodes(forXPath: ".//*[local-name()='img']")) ?? []
+        let sources = images.compactMap { imageSource(($0 as? XMLElement)?.attribute(forName: "src")?.stringValue) }
+        return (text.isEmpty ? nil : text, sources)
     }
 
     private static func render(_ node: XMLNode) -> String {
@@ -533,6 +542,13 @@ enum MarkdownReply {
         while text.contains(delimiter) { delimiter += "`" }
         return delimiter
     }
+}
+
+private struct ReadableReply {
+    let text: String
+    let markdown: String
+    let needsCopy: Bool
+    let mediaURLs: [String]
 }
 
 enum SidebarTaskStatus {
@@ -1970,13 +1986,14 @@ final class Gemini {
                 "messages": messages, "unreadable_rows": gaps]
     }
 
-    private func readableReply(_ content: [AXUIElement], copy: AXUIElement) -> (text: String, markdown: String, needsCopy: Bool)? {
+    private func readableReply(_ content: [AXUIElement], copy: AXUIElement) -> ReadableReply? {
         let body = request.mode == "task"
             ? ReplyBody.taskNodes(content, copy: copy, children: { attr($0, "AXChildren") as? [AXUIElement] ?? [] },
                                   matches: { CFEqual($0, $1) })
             : content
         var roles: [String] = []
         var identifiers: [String] = []
+        var mediaURLs: [String] = []
         let fragments = body.compactMap { element -> (text: String, markdown: String)? in
             guard let values = batchAttrs(element, [
                 "AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXChildren"
@@ -1989,6 +2006,9 @@ final class Gemini {
             let placeholder = values[5] as? String ?? ""
             roles.append(role)
             identifiers.append(identifier)
+            if role == "AXImage", let source = MarkdownReply.imageSource(attr(element, "AXURL")) {
+                mediaURLs.append(source)
+            }
             if role == "AXButton" {
                 if identifier.hasPrefix("copy-button-copy-button") ||
                     (identifier.hasPrefix("code-widget-") && identifier.contains("-code-widget-")) {
@@ -2000,6 +2020,9 @@ final class Gemini {
                 for child in children {
                     let childRole = label(child, "AXRole")
                     if !childRole.isEmpty { roles.append(childRole) }
+                    if childRole == "AXImage", let source = MarkdownReply.imageSource(attr(child, "AXURL")) {
+                        mediaURLs.append(source)
+                    }
                 }
             }
             guard let text = [val, description, title].first(where: { !$0.isEmpty }) else {
@@ -2015,18 +2038,18 @@ final class Gemini {
         let rawText = fragments.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         let markdown = MarkdownReply.cleanAX(fragments.map(\.markdown).joined(separator: "\n"))
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawText.isEmpty else { return nil }
-        let needsCopy = ReplyBody.needsClipboardMarkdown(roles: roles, identifiers: identifiers, rawText: rawText)
-        return (rawText, markdown, needsCopy)
+        guard !rawText.isEmpty || !mediaURLs.isEmpty else { return nil }
+        let needsCopy = roles.contains("AXImage") ||
+            ReplyBody.needsClipboardMarkdown(roles: roles, identifiers: identifiers, rawText: rawText)
+        return ReadableReply(text: rawText, markdown: markdown, needsCopy: needsCopy, mediaURLs: mediaURLs)
     }
 
-    private func copiedReply(_ copy: AXUIElement, matching text: String?) -> (text: String, markdown: String?)? {
+    private func copiedReply(_ copy: AXUIElement, matching text: String?) -> (text: String, markdown: String?, mediaURLs: [String])? {
         guard request.deadline - Date().timeIntervalSince1970 >= 5 else { return nil }
         func signature(_ text: String) -> String {
             String(String.UnicodeScalarView(text.unicodeScalars.lazy.filter { CharacterSet.alphanumerics.contains($0) }.prefix(32)))
         }
         let expected = text.map(signature)
-        guard expected != "" else { return nil }
         let board = NSPasteboard.general
         let prior = board.changeCount
         let original = preserveClipboard()
@@ -2036,15 +2059,18 @@ final class Gemini {
                   board.changeCount != prior ? board.changeCount : nil
               }) else { return nil }
         defer { restoreClipboard(original, change: change) }
-        guard let plain = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !plain.isEmpty,
-              expected.map({ signature(plain) == $0 }) != false,
+        let plain = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard expected.map({ signature(plain) == $0 }) != false,
               board.changeCount == change else { return nil }
-        let markdown = board.string(forType: .html).flatMap(MarkdownReply.fromHTML).flatMap { formatted in
-            if let expected, signature(formatted) != expected { return nil as String? }
+        let html = board.string(forType: .html).flatMap(MarkdownReply.fromHTML).flatMap { formatted in
+            if let expected, signature(formatted.markdown ?? "") != expected {
+                return nil as (markdown: String?, mediaURLs: [String])?
+            }
             return formatted
         }
-        guard board.changeCount == change, expected != nil || markdown != nil else { return nil }
-        return (plain, markdown)
+        guard board.changeCount == change, expected.flatMap({ $0.isEmpty ? nil : $0 }) != nil || html != nil,
+              !plain.isEmpty || !(html?.mediaURLs ?? []).isEmpty else { return nil }
+        return (plain, html?.markdown, html?.mediaURLs ?? [])
     }
 
     private func reopenConversation(marker: String) throws -> Bool {
@@ -2964,11 +2990,11 @@ final class Gemini {
         }
     }
 
-    private func completedReply(_ copy: AXUIElement, readable reply: (text: String, markdown: String, needsCopy: Bool)?,
+    private func completedReply(_ copy: AXUIElement, readable reply: ReadableReply?,
                                 in main: AXUIElement, done: Bool) -> [String: Any]? {
         let canPressCopy = isMatchingButton(copy, ["copy-button"])
         let shouldCopy = reply == nil || reply!.needsCopy
-        let copied: (text: String, markdown: String?)?
+        let copied: (text: String, markdown: String?, mediaURLs: [String])?
         if canPressCopy && shouldCopy && (reply != nil || (done && label(copy, "AXIdentifier") == "copy-button")),
            let id = request.conversationID, isSelected(id, in: main) {
             copied = copiedReply(copy, matching: reply?.text)
@@ -2976,21 +3002,23 @@ final class Gemini {
             copied = nil
         }
         guard let rawText = reply?.text ?? copied?.text else { return nil }
-        let text = copied == nil ? MarkdownReply.cleanAX(rawText).trimmingCharacters(in: .whitespacesAndNewlines) : rawText
-        guard !text.isEmpty else { return nil }
+        let text = MarkdownReply.cleanAX(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let mediaURLs = (copied?.mediaURLs ?? []) + (reply?.mediaURLs ?? [])
+        guard !text.isEmpty || !mediaURLs.isEmpty else { return nil }
         if isGeminiFailurePlaceholder(text) {
             return turnFailure(in: [], replyText: text, title: label(main))
         }
-        var completed = ["status": "completed", "reply": text, "window_title": label(main)]
+        var completed: [String: Any] = ["status": "completed", "reply": text, "window_title": label(main)]
         if let markdown = copied?.markdown ?? reply?.markdown, !markdown.isEmpty, markdown != text {
             completed["reply_markdown"] = markdown
         }
+        if !mediaURLs.isEmpty { completed["reply_media_urls"] = mediaURLs }
         return completed
     }
 
     private func replyAfterAttachment(baseline: String, rows: [AXUIElement], in main: AXUIElement,
                                       until deadline: TimeInterval) throws -> [String: Any]? {
-        var candidate: (AXUIElement, (text: String, markdown: String, needsCopy: Bool))?
+        var candidate: (AXUIElement, ReadableReply)?
         for row in rows.reversed() {
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < deadline else { return nil }
@@ -3180,7 +3208,7 @@ final class Gemini {
         if let promptError, promptError["phase"] as? String == "native_retry" { return try recoverableFailure(promptError) }
         var hasInitialError = promptError != nil
         var signals: [TurnRowSignal] = []
-        var rowMeta: [(footer: AXUIElement?, reply: (text: String, markdown: String, needsCopy: Bool)?, failure: [String: Any]?)] = []
+        var rowMeta: [(footer: AXUIElement?, reply: ReadableReply?, failure: [String: Any]?)] = []
         var continuation: (index: Int, prompt: String)?
         for index in rows.indices.dropFirst(promptIndex + 1) {
             try yieldToSubmission()
@@ -3370,7 +3398,7 @@ final class Gemini {
             (complete != nil || request.mode == "chat" || request.conversationID != nil) ? copy.flatMap(replyText) : nil
         var result: [String: Any] = ["status": "running", "window_title": title]
         if stop == nil, let failure = turnFailure(in: copyRow ?? stoppedRowNodes ?? turnSlice,
-                                                  replyText: request.mode == "task" ? (taskReply?.text ?? stoppedReply?.text) : chatReply,
+                                                  replyText: request.mode == "task" ? (taskReply?.text ?? stoppedReply?.text) : chatReply?.text,
                                                   title: title) {
             result = failure
         } else if failed != nil {
@@ -3385,6 +3413,7 @@ final class Gemini {
                     result["status"] = "completed"
                     result["reply"] = cleanText
                     if !reply.markdown.isEmpty, reply.markdown != cleanText { result["reply_markdown"] = reply.markdown }
+                    if !reply.mediaURLs.isEmpty { result["reply_media_urls"] = reply.mediaURLs }
                 } else {
                     result = [
                         "status": "task_failed",
@@ -3402,13 +3431,13 @@ final class Gemini {
                 ]
             }
         } else if stop == nil && (complete != nil || ((request.mode == "chat" || request.conversationID != nil) && copy != nil)) {
-            if request.mode == "task", let reply = taskReply {
-                result["status"] = "completed"
-                result["reply"] = reply.text
-                if !reply.markdown.isEmpty, reply.markdown != reply.text { result["reply_markdown"] = reply.markdown }
+            if request.mode == "task", let copy,
+               let completed = completedReply(copy, readable: taskReply, in: main, done: complete != nil) {
+                result = completed
             } else if let reply = chatReply {
                 result["status"] = "completed"
-                result["reply"] = reply
+                result["reply"] = reply.text
+                if !reply.mediaURLs.isEmpty { result["reply_media_urls"] = reply.mediaURLs }
             } else {
                 result["status"] = "result_unavailable"
                 result["detail"] = "Gemini marked the task completed but no readable response was exposed. Query again."
@@ -3440,10 +3469,11 @@ final class Gemini {
         return nil
     }
 
-    private func replyText(_ copy: AXUIElement) -> String? {
+    private func replyText(_ copy: AXUIElement) -> (text: String, mediaURLs: [String])? {
         var fragments: [String] = []
         var roles: [String] = []
         var identifiers: [String] = []
+        var mediaURLs: [String] = []
         func collect(_ element: AXUIElement, depth: Int = 0) {
             guard depth < 28 else { return }
             let role = label(element, "AXRole")
@@ -3451,6 +3481,9 @@ final class Gemini {
             roles.append(role)
             identifiers.append(identifier)
             guard !["AXButton", "AXMenuButton", "AXMenu", "AXToolbar"].contains(role) else { return }
+            if role == "AXImage", let source = MarkdownReply.imageSource(attr(element, "AXURL")) {
+                mediaURLs.append(source)
+            }
             if role == "AXStaticText", let content = labels(element).first(where: {
                 !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }) {
@@ -3463,19 +3496,12 @@ final class Gemini {
         }
         if let row = ancestorRow(copy) { collect(row) }
         let axText = fragments.isEmpty ? nil : fragments.joined(separator: "\n")
-        if let axText, !ReplyBody.needsClipboardMarkdown(roles: roles, identifiers: identifiers, rawText: axText) {
-            return axText
-        }
-        guard app.isActive else { return axText.map(MarkdownReply.cleanAX) }
-        let board = NSPasteboard.general
-        let original = preserveClipboard()
-        let prior = board.changeCount
-        guard (try? press(copy)) != nil else { return axText.map(MarkdownReply.cleanAX) }
-        guard let change = try? waitFor("clipboard_unavailable", "Gemini did not copy the response.", seconds: 1.3, {
-            board.changeCount != prior ? board.changeCount : nil
-        }) else { return axText.map(MarkdownReply.cleanAX) }
-        defer { restoreClipboard(original, change: change) }
-        return board.string(forType: .string) ?? axText.map(MarkdownReply.cleanAX)
+        let needsCopy = roles.contains("AXImage") ||
+            ReplyBody.needsClipboardMarkdown(roles: roles, identifiers: identifiers, rawText: axText ?? "")
+        let copied = app.isActive && needsCopy ? copiedReply(copy, matching: axText) : nil
+        let text = MarkdownReply.cleanAX(copied?.text ?? axText ?? "")
+        mediaURLs = (copied?.mediaURLs ?? []) + mediaURLs
+        return text.isEmpty && mediaURLs.isEmpty ? nil : (text, mediaURLs)
     }
 
     private struct TaskInputCard {

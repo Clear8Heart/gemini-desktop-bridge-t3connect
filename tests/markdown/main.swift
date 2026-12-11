@@ -7,12 +7,22 @@ let copiedHTML = """
   print(value)
 </code></pre>
 """
-let copiedMarkdown = MarkdownReply.fromHTML(copiedHTML) ?? ""
+let copiedMarkdown = MarkdownReply.fromHTML(copiedHTML)?.markdown ?? ""
 precondition(copiedMarkdown.contains("## 活动设计"))
 precondition(copiedMarkdown.contains("**优先验证** `goal_steps`，再看 [文档](<https://example.org/docs>)。"))
 precondition(copiedMarkdown.contains("3. 先检查\n   - 子步骤\n4. 再发布"))
 precondition(copiedMarkdown.contains("| 项目 | 结果 |\n| --- | --- |\n| A \\| B | 通过 |"))
 precondition(copiedMarkdown.contains("```swift\nlet value = 1\n  print(value)\n```"))
+let mixedReply = MarkdownReply.fromHTML("""
+<p>Reply with an image</p>
+<a href="https://lh3.googleusercontent.com/gg/link">Linked file</a>
+<img src="https://lh3.googleusercontent.com/a/avatar" alt="Avatar">
+<img src="https://lh3.googleusercontent.com/gg/current" alt="Current image">
+""")
+precondition(mixedReply?.mediaURLs == ["https://lh3.googleusercontent.com/gg/current"])
+let imageOnlyReply = MarkdownReply.fromHTML("<img src='https://lh3.googleusercontent.com/gg-dl/current'>")
+precondition(imageOnlyReply?.markdown == nil)
+precondition(imageOnlyReply?.mediaURLs == ["https://lh3.googleusercontent.com/gg-dl/current"])
 precondition(MarkdownReply.cleanAX("前\u{FFFC}文\u{2060} `value`") == "前文 `value`")
 precondition(isGeminiFailurePlaceholder("出了点问题。 \n请稍后重试。"))
 precondition(isGeminiFailurePlaceholder("Something went wrong. Please try again later."))

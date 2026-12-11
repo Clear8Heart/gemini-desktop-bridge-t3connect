@@ -1,7 +1,6 @@
 import contextlib
 import fcntl
 import hashlib
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -2816,7 +2815,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertNotIn("requireTrailingPrompt", second_query.call_args.kwargs)
         self.assertEqual(done["status"], "completed")
 
-    def test_collect_generated_media_saves_deduplicated_images_from_gemini_cache(self):
+    def test_collect_generated_media_reads_only_exact_reply_urls_in_reply_order(self):
         cache = Path(self.tmp.name) / "gemini-cache"
         (cache / "fsCachedData").mkdir(parents=True)
         png = b"\x89PNG\r\n\x1a\n" + b"pixels-one"
@@ -2825,32 +2824,32 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         files = {"A" * 36: png, "B" * 36: png, "C" * 36: jpg, "D" * 36: outside, "E" * 36: b"not media"}
         for name, data in files.items():
             (cache / "fsCachedData" / name).write_bytes(data)
-        start = time.time()
-        stamp = lambda offset: datetime.fromtimestamp(start + offset, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with sqlite3.connect(cache / "Cache.db") as db:
             db.execute("CREATE TABLE cfurl_cache_response (entry_ID INTEGER PRIMARY KEY, request_key TEXT, time_stamp TEXT)")
             db.execute("CREATE TABLE cfurl_cache_receiver_data (entry_ID INTEGER, isDataOnFS INTEGER, receiver_data BLOB)")
             rows = [
-                (1, "https://lh3.googleusercontent.com/gg-dl/one", stamp(5), "A" * 36),
-                (2, "https://lh3.googleusercontent.com/gg-dl/two", stamp(6), "C" * 36),
-                (3, "https://lh3.googleusercontent.com/gg/one", stamp(12), "B" * 36),
-                (4, "https://lh3.googleusercontent.com/gg/old", stamp(-3600), "D" * 36),
-                (5, "https://lh3.googleusercontent.com/a/avatar", stamp(7), "A" * 36),
-                (6, "https://lh3.googleusercontent.com/gg/notmedia", stamp(8), "E" * 36),
+                (1, "https://lh3.googleusercontent.com/gg-dl/one", "2026-12-01 10:30:00", "A" * 36),
+                (2, "https://lh3.googleusercontent.com/gg-dl/two", "2026-12-11 14:33:23", "C" * 36),
+                (3, "https://lh3.googleusercontent.com/gg/one", "2026-12-11 14:33:23", "B" * 36),
+                (4, "https://lh3.googleusercontent.com/gg/other-thread", "2026-12-11 14:33:23", "D" * 36),
+                (5, "https://lh3.googleusercontent.com/a/avatar", "2026-12-11 14:33:23", "A" * 36),
+                (6, "https://lh3.googleusercontent.com/gg/notmedia", "2026-12-11 14:33:23", "E" * 36),
             ]
             for entry, url, when, name in rows:
                 db.execute("INSERT INTO cfurl_cache_response VALUES (?, ?, ?)", (entry, url, when))
                 db.execute("INSERT INTO cfurl_cache_receiver_data VALUES (?, 1, ?)", (entry, name.encode()))
         output = Path(self.tmp.name) / "outputs"
-        media = server.collect_generated_media("acp-media", start, start + 20, cache=cache, output=output)
-        self.assertEqual([item["name"] for item in media], ["gemini-image-1.png", "gemini-image-2.jpg"])
-        self.assertEqual([item["mime_type"] for item in media], ["image/png", "image/jpeg"])
-        self.assertEqual(Path(media[0]["path"]).read_bytes(), png)
-        self.assertEqual(Path(media[1]["path"]).read_bytes(), jpg)
-        self.assertEqual(server.collect_generated_media("acp-media", start - 7200, start - 7100, cache=cache, output=output), [])
-        self.assertEqual(server.collect_generated_media("../escape", start, start + 20, cache=cache, output=output), [])
+        urls = ["https://lh3.googleusercontent.com/" + path for path in
+                ("gg-dl/two", "gg-dl/one", "gg/one", "a/avatar", "gg/notmedia")]
+        media = server.collect_generated_media("acp-media", urls, cache=cache, output=output)
+        self.assertEqual([item["name"] for item in media], ["gemini-image-1.jpg", "gemini-image-2.png"])
+        self.assertEqual([item["mime_type"] for item in media], ["image/jpeg", "image/png"])
+        self.assertEqual(Path(media[0]["path"]).read_bytes(), jpg)
+        self.assertEqual(Path(media[1]["path"]).read_bytes(), png)
+        self.assertEqual(server.collect_generated_media("acp-media", [], cache=cache, output=output), [])
+        self.assertEqual(server.collect_generated_media("../escape", urls, cache=cache, output=output), [])
 
-    def test_completed_turn_records_generated_media_and_acp_renders_markdown(self):
+    def test_completed_text_turn_does_not_scan_for_media(self):
         with mock.patch.object(server, "invoke", return_value={
             "status": "ready", "conversation_id": "sidebar.conversation.media", "title": "Media",
             "messages": [{"role": "user", "text": "older prompt"}], "unreadable_rows": 0,
@@ -2871,51 +2870,43 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         with mock.patch.object(server, "collect_generated_media", return_value=saved) as collect, \
              mock.patch.object(server, "invoke", return_value={
                  "status": "completed", "reply": "Here you go", "window_title": "Gemini - Media"}):
+            self.assertNotIn("media", server.call("gemini_get_result", {"task_id": "media-1"}))
+        collect.assert_not_called()
+
+    def test_completed_turn_records_only_identified_media(self):
+        url = "https://lh3.googleusercontent.com/gg/current"
+        image = self.work_dir / "gemini-image-1.png"
+        image.write_bytes(b"png")
+        saved = [{"path": str(image), "name": image.name, "mime_type": "image/png", "url": url}]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "window_title": "Gemini - Media",
+        }):
+            server.call("gemini_submit_chat", {"task_id": "media-1", "message": "draw"})
+        with mock.patch.object(server, "collect_generated_media", return_value=saved) as collect, \
+             mock.patch.object(server, "invoke", return_value={
+                 "status": "completed", "reply": "Here you go", "reply_media_urls": [url]}):
             result = server.call("gemini_get_result", {"task_id": "media-1"})
         self.assertEqual(result["media"], saved)
-        self.assertEqual(collect.call_args.args[0], "media-1")
-        self.assertGreater(collect.call_args.args[1], 0)
+        collect.assert_called_once_with("media-1", [url])
         text = acp.reply_with_media(result)
         self.assertIn("Here you go", text)
         self.assertIn(f"![Gemini 生成的图片 1](<{image}>)", text)
-        self.assertIn(f"[report.pdf](<{report}>)", text)
         self.assertEqual(acp.reply_with_media({"reply": "plain"}), "plain")
         self.assertEqual(acp.media_markdown([{"path": "relative.png", "mime_type": "image/png"},
                                              {"path": "/tmp/a>b.png", "mime_type": "image/png"}]), "")
 
-    def test_fresh_turn_media_skips_pictures_already_delivered_in_the_conversation(self):
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
-        previous = {
-            "task_id": "older", "conversation_id": "sidebar.conversation.media",
-            "binding_id": "gemini-a", "media": [{"path": "/tmp/old.png", "digest": "old-digest"}],
-        }
-        db.execute("INSERT INTO task VALUES ('older', ?, 0)", (json.dumps(previous),))
-        item = {"task_id": "new", "conversation_id": "sidebar.conversation.media", "binding_id": "gemini-b"}
-        media = [
-            {"path": "/tmp/a.png", "digest": "old-digest"},
-            {"path": "/tmp/b.png", "digest": "new-digest"},
-        ]
-        self.assertEqual(server.fresh_turn_media(db, item, media), [media[1]])
-        other = {"task_id": "other", "conversation_id": "sidebar.conversation.other", "binding_id": "gemini-c"}
-        self.assertEqual(server.fresh_turn_media(db, other, media), media)
-
-    def test_fresh_turn_media_persists_digests_so_pruned_history_stays_filtered(self):
-        db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
-        old_file = Path(self.tmp.name) / "old.png"
-        old_file.write_bytes(b"pixels")
-        previous = {"task_id": "older", "conversation_id": "sidebar.conversation.x",
-                    "media": [{"path": str(old_file)}]}
-        db.execute("INSERT INTO task VALUES ('older', ?, 0)", (json.dumps(previous),))
-        digest = hashlib.sha256(b"pixels").hexdigest()
-        item = {"task_id": "new", "conversation_id": "sidebar.conversation.x"}
-        media = [{"path": str(Path(self.tmp.name) / "new.png"), "digest": digest}]
-        self.assertEqual(server.fresh_turn_media(db, item, media), [])
-        stored = json.loads(db.execute("SELECT item FROM task WHERE id='older'").fetchone()[0])
-        self.assertEqual(stored["media"][0]["digest"], digest)
-        old_file.unlink()
-        self.assertEqual(server.fresh_turn_media(db, item, media), [])
+    def test_sync_of_legacy_turn_does_not_reattach_unattributed_images(self):
+        image = self.work_dir / "old.png"
+        image.write_bytes(b"old")
+        with server.journal() as db:
+            item = {
+                "task_id": "acp-legacy-media", "status": "completed", "binding_id": "old",
+                "reply": "Completed a text task.", "expires_at": time.time() + 60,
+                "media": [{"path": str(image), "mime_type": "image/png"}],
+            }
+            server.save(db, item)
+        self.assertEqual(acp.Agent(lambda _: None).sync_task("old", item["task_id"], threading.Event()),
+                         "Completed a text task.")
 
     def test_media_markdown_skips_pruned_files_and_numbers_images_sequentially(self):
         first = Path(self.tmp.name) / "gemini-image-1.png"

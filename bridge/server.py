@@ -2,7 +2,6 @@
 """Local MCP stdio transport and durable Gemini submission journal."""
 
 import contextlib
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -718,33 +717,30 @@ def prune_media_outputs(root, now):
         pass
 
 
-def collect_generated_media(task_id, since, until, *, cache=None, output=None, skip_digests=None):
-    """Save images Gemini rendered for a turn from its URL cache.
-
-    Gemini draws generated images inline, so Accessibility and the copy button expose
-    only an object-replacement character. The pixels are in Gemini's own URLCache.
-    """
+def collect_generated_media(task_id, reply_urls, *, cache=None, output=None):
+    """Read cached bytes for image URLs obtained from the actual Gemini reply."""
     cache = Path(cache) if cache else GEMINI_CACHE
     database = cache / "Cache.db"
-    if not database.is_file() or not TASK_ID.fullmatch(task_id):
+    urls = list(dict.fromkeys(
+        url for url in reply_urls if isinstance(url, str) and url.startswith(GEMINI_MEDIA_URLS)
+    ))[:MAX_MEDIA_ITEMS]
+    if not urls or not database.is_file() or not TASK_ID.fullmatch(task_id):
         return []
-    fmt = "%Y-%m-%d %H:%M:%S"
-    low = datetime.fromtimestamp(since - 3, timezone.utc).strftime(fmt)
-    high = datetime.fromtimestamp(until + 8, timezone.utc).strftime(fmt)
-    clauses = " OR ".join("r.request_key LIKE ?" for _ in GEMINI_MEDIA_URLS)
+    placeholders = ", ".join("?" for _ in urls)
     try:
         with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=1, uri=True)) as db:
             rows = db.execute(
-                "SELECT r.entry_ID, r.request_key, d.isDataOnFS, d.receiver_data FROM cfurl_cache_response r "
+                "SELECT r.request_key, d.isDataOnFS, d.receiver_data FROM cfurl_cache_response r "
                 "JOIN cfurl_cache_receiver_data d ON d.entry_ID=r.entry_ID "
-                f"WHERE r.time_stamp BETWEEN ? AND ? AND ({clauses}) ORDER BY r.entry_ID",
-                (low, high, *(url + "%" for url in GEMINI_MEDIA_URLS)),
+                f"WHERE r.request_key IN ({placeholders}) ORDER BY r.entry_ID DESC",
+                urls,
             ).fetchall()
     except sqlite3.Error:
         return []
-    found = []
-    seen = set()
-    for _, request_key, on_disk, payload in rows:
+    found = {}
+    for request_key, on_disk, payload in rows:
+        if request_key in found:
+            continue
         try:
             if on_disk:
                 name = payload.decode() if isinstance(payload, bytes) else str(payload)
@@ -754,16 +750,11 @@ def collect_generated_media(task_id, since, until, *, cache=None, output=None, s
                 data = path.read_bytes()
             else:
                 data = bytes(payload or b"")
-        except OSError:
+        except (OSError, UnicodeError):
             continue
         kind = sniff_media(data) if 0 < len(data) <= MAX_MEDIA_BYTES else None
-        digest = hashlib.sha256(data).hexdigest()
-        if kind is None or digest in seen or digest in (skip_digests or ()):
-            continue
-        seen.add(digest)
-        found.append((data, kind, request_key))
-        if len(found) >= MAX_MEDIA_ITEMS:
-            break
+        if kind is not None:
+            found[request_key] = (data, kind)
     if not found:
         return []
     root = Path(output) if output else SUPPORT / "outputs"
@@ -771,85 +762,23 @@ def collect_generated_media(task_id, since, until, *, cache=None, output=None, s
     folder.mkdir(parents=True, exist_ok=True)
     prune_media_outputs(root, time.time())
     media = []
-    for index, (data, (mime, ext), request_key) in enumerate(found, 1):
+    seen = set()
+    for request_key in urls:
+        if request_key not in found:
+            continue
+        data, (mime, ext) = found[request_key]
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
         kind_name = "image" if mime.startswith("image/") else "file"
-        target = folder / f"gemini-{kind_name}-{index}.{ext}"
+        target = folder / f"gemini-{kind_name}-{len(media) + 1}.{ext}"
         target.write_bytes(data)
         media.append({
             "path": str(target), "name": target.name, "mime_type": mime, "bytes": len(data),
-            "digest": hashlib.sha256(data).hexdigest(), "url": request_key,
+            "digest": digest, "url": request_key,
         })
     return media
-
-
-def delivered_media_digests(db, item):
-    """Digests of media already delivered for other turns of the same conversation.
-
-    Gemini re-downloads images it rendered earlier whenever it reopens or reloads a
-    conversation, and those cached copies carry fresh timestamps. Comparing against
-    what the thread already received keeps historical pictures out of a new reply.
-    """
-    conversation = item.get("conversation_id")
-    binding = item.get("binding_id")
-    task_id = item.get("task_id")
-    digests = set()
-    if not conversation and not binding:
-        return digests
-    try:
-        rows = db.execute(
-            "SELECT item FROM task WHERE json_extract(item,'$.task_id')<>? AND "
-            "(json_extract(item,'$.conversation_id')=? OR json_extract(item,'$.binding_id')=?)",
-            (task_id, conversation or "", binding or ""),
-        ).fetchall()
-    except sqlite3.Error:
-        return digests
-    backfill = []
-    for (encoded,) in rows:
-        try:
-            previous = json.loads(encoded)
-        except (TypeError, ValueError):
-            continue
-        changed = False
-        for entry in previous.get("media") or []:
-            if not isinstance(entry, dict):
-                continue
-            digest = entry.get("digest")
-            if not digest:
-                path = entry.get("path")
-                try:
-                    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
-                except OSError:
-                    digest = None
-                if digest:
-                    entry["digest"] = digest
-                    changed = True
-            if digest:
-                digests.add(digest)
-        if changed and previous.get("task_id"):
-            backfill.append((json.dumps(previous, ensure_ascii=False), previous["task_id"]))
-    if backfill:
-        try:
-            with db:
-                db.executemany("UPDATE task SET item=? WHERE id=?", backfill)
-        except sqlite3.Error:
-            pass
-    return digests
-
-
-def fresh_turn_media(db, item, media):
-    seen = delivered_media_digests(db, item)
-    return [entry for entry in media if entry.get("digest") not in seen]
-
-
-def turn_media(db, item, since, until):
-    """Collect only media this turn produced.
-
-    Gemini re-downloads pictures from earlier turns, so the cache scan skips
-    anything this conversation already delivered before the item cap applies.
-    """
-    seen = delivered_media_digests(db, item)
-    media = collect_generated_media(item["task_id"], since, until, skip_digests=seen)
-    return [entry for entry in media if entry.get("digest") not in seen]
 
 
 def normalize_failed_reply(item):
@@ -864,6 +793,8 @@ def normalize_failed_reply(item):
 def save(db, item):
     normalize_task_anchor(item)
     normalize_failed_reply(item)
+    if item["status"] == "completed" and item.get("reply_media_urls") and "media" not in item:
+        item["media"] = collect_generated_media(item["task_id"], item["reply_media_urls"])
     native_id = item.pop("new_conversation_id", None)
     if native_id and item.get("acp_session") and not item.get("binding_id"):
         created = remember_conversation(db, {
@@ -1003,6 +934,8 @@ def resume_tracking(db, item, *, recheck_failure=False):
 def expose(item):
     item = item.copy()
     normalize_failed_reply(item)
+    if not (item["status"] == "completed" and item.get("reply_media_urls") and item.get("media")):
+        item.pop("media", None)
     return {key: val for key, val in item.items() if key not in {
         "fingerprint", "marker", "window_title", "expires_at", "conversation_id", "prompt_text", "prior_matches",
         "cached_prior_matches", "acp_delivered", "next_sidebar_lookup", "previous_prompt_id", "previous_prompt_text",
@@ -1010,7 +943,7 @@ def expose(item):
         "next_scroll_reveal", "submitted_at", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
         "native_failure_observed",
         "native_recovery_marker", "native_recovery_until", "native_recovery_next", "native_stream_sample", "recovery_tail",
-        "stop_requested",
+        "stop_requested", "reply_media_urls",
     }}
 
 
@@ -1843,11 +1776,6 @@ def record_observation(db, item, target, observed):
     if expired and observed["status"] not in TERMINAL:
         observed.update(code=observed["status"], status="timed_out")
         observed.setdefault("detail", "The task exceeded its polling deadline. It may still be running. You can keep querying the same task ID.")
-    if (observed.get("status") == "completed" and item.get("submitted_at") and "media" not in item
-            and observed.get("reply")):
-        media = turn_media(db, item, item["submitted_at"], time.time())
-        if media:
-            observed["media"] = media
     item.update(observed)
     save(db, item)
     return expose(item)
