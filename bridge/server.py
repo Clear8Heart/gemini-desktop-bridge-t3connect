@@ -790,11 +790,28 @@ def normalize_failed_reply(item):
         item["native_failure_observed"] = True
 
 
+def owned_reply_media_urls(item):
+    source = item.get("reply_media_source")
+    if item["status"] != "completed" or not isinstance(source, dict):
+        return []
+    native_id = source.get("conversation_id")
+    marker = item.get("marker")
+    if (not isinstance(native_id, str) or not native_id.startswith("sidebar.conversation.")
+            or not marker or source.get("task_marker") != marker):
+        return []
+    if item.get("conversation_id") and item["conversation_id"] != native_id:
+        return []
+    if (item.get("binding_id") or item.get("acp_session")) and (
+            item.get("conversation_id") != native_id
+            or item.get("binding_id") != conversation_binding_id(native_id)):
+        return []
+    urls = source.get("urls")
+    return [url for url in urls if isinstance(url, str) and url.startswith(GEMINI_MEDIA_URLS)] if isinstance(urls, list) else []
+
+
 def save(db, item):
     normalize_task_anchor(item)
     normalize_failed_reply(item)
-    if item["status"] == "completed" and item.get("reply_media_urls") and "media" not in item:
-        item["media"] = collect_generated_media(item["task_id"], item["reply_media_urls"])
     native_id = item.pop("new_conversation_id", None)
     if native_id and item.get("acp_session") and not item.get("binding_id"):
         created = remember_conversation(db, {
@@ -805,6 +822,19 @@ def save(db, item):
         item.update(binding_id=created["binding_id"], conversation_id=native_id)
         if item["status"] not in TERMINAL | {"timed_out"}:
             pin_conversation(item)
+    urls = owned_reply_media_urls(item)
+    if urls and item.get("binding_id") and not db.execute(
+        "SELECT 1 FROM conversation WHERE id=? AND json_extract(item, '$.conversation_id')=?",
+        (item["binding_id"], item["conversation_id"]),
+    ).fetchone():
+        urls = []
+    if urls:
+        if "media" not in item:
+            item["media"] = collect_generated_media(item["task_id"], urls)
+    else:
+        item.pop("reply_media_source", None)
+        item.pop("media", None)
+    item.pop("reply_media_urls", None)
     if item.get("acp_session") and item.get("binding_id") and item["status"] == "completed":
         prompt = item.get("prompt_text") or item.get("acp_first_prompt")
         reply = {"role": "assistant", "text": item["reply"]}
@@ -934,8 +964,11 @@ def resume_tracking(db, item, *, recheck_failure=False):
 def expose(item):
     item = item.copy()
     normalize_failed_reply(item)
-    if not (item["status"] == "completed" and item.get("reply_media_urls") and item.get("media")):
-        item.pop("media", None)
+    if media := item.pop("media", None):
+        urls = set(owned_reply_media_urls(item))
+        owned = [entry for entry in media if entry.get("url") in urls]
+        if owned:
+            item["media"] = owned
     return {key: val for key, val in item.items() if key not in {
         "fingerprint", "marker", "window_title", "expires_at", "conversation_id", "prompt_text", "prior_matches",
         "cached_prior_matches", "acp_delivered", "next_sidebar_lookup", "previous_prompt_id", "previous_prompt_text",
@@ -943,7 +976,7 @@ def expose(item):
         "next_scroll_reveal", "submitted_at", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
         "native_failure_observed",
         "native_recovery_marker", "native_recovery_until", "native_recovery_next", "native_stream_sample", "recovery_tail",
-        "stop_requested", "reply_media_urls",
+        "stop_requested", "reply_media_urls", "reply_media_source",
     }}
 
 
@@ -973,11 +1006,15 @@ def bind_conversation():
         return remember_conversation(db, snapshot)
 
 
+def conversation_binding_id(native_id):
+    return "gemini-" + hashlib.sha256(native_id.encode()).hexdigest()[:24]
+
+
 def remember_conversation(db, snapshot):
     if snapshot.get("status") not in {"ready", "running"}:
         return snapshot
     native_id = snapshot["conversation_id"]
-    binding_id = "gemini-" + hashlib.sha256(native_id.encode()).hexdigest()[:24]
+    binding_id = conversation_binding_id(native_id)
     existing = db.execute("SELECT 1 FROM conversation WHERE id=?", (binding_id,)).fetchone()
     if existing:
         return update_conversation(db, binding(db, binding_id), snapshot)

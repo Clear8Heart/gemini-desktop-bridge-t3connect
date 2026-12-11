@@ -2873,27 +2873,76 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertNotIn("media", server.call("gemini_get_result", {"task_id": "media-1"}))
         collect.assert_not_called()
 
-    def test_completed_turn_records_only_identified_media(self):
-        url = "https://lh3.googleusercontent.com/gg/current"
-        image = self.work_dir / "gemini-image-1.png"
-        image.write_bytes(b"png")
-        saved = [{"path": str(image), "name": image.name, "mime_type": "image/png", "url": url}]
-        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
-            "status": "running", "window_title": "Gemini - Media",
-        }):
-            server.call("gemini_submit_chat", {"task_id": "media-1", "message": "draw"})
-        with mock.patch.object(server, "collect_generated_media", return_value=saved) as collect, \
-             mock.patch.object(server, "invoke", return_value={
-                 "status": "completed", "reply": "Here you go", "reply_media_urls": [url]}):
-            result = server.call("gemini_get_result", {"task_id": "media-1"})
-        self.assertEqual(result["media"], saved)
-        collect.assert_called_once_with("media-1", [url])
-        text = acp.reply_with_media(result)
-        self.assertIn("Here you go", text)
-        self.assertIn(f"![Gemini 生成的图片 1](<{image}>)", text)
+    def test_completed_turn_records_only_media_owned_by_its_conversation_and_task(self):
+        url = "https://lh3.googleusercontent.com/gg/shared"
+        native_a = "sidebar.conversation.media-a"
+        native_b = "sidebar.conversation.media-b"
+        with server.journal() as db:
+            bindings = {
+                native: server.remember_conversation(db, {
+                    "status": "ready", "conversation_id": native, "title": native,
+                    "messages": [], "unreadable_rows": 0,
+                })["binding_id"] for native in (native_a, native_b)
+            }
+        for task_id, native, source_native, own_turn in (
+            ("media-a", native_a, native_a, True),
+            ("media-b-wrong-conversation", native_b, native_a, True),
+            ("media-b-wrong-task", native_b, native_b, False),
+            ("media-b", native_b, native_b, True),
+        ):
+            with self.subTest(task_id=task_id):
+                with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+                    "status": "running", "prior_matches": 0,
+                }) as submit:
+                    server.call("gemini_submit_task", {
+                        "task_id": task_id, "message": "draw", "binding_id": bindings[native],
+                    })
+                marker = submit.call_args.kwargs["marker"]
+                image = self.work_dir / f"{task_id}.png"
+                image.write_bytes(b"same image bytes in both conversations")
+                saved = [{"path": str(image), "name": image.name, "mime_type": "image/png", "url": url}]
+                with mock.patch.object(server, "collect_generated_media", return_value=saved) as collect, \
+                     mock.patch.object(server, "invoke", return_value={
+                         "status": "completed", "reply": "Here you go",
+                         "reply_media_source": {
+                             "conversation_id": source_native, "task_marker": marker if own_turn else "other",
+                             "urls": [url],
+                         },
+                     }):
+                    result = server.call("gemini_get_result", {"task_id": task_id})
+                self.assertEqual(result["reply"], "Here you go")
+                self.assertNotIn("reply_media_source", result)
+                if source_native == native and own_turn:
+                    self.assertEqual(result["media"], saved)
+                    collect.assert_called_once_with(task_id, [url])
+                    self.assertIn(f"![Gemini 生成的图片 1](<{image}>)", acp.reply_with_media(result))
+                else:
+                    collect.assert_not_called()
+                    self.assertNotIn("media", result)
+                self.assertEqual(server.call("gemini_get_result", {"task_id": task_id}).get("media"),
+                                 result.get("media"))
         self.assertEqual(acp.reply_with_media({"reply": "plain"}), "plain")
         self.assertEqual(acp.media_markdown([{"path": "relative.png", "mime_type": "image/png"},
                                              {"path": "/tmp/a>b.png", "mime_type": "image/png"}]), "")
+
+    def test_first_acp_reply_keeps_media_from_the_new_native_binding(self):
+        native = "sidebar.conversation.first-image"
+        url = "https://lh3.googleusercontent.com/gg/new"
+        saved = [{"path": str(self.work_dir / "new.png"), "mime_type": "image/png", "url": url}]
+
+        def complete(*_args, **request):
+            return {
+                "status": "completed", "reply": "", "new_conversation_id": native,
+                "reply_media_source": {"conversation_id": native, "task_marker": request["marker"], "urls": [url]},
+            }
+
+        with mock.patch.object(server, "collect_generated_media", return_value=saved) as collect, \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=complete):
+            result = server.submit("task", {"task_id": "acp-first-image", "message": "draw"}, acp_session="pending")
+        self.assertEqual(result["media"], saved)
+        collect.assert_called_once_with("acp-first-image", [url])
+        with server.read_journal() as db:
+            self.assertEqual(server.binding(db, result["binding_id"])["conversation_id"], native)
 
     def test_sync_of_legacy_turn_does_not_reattach_unattributed_images(self):
         image = self.work_dir / "old.png"
@@ -2902,9 +2951,12 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             item = {
                 "task_id": "acp-legacy-media", "status": "completed", "binding_id": "old",
                 "reply": "Completed a text task.", "expires_at": time.time() + 60,
+                "reply_media_urls": ["https://lh3.googleusercontent.com/gg/legacy"],
                 "media": [{"path": str(image), "mime_type": "image/png"}],
             }
-            server.save(db, item)
+            with db:
+                db.execute("INSERT INTO task VALUES (?, ?, 0)", (item["task_id"], json.dumps(item)))
+        self.assertNotIn("media", server.expose(item))
         self.assertEqual(acp.Agent(lambda _: None).sync_task("old", item["task_id"], threading.Event()),
                          "Completed a text task.")
 

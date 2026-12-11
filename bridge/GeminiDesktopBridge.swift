@@ -2990,20 +2990,31 @@ final class Gemini {
         }
     }
 
+    private func recordReplyMedia(_ urls: [String], conversationID: String?, in main: AXUIElement,
+                                  result: inout [String: Any]) {
+        guard !urls.isEmpty, let id = conversationID, id.hasPrefix("sidebar.conversation."),
+              let marker = request.marker, !shouldYield(), let current = mainWindow(),
+              CFEqual(current, main), isSelected(id, in: current, until: request.deadline),
+              !shouldYield() else { return }
+        let source: [String: Any] = ["conversation_id": id, "task_marker": marker, "urls": urls]
+        result["reply_media_source"] = source
+    }
+
     private func completedReply(_ copy: AXUIElement, readable reply: ReadableReply?,
-                                in main: AXUIElement, done: Bool) -> [String: Any]? {
+                                conversationID: String?, in main: AXUIElement, done: Bool,
+                                promptVerified: Bool = true) -> [String: Any]? {
         let canPressCopy = isMatchingButton(copy, ["copy-button"])
         let shouldCopy = reply == nil || reply!.needsCopy
         let copied: (text: String, markdown: String?, mediaURLs: [String])?
         if canPressCopy && shouldCopy && (reply != nil || (done && label(copy, "AXIdentifier") == "copy-button")),
-           let id = request.conversationID, isSelected(id, in: main) {
+           let id = conversationID, isSelected(id, in: main) {
             copied = copiedReply(copy, matching: reply?.text)
         } else {
             copied = nil
         }
         guard let rawText = reply?.text ?? copied?.text else { return nil }
         let text = MarkdownReply.cleanAX(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
-        let mediaURLs = (copied?.mediaURLs ?? []) + (reply?.mediaURLs ?? [])
+        let mediaURLs = promptVerified ? (copied?.mediaURLs ?? []) + (reply?.mediaURLs ?? []) : []
         guard !text.isEmpty || !mediaURLs.isEmpty else { return nil }
         if isGeminiFailurePlaceholder(text) {
             return turnFailure(in: [], replyText: text, title: label(main))
@@ -3012,7 +3023,7 @@ final class Gemini {
         if let markdown = copied?.markdown ?? reply?.markdown, !markdown.isEmpty, markdown != text {
             completed["reply_markdown"] = markdown
         }
-        if !mediaURLs.isEmpty { completed["reply_media_urls"] = mediaURLs }
+        recordReplyMedia(mediaURLs, conversationID: conversationID, in: main, result: &completed)
         return completed
     }
 
@@ -3030,7 +3041,10 @@ final class Gemini {
                 continue
             }
             if replyFingerprint(reply.text) == baseline {
-                return candidate.flatMap { completedReply($0.0, readable: $0.1, in: main, done: true) }
+                return candidate.flatMap {
+                    completedReply($0.0, readable: $0.1, conversationID: request.conversationID,
+                                   in: main, done: true, promptVerified: false)
+                }
             }
             guard candidate == nil else { return nil }
             candidate = (copy, reply)
@@ -3083,6 +3097,7 @@ final class Gemini {
                                   marker: String? = nil, sidebarStatus: SidebarTaskStatus = .unlabelled) throws -> [String: Any]? {
         guard let main = mainWindow() else { return nil }
         let deadline = request.deadline - 1.5
+        if let id = request.conversationID, !isSelected(id, in: main, until: deadline) { return nil }
         let waiting = ["status": "result_unavailable", "detail": "Gemini did not finish exposing this turn before the read deadline."]
         var rows: [AXUIElement] = []
         var controls: [AXUIElement] = []
@@ -3284,7 +3299,8 @@ final class Gemini {
             }
             let meta = rowMeta[rowIndex]
             if let footer = meta.footer,
-               let result = completedReply(footer, readable: meta.reply, in: main, done: done) {
+               let result = completedReply(footer, readable: meta.reply,
+                                           conversationID: request.conversationID, in: main, done: done) {
                 return result
             }
         case .waitingForInput:
@@ -3326,7 +3342,8 @@ final class Gemini {
                         stoppedResponseFooter(in: content),
                       let reply = readableReply(content, copy: replyFooter),
                       turnFailure(in: content, replyText: reply.text, title: title) == nil,
-                      var result = completedReply(replyFooter, readable: reply, in: main, done: done) else { continue }
+                      var result = completedReply(replyFooter, readable: reply, conversationID: request.conversationID,
+                                                  in: main, done: done) else { continue }
                 let markdown = result["reply_markdown"] as? String ?? reply.markdown
                 result["reply_markdown"] = "> 来自 Gemini 原生会话的「\(continuation.prompt)」续接。\n\n" + markdown
                 result["reply_to_native_prompt"] = continuation.prompt
@@ -3353,9 +3370,13 @@ final class Gemini {
 
     private func observation(marker: String) -> [String: Any]? {
         guard let main = mainWindow() else { return nil }
-        let selected = request.captureConversation == true
-            ? selectedConversation(main).map { label($0, "AXIdentifier") }
-            : nil
+        let selected: String?
+        if let id = request.conversationID {
+            guard isSelected(id, in: main, until: request.deadline) else { return nil }
+            selected = id
+        } else {
+            selected = selectedConversation(main).map { label($0, "AXIdentifier") }
+        }
         let items = nodes(main, deadline: request.deadline, interrupted: shouldYield)
         guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline,
               let promptIndex = items.firstIndex(where: { isPrompt($0, marker: marker) }) else { return nil }
@@ -3371,7 +3392,11 @@ final class Gemini {
             }
         }
         let tail = items.dropFirst(promptIndex + 1)
-        let nextPrompt = tail.firstIndex { isPrompt($0, marker: "[Gemini Bridge ") }
+        let nextPrompt = tail.firstIndex {
+            isPrompt($0, marker: "[Gemini Bridge ") ||
+                (label($0, "AXIdentifier").hasPrefix("userMessage.") &&
+                    !labels($0).contains(where: isNativeQuestionAnswerSummary))
+        }
         let turnItems = nextPrompt.map { tail[..<$0] } ?? tail
         let copy = turnItems.last { item in
             guard isMatchingButton(item, ["copy-button"]), let row = ancestorRow(item) else { return false }
@@ -3413,7 +3438,7 @@ final class Gemini {
                     result["status"] = "completed"
                     result["reply"] = cleanText
                     if !reply.markdown.isEmpty, reply.markdown != cleanText { result["reply_markdown"] = reply.markdown }
-                    if !reply.mediaURLs.isEmpty { result["reply_media_urls"] = reply.mediaURLs }
+                    recordReplyMedia(reply.mediaURLs, conversationID: selected, in: main, result: &result)
                 } else {
                     result = [
                         "status": "task_failed",
@@ -3432,12 +3457,13 @@ final class Gemini {
             }
         } else if stop == nil && (complete != nil || ((request.mode == "chat" || request.conversationID != nil) && copy != nil)) {
             if request.mode == "task", let copy,
-               let completed = completedReply(copy, readable: taskReply, in: main, done: complete != nil) {
+               let completed = completedReply(copy, readable: taskReply, conversationID: selected,
+                                              in: main, done: complete != nil) {
                 result = completed
             } else if let reply = chatReply {
                 result["status"] = "completed"
                 result["reply"] = reply.text
-                if !reply.mediaURLs.isEmpty { result["reply_media_urls"] = reply.mediaURLs }
+                recordReplyMedia(reply.mediaURLs, conversationID: selected, in: main, result: &result)
             } else {
                 result["status"] = "result_unavailable"
                 result["detail"] = "Gemini marked the task completed but no readable response was exposed. Query again."
