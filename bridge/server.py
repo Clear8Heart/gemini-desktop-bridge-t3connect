@@ -893,7 +893,7 @@ def save(db, item):
             (item["task_id"], json.dumps(item, ensure_ascii=False),
              item["status"] not in TERMINAL | {"timed_out"} and not item.get("binding_id")),
         )
-    if item["status"] in TERMINAL and item.get("files") and item["task_id"].startswith("acp-"):
+    if item["status"] in TERMINAL and item["task_id"].startswith("acp-"):
         shutil.rmtree(SUPPORT / "acp-attachments" / item["task_id"], ignore_errors=True)
     if (item.get("conversation_id") and item["status"] in TERMINAL | {"timed_out"}
             and item.get("code") != "native_recovery_exhausted"):

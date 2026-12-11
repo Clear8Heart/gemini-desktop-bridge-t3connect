@@ -6,6 +6,9 @@ precondition(isAttachmentUploadRetry(
 precondition(isAttachmentUploadRetry(
     role: "AXButton", description: "Retry upload", help: uploaded, target: uploaded
 ))
+precondition(isAttachmentUploadRetry(
+    role: "AXButton", description: "重试上传", help: uploaded, target: uploaded
+))
 precondition(!isAttachmentUploadRetry(
     role: "AXButton", description: "重新尝试上传", help: "other.png", target: uploaded
 ))

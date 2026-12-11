@@ -1181,7 +1181,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(request["files"], [])
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
-    def test_acp_stages_a_long_handoff_and_an_embedded_artifact(self):
+    def test_acp_uploads_a_long_handoff_when_no_shared_path_is_available(self):
         session = "bound"
         thread = acp.THREAD_PREFIX + session
         with server.journal() as db:
@@ -1189,7 +1189,7 @@ class ServerTest(unittest.TestCase):
                 "binding_id": session, "conversation_id": "sidebar.conversation.example",
                 "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
             })
-        long_history = "Historical details. " * 700
+        long_history = "Historical details. " * 900
         prompt = (
             f"Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: {thread}.\n\n"
             f"[Historical assistant; assistant_message; thread={thread}; run=test; item=item; provider-thread=sol; status=completed]\n"
@@ -1212,6 +1212,49 @@ class ServerTest(unittest.TestCase):
             ], threading.Event())
         self.assertEqual(files["result.md"], "artifact")
         self.assertIn(long_history.strip(), files["t3-code-handoff.md"])
+        self.assertEqual(list((self.support / "acp-attachments").iterdir()), [])
+
+    def test_acp_uses_paths_for_shared_images_and_the_long_handoff(self):
+        session = "bound"
+        thread = acp.THREAD_PREFIX + session
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": session, "conversation_id": "sidebar.conversation.example",
+                "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+            })
+        root = self.support
+        image = root / "Screenshot with spaces.png"
+        image.write_bytes(b"image")
+        outside = self.work_dir / "outside.png"
+        outside.write_bytes(b"outside image")
+        history = "Earlier details. " * 1100
+        prompt = (
+            f"Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: {thread}.\n\n"
+            f"[Historical assistant; assistant_message; thread={thread}; run=test; item=prior; provider-thread=sol; status=completed]\n"
+            f"{history}\n\nUser message:\nInspect both images"
+        )
+
+        def helper(*_args, **request):
+            self.assertEqual(request["sharedFolder"], str(root))
+            self.assertEqual(request["files"], [str(outside.resolve())])
+            self.assertIn(str(image.resolve()), request["message"])
+            self.assertNotIn("Read the attached t3-code-handoff.md", request["message"])
+            self.assertIn("Inspect both images", request["message"])
+            handoff, = (self.support / "acp-attachments").glob("*/t3-code-handoff.md")
+            self.assertIn(str(handoff), request["message"])
+            self.assertIn(history.strip(), handoff.read_text())
+            return {"status": "completed", "reply": "ready"}
+
+        frames = []
+        with mock.patch.object(server, "default_shared_folder", return_value=str(root)), \
+             mock.patch.object(server, "read_shared_folders", return_value={str(root): "Shared"}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=helper):
+            acp.Agent(frames.append).prompt(1, session, [
+                {"type": "text", "text": prompt},
+                {"type": "resource_link", "uri": image.as_uri()},
+                {"type": "resource_link", "uri": outside.as_uri()},
+            ], threading.Event())
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
         self.assertEqual(list((self.support / "acp-attachments").iterdir()), [])
 
     def test_acp_retries_a_busy_submission_with_the_same_task_id(self):

@@ -90,7 +90,8 @@ func label(_ item: AXUIElement, _ key: String = "AXTitle") -> String {
 func isAttachmentUploadRetry(role: String, description: String, help: String, target: String) -> Bool {
     let description = description.lowercased()
     return role == "AXButton" && help == target &&
-        (description.contains("重新尝试上传") || description.contains("retry upload"))
+        ["重新尝试上传", "重试上传", "retry upload", "retry attachment"]
+            .contains(where: description.contains)
 }
 
 func isAttachmentUploadWarning(role: String, value: String, help: String, target: String) -> Bool {
@@ -817,7 +818,8 @@ final class Gemini {
         }
     }
 
-    private func hover(_ item: AXUIElement) throws {
+    @discardableResult
+    private func hover(_ item: AXUIElement) throws -> CGPoint {
         guard Date().timeIntervalSince1970 < request.deadline else {
             throw BridgeError("ui_deadline", "The desktop operation ran out of time.")
         }
@@ -849,6 +851,7 @@ final class Gemini {
             mouseButton: .left
         )?.post(tap: .cghidEventTap)
         sleepBriefly()
+        return center
     }
 
     private func key(_ code: CGKeyCode, flags: CGEventFlags = [],
@@ -2682,15 +2685,16 @@ final class Gemini {
             }
         }
         func attachmentElement(_ target: String, role: String, in items: [AXUIElement]) -> AXUIElement? {
-            items.first {
-                label($0, "AXRole") == role && label($0, "AXHelp") == target
+            items.first { element in
+                label(element, "AXRole") == role &&
+                    ["AXHelp", "AXTitle", "AXDescription", "AXValue"].contains { label(element, $0) == target }
             }
         }
         func uploadRetryButton(_ target: String, in items: [AXUIElement]) -> AXUIElement? {
             items.first {
                 isAttachmentUploadRetry(
                     role: label($0, "AXRole"),
-                    description: label($0, "AXDescription"),
+                    description: labels($0).joined(separator: " "),
                     help: label($0, "AXHelp"),
                     target: target
                 )
@@ -2707,10 +2711,46 @@ final class Gemini {
                 )
             }
         }
+        func retryUpload(_ target: String, in items: [AXUIElement]) throws -> Bool {
+            if let retry = uploadRetryButton(target, in: items) {
+                try press(retry, verifyEffect: true, beforeAction: checkTarget)
+                return true
+            }
+            guard let image = attachmentElement(target, role: "AXImage", in: items) else { return false }
+            try activateGemini()
+            try checkTarget()
+            let point = try hover(image)
+            let current = pickerElements
+            if let retry = uploadRetryButton(target, in: current) {
+                try press(retry, verifyEffect: true, beforeAction: checkTarget)
+                return true
+            }
+            guard let visible = attachmentElement(target, role: "AXImage", in: current), CFEqual(image, visible),
+                  uploadFailed(target, in: current) else { return false }
+            try checkTarget()
+            try checkCancellation()
+            for event in [CGEventType.leftMouseDown, .leftMouseUp] {
+                CGEvent(mouseEventSource: nil, mouseType: event, mouseCursorPosition: point,
+                        mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            do {
+                return try waitFor("attachment_retry_no_effect", "Gemini did not restart the upload.", seconds: 1.5) {
+                    let controls = self.pickerElements
+                    return attachmentElement(target, role: "AXBusyIndicator", in: controls) != nil ||
+                        !uploadFailed(target, in: controls) ? true : nil
+                }
+            } catch let error as BridgeError where error.code == "attachment_retry_no_effect" {
+                return false
+            }
+        }
         func removeAttachment(_ target: String) throws {
             let controls = pickerElements
-            guard let image = attachmentElement(target, role: "AXImage", in: controls) else { return }
-            try hover(image)
+            try checkTarget()
+            if let chip = attachmentElement(target, role: "AXImage", in: controls) ??
+                attachmentElement(target, role: "AXStaticText", in: controls) {
+                try activateGemini()
+                try hover(chip)
+            }
             let remove = try waitFor(
                 "attachment_remove_missing",
                 "Gemini did not expose the remove control for the failed attachment.",
@@ -2718,19 +2758,21 @@ final class Gemini {
             ) {
                 self.pickerElements.first {
                     let role = label($0, "AXRole")
-                    let description = label($0, "AXDescription").lowercased()
+                    let description = labels($0).joined(separator: " ").lowercased()
                     return role == "AXButton" && label($0, "AXHelp") == target &&
-                        (description == "移除附件" || description == "remove attachment")
+                        (description.contains("移除附件") || description.contains("remove attachment"))
                 }
             }
-            try press(remove, verifyEffect: true)
+            try press(remove, verifyEffect: true, beforeAction: checkTarget)
             _ = try waitFor(
                 "attachment_remove_failed",
                 "Gemini did not remove the failed attachment.",
                 seconds: 4
             ) {
                 let current = self.pickerElements
-                return attachmentElement(target, role: "AXImage", in: current) == nil ? true : nil
+                return ["AXImage", "AXStaticText", "AXBusyIndicator"].allSatisfy {
+                    attachmentElement(target, role: $0, in: current) == nil
+                } ? true : nil
             } as Bool
         }
         func reattach(_ source: String) throws -> String {
@@ -2754,12 +2796,9 @@ final class Gemini {
             let uploadDeadline = min(request.deadline - 2, Date().timeIntervalSince1970 + 300)
             var attempts: [String: Int] = [:]
             while true {
+                try checkCancellation()
+                try checkTarget()
                 let controls = pickerElements
-                if let control = button(controls, ["send_button"]),
-                   (attr(control, "AXEnabled") as? Bool) == true {
-                    send = control
-                    break
-                }
                 if let index = stagedAttachments.firstIndex(where: {
                     uploadFailed($0.target, in: controls)
                 }) {
@@ -2767,9 +2806,7 @@ final class Gemini {
                     let attempt = attempts[attachment.source, default: 0]
                     if attempt < 2 {
                         attempts[attachment.source] = attempt + 1
-                        if let retry = uploadRetryButton(attachment.target, in: controls) {
-                            try press(retry, verifyEffect: true)
-                        } else {
+                        if try !retryUpload(attachment.target, in: controls) {
                             try removeAttachment(attachment.target)
                             let replacement = try reattach(attachment.source)
                             stagedAttachments[index].target = replacement
@@ -2792,6 +2829,13 @@ final class Gemini {
                                 ? "The attachment was left in the composer for a manual retry."
                                 : "The failed attachment was removed; resend the task.")
                     )
+                }
+                if !stagedAttachments.contains(where: {
+                    attachmentElement($0.target, role: "AXBusyIndicator", in: controls) != nil
+                }), let control = button(controls, ["send_button"]),
+                    (attr(control, "AXEnabled") as? Bool) == true {
+                    send = control
+                    break
                 }
                 guard Date().timeIntervalSince1970 < uploadDeadline else {
                     throw BridgeError(

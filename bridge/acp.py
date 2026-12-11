@@ -56,8 +56,6 @@ T3_ATTACHMENT = re.compile(
 )
 T3_THREAD_CONTEXT = re.compile(r'(?ms)^<context kind="thread" id="[^"\n]+">\n(.*?)\n</context>[ \t]*$')
 THREAD_CONTEXT_CHARS = 10_000
-HANDOFF_INLINE_CHARS = 12_000
-HANDOFF_INLINE_BYTES = HANDOFF_INLINE_CHARS
 HANDOFF_DIFF_BYTES = 128 * 1024
 MAX_EMBEDDED_BYTES = 10 * 1024 * 1024
 WATCH_LABEL = "local.gemini-desktop-bridge.watch"
@@ -604,6 +602,21 @@ def t3_saved_attachments(message, files):
     return T3_ATTACHMENT.sub(attach, message).rstrip()
 
 
+def shared_path_refs(files, folder, available_chars):
+    if not folder:
+        return files, ""
+    root = Path(folder).resolve()
+    paths = [file for file in files if Path(file).resolve().is_relative_to(root)]
+    if not paths:
+        return files, ""
+    suffix = "\n\nRead these local files from the Gemini shared folder using their absolute paths:\n" + "\n".join(
+        f"- {json.dumps(path, ensure_ascii=False)}" for path in paths
+    )
+    if len(suffix) > available_chars:
+        return files, ""
+    return [file for file in files if file not in paths], suffix
+
+
 def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
     previous_text = map(server.message_identity, previous)
     current_text = map(server.message_identity, messages)
@@ -1005,7 +1018,25 @@ class Agent:
             message = t3_saved_attachments(message, files)
             with self.state_lock:
                 cwd = self.working_directories.get(session)
+                selected_folder = self.folder_selections.get(session)
+            if selected_folder is None and binding:
+                with server.read_journal() as db:
+                    if db is not None:
+                        selected_folder = server.binding(db, binding).get("acp_folder")
+            folder_path = None
+            if selected_folder not in (None, DEFAULT_FOLDER["value"]):
+                folder = task_folders().get(selected_folder)
+                if folder is None:
+                    raise ValueError("The selected folder is no longer in Gemini Desktop’s shared folder list.")
+                folder_path = folder[0]
+            default_folder = server.default_shared_folder() if selected_folder is None else None
+            path_folder = folder_path or (default_folder if default_folder in server.read_shared_folders() else None)
             reference_suffix = "\n\nReferenced resources:\n" + "\n".join(references) if references else ""
+            files, path_suffix = shared_path_refs(
+                files, path_folder, server.MAX_MESSAGE_CHARS - len(message) - len(reference_suffix)
+            )
+            reference_suffix += path_suffix
+            using_shared_paths = bool(path_suffix)
             message = expand_t3_thread_references(
                 message, cwd=None if history else cwd, reserved_chars=len(reference_suffix)
             )
@@ -1016,17 +1047,21 @@ class Agent:
                 handoff = "\n\n".join(history)
                 inline = handoff + "\n\nCurrent request:\n" + message
                 fits_prompt = len(inline) + len(reference_suffix) <= server.MAX_MESSAGE_CHARS
-                prefer_attachment = binding and len(handoff) > HANDOFF_INLINE_CHARS
-                if (not fits_prompt or prefer_attachment) and len(files) < server.FILES["maxItems"]:
+                pack = staging / "t3-code-handoff.md"
+                handoff_by_path = bool(path_folder and pack.resolve().is_relative_to(Path(path_folder).resolve()))
+                if not fits_prompt and (handoff_by_path or len(files) < server.FILES["maxItems"]):
                     staging.mkdir(parents=True, exist_ok=True)
                     if staging.is_symlink() or not staging.is_dir():
                         raise ValueError("The ACP attachment staging path is not a directory.")
-                    pack = staging / "t3-code-handoff.md"
                     with pack.open("x", encoding="utf-8") as output:
                         output.write("# T3 Code handoff\n\n" + handoff + "\n")
-                    files.append(str(pack))
-                    message = "Read the attached t3-code-handoff.md for the work since this Gemini task last ran." \
-                              + "\n\nCurrent request:\n" + message
+                    if handoff_by_path:
+                        using_shared_paths = True
+                        source = f"the local file {json.dumps(str(pack), ensure_ascii=False)} from the Gemini shared folder"
+                    else:
+                        files.append(str(pack))
+                        source = "the attached t3-code-handoff.md"
+                    message = f"Read {source} for the work since this Gemini task last ran.\n\nCurrent request:\n{message}"
                 else:
                     message = inline
             message += reference_suffix
@@ -1045,21 +1080,12 @@ class Agent:
                 args["model"] = selected["label"]
             if effort != "default":
                 args["effort"] = effort
-            with self.state_lock:
-                selected_folder = self.folder_selections.get(session)
-            if selected_folder is None and binding:
-                with server.read_journal() as db:
-                    if db is not None:
-                        selected_folder = server.binding(db, binding).get("acp_folder")
             if selected_folder == DEFAULT_FOLDER["value"]:
                 if not binding:
                     args["shared_folder"] = "current"
-            elif selected_folder is not None:
-                folder = task_folders().get(selected_folder)
-                if folder is None:
-                    raise ValueError("The selected folder is no longer in Gemini Desktop’s shared folder list.")
-                args["shared_folder"] = folder[0]
-            if not binding and not args.get("shared_folder") and not server.default_shared_folder():
+            elif folder_path or using_shared_paths:
+                args["shared_folder"] = folder_path or path_folder
+            if not binding and not args.get("shared_folder") and not default_folder:
                 raise ValueError("Choose a Gemini shared folder before starting a native task.")
             deadline = time.monotonic() + UI_QUEUE_SECONDS
             prior_turn_deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
