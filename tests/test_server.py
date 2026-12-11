@@ -1,3 +1,4 @@
+import contextlib
 import fcntl
 import hashlib
 from datetime import datetime, timezone
@@ -912,6 +913,58 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("Host-only context", sent[0]["message"])
         self.assertEqual(sent[1]["message"], "Continue")
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+    def test_acp_forwards_messages_from_the_t3_thread_chip(self):
+        session = "bound"
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": session, "conversation_id": "sidebar.conversation.current",
+                "messages": [], "unreadable_rows": 0, "title": "Task", "updated_at": time.time(),
+            })
+        userdata = self.work_dir / "userdata"
+        userdata.mkdir()
+        (userdata / "environment-id").write_text("local-environment\n", encoding="utf-8")
+        with contextlib.closing(sqlite3.connect(userdata / "statev2.sqlite")) as db, db:
+            db.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id, title, deleted_at)")
+            db.executemany("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL)", [
+                ("ui-thread", "UI review"), ("other-thread", "Other review"),
+            ])
+            db.execute("CREATE TABLE orchestration_v2_projection_messages "
+                       "(message_id, thread_id, role, streaming, created_at, payload_json)")
+            db.executemany("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)", [
+                (1, "ui-thread", "user", 0, 1, json.dumps({"text": "Keep the existing motion and verify all three screens."})),
+                (2, "ui-thread", "assistant", 0, 2, json.dumps({"text": "The desktop layout clipped the upload button."})),
+                (3, "ui-thread", "assistant", 1, 3, json.dumps({"text": "Unfinished response"})),
+                (4, "other-thread", "user", 0, 4, json.dumps({"text": "Unrelated message"})),
+            ])
+        prompt = (
+            'Upgrade the UI loop.[Thread: UI review; ref=thread_ui-thread]\n\n'
+            '<t3_context version="1">\n<context kind="thread" id="thread_ui-thread">\n'
+            'title: UI review\nthreadId: ui-thread\nenvironmentId: local-environment\n'
+            'Read its history with t3_thread_read.\n</context>\n</t3_context>'
+        )
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.working_directories[session] = str(self.work_dir)
+        with mock.patch.object(acp, "t3_userdata", return_value=userdata), \
+             mock.patch.object(server, "invoke_with_foreground_recovery",
+                               return_value={"status": "completed", "reply": "ready"}) as submit:
+            agent.prompt(1, session, [{"type": "text", "text": prompt}], threading.Event())
+            forwarded = submit.call_args.kwargs["message"]
+            self.assertIn("Upgrade the UI loop.", forwarded)
+            self.assertIn("Keep the existing motion and verify all three screens.", forwarded)
+            self.assertIn("The desktop layout clipped the upload button.", forwarded)
+            self.assertIn(str(self.work_dir), forwarded)
+            self.assertNotIn("t3_thread_read", forwarded)
+            self.assertNotIn("Unfinished response", forwarded)
+            self.assertNotIn("Unrelated message", forwarded)
+            self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
+            submit.reset_mock()
+            remote_prompt = prompt.replace("environmentId: local-environment", "environmentId: another-machine")
+            agent.prompt(2, session, [{"type": "text", "text": remote_prompt}], threading.Event())
+            submit.assert_not_called()
+            self.assertIn("another-machine", frames[-1]["error"]["message"])
 
     def test_acp_embedded_attachment_name_cannot_escape_staging(self):
         staging = self.support / "acp-attachments" / "acp-path-test"

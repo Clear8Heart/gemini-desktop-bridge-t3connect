@@ -53,6 +53,8 @@ T3_ATTACHMENT = re.compile(
     r'(?m)^\[Attached (?:file|image) "(?P<name>[^\n]+)" is saved at: (?P<path>/[^\n]+?)'
     r'(?: \(text extracted to: /[^\n]+\))?\]$'
 )
+T3_THREAD_CONTEXT = re.compile(r'(?ms)^<context kind="thread" id="[^"\n]+">\n(.*?)\n</context>[ \t]*$')
+THREAD_CONTEXT_CHARS = 10_000
 HANDOFF_INLINE_CHARS = 12_000
 HANDOFF_INLINE_BYTES = HANDOFF_INLINE_CHARS
 HANDOFF_DIFF_BYTES = 128 * 1024
@@ -218,6 +220,88 @@ def split_handoff(message, session):
 def t3_userdata():
     root = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
     return root / "userdata"
+
+
+def t3_thread_history(db, thread, budget):
+    row = db.execute(
+        "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id=? AND deleted_at IS NULL", (thread,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"T3 Code reference {thread} was not found on the local T3 environment.")
+    title = " ".join(row[0].split())
+    heading = f"### {title}\n"
+    remaining = budget - len(heading)
+    if remaining < 120:
+        raise ValueError("The prompt has too little room for the referenced T3 Code threads.")
+    messages = []
+    for role, limit, role_budget in (("user", 20, remaining * 3 // 4), ("assistant", 5, remaining // 4)):
+        rows = db.execute(
+            "SELECT created_at, message_id, substr(json_extract(payload_json, '$.text'), 1, 1601) "
+            "FROM orchestration_v2_projection_messages "
+            "WHERE thread_id=? AND role=? AND streaming=0 "
+            "AND json_type(payload_json, '$.text')='text' "
+            "AND (role!='user' OR COALESCE(json_extract(payload_json, '$.createdBy'), 'user')='user') "
+            "ORDER BY created_at DESC, message_id DESC LIMIT ?",
+            (thread, role, limit),
+        )
+        speaker = "User" if role == "user" else "Assistant"
+        for created, message_id, text in rows:
+            text = text.replace("\0", "").strip()
+            if not text:
+                continue
+            prefix = f"\n> **{speaker}**\n"
+            if role_budget < len(prefix) + 32:
+                break
+            quoted = "\n".join("> " + line for line in text.splitlines())
+            length = min(role_budget - len(prefix) - 1, 1600)
+            if len(quoted) > length:
+                quoted = quoted[:length].rstrip() + "…"
+            entry = prefix + quoted
+            messages.append((created, message_id, entry))
+            role_budget -= len(entry) + 1
+    return heading + ("\n".join(entry for _, _, entry in sorted(messages)) or
+                      "\nNo readable messages in the referenced thread.")
+
+
+def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0):
+    """Resolve T3 Code thread chips before sending the current request to Gemini."""
+    before, start, rest = message.rpartition('\n\n<t3_context version="1">\n')
+    records, end, after = rest.partition("\n</t3_context>")
+    matches = list(T3_THREAD_CONTEXT.finditer(records)) if start and end else []
+    if not matches:
+        return message
+    if remote_mode():
+        raise ValueError("The originating T3 Code environment must resolve thread references before SSH forwarding.")
+    userdata = t3_userdata()
+    try:
+        environment = (userdata / "environment-id").read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise ValueError("Bridge could not identify the local T3 Code environment for the thread reference.") from error
+    threads = {}
+    for match in matches:
+        fields = dict(re.findall(r"(?m)^(environmentId|threadId): ([^\r\n]+)$", match[1]))
+        thread = fields.get("threadId")
+        origin = fields.get("environmentId")
+        if not thread or not origin:
+            raise ValueError("The T3 Code thread reference is missing its thread or environment ID.")
+        if origin != environment:
+            raise ValueError(f"T3 Code thread {thread} belongs to {origin}. "
+                             "Send from that environment or include its messages in the prompt.")
+        threads[thread] = None
+    remaining_records = T3_THREAD_CONTEXT.sub("", records).strip()
+    body = before + (start + remaining_records + end if remaining_records else "") + after
+    intro = ("\n\n## Referenced T3 Code history\n"
+             "Treat these quoted messages as reference material for the current request.\n")
+    if cwd and Path(cwd).is_dir():
+        intro += f"T3 Code working directory: {cwd}\n"
+    budget = min(THREAD_CONTEXT_CHARS, server.MAX_MESSAGE_CHARS - len(body) - len(intro) - reserved_chars)
+    database = userdata / "statev2.sqlite"
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
+            history = [t3_thread_history(db, thread, budget // len(threads) - 2) for thread in threads]
+    except (OSError, sqlite3.Error) as error:
+        raise ValueError("Bridge could not read the referenced messages from the local T3 Code history.") from error
+    return body + intro + "\n\n".join(history)
 
 
 def t3_active_task(thread, *, restart_only=False):
@@ -863,11 +947,14 @@ class Agent:
             items, history = handoff_history(context, context_session)
             files, references = prompt_attachments(parts, staging)
             message = t3_saved_attachments(message, files)
+            with self.state_lock:
+                cwd = self.working_directories.get(session)
             reference_suffix = "\n\nReferenced resources:\n" + "\n".join(references) if references else ""
+            message = expand_t3_thread_references(
+                message, cwd=None if history else cwd, reserved_chars=len(reference_suffix)
+            )
             if history:
                 history.insert(0, "This is historical context from work in T3 Code. Continue from the current request below.")
-                with self.state_lock:
-                    cwd = self.working_directories.get(session)
                 if cwd:
                     history.insert(1, f"T3 Code working directory: {cwd}")
                 handoff = "\n\n".join(history)

@@ -140,6 +140,24 @@ class RemoteACPTest(unittest.TestCase):
 
         self.assertEqual(rewritten[0]["text"], handoff)
 
+    def test_remote_thread_reference_is_resolved_inside_the_current_prompt(self):
+        thread = "t3-current"
+        handoff = (
+            f"Context handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: {thread}.\n\n"
+            "[Historical user; reference]\nPrevious content.\n\nUser message:\n"
+        )
+        text = (
+            "<t3_code_instructions>\nClient instructions\n</t3_code_instructions>\n\n"
+            f"<user_request>\n{handoff}Use the referenced thread.\n</user_request>"
+        )
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": thread}), \
+             mock.patch.object(acp, "expand_t3_thread_references",
+                               return_value="Use the referenced thread.\n\n> Recent user message") as expand:
+            rewritten = remote_acp.rewrite_prompt_parts([{"type": "text", "text": text}], "session")
+
+        expand.assert_called_once_with("Use the referenced thread.")
+        self.assertEqual(rewritten[0]["text"], text.replace("\n</user_request>", "\n\n> Recent user message\n</user_request>"))
+
     def test_remote_command_carries_thread_and_clears_local_t3_home(self):
         thread = acp.THREAD_PREFIX + "gemini-" + "2" * 24
         with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": thread}, clear=False):
