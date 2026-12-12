@@ -296,6 +296,97 @@ class RemoteACPTest(unittest.TestCase):
         self.assertEqual(error["error"]["code"], -32000)
         self.assertIn("sessionId", error["error"]["message"])
 
+    def test_remote_tunnel_reconnects_and_reattaches_inflight_prompt_via_sync(self):
+        import io
+        import time
+
+        class FakeProc:
+            def __init__(self, responses, exit_code):
+                self.written = []
+                self.stdin = self
+                self._responses = list(responses)
+                self._exit_code = exit_code
+                self.returncode = None
+                self._done = False
+                self.stdout = self._iter_stdout()
+                self.stderr = io.BytesIO(b"")
+
+            def write(self, data):
+                self.written.append(data.decode("utf-8") if isinstance(data, bytes) else data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.returncode = self._exit_code
+                self._done = True
+
+            def _iter_stdout(self):
+                for item in self._responses:
+                    yield (json.dumps(item) + "\n").encode("utf-8")
+                self.returncode = self._exit_code
+                self._done = True
+
+            def poll(self):
+                return self.returncode if self._done else None
+
+            def wait(self, timeout=None):
+                while not self._done:
+                    time.sleep(0.01)
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = self._exit_code
+                self._done = True
+
+        session_id = "gemini-" + "a" * 24
+        # Child 1 receives initialize, session/load, session/prompt(id=3), then drops with exit code 255
+        child1 = FakeProc([
+            {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+            {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": session_id}},
+        ], exit_code=255)
+        # Child 2 receives replayed initialize, session/load, and /sync reattach with original id=3
+        child2 = FakeProc([
+            {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}},
+        ], exit_code=0)
+        children = iter([child1, child2])
+
+        class ControlledStdin:
+            def __init__(self, lines):
+                self._lines = lines
+
+            def __iter__(self):
+                for line in self._lines:
+                    yield line
+                # Keep stdin open until child2 finishes so tunnel does not see EOF before reconnect
+                while not child2._done:
+                    time.sleep(0.02)
+
+        in_lines = [
+            (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n").encode("utf-8"),
+            (json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": session_id}}) + "\n").encode("utf-8"),
+            (json.dumps({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "Run long task"}]},
+            }) + "\n").encode("utf-8"),
+        ]
+        out_buf = io.BytesIO()
+        opts = remote_acp.parser().parse_args(["--host", "win-mac"])
+        tunnel = remote_acp.RemoteTunnel(opts, popen=lambda *a, **k: next(children))
+        with mock.patch.object(sys, "stdin", ControlledStdin(in_lines)), \
+             mock.patch.object(sys, "stdout", out_buf), \
+             mock.patch.object(remote_acp, "RECONNECT_BACKOFF_SECONDS", (0.01,)):
+            rc = tunnel.run()
+
+        self.assertEqual(rc, 0)
+        replayed = [json.loads(line) for line in child2.written]
+        methods = [m["method"] for m in replayed]
+        self.assertEqual(methods, ["initialize", "session/load", "session/prompt"])
+        self.assertEqual(replayed[2]["id"], 3)
+        self.assertEqual(replayed[2]["params"]["prompt"], [{"type": "text", "text": "/sync"}])
+        delivered = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(delivered[-1], {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+
 
 if __name__ == "__main__":
     unittest.main()

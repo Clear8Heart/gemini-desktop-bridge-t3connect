@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Health check, AX contract self-test, and dual-host drift diagnostics for Gemini Desktop Bridge."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+
+import acp
+import server
+import state_machine
+
+TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "doctor.py")
+
+
+def file_hashes(directory):
+    root = Path(directory)
+    result = {}
+    for name in TRACKED_FILES:
+        path = root / name
+        if path.is_file():
+            result[name] = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        else:
+            result[name] = None
+    return result
+
+
+def check_daemon_socket():
+    sock_path = server.daemon_socket_path()
+    if not sock_path.exists():
+        return {"ok": False, "path": str(sock_path), "detail": "bridge.sock not found"}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(str(sock_path))
+        return {"ok": True, "path": str(sock_path)}
+    except OSError as error:
+        return {"ok": False, "path": str(sock_path), "detail": str(error)}
+
+
+def check_tasks_and_events(limit_events=15):
+    now = time.time()
+    active_tasks = []
+    orphaned_tasks = []
+    recent_events = []
+    with server.read_journal() as db:
+        if db is None:
+            return {"db_exists": False, "active_tasks": [], "orphaned_tasks": [], "recent_events": []}
+        rows = db.execute(
+            "SELECT id, item FROM task WHERE json_extract(item, '$.status') NOT IN "
+            "('completed', 'task_failed', 'not_submitted', 'released', 'timed_out') ORDER BY rowid DESC"
+        ).fetchall()
+        for task_id, encoded in rows:
+            item = json.loads(encoded)
+            owner_pid = item.get("acp_owner_pid")
+            owner_alive = acp._pid_alive(owner_pid) if owner_pid is not None else None
+            entry = {
+                "task_id": task_id,
+                "binding_id": item.get("binding_id"),
+                "status": item.get("status"),
+                "phase": item.get("phase"),
+                "code": item.get("code"),
+                "age_s": round(now - item.get("submitted_at", now), 1),
+                "liveness_age_s": round(now - item["last_liveness_at"], 1) if item.get("last_liveness_at") else None,
+                "owner_pid": owner_pid,
+                "owner_alive": owner_alive,
+                "detached": bool(item.get("acp_track_detached")),
+                "window_title": item.get("window_title"),
+            }
+            active_tasks.append(entry)
+            if owner_alive is False or entry["detached"] or (owner_pid is None and entry["age_s"] > 120):
+                orphaned_tasks.append(entry)
+        try:
+            ev_rows = db.execute(
+                "SELECT task_id, ts, actor, from_status, to_status, phase, code, detail "
+                "FROM task_events ORDER BY id DESC LIMIT ?",
+                (limit_events,),
+            ).fetchall()
+            for row in ev_rows:
+                recent_events.append({
+                    "task_id": row[0],
+                    "age_s": round(now - row[1], 1),
+                    "actor": row[2],
+                    "from": row[3],
+                    "to": row[4],
+                    "phase": row[5],
+                    "code": row[6],
+                    "detail": row[7],
+                })
+        except sqlite3.OperationalError:
+            pass
+    return {
+        "db_exists": True,
+        "active_tasks": active_tasks,
+        "orphaned_tasks": orphaned_tasks,
+        "recent_events": recent_events,
+    }
+
+
+def check_ui_contract():
+    """Probe Gemini.app Accessibility selectors via the live bridge."""
+    probes = {}
+    for name, action, kwargs in (
+        ("snapshot", "snapshot", {"mode": "task"}),
+        ("models", "models", {"mode": "task"}),
+        ("shared_folders", "shared-folders", {"mode": "task"}),
+    ):
+        try:
+            res = server.invoke(action, 10, **kwargs)
+            status = res.get("status")
+            ok = status in {"ready", "running", "completed"} or (name == "models" and bool(res.get("models"))) or (
+                name == "shared_folders" and isinstance(res.get("folders"), list)
+            )
+            probes[name] = {
+                "ok": ok,
+                "status": status,
+                **({"detail": res.get("detail")} if res.get("detail") else {}),
+            }
+        except Exception as error:
+            probes[name] = {"ok": False, "error": str(error)}
+    return probes
+
+
+def check_t3_cli():
+    primary = acp.T3
+    fallback = acp.fallback_t3_cli()
+    return {
+        "primary": str(primary),
+        "primary_exists": primary.is_file() and os.access(primary, os.X_OK),
+        "fallback": str(fallback) if fallback else None,
+    }
+
+
+def check_remote_drift(host, local_dir):
+    local = file_hashes(local_dir)
+    cmd = (
+        "python3 -c 'import hashlib, json, pathlib; "
+        "root = pathlib.Path.home() / \"Library/Application Support/Gemini Desktop Bridge\"; "
+        f"files = {TRACKED_FILES!r}; "
+        "print(json.dumps({f: hashlib.sha256((root/f).read_bytes()).hexdigest()[:16] if (root/f).is_file() else None for f in files}))'"
+    )
+    try:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, cmd],
+            check=True, capture_output=True, text=True, timeout=15,
+        )
+        remote = json.loads(proc.stdout)
+        drifted = [f for f in TRACKED_FILES if local.get(f) != remote.get(f)]
+        return {"host": host, "ok": len(drifted) == 0, "local": local, "remote": remote, "drifted": drifted}
+    except Exception as error:
+        return {"host": host, "ok": False, "error": str(error)}
+
+
+def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
+    base_dir = Path(code_dir) if code_dir else Path(__file__).resolve().parent
+    report = {
+        "support_dir": str(server.SUPPORT),
+        "daemon": check_daemon_socket(),
+        "tasks": check_tasks_and_events(),
+        "t3_cli": check_t3_cli(),
+        "hashes": file_hashes(base_dir),
+    }
+    if probe_ui:
+        report["ui_contract"] = check_ui_contract()
+    if remote_host:
+        report["remote_drift"] = check_remote_drift(remote_host, base_dir)
+    report["ok"] = (
+        report["daemon"]["ok"]
+        and len(report["tasks"]["orphaned_tasks"]) == 0
+        and (not probe_ui or all(p["ok"] for p in report["ui_contract"].values()))
+        and (not remote_host or report["remote_drift"]["ok"])
+    )
+    return report
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Gemini Desktop Bridge health & AX contract doctor")
+    p.add_argument("--probe-ui", action="store_true", help="Run live AX UI contract probes against Gemini.app")
+    p.add_argument("--remote", default=None, help="SSH host to compare deployed bridge file hashes against")
+    p.add_argument("--json", action="store_true", help="Print JSON output")
+    args = p.parse_args(argv)
+    report = collect_report(probe_ui=args.probe_ui, remote_host=args.remote)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"Bridge Doctor: {'OK' if report['ok'] else 'ISSUES FOUND'}")
+        print(f"  Daemon socket: {report['daemon']}")
+        print(f"  Active tasks: {len(report['tasks']['active_tasks'])} (orphaned: {len(report['tasks']['orphaned_tasks'])})")
+        for t in report["tasks"]["active_tasks"]:
+            print(f"    - {t['task_id']} [{t['status']}/{t['phase']}] age={t['age_s']}s owner_alive={t['owner_alive']} {t['window_title'] or ''}")
+        if args.probe_ui:
+            print(f"  UI contract: {report['ui_contract']}")
+        if args.remote:
+            print(f"  Remote drift ({args.remote}): {report['remote_drift'].get('drifted', report['remote_drift'])}")
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

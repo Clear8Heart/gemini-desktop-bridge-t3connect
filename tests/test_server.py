@@ -3397,6 +3397,76 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         with server.read_journal() as db:
             self.assertTrue(server.read_task(db, "acp-prev-turn").get("acp_delivered"))
 
+    def test_task_events_records_state_transitions_and_doctor_reports_health(self):
+        import doctor
+
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.evt1", "title": "Events",
+            "messages": [], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running", "prior_matches": 0}):
+            server.call("gemini_submit_task", {"task_id": "evt-1", "binding_id": bound, "message": "hello"})
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "world"}):
+            server.call("gemini_get_result", {"task_id": "evt-1"})
+        with server.read_journal() as db:
+            events = db.execute(
+                "SELECT from_status, to_status FROM task_events WHERE task_id=? ORDER BY id",
+                ("evt-1",),
+            ).fetchall()
+        self.assertEqual(events, [(None, "submission_unknown"), ("submission_unknown", "running"), ("running", "completed")])
+        with mock.patch.object(doctor, "check_daemon_socket", return_value={"ok": True, "path": "/tmp/bridge.sock"}), \
+             mock.patch.object(server, "invoke", side_effect=[
+                 {"status": "ready"},
+                 {"models": [{"id": "m1"}]},
+                 {"folders": ["/Users/dee"]},
+             ]):
+            report = doctor.collect_report(probe_ui=True)
+        self.assertTrue(report["ok"])
+        self.assertTrue(all(v["ok"] for v in report["ui_contract"].values()))
+        self.assertGreaterEqual(len(report["tasks"]["recent_events"]), 3)
+
+    def test_remember_conversation_matches_legacy_hex_conversation_id(self):
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": "gemini-legacy000000000000000001",
+                "conversation_id": "abcd1234",
+                "title": "Legacy Thread",
+                "messages": [{"role": "user", "text": "old"}],
+                "unreadable_rows": 0,
+                "updated_at": time.time(),
+            })
+            updated = server.remember_conversation(db, {
+                "status": "ready",
+                "conversation_id": "sidebar.conversation.c_abcd1234",
+                "title": "Legacy Thread",
+                "messages": [{"role": "user", "text": "old"}, {"role": "assistant", "text": "new"}],
+                "unreadable_rows": 0,
+            })
+        self.assertEqual(updated["binding_id"], "gemini-legacy000000000000000001")
+        self.assertEqual(updated["title"], "Legacy Thread")
+
+    def test_acp_prompt_falls_back_on_folder_menu_missing(self):
+        frames = []
+        agent = acp.Agent(frames.append)
+        calls = []
+
+        def fake_call(name, args, **kwargs):
+            calls.append(dict(args))
+            if len(calls) == 1:
+                return {"status": "not_submitted", "code": "folder_menu_missing", "detail": "Gemini did not expose the shared folder menu."}
+            return {"status": "completed", "reply": "Fallback succeeded"}
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "thread-folder-fallback"}, clear=False), \
+             mock.patch.object(server, "default_shared_folder", return_value="/Users/dee"), \
+             mock.patch.object(server, "read_shared_folders", return_value=[]), \
+             mock.patch.object(server, "call", side_effect=fake_call):
+            session = acp.t3_session_id()
+            agent.prompt(1, session, [{"type": "text", "text": "hello"}], threading.Event())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["shared_folder"], "current")
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
 
 if __name__ == "__main__":
     unittest.main()

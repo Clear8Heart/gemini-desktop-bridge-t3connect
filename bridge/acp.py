@@ -1131,10 +1131,29 @@ class Agent:
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": "Waiting for the Gemini Desktop window", "status": "pending"})
             waiting_for_binding = False
+            shared_folder_retries = 0
             while True:
                 try:
                     first_task = {"acp_session": pending} if not binding else {}
                     result = server.call("gemini_submit_task", args, handoff_items=items, cancelled=cancelled, **first_task)
+                    if (
+                        shared_folder_retries < 2
+                        and args.get("shared_folder") != "current"
+                        and (
+                            result.get("code") in {"shared_folder_unavailable", "folder_menu_missing", "folder_control_missing"}
+                            or result.get("status") in {"shared_folder_unavailable", "folder_menu_missing", "folder_control_missing"}
+                            or "shared folder menu" in str(result.get("detail") or result.get("error") or "").lower()
+                        )
+                    ):
+                        shared_folder_retries += 1
+                        if binding:
+                            args.pop("shared_folder", None)
+                        else:
+                            args["shared_folder"] = "current"
+                        task_id = "acp-" + uuid.uuid4().hex
+                        args["task_id"] = task_id
+                        tool = {"toolCallId": task_id}
+                        continue
                     if result.get("code") == server.NATIVE_BINDING_PENDING:
                         if not waiting_for_binding:
                             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",

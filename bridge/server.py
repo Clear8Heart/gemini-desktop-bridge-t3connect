@@ -18,35 +18,34 @@ import tempfile
 import threading
 import time
 
+import state_machine
+from state_machine import (
+    CONVERGENCE_TRACKING_KEYS,
+    CONVERSATION_NOT_FOUND_MAX_CHECKS,
+    CONVERSATION_NOT_FOUND_SECONDS,
+    IDLE_WITHOUT_REPLY_MAX_REVEALS,
+    NATIVE_RECOVERY_STARVATION_SECONDS,
+    OBSERVED,
+    RESULT_UNAVAILABLE_MAX_REVEALS,
+    SUBMISSION_UNKNOWN_MISSING_CHECKS,
+    SUBMISSION_UNKNOWN_MISSING_SECONDS,
+    TERMINAL,
+    TRANSIENT_REPLY_MAX_OBSERVATIONS,
+    TRANSIENT_REPLY_STUCK_SECONDS,
+)
+
 _DEFAULT_SUPPORT = Path.home() / "Library/Application Support/Gemini Desktop Bridge"
 SUPPORT = _DEFAULT_SUPPORT
 DAEMON_SOCK = SUPPORT / "bridge.sock"
 HELPER = Path.home() / "Applications/Gemini Desktop Bridge.app"
-TERMINAL = {"completed", "task_failed", "not_submitted", "released"}
-OBSERVED = {"running", "completed", "task_failed", "conversation_not_found", "result_unavailable", "attention_required"}
 NATIVE_TURN_ERROR = "gemini_turn_error"
 NATIVE_RECOVERY_LIMIT = 5
 NATIVE_RECOVERY_SECONDS = 90
 NATIVE_BINDING_PENDING = "native_binding_pending"
 BOUND_TASK_PENDING = "bound_task_pending"
 SIDEBAR_FALLBACK_SECONDS = 30
-IDLE_WITHOUT_REPLY_MAX_REVEALS = 3
-RESULT_UNAVAILABLE_MAX_REVEALS = 4
-SUBMISSION_UNKNOWN_MISSING_SECONDS = 90
-SUBMISSION_UNKNOWN_MISSING_CHECKS = 3
-CONVERSATION_NOT_FOUND_SECONDS = 120
-CONVERSATION_NOT_FOUND_MAX_CHECKS = 4
-TRANSIENT_REPLY_STUCK_SECONDS = 60
-TRANSIENT_REPLY_MAX_OBSERVATIONS = 6
-NATIVE_RECOVERY_STARVATION_SECONDS = 300
-CONVERGENCE_TRACKING_KEYS = (
-    "idle_without_reply_since", "idle_without_reply_reveals", "next_scroll_reveal",
-    "result_unavailable_since", "result_unavailable_reveals",
-    "submission_missing_since", "submission_missing_checks",
-    "not_found_since", "not_found_checks",
-    "transient_reply_since", "transient_reply_count", "transient_reply_text",
-    "native_recovery_starved_since",
-)
+TASK_EVENTS_MAX_ROWS = 2000
+_INITIALIZED_DBS = set()
 EXPAND_CONTROL_IDS = {"userMessage.expandButton", "userMessage.expandButton-userMessage.expandButton"}
 MAX_TRACKING_SECONDS = 24 * 60 * 60
 MAX_MESSAGE_CHARS = 16_000
@@ -589,25 +588,44 @@ def journal(*, wait_seconds=0):
                 if remaining <= 0:
                     raise BridgeBusy("The bridge is busy. Retry the same operation and task ID shortly.") from error
                 time.sleep(min(0.12, remaining))
-        with contextlib.closing(sqlite3.connect(SUPPORT / "tasks.sqlite3", timeout=5.0)) as db:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA synchronous=NORMAL")
+        db_path = SUPPORT / "tasks.sqlite3"
+        with contextlib.closing(sqlite3.connect(db_path, timeout=5.0)) as db:
             db.execute("PRAGMA busy_timeout=5000")
-            db.execute("CREATE TABLE IF NOT EXISTS task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
-            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active ON task(active) WHERE active = 1")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_task_binding ON task(json_extract(item, '$.binding_id'))")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_task_conv ON task(json_extract(item, '$.conversation_id'))")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_task_acp_session ON task(json_extract(item, '$.acp_session'))")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_task_status ON task(json_extract(item, '$.status'))")
-            db.execute("CREATE TABLE IF NOT EXISTS conversation (id TEXT PRIMARY KEY, item TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS model_catalog (mode TEXT PRIMARY KEY, item TEXT NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS shared_folder (path TEXT PRIMARY KEY, name TEXT NOT NULL)")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS watch ("
-                "binding_id TEXT PRIMARY KEY, mode TEXT NOT NULL, created_at REAL NOT NULL, "
-                "last_checked_at REAL NOT NULL DEFAULT 0, last_changed_at REAL NOT NULL DEFAULT 0, "
-                "next_check_at REAL NOT NULL DEFAULT 0)"
-            )
+            try:
+                st = db_path.stat()
+                db_key = (str(db_path), st.st_dev, st.st_ino)
+            except OSError:
+                db_key = None
+            if db_key is None or db_key not in _INITIALIZED_DBS:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute("CREATE TABLE IF NOT EXISTS task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
+                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active ON task(active) WHERE active = 1")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_task_binding ON task(json_extract(item, '$.binding_id'))")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_task_conv ON task(json_extract(item, '$.conversation_id'))")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_task_acp_session ON task(json_extract(item, '$.acp_session'))")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_task_status ON task(json_extract(item, '$.status'))")
+                db.execute("CREATE TABLE IF NOT EXISTS conversation (id TEXT PRIMARY KEY, item TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS model_catalog (mode TEXT PRIMARY KEY, item TEXT NOT NULL)")
+                db.execute("CREATE TABLE IF NOT EXISTS shared_folder (path TEXT PRIMARY KEY, name TEXT NOT NULL)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS watch ("
+                    "binding_id TEXT PRIMARY KEY, mode TEXT NOT NULL, created_at REAL NOT NULL, "
+                    "last_checked_at REAL NOT NULL DEFAULT 0, last_changed_at REAL NOT NULL DEFAULT 0, "
+                    "next_check_at REAL NOT NULL DEFAULT 0)"
+                )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS task_events ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, ts REAL NOT NULL, "
+                    "actor TEXT NOT NULL, from_status TEXT, to_status TEXT NOT NULL, "
+                    "phase TEXT, code TEXT, detail TEXT)"
+                )
+                db.execute("CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id)")
+                try:
+                    st = db_path.stat()
+                    _INITIALIZED_DBS.add((str(db_path), st.st_dev, st.st_ino))
+                except OSError:
+                    pass
             yield db
 
 
@@ -906,12 +924,35 @@ def save(db, item):
     transcript = item.pop("bound_transcript", None)
     if transcript and transcript["conversation_id"] == item.get("conversation_id"):
         update_conversation(db, binding(db, item["binding_id"]), transcript)
+    prev_row = db.execute("SELECT item FROM task WHERE id=?", (item["task_id"],)).fetchone()
+    prev = json.loads(prev_row[0]) if prev_row else None
+    prev_sig = (prev.get("status"), prev.get("phase"), prev.get("code")) if prev else None
+    new_sig = (item.get("status"), item.get("phase"), item.get("code"))
     with db:
         db.execute(
             "INSERT INTO task VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET item=excluded.item, active=excluded.active",
             (item["task_id"], json.dumps(item, ensure_ascii=False),
              item["status"] not in TERMINAL | {"timed_out"} and not item.get("binding_id")),
         )
+        if prev_sig != new_sig:
+            db.execute(
+                "INSERT INTO task_events (task_id, ts, actor, from_status, to_status, phase, code, detail) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    item["task_id"],
+                    time.time(),
+                    "server",
+                    prev.get("status") if prev else None,
+                    item.get("status") or "",
+                    item.get("phase"),
+                    item.get("code"),
+                    (item.get("detail") or "")[:300] or None,
+                ),
+            )
+            db.execute(
+                "DELETE FROM task_events WHERE id <= (SELECT id FROM task_events ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (TASK_EVENTS_MAX_ROWS,),
+            )
     if item["status"] in TERMINAL and item["task_id"].startswith("acp-"):
         shutil.rmtree(SUPPORT / "acp-attachments" / item["task_id"], ignore_errors=True)
     if (item.get("conversation_id") and item["status"] in TERMINAL | {"timed_out"}
@@ -1042,6 +1083,14 @@ def remember_conversation(db, snapshot):
     existing = db.execute("SELECT 1 FROM conversation WHERE id=?", (binding_id,)).fetchone()
     if existing:
         return update_conversation(db, binding(db, binding_id), snapshot)
+    if isinstance(native_id, str) and native_id.startswith("sidebar.conversation.c_"):
+        raw_hex = native_id[len("sidebar.conversation.c_"):]
+        legacy = db.execute(
+            "SELECT id FROM conversation WHERE json_extract(item, '$.conversation_id') IN (?, ?) LIMIT 1",
+            (raw_hex, native_id),
+        ).fetchone()
+        if legacy:
+            return update_conversation(db, binding(db, legacy[0]), snapshot)
     item = {
         "binding_id": binding_id, "conversation_id": native_id,
         "title": snapshot["title"], "messages": visible_messages(snapshot),
@@ -1609,13 +1658,7 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
         target = {}
         if item.get("conversation_id"):
             now = time.time()
-            should_reveal = allow_scroll_reveal or (
-                (
-                    (bool(item.get("idle_without_reply_since")) and now - item["idle_without_reply_since"] >= 10)
-                    or (bool(item.get("result_unavailable_since")) and now - item["result_unavailable_since"] >= 10)
-                )
-                and now >= item.get("next_scroll_reveal", 0)
-            )
+            should_reveal = allow_scroll_reveal or state_machine.should_trigger_scroll_reveal(item, now)
             target = {"conversationID": item["conversation_id"],
                       "allowUnlabelledLookup": force_lookup or should_reveal or now >= item.get("next_sidebar_lookup", 0)}
             if should_reveal:
@@ -1879,32 +1922,8 @@ def recover_bound_turn(task_id, binding_id, owns_turn, *, cancelled=None, retry_
 def record_observation(db, item, target, observed):
     now = time.time()
     observed.pop("may_have_submitted", None)
-    is_transient_reply = observed.get("status") == "completed" and transient_status_reply(observed.get("reply", ""))
-    if is_transient_reply:
-        reply_text = " ".join(observed.get("reply", "").split())
-        if item.get("transient_reply_text") == reply_text:
-            item["transient_reply_count"] = item.get("transient_reply_count", 0) + 1
-            item.setdefault("transient_reply_since", now)
-        else:
-            item["transient_reply_text"] = reply_text
-            item["transient_reply_since"] = now
-            item["transient_reply_count"] = 1
-        if (item["transient_reply_count"] >= TRANSIENT_REPLY_MAX_OBSERVATIONS
-                and now - item["transient_reply_since"] >= TRANSIENT_REPLY_STUCK_SECONDS):
-            for key in ("transient_reply_since", "transient_reply_count", "transient_reply_text"):
-                item.pop(key, None)
-            observed = {
-                "status": "task_failed",
-                "code": "gemini_transient_reply_stuck",
-                "detail": f"Gemini remained stuck on transient status text ({reply_text}) without producing a reply.",
-                **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
-            }
-        else:
-            observed = {
-                "status": "running",
-                "phase": "waiting_for_input",
-                **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
-            }
+    if observed.get("status") == "completed" and transient_status_reply(observed.get("reply", "")):
+        observed = state_machine.evaluate_transient_reply(item, observed, now)
     elif observed.get("status") != "sidebar_waiting":
         for key in ("transient_reply_since", "transient_reply_count", "transient_reply_text"):
             item.pop(key, None)
@@ -1950,100 +1969,14 @@ def record_observation(db, item, target, observed):
     item.pop("detail", None)
     item.pop("phase", None)
     item.pop("code", None)
-    is_sidebar_blind = raw_status == "sidebar_waiting" and observed.get("phase") in {"awaiting_sidebar_status", "sidebar_not_visible"}
-    if (not is_sidebar_blind and (
-            observed.get("status") == "completed"
-            or (observed.get("status") == "running" and observed.get("phase") not in {"idle_without_reply", "recovery_waiting"})
-            or item.get("native_stream_observed")
-    )):
-        item["last_liveness_at"] = now
-    if observed.get("phase") == "idle_without_reply" and observed.get("status") == "running":
-        item.setdefault("idle_without_reply_since", now)
-        if target.get("allowScrollReveal"):
-            reveals = item.get("idle_without_reply_reveals", 0) + 1
-            item["idle_without_reply_reveals"] = reveals
-            item["next_scroll_reveal"] = now + 20
-            if reveals >= IDLE_WITHOUT_REPLY_MAX_REVEALS:
-                for key in ("idle_without_reply_since", "idle_without_reply_reveals", "next_scroll_reveal"):
-                    item.pop(key, None)
-                was_stopped = bool(item.pop("stop_requested", None))
-                observed = {
-                    "status": "task_failed",
-                    "code": "gemini_turn_stopped" if was_stopped else "gemini_idle_without_reply",
-                    "detail": (
-                        "Gemini stopped responding before producing a reply."
-                        if was_stopped
-                        else "Gemini became idle without producing a reply."
-                    ),
-                    **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
-                }
-    elif not is_sidebar_blind:
-        item.pop("idle_without_reply_since", None)
-        item.pop("idle_without_reply_reveals", None)
-        if observed.get("status") != "result_unavailable":
-            item.pop("next_scroll_reveal", None)
-    if observed.get("status") == "result_unavailable":
-        item.setdefault("result_unavailable_since", now)
-        if target.get("allowScrollReveal"):
-            reveals = item.get("result_unavailable_reveals", 0) + 1
-            item["result_unavailable_reveals"] = reveals
-            item["next_scroll_reveal"] = now + 20
-            if reveals >= RESULT_UNAVAILABLE_MAX_REVEALS:
-                for key in ("result_unavailable_since", "result_unavailable_reveals", "next_scroll_reveal"):
-                    item.pop(key, None)
-                observed = {
-                    "status": "task_failed",
-                    "code": "reply_unavailable",
-                    "detail": observed.get("detail") or "Gemini finished the turn but its reply could not be read.",
-                    **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
-                }
-    elif not is_sidebar_blind:
-        item.pop("result_unavailable_since", None)
-        item.pop("result_unavailable_reveals", None)
-    if item["status"] == "submission_unknown" and status == "conversation_not_found":
-        item.setdefault("submission_missing_since", now)
-        if target.get("allowUnlabelledLookup") or not item.get("conversation_id"):
-            item["submission_missing_checks"] = item.get("submission_missing_checks", 0) + 1
-        if (item.get("submission_missing_checks", 0) >= SUBMISSION_UNKNOWN_MISSING_CHECKS
-                and now - item["submission_missing_since"] >= SUBMISSION_UNKNOWN_MISSING_SECONDS):
-            item.pop("submission_missing_since", None)
-            item.pop("submission_missing_checks", None)
-            observed = {
-                "status": "not_submitted",
-                "code": "submission_not_observed",
-                "detail": "Gemini did not show the submitted message after repeated checks.",
-                **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
-            }
-        else:
-            observed["status"] = "submission_unknown"
-    elif not is_sidebar_blind:
-        item.pop("submission_missing_since", None)
-        item.pop("submission_missing_checks", None)
-    if observed.get("status") == "conversation_not_found":
-        item.setdefault("not_found_since", now)
-        if target.get("allowUnlabelledLookup") or not item.get("conversation_id"):
-            item["not_found_checks"] = item.get("not_found_checks", 0) + 1
-        recovery_exhausted = bool(item.get("recovery_attempted")) and not item.get("recovery_retry_safe")
-        if ((item.get("not_found_checks", 0) >= CONVERSATION_NOT_FOUND_MAX_CHECKS
-             and now - item["not_found_since"] >= CONVERSATION_NOT_FOUND_SECONDS)
-                or (recovery_exhausted and item.get("not_found_checks", 0) >= 2)):
-            item.pop("not_found_since", None)
-            item.pop("not_found_checks", None)
-            observed = {
-                "status": "task_failed",
-                "code": "conversation_not_found",
-                "detail": observed.get("detail") or "The bound Gemini conversation could not be found.",
-                **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
-            }
-    elif not is_sidebar_blind:
-        item.pop("not_found_since", None)
-        item.pop("not_found_checks", None)
+    observed = state_machine.apply_convergence(
+        item, target, observed, raw_status=raw_status, status=status, now=now,
+    )
     if expired and observed["status"] not in TERMINAL:
         observed.update(code=observed["status"], status="timed_out")
         observed.setdefault("detail", "The task exceeded its polling deadline. It may still be running. You can keep querying the same task ID.")
     if observed.get("status") in TERMINAL:
-        for key in ("stop_requested", *CONVERGENCE_TRACKING_KEYS):
-            item.pop(key, None)
+        state_machine.clear_convergence_keys(item, include_stop=True)
     item.update(observed)
     save(db, item)
     return expose(item)
