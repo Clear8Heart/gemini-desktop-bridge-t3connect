@@ -100,7 +100,14 @@ func isAttachmentUploadWarning(role: String, value: String, help: String, target
     return role == "AXStaticText" && help == target && (value == "warning" || value == "警告")
 }
 
+private var cachedSidebarWindow: AXUIElement?
+private var cachedSidebarOutline: AXUIElement?
+
 func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool) -> AXUIElement? {
+    if let cw = cachedSidebarWindow, let co = cachedSidebarOutline,
+       CFEqual(cw, window), label(co, "AXRole") == "AXOutline" {
+        return co
+    }
     var level = [window]
     for _ in 0...depthLimit {
         var next: [AXUIElement] = []
@@ -109,7 +116,11 @@ func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool
             var raw: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(element, ["AXRole", "AXChildren"] as CFArray, [], &raw) == .success,
                   let fields = raw as? [Any], fields.count == 2, let role = fields[0] as? String else { continue }
-            if role == "AXOutline" { return element }
+            if role == "AXOutline" {
+                cachedSidebarWindow = window
+                cachedSidebarOutline = element
+                return element
+            }
             if ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXUnknown"].contains(role),
                let children = fields[1] as? [AXUIElement] {
                 next.append(contentsOf: children)
@@ -121,9 +132,10 @@ func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool
     return nil
 }
 
-func nodes(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false,
-           deadline: TimeInterval? = nil, interrupted: () -> Bool = { false }) -> [AXUIElement] {
-    var result: [AXUIElement] = []
+func nodesWithRoles(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false,
+                    deadline: TimeInterval? = nil, interrupted: () -> Bool = { false }) -> [(AXUIElement, String)] {
+    var result: [(AXUIElement, String)] = []
+    let skipSubtreeRoles: Set<String> = ["AXToolbar", "AXMenuBar", "AXScrollBar", "AXImage", "AXSplitter", "AXMenu"]
     func visit(_ element: AXUIElement, depth: Int) {
         guard depth < 28, !interrupted(), deadline.map({ Date().timeIntervalSince1970 < $0 }) ?? true else { return }
         let role: String
@@ -136,7 +148,8 @@ func nodes(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false
             children = attr(element, "AXChildren") as? [AXUIElement] ?? []
         }
         guard !skipSidebar || role != "AXOutline" else { return }
-        result.append(element)
+        guard !skipSubtreeRoles.contains(role) else { return }
+        result.append((element, role))
         guard !skipRows || role != "AXRow" else { return }
         for child in children {
             if interrupted() { return }
@@ -145,6 +158,11 @@ func nodes(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false
     }
     visit(item, depth: 0)
     return result
+}
+
+func nodes(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false,
+           deadline: TimeInterval? = nil, interrupted: () -> Bool = { false }) -> [AXUIElement] {
+    nodesWithRoles(item, skipSidebar: skipSidebar, skipRows: skipRows, deadline: deadline, interrupted: interrupted).map { $0.0 }
 }
 
 func submissionPending(in support: URL) -> Bool {
@@ -603,14 +621,14 @@ func isConversationSearchCandidate(_ candidate: String, expectedID: String, titl
 
 func sleepBriefly() {
     if Thread.isMainThread {
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.12))
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.035))
     } else {
-        Thread.sleep(forTimeInterval: 0.12)
+        Thread.sleep(forTimeInterval: 0.035)
     }
 }
 
 func sleepAdaptive(attempt: Int) {
-    let delay: TimeInterval = attempt < 4 ? 0.02 : (attempt < 12 ? 0.05 : 0.10)
+    let delay: TimeInterval = attempt < 4 ? 0.01 : (attempt < 12 ? 0.025 : 0.06)
     if Thread.isMainThread {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: delay))
     } else {

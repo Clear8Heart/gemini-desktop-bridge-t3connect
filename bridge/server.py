@@ -200,23 +200,51 @@ def run_helper(folder, helper):
             shutil.rmtree(folder, ignore_errors=True)
 
 
+_DAEMON_SOCK_LOCAL = threading.local()
+
+
+def _close_cached_daemon_sock():
+    sock = getattr(_DAEMON_SOCK_LOCAL, "sock", None)
+    _DAEMON_SOCK_LOCAL.sock = None
+    _DAEMON_SOCK_LOCAL.path = None
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
     sock_path = daemon_socket_path()
     if not sock_path.exists():
+        _close_cached_daemon_sock()
         return None
     payload_dict = dict(request, action=action, deadline=time.time() + budget)
     if long_poll_ms:
         payload_dict["longPollMs"] = int(long_poll_ms)
     line = (json.dumps(payload_dict, ensure_ascii=False) + "\n").encode("utf-8")
+    keep_alive = action != "submit" and cancelled is None
+    sock_path_str = str(sock_path)
 
     for attempt in range(2):
         sent_request = False
         restarting = False
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        reused = False
+        sock = None
+        if keep_alive and getattr(_DAEMON_SOCK_LOCAL, "path", None) == sock_path_str:
+            sock = getattr(_DAEMON_SOCK_LOCAL, "sock", None)
+            _DAEMON_SOCK_LOCAL.sock = None
+            _DAEMON_SOCK_LOCAL.path = None
+            if sock is not None:
+                reused = True
+        if sock is None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        keep_socket = False
         try:
-            sock.settimeout(min(5.0, max(1.0, budget)))
-            sock.connect(str(sock_path))
-            sock.setblocking(False)
+            if not reused:
+                sock.settimeout(min(5.0, max(1.0, budget)))
+                sock.connect(sock_path_str)
+                sock.setblocking(False)
             view = memoryview(line)
             while view:
                 if cancelled is not None and cancelled.is_set():
@@ -251,7 +279,7 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
                     break
                 buf.extend(chunk)
                 if b"\n" in buf:
-                    raw_line, _, _ = buf.partition(b"\n")
+                    raw_line, _, rest = buf.partition(b"\n")
                     result = json.loads(raw_line.decode("utf-8"))
                     if result.get("status") == "daemon_restarting":
                         restarting = True
@@ -259,6 +287,10 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
                     if (result.get("status") in {"keyboard_events_unavailable_in_daemon", "accessibility_required"}
                             and result.get("may_have_submitted") is False):
                         return None
+                    if keep_alive and not rest and not cancel_sent:
+                        _DAEMON_SOCK_LOCAL.sock = sock
+                        _DAEMON_SOCK_LOCAL.path = sock_path_str
+                        keep_socket = True
                     return result
             else:
                 if action in {"submit", "answer-input"} and not cancel_sent:
@@ -291,6 +323,8 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
                         and result.get("may_have_submitted") is False):
                     return None
                 return result
+            if reused and attempt == 0:
+                continue
             if attempt == 0 and (not sent_request or not buf):
                 if sent_request and action == "submit":
                     return {
@@ -308,6 +342,8 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
                 }
             return None
         except (FileNotFoundError, ConnectionRefusedError, PermissionError, OSError, ValueError):
+            if reused and attempt == 0:
+                continue
             if not sent_request:
                 if attempt == 0 and sock_path.exists():
                     time.sleep(0.25)
@@ -321,7 +357,11 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
                 }
             return None
         finally:
-            sock.close()
+            if not keep_socket:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
     return None
 
 
