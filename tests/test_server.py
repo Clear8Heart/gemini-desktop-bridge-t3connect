@@ -3467,6 +3467,78 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertEqual(calls[1]["shared_folder"], "current")
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
+    def test_submission_unknown_with_send_pressed_and_focus_contention_does_not_false_fail(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.other", "title": "Other Active",
+            "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
+        }):
+            bound_other = server.call("gemini_bind_conversation", {})["binding_id"]
+        now = 2_500_000.0
+        # 1. Start another active bound task that contests Gemini.app window focus
+        with mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            other = server.call("gemini_submit_task", {"task_id": "other-active", "binding_id": bound_other, "message": "busy task", "timeout_seconds": 1800})
+        self.assertEqual(other["status"], "running")
+
+        # 2. Submit an unbound task where Send WAS pressed, then post-send capture timed out
+        with mock.patch.object(time, "time", return_value=now + 1), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+                 "status": "helper_timeout",
+                 "may_have_submitted": True,
+                 "submission_timings_ms": {"press": 6506, "composer": 1549},
+             }):
+            submitted = server.call("gemini_submit_task", {"task_id": "pressed-subunk", "shared_folder": "current", "message": "deep prompt", "timeout_seconds": 1800})
+        self.assertEqual(submitted["status"], "submission_unknown")
+
+        # 3. While other-active is running (focus_contested=True), even polls past 300s must NOT kill pressed-subunk
+        for offset in (30, 60, 120, 200, 350, 400):
+            with mock.patch.object(time, "time", return_value=now + offset), \
+                 mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+                obs = server.call("gemini_get_result", {"task_id": "pressed-subunk"})
+            self.assertEqual(obs["status"], "submission_unknown")
+
+        # 4. Finish other-active so focus contention clears
+        with mock.patch.object(time, "time", return_value=now + 410), \
+             mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "done"}):
+            done_other = server.call("gemini_get_result", {"task_id": "other-active"})
+        self.assertEqual(done_other["status"], "completed")
+
+        # 5. Rapid 2s polls must be rate-limited (only 1 check counted per 25s)
+        for offset in (420, 422, 424, 426, 428, 430):
+            with mock.patch.object(time, "time", return_value=now + offset), \
+                 mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+                obs = server.call("gemini_get_result", {"task_id": "pressed-subunk"})
+            self.assertEqual(obs["status"], "submission_unknown")
+
+        # 6. Spaced checks past 300s (from first uncontested missing at +420 -> +750) converge honestly to task_failed/submission_unconfirmed
+        for offset in (450, 480, 510, 540, 725):
+            with mock.patch.object(time, "time", return_value=now + offset), \
+                 mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+                final = server.call("gemini_get_result", {"task_id": "pressed-subunk"})
+        self.assertEqual(final["status"], "task_failed")
+        self.assertEqual(final["code"], "submission_unconfirmed")
+
+    def test_acp_stale_model_gracefully_falls_back_to_default(self):
+        frames = []
+        agent = acp.Agent(frames.append)
+        calls = []
+
+        def fake_call(name, args, **kwargs):
+            calls.append(dict(args))
+            return {"status": "completed", "reply": "Default model succeeded"}
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "thread-stale-model"}, clear=False), \
+             mock.patch.object(agent, "selection", return_value=("deprecated-model-x", "default")), \
+             mock.patch.object(acp, "task_models", return_value={"thinking": {"label": "Thinking"}}), \
+             mock.patch.object(server, "default_shared_folder", return_value="/Users/dee"), \
+             mock.patch.object(server, "read_shared_folders", return_value=[]), \
+             mock.patch.object(server, "call", side_effect=fake_call):
+            session = acp.t3_session_id()
+            agent.prompt(1, session, [{"type": "text", "text": "hello"}], threading.Event())
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("model", calls[0])
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+
 
 if __name__ == "__main__":
     unittest.main()

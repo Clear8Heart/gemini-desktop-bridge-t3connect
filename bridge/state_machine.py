@@ -14,6 +14,9 @@ IDLE_WITHOUT_REPLY_MAX_REVEALS = 3
 RESULT_UNAVAILABLE_MAX_REVEALS = 4
 SUBMISSION_UNKNOWN_MISSING_SECONDS = 90
 SUBMISSION_UNKNOWN_MISSING_CHECKS = 3
+SUBMISSION_PRESSED_MISSING_SECONDS = 300
+SUBMISSION_PRESSED_MISSING_CHECKS = 6
+SUBMISSION_MISSING_CHECK_INTERVAL = 25
 CONVERSATION_NOT_FOUND_SECONDS = 120
 CONVERSATION_NOT_FOUND_MAX_CHECKS = 4
 TRANSIENT_REPLY_STUCK_SECONDS = 60
@@ -28,6 +31,7 @@ CONVERGENCE_TRACKING_KEYS = (
     "result_unavailable_reveals",
     "submission_missing_since",
     "submission_missing_checks",
+    "next_submission_missing_check",
     "not_found_since",
     "not_found_checks",
     "transient_reply_since",
@@ -47,12 +51,10 @@ def clear_convergence_keys(item, *, include_stop=False):
 def should_trigger_scroll_reveal(item, now):
     if now < item.get("next_scroll_reveal", 0):
         return False
-    idle_since = item.get("idle_without_reply_since")
-    if idle_since and now - idle_since >= 10:
-        return True
-    unavailable_since = item.get("result_unavailable_since")
-    if unavailable_since and now - unavailable_since >= 10:
-        return True
+    for key in ("idle_without_reply_since", "result_unavailable_since", "submission_missing_since"):
+        since = item.get(key)
+        if since and now - since >= 10:
+            return True
     return False
 
 
@@ -86,7 +88,7 @@ def evaluate_transient_reply(item, observed, now):
     }
 
 
-def apply_convergence(item, target, observed, *, raw_status, status, now):
+def apply_convergence(item, target, observed, *, raw_status, status, now, focus_contested=False):
     """Apply bounded convergence transitions for all non-terminal observation states."""
     is_sidebar_blind = raw_status == "sidebar_waiting" and observed.get("phase") in {
         "awaiting_sidebar_status",
@@ -126,7 +128,7 @@ def apply_convergence(item, target, observed, *, raw_status, status, now):
     elif not is_sidebar_blind:
         item.pop("idle_without_reply_since", None)
         item.pop("idle_without_reply_reveals", None)
-        if observed.get("status") != "result_unavailable":
+        if observed.get("status") != "result_unavailable" and not (item["status"] == "submission_unknown" and status == "conversation_not_found"):
             item.pop("next_scroll_reveal", None)
 
     # 3. result_unavailable / completed_reply_unavailable convergence
@@ -151,26 +153,52 @@ def apply_convergence(item, target, observed, *, raw_status, status, now):
 
     # 4. submission_unknown + conversation_not_found convergence
     if item["status"] == "submission_unknown" and status == "conversation_not_found":
+        send_pressed = isinstance(item.get("submission_timings_ms"), dict) and "press" in item["submission_timings_ms"]
         item.setdefault("submission_missing_since", now)
-        if target.get("allowUnlabelledLookup") or not item.get("conversation_id"):
+        if target.get("allowScrollReveal"):
+            item["next_scroll_reveal"] = now + 20
+        # When send was pressed on an unbound session and another task is actively contesting
+        # Gemini.app window focus, do not count focus-stolen polls as missing-submission checks.
+        contested_unbound = send_pressed and not item.get("conversation_id") and focus_contested
+        can_count = (
+            not contested_unbound
+            and now >= item.get("next_submission_missing_check", 0)
+            and (
+                (bool(item.get("conversation_id")) and (target.get("allowUnlabelledLookup") or target.get("allowScrollReveal")))
+                or not item.get("conversation_id")
+            )
+        )
+        if can_count:
             item["submission_missing_checks"] = item.get("submission_missing_checks", 0) + 1
+            item["next_submission_missing_check"] = now + SUBMISSION_MISSING_CHECK_INTERVAL
+        min_checks = SUBMISSION_PRESSED_MISSING_CHECKS if send_pressed else SUBMISSION_UNKNOWN_MISSING_CHECKS
+        min_seconds = SUBMISSION_PRESSED_MISSING_SECONDS if send_pressed else SUBMISSION_UNKNOWN_MISSING_SECONDS
         if (
-            item.get("submission_missing_checks", 0) >= SUBMISSION_UNKNOWN_MISSING_CHECKS
-            and now - item["submission_missing_since"] >= SUBMISSION_UNKNOWN_MISSING_SECONDS
+            item.get("submission_missing_checks", 0) >= min_checks
+            and now - item["submission_missing_since"] >= min_seconds
         ):
-            item.pop("submission_missing_since", None)
-            item.pop("submission_missing_checks", None)
-            observed = {
-                "status": "not_submitted",
-                "code": "submission_not_observed",
-                "detail": "Gemini did not show the submitted message after repeated checks.",
-                **window_meta,
-            }
+            for key in ("submission_missing_since", "submission_missing_checks", "next_submission_missing_check", "next_scroll_reveal"):
+                item.pop(key, None)
+            if send_pressed:
+                observed = {
+                    "status": "task_failed",
+                    "code": "submission_unconfirmed",
+                    "detail": "Send was pressed in Gemini Desktop, but the new turn could not be found after repeated checks.",
+                    **window_meta,
+                }
+            else:
+                observed = {
+                    "status": "not_submitted",
+                    "code": "submission_not_observed",
+                    "detail": "Gemini did not show the submitted message after repeated checks.",
+                    **window_meta,
+                }
         else:
             observed["status"] = "submission_unknown"
     elif not is_sidebar_blind:
         item.pop("submission_missing_since", None)
         item.pop("submission_missing_checks", None)
+        item.pop("next_submission_missing_check", None)
 
     # 5. conversation_not_found (non-reopen / exhausted recovery) convergence
     if observed.get("status") == "conversation_not_found":

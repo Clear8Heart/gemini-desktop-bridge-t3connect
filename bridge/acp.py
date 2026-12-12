@@ -1114,8 +1114,9 @@ class Agent:
             if model != MODEL:
                 selected = task_models().get(model)
                 if selected is None:
-                    raise ValueError("The selected model is no longer in the Gemini Desktop task catalog.")
-                args["model"] = selected["label"]
+                    sys.stderr.write(f"[acp] prompt:stale_model={model} fallback=current_default\n")
+                else:
+                    args["model"] = selected["label"]
             if effort != "default":
                 args["effort"] = effort
             if selected_folder == DEFAULT_FOLDER["value"]:
@@ -1146,6 +1147,7 @@ class Agent:
                         )
                     ):
                         shared_folder_retries += 1
+                        old_sf = args.get("shared_folder")
                         if binding:
                             args.pop("shared_folder", None)
                         else:
@@ -1153,6 +1155,7 @@ class Agent:
                         task_id = "acp-" + uuid.uuid4().hex
                         args["task_id"] = task_id
                         tool = {"toolCallId": task_id}
+                        sys.stderr.write("[acp] prompt:shared_folder_fallback old=%s new=%s new_task=%s\n" % (old_sf, args.get("shared_folder"), task_id))
                         continue
                     if result.get("code") == server.NATIVE_BINDING_PENDING:
                         if not waiting_for_binding:
@@ -1487,13 +1490,19 @@ class Agent:
                                                           "promptCapabilities": {"embeddedContext": True}}})
         elif method == "session/list":
             def work():
-                snapshot = server.invoke("snapshot", 5, mode="task")
-                if snapshot.get("status") in {"ready", "running"}:
-                    try:
-                        with server.journal(wait_seconds=4) as db:
-                            server.remember_conversation(db, snapshot)
-                    except (RuntimeError, sqlite3.Error):
-                        pass
+                now = time.monotonic()
+                last_refresh = getattr(self, "_last_session_list_snapshot", None)
+                if last_refresh is None or now - last_refresh >= 30.0:
+                    self._last_session_list_snapshot = now
+                    def _bg_refresh():
+                        try:
+                            snapshot = server.invoke("snapshot", 5, mode="task")
+                            if snapshot.get("status") in {"ready", "running"}:
+                                with server.journal(wait_seconds=4) as db:
+                                    server.remember_conversation(db, snapshot)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_bg_refresh, daemon=True).start()
                 sessions = [
                     {"sessionId": item["binding_id"], "title": item["title"], "cwd": params.get("cwd", str(Path.home())),
                      "updatedAt": datetime.fromtimestamp(item["updated_at"], timezone.utc).isoformat()}

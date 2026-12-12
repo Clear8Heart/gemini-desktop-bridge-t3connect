@@ -1969,8 +1969,16 @@ def record_observation(db, item, target, observed):
     item.pop("detail", None)
     item.pop("phase", None)
     item.pop("code", None)
+    focus_contested = False
+    if item["status"] == "submission_unknown" and status == "conversation_not_found" and not item.get("conversation_id"):
+        focus_contested = bool(db.execute(
+            "SELECT 1 FROM task WHERE id != ? AND json_extract(item, '$.expires_at') > ? "
+            "AND json_extract(item, '$.status') IN ('running', 'submission_unknown') LIMIT 1",
+            (item["task_id"], now),
+        ).fetchone())
     observed = state_machine.apply_convergence(
         item, target, observed, raw_status=raw_status, status=status, now=now,
+        focus_contested=focus_contested,
     )
     if expired and observed["status"] not in TERMINAL:
         observed.update(code=observed["status"], status="timed_out")
