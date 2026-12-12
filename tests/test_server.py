@@ -3069,6 +3069,75 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertEqual(updates[0]["content"]["type"], "text")
         self.assertIn(f"![Gemini 生成的图片 1](<{image}>)", updates[0]["content"]["text"])
 
+    def test_stop_task_converges_idle_without_reply_and_unblocks_binding(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.stop-idle",
+                "title": "Stop Idle", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        # Case 1: stop action returns running/idle_without_reply directly
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
+            {"status": "running"},
+            {"status": "running", "phase": "idle_without_reply", "window_title": "Gemini - Stop Idle"},
+        ]):
+            server.call("gemini_submit_task", {"task_id": "stop-idle-1", "binding_id": binding, "message": "First"})
+            stopped = server.stop_task("stop-idle-1")
+        self.assertEqual(stopped["status"], "task_failed")
+        self.assertEqual(stopped["code"], "gemini_turn_stopped")
+        self.assertFalse((self.support / "conversation-pins" / "stop-idle-1.json").exists())
+
+        # Case 2: stop action returns not_running and forced lookup returns idle_without_reply
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
+            {"status": "running"},
+            {"status": "not_running", "conversation_id": "sidebar.conversation.stop-idle"},
+            {"status": "running"},
+        ]), mock.patch.object(server, "invoke", return_value={
+            "status": "running", "phase": "idle_without_reply", "window_title": "Gemini - Stop Idle",
+        }) as query:
+            server.call("gemini_submit_task", {"task_id": "stop-idle-2", "binding_id": binding, "message": "Second"})
+            stopped2 = server.stop_task("stop-idle-2")
+            self.assertEqual(stopped2["status"], "task_failed")
+            self.assertEqual(stopped2["code"], "gemini_turn_stopped")
+            self.assertTrue(query.call_args.kwargs.get("allowScrollReveal"))
+            next_turn = server.call("gemini_submit_task", {"task_id": "stop-idle-3", "binding_id": binding, "message": "Third"})
+        self.assertEqual(next_turn["status"], "running")
+
+    def test_idle_without_reply_survives_sidebar_waiting_and_converges_after_max_reveals(self):
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.idle-converge",
+                "title": "Idle Converge", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            server.call("gemini_submit_task", {"task_id": "idle-1", "binding_id": bound, "message": "go"})
+        now = time.time()
+        with mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply"}):
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "idle-1"})["phase"], "idle_without_reply")
+        # Intervening sidebar_waiting when another conversation is focused must NOT wipe idle_without_reply_since
+        with mock.patch.object(time, "time", return_value=now + 4), \
+             mock.patch.object(server, "invoke", return_value={"status": "sidebar_waiting", "phase": "awaiting_sidebar_status"}):
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "idle-1"})["status"], "running")
+        # At +11s, should force both allowUnlabelledLookup and allowScrollReveal (reveal #1)
+        with mock.patch.object(time, "time", return_value=now + 11), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply"}) as q1:
+            r1 = server.call("gemini_get_result", {"task_id": "idle-1"})
+            self.assertEqual(r1["status"], "running")
+            self.assertTrue(q1.call_args.kwargs.get("allowScrollReveal"))
+            self.assertTrue(q1.call_args.kwargs.get("allowUnlabelledLookup"))
+        # Reveal #2 at +32s
+        with mock.patch.object(time, "time", return_value=now + 32), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply"}):
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "idle-1"})["status"], "running")
+        # Reveal #3 at +53s converges to terminal task_failed and removes pin
+        with mock.patch.object(time, "time", return_value=now + 53), \
+             mock.patch.object(server, "invoke", return_value={"status": "running", "phase": "idle_without_reply", "window_title": "Gemini - Idle Converge"}):
+            final = server.call("gemini_get_result", {"task_id": "idle-1"})
+        self.assertEqual(final["status"], "task_failed")
+        self.assertEqual(final["code"], "gemini_idle_without_reply")
+        self.assertNotIn("idle_without_reply_reveals", final)
+        self.assertFalse((self.support / "conversation-pins" / "idle-1.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

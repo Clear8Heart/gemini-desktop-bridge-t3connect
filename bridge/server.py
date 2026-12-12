@@ -30,6 +30,7 @@ NATIVE_RECOVERY_SECONDS = 90
 NATIVE_BINDING_PENDING = "native_binding_pending"
 BOUND_TASK_PENDING = "bound_task_pending"
 SIDEBAR_FALLBACK_SECONDS = 30
+IDLE_WITHOUT_REPLY_MAX_REVEALS = 3
 EXPAND_CONTROL_IDS = {"userMessage.expandButton", "userMessage.expandButton-userMessage.expandButton"}
 MAX_TRACKING_SECONDS = 24 * 60 * 60
 MAX_MESSAGE_CHARS = 16_000
@@ -978,7 +979,7 @@ def expose(item):
         "fingerprint", "marker", "window_title", "expires_at", "conversation_id", "prompt_text", "prior_matches",
         "cached_prior_matches", "acp_delivered", "next_sidebar_lookup", "previous_prompt_id", "previous_prompt_text",
         "previous_reply_hash", "handoff_items", "turn_observed", "conversation_updated", "idle_without_reply_since",
-        "next_scroll_reveal", "submitted_at", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
+        "idle_without_reply_reveals", "next_scroll_reveal", "submitted_at", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
         "native_failure_observed",
         "native_recovery_marker", "native_recovery_until", "native_recovery_next", "native_stream_sample", "recovery_tail",
         "stop_requested", "reply_media_urls", "reply_media_source",
@@ -1489,8 +1490,10 @@ def stop_task(task_id, *, cancelled=None):
         if observed in TERMINAL:
             current.update(result)
             current.pop("stop_requested", None)
+            for key in ("idle_without_reply_since", "idle_without_reply_reveals", "next_scroll_reveal"):
+                current.pop(key, None)
             save(db, current)
-        elif observed == "stopped":
+        elif observed == "stopped" or (observed == "running" and result.get("phase") == "idle_without_reply"):
             current.update(
                 status="task_failed",
                 code="gemini_turn_stopped",
@@ -1498,6 +1501,8 @@ def stop_task(task_id, *, cancelled=None):
                 window_title=result.get("window_title", current.get("window_title", "")),
             )
             current.pop("stop_requested", None)
+            for key in ("phase", "idle_without_reply_since", "idle_without_reply_reveals", "next_scroll_reveal"):
+                current.pop(key, None)
             save(db, current)
         elif observed == "not_running":
             current.pop("stop_requested", None)
@@ -1505,11 +1510,28 @@ def stop_task(task_id, *, cancelled=None):
             recheck = True
     if recheck:
         try:
-            recovered = get_result(task_id, force_lookup=True, cancelled=cancelled, budget=20)
+            recovered = get_result(task_id, force_lookup=True, allow_scroll_reveal=True, cancelled=cancelled, budget=20)
         except (BridgeBusy, OSError, RuntimeError, sqlite3.Error, ValueError):
             recovered = None
         if recovered and recovered.get("status") in TERMINAL | {"timed_out"}:
             return recovered
+        if recovered and recovered.get("status") == "running" and recovered.get("phase") == "idle_without_reply":
+            with journal(wait_seconds=4) as db:
+                latest = read_task(db, task_id)
+                if latest is None:
+                    return {"task_id": task_id, "status": "unknown_task"}
+                if latest["status"] in TERMINAL:
+                    return expose(latest)
+                latest.update(
+                    status="task_failed",
+                    code="gemini_turn_stopped",
+                    detail="Gemini stopped responding before producing a reply.",
+                    window_title=recovered.get("window_title", latest.get("window_title", "")),
+                )
+                for key in ("phase", "stop_requested", "idle_without_reply_since", "idle_without_reply_reveals", "next_scroll_reveal"):
+                    latest.pop(key, None)
+                save(db, latest)
+                return expose(latest)
     return expose(current)
 
 
@@ -1527,7 +1549,7 @@ def acp_first_task(db, session):
     return json.loads(row[0]) if row else None
 
 
-def get_result(task_id, *, force_lookup=False, cancelled=None, long_poll_ms=0, budget=None):
+def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancelled=None, long_poll_ms=0, budget=None):
     with read_journal() as db:
         item = read_task(db, task_id)
         if item is None:
@@ -1538,12 +1560,15 @@ def get_result(task_id, *, force_lookup=False, cancelled=None, long_poll_ms=0, b
         normalize_task_anchor(item)
         target = {}
         if item.get("conversation_id"):
-            target = {"conversationID": item["conversation_id"],
-                      "allowUnlabelledLookup": force_lookup or time.time() >= item.get("next_sidebar_lookup", 0)}
             now = time.time()
-            if (item.get("idle_without_reply_since")
-                    and now - item["idle_without_reply_since"] >= 10
-                    and now >= item.get("next_scroll_reveal", 0)):
+            should_reveal = allow_scroll_reveal or (
+                bool(item.get("idle_without_reply_since"))
+                and now - item["idle_without_reply_since"] >= 10
+                and now >= item.get("next_scroll_reveal", 0)
+            )
+            target = {"conversationID": item["conversation_id"],
+                      "allowUnlabelledLookup": force_lookup or should_reveal or now >= item.get("next_sidebar_lookup", 0)}
+            if should_reveal:
                 target["allowScrollReveal"] = True
             if target["allowUnlabelledLookup"] and item.get("binding_id"):
                 title = db.execute("SELECT json_extract(item, '$.title') FROM conversation WHERE id=?",
@@ -1805,7 +1830,8 @@ def record_observation(db, item, target, observed):
         item["native_stream_sample"] = sample
     if item.get("native_stream_observed") and observed.get("phase") == "recovery_waiting":
         observed["phase"] = "native_recovery_streaming"
-    status = observed.get("status")
+    raw_status = observed.get("status")
+    status = raw_status
     if status == "sidebar_waiting":
         status = "running"
         observed["status"] = item["status"] if item["status"] == "submission_unknown" else status
@@ -1842,9 +1868,27 @@ def record_observation(db, item, target, observed):
         now = time.time()
         item.setdefault("idle_without_reply_since", now)
         if target.get("allowScrollReveal"):
+            reveals = item.get("idle_without_reply_reveals", 0) + 1
+            item["idle_without_reply_reveals"] = reveals
             item["next_scroll_reveal"] = now + 20
-    else:
+            if reveals >= IDLE_WITHOUT_REPLY_MAX_REVEALS:
+                item.pop("idle_without_reply_since", None)
+                item.pop("idle_without_reply_reveals", None)
+                item.pop("next_scroll_reveal", None)
+                was_stopped = bool(item.pop("stop_requested", None))
+                observed = {
+                    "status": "task_failed",
+                    "code": "gemini_turn_stopped" if was_stopped else "gemini_idle_without_reply",
+                    "detail": (
+                        "Gemini stopped responding before producing a reply."
+                        if was_stopped
+                        else "Gemini became idle without producing a reply."
+                    ),
+                    **({"window_title": observed["window_title"]} if observed.get("window_title") else {}),
+                }
+    elif not (raw_status == "sidebar_waiting" and observed.get("phase") in {"awaiting_sidebar_status", "sidebar_not_visible"}):
         item.pop("idle_without_reply_since", None)
+        item.pop("idle_without_reply_reveals", None)
         item.pop("next_scroll_reveal", None)
     if item["status"] == "submission_unknown" and status == "conversation_not_found":
         observed["status"] = "submission_unknown"
