@@ -675,6 +675,8 @@ final class Gemini {
     private var callFolder: URL { armedURL.deletingLastPathComponent() }
     private var app: NSRunningApplication!
     private var root: AXUIElement!
+    private var previousFrontmostApp: NSRunningApplication?
+    private var activatedForeground = false
     private var pickerCopies: [URL] = []
     private var submissionCheckpoint = ProcessInfo.processInfo.systemUptime
     private var submissionTimings: [String: Int] = [:]
@@ -738,7 +740,14 @@ final class Gemini {
 
     private func activateGemini() throws {
         if app.isActive { return }
+        if previousFrontmostApp == nil,
+           let current = NSWorkspace.shared.frontmostApplication,
+           current.bundleIdentifier != geminiID,
+           current.processIdentifier != app.processIdentifier {
+            previousFrontmostApp = current
+        }
         app.activate()
+        activatedForeground = true
         if (try? waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: 0.6, {
             self.app.isActive ? true : nil
         })) == true { return }
@@ -746,6 +755,66 @@ final class Gemini {
         _ = try waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: 4) {
             self.app.isActive ? true : nil
         } as Bool
+    }
+
+    func restoreFocusIfNeeded() {
+        guard activatedForeground, let prev = previousFrontmostApp else { return }
+        activatedForeground = false
+        previousFrontmostApp = nil
+        guard !prev.isTerminated, app.isActive else { return }
+        _ = prev.activate(options: [])
+    }
+
+    func dumpUIDiagnostics(code: String, detail: String) {
+        let diagCodes: Set<String> = [
+            "folder_menu_missing", "folder_control_missing", "folder_menu_still_open",
+            "composer_missing", "send_button_missing", "mode_control_missing",
+            "model_control_missing", "window_unavailable", "ax_control_unavailable"
+        ]
+        guard diagCodes.contains(code) else { return }
+        let interestingRoles: Set<String> = [
+            "AXButton", "AXPopUpButton", "AXMenuButton", "AXMenu", "AXMenuItem", "AXTextArea", "AXSheet"
+        ]
+        var elements: [[String: Any]] = []
+        var winTitle = ""
+        if let win = window() {
+            winTitle = label(win, "AXTitle")
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.25
+            var pending: [AXUIElement] = [win]
+            while let item = pending.popLast(), elements.count < 40, ProcessInfo.processInfo.systemUptime < deadline {
+                var raw: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXChildren"] as CFArray, [], &raw) == .success,
+                      let fields = raw as? [Any], fields.count == 2, let role = fields[0] as? String else { continue }
+                if role == "AXOutline" { continue }
+                if interestingRoles.contains(role) {
+                    var entry: [String: Any] = ["role": role]
+                    let aid = label(item, "AXIdentifier")
+                    let title = label(item, "AXTitle")
+                    let desc = label(item, "AXDescription")
+                    if !aid.isEmpty { entry["id"] = aid }
+                    if !title.isEmpty { entry["title"] = String(title.prefix(80)) }
+                    if !desc.isEmpty { entry["desc"] = String(desc.prefix(80)) }
+                    if let en = attr(item, "AXEnabled") as? Bool { entry["enabled"] = en }
+                    elements.append(entry)
+                }
+                if let children = fields[1] as? [AXUIElement] {
+                    pending.append(contentsOf: children.suffix(60))
+                }
+            }
+        }
+        let payload: [String: Any] = [
+            "ts": ISO8601DateFormatter().string(from: Date()),
+            "action": request.action,
+            "code": code,
+            "detail": detail,
+            "window_title": winTitle,
+            "elements": elements
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              let line = String(data: data, encoding: .utf8) else { return }
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/gemini-desktop-bridge.ui-diag.log")
+        RotatingLog(url: logURL, maxBytes: 2 * 1024 * 1024).write(line + "\n")
     }
 
     private func openGemini(inBackground: Bool) throws {
@@ -3915,22 +3984,30 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
             throw BridgeError("ui_deadline", "The desktop operation expired before startup.")
         }
         var result: [String: Any]
+        var activeGemini: Gemini?
+        defer { activeGemini?.restoreFocusIfNeeded() }
         if request.action == "health" {
             result = ["status": "ready", "keyboard_events": CGPreflightPostEventAccess(),
                       "allow": AutomaticConfirmation.status(in: supportURL)]
         } else {
             let gemini = try Gemini(request, armedURL: armedURL, yieldCheck: yieldCheck, cancelCheck: cancelCheck)
-            switch request.action {
-            case "submit": result = try gemini.submit().merging(gemini.launchTime.map { ["submission_launch": $0] } ?? [:]) { value, _ in value }
-            case "models": result = try gemini.listModels()
-            case "quota": result = try gemini.usageQuota()
-            case "query": result = try gemini.query().merging(gemini.launchTime.map { ["observed_launch": $0] } ?? [:]) { value, _ in value }
-            case "answer-input": result = try gemini.answerTaskInput()
-            case "stop": result = try gemini.stop()
-            case "snapshot": result = try gemini.snapshot()
-            case "discover": result = try gemini.discoverTasks()
-            case "shared-folders": result = try gemini.listSharedFolders()
-            default: throw BridgeError("invalid_request", "Unknown helper action.")
+            activeGemini = gemini
+            do {
+                switch request.action {
+                case "submit": result = try gemini.submit().merging(gemini.launchTime.map { ["submission_launch": $0] } ?? [:]) { value, _ in value }
+                case "models": result = try gemini.listModels()
+                case "quota": result = try gemini.usageQuota()
+                case "query": result = try gemini.query().merging(gemini.launchTime.map { ["observed_launch": $0] } ?? [:]) { value, _ in value }
+                case "answer-input": result = try gemini.answerTaskInput()
+                case "stop": result = try gemini.stop()
+                case "snapshot": result = try gemini.snapshot()
+                case "discover": result = try gemini.discoverTasks()
+                case "shared-folders": result = try gemini.listSharedFolders()
+                default: throw BridgeError("invalid_request", "Unknown helper action.")
+                }
+            } catch let bridgeError as BridgeError {
+                gemini.dumpUIDiagnostics(code: bridgeError.code, detail: bridgeError.detail)
+                throw bridgeError
             }
         }
         if submitting && request.conversationID != nil {

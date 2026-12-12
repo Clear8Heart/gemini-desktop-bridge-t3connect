@@ -602,6 +602,71 @@ def t3_saved_attachments(message, files):
     return T3_ATTACHMENT.sub(attach, message).rstrip()
 
 
+HANDOFF_DIR_NAME = ".gemini-handoff"
+
+
+def _git_dir_for(directory):
+    """Return the .git metadata directory for a git repo or worktree, or None."""
+    try:
+        current = Path(directory).resolve()
+    except OSError:
+        return None
+    if current.is_file():
+        current = current.parent
+    for candidate in (current, *current.parents):
+        dot_git = candidate / ".git"
+        if dot_git.is_dir():
+            return dot_git
+        if dot_git.is_file():
+            try:
+                first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+                if first.startswith("gitdir:"):
+                    target = Path(first[len("gitdir:"):].strip())
+                    if not target.is_absolute():
+                        target = (candidate / target).resolve()
+                    if target.is_dir():
+                        return target
+            except (OSError, IndexError):
+                return None
+    return None
+
+
+def _ensure_git_info_exclude(git_dir, entry=HANDOFF_DIR_NAME + "/"):
+    """Idempotently add entry to .git/info/exclude without modifying tracked .gitignore."""
+    try:
+        info_dir = Path(git_dir) / "info"
+        info_dir.mkdir(parents=True, exist_ok=True)
+        exclude = info_dir / "exclude"
+        existing = exclude.read_text(encoding="utf-8", errors="replace").splitlines() if exclude.is_file() else []
+        if any(line.strip() in {entry, entry.rstrip("/")} for line in existing):
+            return True
+        prefix = "" if not existing or (exclude.is_file() and exclude.read_text(encoding="utf-8", errors="replace").endswith("\n")) else "\n"
+        with exclude.open("a", encoding="utf-8") as handle:
+            handle.write(f"{prefix}{entry}\n")
+        return True
+    except OSError:
+        return False
+
+
+def handoff_pack_path(staging, *, cwd, path_folder, task_id):
+    """Place handoff inside <cwd>/.gemini-handoff/<task_id>/ (hidden via .git/info/exclude) when inside shared folder."""
+    fallback = Path(staging) / "t3-code-handoff.md"
+    if not cwd or not path_folder:
+        return fallback
+    try:
+        cwd_path = Path(cwd).resolve()
+        shared_path = Path(path_folder).resolve()
+        if not cwd_path.is_dir() or not cwd_path.is_relative_to(shared_path):
+            return fallback
+    except (OSError, ValueError):
+        return fallback
+    git_dir = _git_dir_for(cwd_path)
+    if git_dir is None or not _ensure_git_info_exclude(git_dir):
+        return fallback
+    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(task_id or "handoff")).strip("-") or "handoff"
+    return cwd_path / HANDOFF_DIR_NAME / safe_id / "t3-code-handoff.md"
+
+
 def shared_path_refs(files, folder, available_chars):
     if not folder:
         return files, ""
@@ -1085,11 +1150,12 @@ class Agent:
                 handoff = "\n\n".join(history)
                 inline = handoff + "\n\nCurrent request:\n" + message
                 fits_prompt = len(inline) + len(reference_suffix) <= server.MAX_MESSAGE_CHARS
-                pack = staging / "t3-code-handoff.md"
+                pack = handoff_pack_path(staging, cwd=cwd, path_folder=path_folder, task_id=task_id)
                 handoff_by_path = bool(path_folder and pack.resolve().is_relative_to(Path(path_folder).resolve()))
                 if not fits_prompt and (handoff_by_path or len(files) < server.FILES["maxItems"]):
-                    staging.mkdir(parents=True, exist_ok=True)
-                    if staging.is_symlink() or not staging.is_dir():
+                    pack_dir = pack.parent
+                    pack_dir.mkdir(parents=True, exist_ok=True)
+                    if pack_dir.is_symlink() or not pack_dir.is_dir():
                         raise ValueError("The ACP attachment staging path is not a directory.")
                     with pack.open("x", encoding="utf-8") as output:
                         output.write("# T3 Code handoff\n\n" + handoff + "\n")

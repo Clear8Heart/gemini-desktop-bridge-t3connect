@@ -3539,6 +3539,38 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertNotIn("model", calls[0])
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
+    def test_acp_handoff_uses_git_info_exclude_without_touching_gitignore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / ".git" / "info").mkdir(parents=True)
+            gitignore = repo / ".gitignore"
+            gitignore.write_text("*.pyc\n", encoding="utf-8")
+            staging = Path(tmp) / "staging"
+            pack = acp.handoff_pack_path(staging, cwd=str(repo), path_folder=tmp, task_id="acp-test-123")
+            self.assertEqual(pack, repo.resolve() / ".gemini-handoff" / "acp-test-123" / "t3-code-handoff.md")
+            exclude_text = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertIn(".gemini-handoff/", exclude_text)
+            # Idempotent second call must not duplicate entry or touch .gitignore
+            acp.handoff_pack_path(staging, cwd=str(repo), path_folder=tmp, task_id="acp-test-456")
+            self.assertEqual((repo / ".git" / "info" / "exclude").read_text(encoding="utf-8").count(".gemini-handoff/"), 1)
+            self.assertEqual(gitignore.read_text(encoding="utf-8"), "*.pyc\n")
+            # Outside shared folder falls back to staging
+            fallback = acp.handoff_pack_path(staging, cwd=str(repo), path_folder="/nonexistent/shared", task_id="acp-test-789")
+            self.assertEqual(fallback, staging / "t3-code-handoff.md")
+
+    def test_doctor_reads_ui_diagnostics_log(self):
+        import doctor
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "ui-diag.log"
+            log_file.write_text(
+                json.dumps({"ts": "2026-12-12T15:00:00Z", "action": "submit", "code": "folder_menu_missing", "elements": [{"role": "AXButton", "title": "文件夹"}]}) + "\n",
+                encoding="utf-8",
+            )
+            entries = doctor.check_ui_diagnostics(limit=5, log_path=log_file)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["code"], "folder_menu_missing")
+            self.assertEqual(entries[0]["elements"][0]["title"], "文件夹")
+
 
 if __name__ == "__main__":
     unittest.main()

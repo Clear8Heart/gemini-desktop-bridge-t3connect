@@ -157,6 +157,26 @@ def check_remote_drift(host, local_dir):
         return {"host": host, "ok": False, "error": str(error)}
 
 
+def check_ui_diagnostics(limit=5, log_path=None):
+    path = Path(log_path) if log_path else Path.home() / "Library/Logs/gemini-desktop-bridge.ui-diag.log"
+    if not path.is_file():
+        return []
+    entries = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines[-limit:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                entries.append({"raw": line})
+    except OSError:
+        return []
+    return entries
+
+
 def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
     base_dir = Path(code_dir) if code_dir else Path(__file__).resolve().parent
     report = {
@@ -165,6 +185,7 @@ def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
         "tasks": check_tasks_and_events(),
         "t3_cli": check_t3_cli(),
         "hashes": file_hashes(base_dir),
+        "ui_diagnostics": check_ui_diagnostics(),
     }
     if probe_ui:
         report["ui_contract"] = check_ui_contract()
@@ -194,6 +215,9 @@ def main(argv=None):
         print(f"  Active tasks: {len(report['tasks']['active_tasks'])} (orphaned: {len(report['tasks']['orphaned_tasks'])})")
         for t in report["tasks"]["active_tasks"]:
             print(f"    - {t['task_id']} [{t['status']}/{t['phase']}] age={t['age_s']}s owner_alive={t['owner_alive']} {t['window_title'] or ''}")
+        if report.get("ui_diagnostics"):
+            latest = report["ui_diagnostics"][-1]
+            print(f"  Recent UI diagnostics ({len(report['ui_diagnostics'])}): latest={latest.get('code')} action={latest.get('action')} ts={latest.get('ts')} elements={len(latest.get('elements') or [])}")
         if args.probe_ui:
             print(f"  UI contract: {report['ui_contract']}")
         if args.remote:
