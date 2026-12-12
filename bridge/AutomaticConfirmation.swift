@@ -102,6 +102,13 @@ struct SidebarSnapshot {
     static let empty = SidebarSnapshot(entries: [:], selectedID: nil, updatedAt: 0, windowFound: false)
 }
 
+func maySwitchForConfirmation(tracked: Bool, trackedOnly: Bool, misses: Int,
+                              elapsed: TimeInterval, retry: TimeInterval) -> Bool {
+    guard !trackedOnly || tracked else { return false }
+    let delay = min(300, retry * Double(1 << min(max(0, misses), 6)))
+    return elapsed >= max(retry, delay)
+}
+
 func shouldScanSelectedWindow(status: SidebarTaskStatus, hasSheet: Bool,
                               lastFallbackScan: TimeInterval, now: TimeInterval,
                               fallbackInterval: TimeInterval = 3.0) -> Bool {
@@ -229,12 +236,13 @@ final class AutomaticConfirmation {
     private var rowOffsets: [AXUIElement: Int] = [:]
     private var lastPress: [String: TimeInterval] = [:]
     private var lastVisit: [String: TimeInterval] = [:]
+    private var emptyVisitCount: [String: Int] = [:]
     private var lastConfirmationSession: String?
     private var lastPinPrune: TimeInterval = 0
     private var pendingSwitch: (window: AXUIElement, id: String, started: TimeInterval, deadline: TimeInterval)?
     private var lastDisplayPinCheck: TimeInterval = 0
+    private var lastActiveYieldCheck: TimeInterval = 0
     private var userYieldUntil: TimeInterval = 0
-    private var pinnedToVirtualDisplay = false
 
     static func waiting(in support: URL) -> Bool {
         let lock = open(support.appendingPathComponent("confirmation-priority.lock").path, O_RDONLY | O_NOFOLLOW)
@@ -332,6 +340,22 @@ final class AutomaticConfirmation {
 
     var hasPendingSwitch: Bool { pendingSwitch != nil }
 
+    func hasActionableAttention(in entries: [String: SidebarEntry]) -> Bool {
+        if hasPendingSwitch { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        let flagged = entries.values.filter { $0.status == .attention || $0.status == .failed }
+        guard !flagged.isEmpty else { return false }
+        let tracked = usesNativeLauncher ? trackedSessions() : []
+        return flagged.contains { entry in
+            if entry.selected {
+                return now - (lastVisit[entry.id] ?? -.infinity) >= 1.5
+            }
+            return maySwitchForConfirmation(tracked: tracked.contains(entry.id), trackedOnly: usesNativeLauncher,
+                                            misses: emptyVisitCount[entry.id] ?? 0,
+                                            elapsed: now - (lastVisit[entry.id] ?? -.infinity), retry: rules.retrySeconds)
+        }
+    }
+
     func hasActivePins() -> Bool {
         let uptime = ProcessInfo.processInfo.systemUptime
         if uptime - lastPinsCheck < 2.0 {
@@ -377,9 +401,10 @@ final class AutomaticConfirmation {
 
     private func task(in row: AXUIElement, depth: Int = 0) -> Button? {
         guard depth < 6, !interrupted() else { return nil }
-        if label(row, "AXRole") == "AXButton", let details = Button(row),
+        guard let fields = batchAttrs(row, ["AXRole", "AXChildren"]) else { return nil }
+        if fields[0] as? String == "AXButton", let details = Button(row),
            details.id.hasPrefix("sidebar.conversation.") { return details }
-        return firstResolved(attr(row, "AXChildren") as? [AXUIElement] ?? []) {
+        return firstResolved(fields[1] as? [AXUIElement] ?? []) {
             self.task(in: $0, depth: depth + 1)
         }
     }
@@ -418,9 +443,11 @@ final class AutomaticConfirmation {
     }
 
     private func windowHasSheet(_ window: AXUIElement, until: TimeInterval) -> Bool {
-        for child in attr(window, "AXChildren") as? [AXUIElement] ?? [] {
-            guard !interrupted(), ProcessInfo.processInfo.systemUptime < until else { break }
-            if label(child, "AXRole") == "AXSheet" { return true }
+        guard let children = attr(window, "AXChildren") as? [AXUIElement] else { return true }
+        for child in children {
+            guard !interrupted(), ProcessInfo.processInfo.systemUptime < until else { return true }
+            guard let role = attr(child, "AXRole") as? String else { return true }
+            if ["AXSheet", "AXDialog", "AXPopover"].contains(role) { return true }
         }
         return false
     }
@@ -428,23 +455,23 @@ final class AutomaticConfirmation {
     private func scanConfirmation(in window: AXUIElement, outline: AXUIElement, session: String,
                                   status: SidebarTaskStatus, force: Bool) -> Bool {
         let uptime = ProcessInfo.processInfo.systemUptime
-        let hasSheet = windowHasSheet(window, until: uptime + 0.08)
         guard force || shouldScanSelectedWindow(
-            status: status, hasSheet: hasSheet,
+            status: status, hasSheet: false,
             lastFallbackScan: lastFallbackScan[window, default: -.infinity], now: uptime
         ) else {
             return false
         }
         lastFallbackScan[window] = uptime
         let found = recentMessageRows(in: window, until: uptime + 0.50)
+        guard !found.hasSheet else { return false }
         if !found.rows.isEmpty {
             var recent = Scan(session: session, pending: found.rows.map { ($0, false) })
-            if pressConfirmation(in: &recent, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.60,
+            if pressConfirmation(in: &recent, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.60,
                                  recentOnly: true) { return true }
         }
-        if force || status == .attention || status == .failed || found.hasSheet || hasSheet {
+        if force || status == .attention || status == .failed {
             var bounded = Scan(session: session, pending: [(window, false)])
-            if pressConfirmation(in: &bounded, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.45,
+            if pressConfirmation(in: &bounded, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.45,
                                  recentOnly: false) { return true }
         }
         return false
@@ -464,14 +491,14 @@ final class AutomaticConfirmation {
         return false
     }
 
-    private func pressConfirmation(in scan: inout Scan, outline: AXUIElement, until: TimeInterval,
+    private func pressConfirmation(in scan: inout Scan, window: AXUIElement, outline: AXUIElement, until: TimeInterval,
                                    recentOnly: Bool) -> Bool {
         while !interrupted(), ProcessInfo.processInfo.systemUptime < until,
               let (item, parentFailedTurn) = scan.pending.popLast() {
             var result: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXIdentifier", "AXChildren"] as CFArray, [], &result) == .success,
                   let fields = result as? [Any], fields.count == 3, let role = fields[0] as? String else { continue }
-            guard !["AXOutline", "AXColumn", "AXMenu", "AXPopover"].contains(role) else { continue }
+            guard !["AXOutline", "AXColumn", "AXMenu", "AXPopover", "AXSheet", "AXDialog"].contains(role) else { continue }
             let inFailedTurn = parentFailedTurn || fields[1] as? String == ConfirmationRules.failedTurnID
             if role == "AXButton", let button = Button(item) {
                 let retry = rules.isNativeRetry(identifier: button.id, title: button.title, description: button.description,
@@ -482,10 +509,14 @@ final class AutomaticConfirmation {
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - (lastPress[key] ?? -.infinity) < (retry ? 5 : 1) { continue }
                     if retry && trackedSessions(recoveryOnly: true).contains(scan.session) { continue }
-                    guard selectedButton(in: outline)?.id == scan.session, !interrupted() else { return false }
+                    guard !windowHasSheet(window, until: now + 0.5),
+                          let selected = selectedButton(in: outline), selected.id == scan.session,
+                          windowMatchesSelection(window, selected), !interrupted() else { return false }
                     lastPress[key] = now
                     lastConfirmationSession = scan.session
                     let outcome = AXUIElementPerformAction(button.element, "AXPress" as CFString)
+                    lastVisit[scan.session] = ProcessInfo.processInfo.systemUptime
+                    if outcome == .success { emptyVisitCount.removeValue(forKey: scan.session) }
                     actionCount &+= 1
                     let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
                     log("Allow \(action) \(scan.session) AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
@@ -509,7 +540,7 @@ final class AutomaticConfirmation {
                   let pin = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let expiration = pin["expires_at"] as? TimeInterval, expiration > now,
                   !recoveryOnly || pin["bridge_handles_retry"] as? Bool == true else { return nil }
-            return pin["conversation_id"] as? String
+            return canonicalConversationID(pin["conversation_id"] as? String)
         })
     }
 
@@ -520,10 +551,10 @@ final class AutomaticConfirmation {
             guard ProcessInfo.processInfo.systemUptime < until, !interrupted() else { return true }
             var result: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXChildren"] as CFArray, [], &result) == .success,
-                  let values = result as? [Any], let role = values.first as? String else { continue }
-            if ["AXSheet", "AXMenu", "AXPopover"].contains(role) { return true }
-            if role == "AXTextArea", (attr(item, "AXEnabled") as? Bool) != false, !isBlankComposerText(label(item, "AXValue")) {
-                return true
+                  let values = result as? [Any], values.count == 2, let role = values.first as? String else { return true }
+            if ["AXSheet", "AXDialog", "AXMenu", "AXPopover"].contains(role) { return true }
+            if role == "AXTextArea", (attr(item, "AXEnabled") as? Bool) != false {
+                guard let value = attr(item, "AXValue") as? String, isBlankComposerText(value) else { return true }
             }
             if !["AXOutline", "AXRow", "AXColumn", "AXTable"].contains(role), let children = values[1] as? [AXUIElement] {
                 pending.append(contentsOf: children)
@@ -559,21 +590,34 @@ final class AutomaticConfirmation {
         return (candidates, entries)
     }
 
+    private func windowMatchesSelection(_ window: AXUIElement, _ selected: Button) -> Bool {
+        guard usesNativeLauncher else { return true }
+        let title = normalizedWindowTitle(label(window))
+        let name = normalizedSidebarTitle(selected.description.isEmpty ? selected.title : selected.description)
+        return !title.isEmpty && title == name
+    }
+
     private func switchToFlagged(in outline: AXUIElement, window: AXUIElement, session: String?,
                                  candidates: [Button]) -> Bool {
-        guard pendingSwitch == nil else { return false }
+        guard pendingSwitch == nil, !candidates.isEmpty else { return false }
         let now = ProcessInfo.processInfo.systemUptime
+        let tracked = trackedSessions()
+        if lastVisit.count > 128 {
+            lastVisit = lastVisit.filter { now - $0.value < 300 }
+            emptyVisitCount = emptyVisitCount.filter { lastVisit[$0.key] != nil }
+        }
         let ready = candidates.filter {
-            now - (lastVisit[$0.id] ?? -.infinity) >= rules.retrySeconds
+            maySwitchForConfirmation(tracked: tracked.contains($0.id), trackedOnly: usesNativeLauncher,
+                                     misses: emptyVisitCount[$0.id] ?? 0,
+                                     elapsed: now - (lastVisit[$0.id] ?? -.infinity), retry: rules.retrySeconds)
         }
         guard !ready.isEmpty else { return false }
-        let tracked = trackedSessions()
         guard let candidate = ready.min(by: { first, second in
             let firstVisit = lastVisit[first.id] ?? -.infinity
             let secondVisit = lastVisit[second.id] ?? -.infinity
             if firstVisit == secondVisit { return tracked.contains(first.id) && !tracked.contains(second.id) }
             return firstVisit < secondVisit
-        }), (pinnedToVirtualDisplay || !hasUnsentDraftOrDialog(window)), selectedButton(in: outline)?.id == session, !interrupted(),
+        }), !hasUnsentDraftOrDialog(window), selectedButton(in: outline)?.id == session, !interrupted(),
         let verified = Button(candidate.element), verified.id == candidate.id, verified.enabled != false,
         verified.selected != true, [verified.description, verified.title].contains(where: rules.needsAttention) else {
             return false
@@ -582,6 +626,7 @@ final class AutomaticConfirmation {
         let outcome = AXUIElementPerformAction(candidate.element, "AXPress" as CFString)
         let afterPress = ProcessInfo.processInfo.systemUptime
         lastVisit[candidate.id] = afterPress
+        emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
         pendingSwitch = (window, candidate.id, started, afterPress + rules.switchSeconds)
         log("Allow switch \(candidate.id) AXPress=\(outcome.rawValue)")
         let fastDeadline = afterPress + min(1.0, rules.switchSeconds)
@@ -698,12 +743,12 @@ final class AutomaticConfirmation {
 
     private func targetVirtualDisplayFrame() -> CGRect? {
         let screens = NSScreen.screens
-        guard let primary = screens.first else { return nil }
+        guard let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first else { return nil }
         let primaryHeight = primary.frame.height
-        let mapped: [(name: String, isPrimary: Bool, axFrame: CGRect)] = screens.enumerated().map { idx, screen in
+        let mapped: [(name: String, isPrimary: Bool, axFrame: CGRect)] = screens.map { screen in
             let f = screen.frame
             let axRect = CGRect(x: f.origin.x, y: primaryHeight - (f.origin.y + f.height), width: f.width, height: f.height)
-            return (name: screen.localizedName, isPrimary: idx == 0, axFrame: axRect)
+            return (name: screen.localizedName, isPrimary: screen === primary, axFrame: axRect)
         }
         return matchVirtualDisplay(screens: mapped, needle: rules.virtualDisplayName)
     }
@@ -722,20 +767,22 @@ final class AutomaticConfirmation {
     }
 
     private func updateVirtualDisplayPin(for window: AXUIElement, geminiActive: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if geminiActive {
+            guard now - lastActiveYieldCheck >= 2.0 || lastActiveYieldCheck == 0 else { return }
+            lastActiveYieldCheck = now
+        } else {
+            guard now - lastDisplayPinCheck >= 12.0 || lastDisplayPinCheck == 0 else { return }
+            lastDisplayPinCheck = now
+        }
         guard let displayFrame = targetVirtualDisplayFrame(), let winFrame = axWindowFrame(window) else {
-            pinnedToVirtualDisplay = false
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
         let onVirtual = windowOnDisplay(windowFrame: winFrame, displayFrame: displayFrame)
         if geminiActive && !onVirtual {
             userYieldUntil = now + rules.virtualDisplayYieldSeconds
-            pinnedToVirtualDisplay = false
             return
         }
-        pinnedToVirtualDisplay = onVirtual && !geminiActive
-        guard now - lastDisplayPinCheck >= 12.0 || lastDisplayPinCheck == 0 else { return }
-        lastDisplayPinCheck = now
         guard shouldPinWindowToVirtualDisplay(geminiActive: geminiActive, onVirtualDisplay: onVirtual,
                                               userYieldUntil: userYieldUntil, now: now) else { return }
         var targetSize = CGSize(width: min(rules.virtualDisplayWidth, displayFrame.width),
@@ -750,7 +797,6 @@ final class AutomaticConfirmation {
         if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
             AXUIElementSetAttributeValue(window, "AXSize" as CFString, sizeVal)
         }
-        pinnedToVirtualDisplay = true
         log("Allow pin_virtual_display target=\(rules.virtualDisplayName) frame=\(Int(targetOrigin.x)),\(Int(targetOrigin.y)),\(Int(targetSize.width))x\(Int(targetSize.height))")
     }
 }

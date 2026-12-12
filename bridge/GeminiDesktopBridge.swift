@@ -3,6 +3,78 @@ import ApplicationServices
 import CryptoKit
 
 let geminiID = "com.google.GeminiMacOS"
+let nativeLauncher = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("bin/launch-gemini-native")
+let usesNativeLauncher = FileManager.default.isExecutableFile(atPath: nativeLauncher.path)
+
+func canonicalConversationID(_ raw: String?) -> String? {
+    guard let raw, !raw.isEmpty else { return nil }
+    if raw.hasPrefix("sidebar.conversation.") { return raw }
+    return "sidebar.conversation." + (raw.hasPrefix("c_") ? raw : "c_" + raw)
+}
+
+func normalizedWindowTitle(_ raw: String) -> String {
+    var title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    for prefix in ["Gemini - ", "Gemini — "] where title.hasPrefix(prefix) {
+        title = String(title.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        break
+    }
+    return ["Gemini", "新对话", "New chat", "New conversation"].contains(title) ? "" : title
+}
+
+func normalizedSidebarTitle(_ raw: String) -> String {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let first = text.first, first == "“" || first == "\"",
+       let end = text.lastIndex(of: first == "“" ? "”" : "\""), end != text.startIndex,
+       end == text.index(before: text.endIndex) || SidebarTaskStatus(description: text) != .unlabelled {
+        return String(text[text.index(after: text.startIndex)..<end])
+    }
+    return text
+}
+
+func uniqueTitleMatch(_ title: String, entries: [String: String]) -> String? {
+    guard !title.isEmpty else { return nil }
+    let matches = entries.filter { $0.value == title }
+    return matches.count == 1 ? matches.first?.key : nil
+}
+
+func nativeWindowStatus(identifiers: Set<String>, roles: Set<String>) -> String {
+    if identifiers.contains(where: { $0.hasPrefix("AccessDeniedView.") }) { return "account_unavailable" }
+    if !roles.isDisjoint(with: ["AXSheet", "AXDialog"]) || identifiers.contains("open-panel") { return "gemini_dialog" }
+    if identifiers.contains("gemini_search_view") { return "search_open" }
+    if roles.contains("AXTextArea") || identifiers.contains("stop_button") { return "ready" }
+    return "window_not_ready"
+}
+
+func nativeHealth(deadline: TimeInterval) -> [String: Any] {
+    guard AXIsProcessTrusted() else { return ["status": "accessibility_required"] }
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
+        return ["status": "app_not_running"]
+    }
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    let end = min(deadline, Date().timeIntervalSince1970 + 2.0)
+    var identifiers = Set<String>()
+    var roles = Set<String>()
+    var response: [String: Any] = ["status": "app_unresponsive", "app_pid": app.processIdentifier]
+    guard end > Date().timeIntervalSince1970 else { return response }
+    AXUIElementSetMessagingTimeout(root, Float(max(0.01, min(0.65, end - Date().timeIntervalSince1970))))
+    guard var pending = attr(root, "AXWindows") as? [AXUIElement] else { return response }
+    var visited = 0
+    while let node = pending.popLast(), visited < 110 {
+        guard Date().timeIntervalSince1970 < end else { return response }
+        visited += 1
+        AXUIElementSetMessagingTimeout(node, Float(max(0.01, min(0.35, end - Date().timeIntervalSince1970))))
+        guard let fields = batchAttrs(node, ["AXRole", "AXIdentifier", "AXChildren"]),
+              let role = fields[0] as? String else { continue }
+        roles.insert(role)
+        if let identifier = fields[1] as? String { identifiers.insert(identifier) }
+        if ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXUnknown"].contains(role),
+           let children = fields[2] as? [AXUIElement] {
+            pending.append(contentsOf: children)
+        }
+    }
+    response["status"] = nativeWindowStatus(identifiers: identifiers, roles: roles)
+    return response
+}
 
 struct Request: Decodable {
     let action: String
@@ -21,6 +93,7 @@ struct Request: Decodable {
     let recoveryAfter: String?
     let restartNativeRecovery: Bool?
     let conversationID: String?
+    var nativeConversationID: String? { canonicalConversationID(conversationID) }
     let conversationTitle: String?
     let captureConversation: Bool?
     let priorMatches: Int?
@@ -104,10 +177,13 @@ private var cachedSidebarWindow: AXUIElement?
 private var cachedSidebarOutline: AXUIElement?
 
 func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool) -> AXUIElement? {
+    guard continuing() else { return nil }
     if let cw = cachedSidebarWindow, let co = cachedSidebarOutline,
        CFEqual(cw, window), label(co, "AXRole") == "AXOutline" {
         return co
     }
+    cachedSidebarWindow = nil
+    cachedSidebarOutline = nil
     var level = [window]
     for _ in 0...depthLimit {
         var next: [AXUIElement] = []
@@ -135,7 +211,7 @@ func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool
 func nodesWithRoles(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false,
                     deadline: TimeInterval? = nil, interrupted: () -> Bool = { false }) -> [(AXUIElement, String)] {
     var result: [(AXUIElement, String)] = []
-    let skipSubtreeRoles: Set<String> = ["AXToolbar", "AXMenuBar", "AXScrollBar", "AXImage", "AXSplitter", "AXMenu"]
+    let leafRoles: Set<String> = ["AXMenuBar", "AXScrollBar", "AXImage", "AXSplitter"]
     func visit(_ element: AXUIElement, depth: Int) {
         guard depth < 28, !interrupted(), deadline.map({ Date().timeIntervalSince1970 < $0 }) ?? true else { return }
         let role: String
@@ -144,12 +220,12 @@ func nodesWithRoles(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Boo
             role = values[0] as? String ?? ""
             children = values[1] as? [AXUIElement] ?? []
         } else {
-            role = skipSidebar || skipRows ? label(element, "AXRole") : ""
+            role = label(element, "AXRole")
             children = attr(element, "AXChildren") as? [AXUIElement] ?? []
         }
         guard !skipSidebar || role != "AXOutline" else { return }
-        guard !skipSubtreeRoles.contains(role) else { return }
         result.append((element, role))
+        guard !leafRoles.contains(role) else { return }
         guard !skipRows || role != "AXRow" else { return }
         for child in children {
             if interrupted() { return }
@@ -717,7 +793,7 @@ final class Gemini {
         let backgroundSubmit = request.action == "submit" &&
             (request.mode == "chat" || request.continueMarker != nil || request.conversationID != nil) &&
             !hasFileAttachments
-        let needsForeground = !["query", "snapshot", "answer-input", "discover", "shared-folders"].contains(request.action) && !backgroundSubmit
+        let needsForeground = !["query", "snapshot", "select", "answer-input", "discover", "shared-folders"].contains(request.action) && !backgroundSubmit
         if NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).isEmpty {
             try openGemini(inBackground: !needsForeground)
         }
@@ -725,16 +801,26 @@ final class Gemini {
             NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first
         }
         root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 1.3)
+        AXUIElementSetMessagingTimeout(root, usesNativeLauncher && needsForeground ? 8.0 : 1.3)
+        if usesNativeLauncher && request.action == "query", let launched = app.launchDate,
+           Date().timeIntervalSince(launched) < 45 {
+            throw BridgeError("app_starting", "Gemini is starting. Bridge will check the original task again.")
+        }
         if needsForeground { try activateGemini() }
         do {
-            _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: 30) {
-                self.window()
+            do {
+                _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: needsForeground ? 30 : 4) {
+                    self.window()
+                }
+            } catch let error as BridgeError where error.code == "window_unavailable" {
+                if request.action == "query" || request.action == "snapshot" || request.action == "select" { throw error }
+                // Launch Services can return an already-running app with all windows closed.
+                try openGemini(inBackground: !needsForeground)
+                _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: 5) { self.window() }
             }
-        } catch let error as BridgeError where error.code == "window_unavailable" {
-            // Launch Services can return an already-running app with all windows closed.
-            try openGemini(inBackground: !needsForeground)
-            _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: 5) { self.window() }
+        } catch {
+            restoreFocusIfNeeded()
+            throw error
         }
     }
 
@@ -746,7 +832,7 @@ final class Gemini {
     }
 
     private func shouldYield() -> Bool {
-        ["query", "snapshot", "answer-input"].contains(request.action) &&
+        ["query", "snapshot", "select", "answer-input"].contains(request.action) &&
             (yieldCheck?() ?? submissionPending(in: support))
     }
 
@@ -842,12 +928,12 @@ final class Gemini {
 
     private func openGemini(inBackground: Bool) throws {
         let launch = Process()
-        launch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        launch.arguments = (inBackground ? ["-g"] : []) + ["-b", geminiID]
+        launch.executableURL = usesNativeLauncher ? nativeLauncher : URL(fileURLWithPath: "/usr/bin/open")
+        launch.arguments = usesNativeLauncher ? [] : (inBackground ? ["-g"] : []) + ["-b", geminiID]
         try launch.run()
         launch.waitUntilExit()
         guard launch.terminationStatus == 0 else {
-            throw BridgeError("launch_failed", "Launch Services could not open Gemini Desktop.")
+            throw BridgeError("launch_failed", "The launcher could not open Gemini Desktop.")
         }
     }
 
@@ -877,8 +963,9 @@ final class Gemini {
             NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first
         }
         root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 1.3)
-        _ = try waitFor("window_unavailable", "Gemini did not reopen its window.", seconds: 25) {
+        AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 8.0 : 1.3)
+        cachedMainWindow = nil
+        _ = try waitFor("window_unavailable", "Gemini did not reopen its window.", seconds: usesNativeLauncher ? 60 : 25) {
             self.mainWindow()
         } as AXUIElement
     }
@@ -888,6 +975,9 @@ final class Gemini {
         var attempt = 0
         repeat {
             try yieldToSubmission()
+            if code != "launch_failed", let app, app.isTerminated || (kill(app.processIdentifier, 0) != 0 && errno == ESRCH) {
+                throw BridgeError("app_restarted", "Gemini exited while Bridge was waiting for its window.")
+            }
             if let value = probe() {
                 try checkCancellation()
                 return value
@@ -903,19 +993,47 @@ final class Gemini {
         return (attr(root, "AXWindows") as? [AXUIElement])?.first
     }
 
+    private var cachedMainWindow: AXUIElement?
+
     private func mainWindow() -> AXUIElement? {
+        if let cached = cachedMainWindow,
+           let vals = batchAttrs(cached, ["AXRole", "AXIdentifier"]),
+           (vals[0] as? String) == "AXWindow",
+           (vals[1] as? String ?? "") != "open-panel" {
+            return cached
+        }
         let windows = attr(root, "AXWindows") as? [AXUIElement] ?? []
-        if let named = windows.first(where: { label($0).hasPrefix("Gemini") && label($0, "AXIdentifier") != "open-panel" }) {
+        if let named = windows.first(where: {
+            if let vals = batchAttrs($0, ["AXTitle", "AXIdentifier"]) {
+                return (vals[0] as? String ?? "").hasPrefix("Gemini") && (vals[1] as? String ?? "") != "open-panel"
+            }
+            return label($0).hasPrefix("Gemini") && label($0, "AXIdentifier") != "open-panel"
+        }) {
+            cachedMainWindow = named
             return named
         }
         let focused = asAXElement(attr(root, "AXFocusedWindow"))
         let candidates = [focused].compactMap { $0 } + windows.filter { candidate in
             focused.map { !CFEqual($0, candidate) } ?? true
         }
-        return candidates.first {
-            label($0, "AXRole") == "AXWindow" && label($0, "AXIdentifier") != "open-panel" &&
-                (label($0).hasPrefix("Gemini") || !conversationButtons($0).isEmpty)
+        let found = candidates.first {
+            let role: String
+            let ident: String
+            let title: String
+            if let vals = batchAttrs($0, ["AXRole", "AXIdentifier", "AXTitle"]) {
+                role = vals[0] as? String ?? ""
+                ident = vals[1] as? String ?? ""
+                title = vals[2] as? String ?? ""
+            } else {
+                role = label($0, "AXRole")
+                ident = label($0, "AXIdentifier")
+                title = label($0)
+            }
+            return role == "AXWindow" && ident != "open-panel" &&
+                (title.hasPrefix("Gemini") || sidebarOutline($0) != nil)
         }
+        if let found { cachedMainWindow = found }
+        return found
     }
 
     private func items(skipRows: Bool = false) -> [AXUIElement] {
@@ -1683,19 +1801,42 @@ final class Gemini {
         return labels(item).contains { matchesBoundPromptText($0, prompt: prompt) }
     }
 
-    private func taskPromptHeading(in element: AXUIElement, until deadline: TimeInterval, depth: Int = 0) -> AXUIElement? {
+    private func taskPromptHeading(in element: AXUIElement, until deadline: TimeInterval, depth: Int = 0, preloadedChildren: [AXUIElement]? = nil) -> AXUIElement? {
         guard depth < 4, !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
-        let children = attr(element, "AXChildren") as? [AXUIElement] ?? []
+        let children = preloadedChildren ?? (attr(element, "AXChildren") as? [AXUIElement] ?? [])
+        let leafRoles: Set<String> = ["AXStaticText", "AXButton", "AXImage", "AXScrollBar", "AXLink", "AXCheckBox", "AXTextField", "AXTextArea", "AXMenuButton"]
         for child in children {
             guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
             if depth < 2 {
-                if let heading = taskPromptHeading(in: child, until: deadline, depth: depth + 1) { return heading }
-            } else if label(child, "AXRole") == "AXHeading" {
-                if children.count == 1 || label(child, "AXIdentifier").hasPrefix("userMessage.") ||
-                    isPrompt(child, marker: "[Gemini Bridge ") { return child }
-            } else if children.count == 1,
-                      let heading = taskPromptHeading(in: child, until: deadline, depth: depth + 1) {
-                return heading
+                if let vals = batchAttrs(child, ["AXRole", "AXChildren"]) {
+                    let role = vals[0] as? String ?? ""
+                    if leafRoles.contains(role) { continue }
+                    let grandChildren = vals[1] as? [AXUIElement] ?? []
+                    if grandChildren.isEmpty { continue }
+                    if let heading = taskPromptHeading(in: child, until: deadline, depth: depth + 1, preloadedChildren: grandChildren) { return heading }
+                } else {
+                    if let heading = taskPromptHeading(in: child, until: deadline, depth: depth + 1) { return heading }
+                }
+            } else {
+                let role: String
+                let ident: String
+                let grandChildren: [AXUIElement]?
+                if let vals = batchAttrs(child, ["AXRole", "AXIdentifier", "AXChildren"]) {
+                    role = vals[0] as? String ?? ""
+                    ident = vals[1] as? String ?? ""
+                    grandChildren = vals[2] as? [AXUIElement] ?? []
+                } else {
+                    role = label(child, "AXRole")
+                    ident = role == "AXHeading" ? label(child, "AXIdentifier") : ""
+                    grandChildren = nil
+                }
+                if role == "AXHeading" {
+                    if children.count == 1 || ident.hasPrefix("userMessage.") ||
+                        isPrompt(child, marker: "[Gemini Bridge ") { return child }
+                } else if children.count == 1 && !leafRoles.contains(role),
+                          let heading = taskPromptHeading(in: child, until: deadline, depth: depth + 1, preloadedChildren: grandChildren) {
+                    return heading
+                }
             }
         }
         return nil
@@ -1714,10 +1855,22 @@ final class Gemini {
 
     private func sidebarConversation(in row: AXUIElement, until: TimeInterval? = nil) -> AXUIElement? {
         guard !shouldYield(), Date().timeIntervalSince1970 < (until ?? request.deadline) else { return nil }
-        let id = label(row, "AXIdentifier")
-        if id.hasPrefix("sidebar.conversation.") { return row }
-        guard ["AXRow", "AXCell", "AXGroup", "AXUnknown"].contains(label(row, "AXRole")) else { return nil }
-        return firstResolved(attr(row, "AXChildren") as? [AXUIElement] ?? []) {
+        let id: String
+        let role: String
+        let children: [AXUIElement]
+        if let vals = batchAttrs(row, ["AXIdentifier", "AXRole", "AXChildren"]) {
+            id = vals[0] as? String ?? ""
+            if id.hasPrefix("sidebar.conversation.") { return row }
+            role = vals[1] as? String ?? ""
+            children = vals[2] as? [AXUIElement] ?? []
+        } else {
+            id = label(row, "AXIdentifier")
+            if id.hasPrefix("sidebar.conversation.") { return row }
+            role = label(row, "AXRole")
+            children = attr(row, "AXChildren") as? [AXUIElement] ?? []
+        }
+        guard ["AXRow", "AXCell", "AXGroup", "AXUnknown"].contains(role) else { return nil }
+        return firstResolved(children) {
             self.sidebarConversation(in: $0, until: until)
         }
     }
@@ -1731,7 +1884,7 @@ final class Gemini {
         }
     }
 
-    private func sidebarTask(_ id: String, in window: AXUIElement, until: TimeInterval? = nil) -> AXUIElement? {
+    private func sidebarTask(_ id: String, in window: AXUIElement, until: TimeInterval? = nil, maxRows: Int? = nil) -> AXUIElement? {
         let deadline = until ?? request.deadline
         guard let outline = sidebarOutline(window, until: deadline) else { return nil }
         func find(_ rows: [AXUIElement]) -> AXUIElement? {
@@ -1742,6 +1895,18 @@ final class Gemini {
             }
         }
         let visible = attr(outline, "AXVisibleRows") as? [AXUIElement] ?? []
+        if let limit = maxRows {
+            let source = !visible.isEmpty ? visible : (attr(outline, "AXRows") as? [AXUIElement] ?? [])
+            var seenConversations = 0
+            for row in source {
+                guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
+                guard let task = self.sidebarConversation(in: row, until: deadline) else { continue }
+                if label(task, "AXIdentifier") == id { return task }
+                seenConversations += 1
+                if seenConversations >= limit { break }
+            }
+            return nil
+        }
         if let task = find(visible) { return task }
         guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
         let rows = attr(outline, "AXRows") as? [AXUIElement] ?? []
@@ -1758,27 +1923,74 @@ final class Gemini {
         return selected
     }
 
-    private func selectedConversation(_ window: AXUIElement) -> AXUIElement? {
-        if let outline = sidebarOutline(window), let selected = selectedSidebarRow(outline) {
+    private func sidebarTitle(_ button: AXUIElement) -> String {
+        let description = label(button, "AXDescription")
+        return normalizedSidebarTitle(description.isEmpty ? label(button) : description)
+    }
+
+    private func selectedConversation(_ window: AXUIElement, until: TimeInterval? = nil) -> AXUIElement? {
+        let deadline = min(until ?? request.deadline, request.deadline)
+        guard let outline = sidebarOutline(window, until: deadline) else { return nil }
+        let outlineSelected = selectedSidebarRow(outline, until: deadline)
+        if !usesNativeLauncher, let outlineSelected { return outlineSelected }
+        let winTitle = normalizedWindowTitle(label(window))
+        if let selected = outlineSelected, winTitle.isEmpty || sidebarTitle(selected) == winTitle {
             return selected
         }
-        let selected = conversationButtons(window).filter { (attr($0, "AXSelected") as? Bool) == true }
-        return selected.count == 1 ? selected.first : nil
+        guard !usesNativeLauncher || !winTitle.isEmpty else { return nil }
+        let visible = attr(outline, "AXVisibleRows") as? [AXUIElement] ?? []
+        let rows = !visible.isEmpty ? visible : (attr(outline, "AXRows") as? [AXUIElement] ?? [])
+        var match: AXUIElement?
+        for row in rows.prefix(usesNativeLauncher ? 16 : rows.count) {
+            guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
+            guard let button = sidebarConversation(in: row, until: deadline),
+                  (attr(button, "AXSelected") as? Bool) == true,
+                  !usesNativeLauncher || sidebarTitle(button) == winTitle else { continue }
+            guard match == nil else { return nil }
+            match = button
+        }
+        return match
     }
 
     private func isSelected(_ id: String, in window: AXUIElement, target: AXUIElement? = nil,
                             until: TimeInterval? = nil) -> Bool {
-        if let outline = sidebarOutline(window, until: until), let selected = selectedSidebarRow(outline, until: until) {
-            return label(selected, "AXIdentifier") == id
+        guard !shouldYield(), Date().timeIntervalSince1970 < (until ?? request.deadline) else { return false }
+        if let target, label(target, "AXIdentifier") != id { return false }
+        guard let selected = selectedConversation(window, until: until) else { return false }
+        return label(selected, "AXIdentifier") == id
+    }
+
+    private func firstNode(in root: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false,
+                           maxDepth: Int = 18, deadline: TimeInterval? = nil,
+                           _ predicate: (AXUIElement) -> Bool) -> AXUIElement? {
+        var stack: [(AXUIElement, Int)] = [(root, 0)]
+        while let (el, depth) = stack.popLast() {
+            if shouldYield() { return nil }
+            if let deadline, Date().timeIntervalSince1970 >= deadline { return nil }
+            if predicate(el) { return el }
+            guard depth < maxDepth else { continue }
+            let role = label(el, "AXRole")
+            if skipSidebar && (role == "AXOutline" || label(el, "AXIdentifier") == "sidebar") { continue }
+            if skipRows && role == "AXRow" { continue }
+            if let children = attr(el, "AXChildren") as? [AXUIElement], !children.isEmpty {
+                for child in children.reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
         }
-        guard let target = target ?? sidebarTask(id, in: window) else { return false }
-        return label(target, "AXIdentifier") == id && (attr(target, "AXSelected") as? Bool) == true
+        return nil
     }
 
     private func searchView() -> AXUIElement? {
-        firstResolved(attr(root, "AXWindows") as? [AXUIElement] ?? []) { window in
-            self.pickerElements(in: window).first { label($0, "AXIdentifier") == "gemini_search_view" }
+        for window in (attr(root, "AXWindows") as? [AXUIElement] ?? []) {
+            if !label(window, "AXTitle").isEmpty { continue }
+            if let sv = firstNode(in: window, skipSidebar: true, maxDepth: 8, deadline: request.deadline, {
+                label($0, "AXIdentifier") == "gemini_search_view"
+            }) {
+                return sv
+            }
         }
+        return nil
     }
 
     private func selectFromSearch(_ id: String, in main: AXUIElement) throws -> Bool {
@@ -1815,7 +2027,9 @@ final class Gemini {
     private func openSearchCandidate(rowID: String, title: String, in main: AXUIElement,
                                      excluding tried: Set<String>) throws -> String? {
         guard searchView() == nil else { return nil }
-        let control = button(pickerElements(in: main), ["sidebar_header_search"]) ??
+        let control = firstNode(in: main, skipSidebar: false, skipRows: true, maxDepth: 12, deadline: request.deadline, {
+            label($0, "AXIdentifier") == "sidebar_header_search"
+        }) ??
             asAXElement(attr(root, "AXMenuBar")).flatMap { bar in
                 (attr(bar, "AXChildren") as? [AXUIElement] ?? []).first {
                     ["对话", "Conversation", "Conversations"].contains(label($0))
@@ -1829,20 +2043,24 @@ final class Gemini {
             try yieldToSubmission()
             try press(control, verifyEffect: true)
             let search = try waitFor(code, detail, seconds: 2.5) { self.searchView() }
-            guard let field = pickerElements(in: search).first(where: {
+            guard let field = firstNode(in: search, skipSidebar: false, maxDepth: 8, deadline: request.deadline, {
                 label($0, "AXIdentifier") == "gemini_search_text_field" && label($0, "AXRole") == "AXTextField"
             }), label(field, "AXValue").isEmpty else { return nil }
             var ownedText = ""
             defer {
-                let value = label(field, "AXValue")
-                if (value.isEmpty || value == ownedText),
-                   let close = button(pickerElements(in: search), ["gemini_search_close_button"]) {
-                    _ = AXUIElementPerformAction(close, "AXPress" as CFString)
+                if let currentSearch = self.searchView() {
+                    let value = label(field, "AXValue")
+                    if (value.isEmpty || value == ownedText),
+                       let close = firstNode(in: currentSearch, skipSidebar: false, maxDepth: 8, {
+                           label($0, "AXIdentifier") == "gemini_search_close_button"
+                       }) {
+                        _ = AXUIElementPerformAction(close, "AXPress" as CFString)
+                    }
                 }
             }
             func matchingRow() -> AXUIElement? {
                 let until = min(request.deadline, Date().timeIntervalSince1970 + 0.8)
-                return nodes(search, skipSidebar: false, deadline: until, interrupted: shouldYield).first { row in
+                return firstNode(in: search, skipSidebar: false, maxDepth: 12, deadline: until) { row in
                     let candidate = label(row, "AXIdentifier")
                     guard candidate.hasPrefix("gemini_search_row_"), !tried.contains(candidate),
                           label(row, "AXRole") == "AXButton" else { return false }
@@ -1926,10 +2144,13 @@ final class Gemini {
         let code = "conversation_not_selected"
         func switchToTarget(in window: AXUIElement, seconds: TimeInterval) throws {
             try yieldToSubmission()
-            var target = sidebarTask(id, in: window)
+            var target = sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 10 : nil)
             if target == nil {
                 if try selectFromSearch(id, in: window) { return }
-                target = try revealSidebarTask(id, in: window)
+                target = sidebarTask(id, in: window)
+                if target == nil {
+                    target = try revealSidebarTask(id, in: window)
+                }
             }
             guard let target else {
                 try yieldToSubmission()
@@ -1942,8 +2163,8 @@ final class Gemini {
             } as Bool
         }
         do {
-            let selectionWait: TimeInterval = request.action == "submit" ? 2
-                : ((request.action == "query" || request.allowUnlabelledLookup == true) ? 8 : 3)
+            let selectionWait: TimeInterval = request.action == "submit" ? 6
+                : ((request.action == "query" || request.allowUnlabelledLookup == true) ? 20 : 12)
             try switchToTarget(in: main, seconds: selectionWait)
         } catch let error as BridgeError where request.action == "submit" && error.code == code {
             try activateGemini()
@@ -1957,16 +2178,20 @@ final class Gemini {
     private func selectTaskForTracking(_ id: String, in main: AXUIElement) throws {
         try yieldToSubmission()
         if isSelected(id, in: main) { return }
-        let visible = pickerElements(in: main)
-        try checkForSheet(visible)
-        let draft = visible.contains {
-            label($0, "AXRole") == "AXTextArea" && (attr($0, "AXEnabled") as? Bool) != false &&
-                !isBlankComposerText(label($0, "AXValue"))
+        let controls = nodesWithRoles(main, skipRows: true, deadline: request.deadline, interrupted: shouldYield)
+        if controls.contains(where: { ["AXSheet", "AXDialog", "AXPopover", "AXMenu"].contains($0.1) }) {
+            throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
         }
-        guard !draft else {
+        if controls.contains(where: {
+            $0.1 == "AXTextArea" && (attr($0.0, "AXEnabled") as? Bool) != false &&
+                !isBlankComposerText(label($0.0, "AXValue"))
+        }) {
             throw BridgeError("draft_present", "Gemini has an unsent draft in the selected task.")
         }
         try yieldToSubmission()
+        guard Date().timeIntervalSince1970 < request.deadline else {
+            throw BridgeError("ui_deadline", "Gemini's draft check timed out.")
+        }
         try selectConversation(id, in: main)
     }
 
@@ -2020,9 +2245,20 @@ final class Gemini {
                 "visible": candidates.count, "restored": isSelected(originalID, in: main)]
     }
 
+    func selectTask() throws -> [String: Any] {
+        guard let id = request.nativeConversationID, let main = mainWindow() else {
+            throw BridgeError("invalid_request", "Select requires an open Gemini window and a conversation ID.")
+        }
+        try selectTaskForTracking(id, in: main)
+        guard isSelected(id, in: main) else {
+            throw BridgeError("conversation_not_selected", "Gemini did not confirm the requested task.")
+        }
+        return ["status": "ready", "conversation_id": id]
+    }
+
     func snapshot() throws -> [String: Any] {
         try yieldToSubmission()
-        if request.followSidebar == true, let id = request.conversationID, let main = mainWindow(),
+        if request.followSidebar == true, let id = request.nativeConversationID, let main = mainWindow(),
            !isSelected(id, in: main) {
             if request.allowUnlabelledLookup == true {
                 try selectTaskForTracking(id, in: main)
@@ -2035,22 +2271,27 @@ final class Gemini {
             throw BridgeError("conversation_not_selected", "Open the Gemini task and leave its sidebar visible.")
         }
         let id = label(selected, "AXIdentifier")
-        if let expected = request.conversationID, expected != id {
+        if let expected = request.nativeConversationID, expected != id {
             return ["status": "not_selected", "detail": "Gemini switched away from the bound task before it could be read."]
         }
-        let visible = nodes(main, skipRows: true, deadline: request.deadline, interrupted: shouldYield)
+        let visiblePairs = nodesWithRoles(main, skipRows: true, deadline: request.deadline, interrupted: shouldYield)
+        let visible = visiblePairs.map { $0.0 }
         try yieldToSubmission()
-        try checkForSheet(visible)
+        if visiblePairs.contains(where: { $0.1 == "AXSheet" }) {
+            throw BridgeError("gemini_dialog", "Gemini has an open dialog.")
+        }
         guard request.conversationID != nil || verifiedTask(visible) else {
             throw BridgeError("task_mode_unverified", "Select a native Gemini task with a visible task composer before binding.")
         }
-        let running = button(visible, ["stop_button"]) != nil
+        let running = visiblePairs.contains { $0.1 == "AXButton" && label($0.0, "AXIdentifier") == "stop_button" }
         var waitingForInput = SidebarTaskStatus(description: label(selected, "AXDescription")) == .attention
         var messages: [[String: String]] = []
         var latestCopy: AXUIElement?
         var latestNeedsCopy = false
         var gaps = 0
-        for row in visible where label(row, "AXRole") == "AXRow" {
+        let rows = visiblePairs.filter { $0.1 == "AXRow" }
+        let count = request.limit.map { min(rows.count, max(1, $0)) } ?? rows.count
+        for (row, _) in rows.suffix(count) {
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < request.deadline else {
                 throw BridgeError("history_read_timeout", "Gemini took too long to expose this task's messages.")
@@ -2112,7 +2353,7 @@ final class Gemini {
             messages[last]["markdown"] = markdown
             messages[last]["markdown_source"] = "copy"
         }
-        return ["status": active ? "running" : "ready", "conversation_id": id,
+        return ["status": active ? "running" : "ready", "conversation_id": id, "truncated": count < rows.count,
                 "title": label(main).replacingOccurrences(of: "^Gemini - ", with: "", options: .regularExpression),
                 "messages": messages, "unreadable_rows": gaps]
     }
@@ -2351,7 +2592,7 @@ final class Gemini {
             [missing, "model_selector_missing"].contains(error.code) {
             try activateGemini()
             let main = try focusMainWindow()
-            if let id = request.conversationID, !isSelected(id, in: main) {
+            if let id = request.nativeConversationID, !isSelected(id, in: main) {
                 throw BridgeError("composer_changed", "Gemini switched tasks before the model picker could reopen.")
             }
             popover = try openModelPicker()
@@ -2611,7 +2852,7 @@ final class Gemini {
             if !retainPickerCopies { removePickerCopies() }
         }
         let continuing = request.continueMarker != nil || request.conversationID != nil
-        if let conversationID = request.conversationID {
+        if let conversationID = request.nativeConversationID {
             try selectTaskForTracking(conversationID, in: focusMainWindow())
             if request.restartNativeRecovery == true, request.recoveryAfter != nil {
                 try verifyNativeRecovery()
@@ -2635,7 +2876,7 @@ final class Gemini {
         let originalSelection = continuing ? nil : sidebarSelection(until: nil)
         func conversationMatches(until: TimeInterval? = nil) -> Bool {
             guard mainWindow().map({ CFEqual($0, main) }) == true else { return false }
-            if let id = request.conversationID {
+            if let id = request.nativeConversationID {
                 return isSelected(id, in: main, until: until)
             }
             if let marker = request.continueMarker {
@@ -2675,7 +2916,7 @@ final class Gemini {
                 throw BridgeError("gemini_dialog", "Finish or cancel the open picker in Gemini.")
             }
             let current = try focusMainWindow()
-            if let id = request.conversationID {
+            if let id = request.nativeConversationID {
                 try selectTaskForTracking(id, in: current)
             }
             try checkTarget()
@@ -3224,7 +3465,7 @@ final class Gemini {
             }
             if replyFingerprint(reply.text) == baseline {
                 return candidate.flatMap {
-                    completedReply($0.0, readable: $0.1, conversationID: request.conversationID,
+                    completedReply($0.0, readable: $0.1, conversationID: request.nativeConversationID,
                                    in: main, done: true, promptVerified: false)
                 }
             }
@@ -3257,7 +3498,7 @@ final class Gemini {
     }
 
     private func revealLatestReply(near prompt: AXUIElement, in window: AXUIElement) throws -> Bool {
-        guard let id = request.conversationID, isSelected(id, in: window) else { return false }
+        guard let id = request.nativeConversationID, isSelected(id, in: window) else { return false }
         var element = prompt
         for _ in 0..<10 {
             try yieldToSubmission()
@@ -3279,14 +3520,21 @@ final class Gemini {
                                   marker: String? = nil, sidebarStatus: SidebarTaskStatus = .unlabelled) throws -> [String: Any]? {
         guard let main = mainWindow() else { return nil }
         let deadline = request.deadline - 1.5
-        if let id = request.conversationID, !isSelected(id, in: main, until: deadline) { return nil }
+        if let id = request.nativeConversationID, !isSelected(id, in: main, until: deadline) { return nil }
         let waiting = ["status": "result_unavailable", "detail": "Gemini did not finish exposing this turn before the read deadline."]
         var rows: [AXUIElement] = []
         var controls: [AXUIElement] = []
-        for item in nodes(main, skipRows: true, deadline: deadline, interrupted: shouldYield) {
+        for (item, role) in nodesWithRoles(main, skipRows: true, deadline: deadline, interrupted: shouldYield) {
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < deadline else { return waiting }
-            if label(item, "AXRole") == "AXRow" { rows.append(item) } else { controls.append(item) }
+            if role == "AXRow" { rows.append(item) } else { controls.append(item) }
+        }
+        var cachedHeadings: [Int: AXUIElement?] = [:]
+        func headingForRow(_ idx: Int) -> AXUIElement? {
+            if let hit = cachedHeadings[idx] { return hit }
+            let h = taskPromptHeading(in: rows[idx], until: deadline)
+            cachedHeadings[idx] = h
+            return h
         }
         var matches = 0
         var promptIndex: Int?
@@ -3304,7 +3552,7 @@ final class Gemini {
             for index in rows.indices.reversed() {
                 try yieldToSubmission()
                 guard Date().timeIntervalSince1970 < deadline else { return waiting }
-                guard let heading = taskPromptHeading(in: rows[index], until: deadline),
+                guard let heading = headingForRow(index),
                       !labels(heading).contains(where: isNativeQuestionAnswerSummary) else { continue }
                 if isPrompt(heading, marker: recoveryPrefix) {
                     promptIndex = index
@@ -3319,7 +3567,7 @@ final class Gemini {
         for index in indices {
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < deadline else { return waiting }
-            guard let heading = taskPromptHeading(in: rows[index], until: deadline) else { continue }
+            guard let heading = headingForRow(index) else { continue }
             if let expected = request.recoveryAfter {
                 if labels(heading).contains(where: isNativeQuestionAnswerSummary) { continue }
                 guard labels(heading).contains(where: { !$0.isEmpty && replyFingerprint($0) == expected }) else { return nil }
@@ -3482,7 +3730,7 @@ final class Gemini {
             let meta = rowMeta[rowIndex]
             if let footer = meta.footer,
                let result = completedReply(footer, readable: meta.reply,
-                                           conversationID: request.conversationID, in: main, done: done) {
+                                           conversationID: request.nativeConversationID, in: main, done: done) {
                 return result
             }
         case .waitingForInput:
@@ -3524,7 +3772,7 @@ final class Gemini {
                         stoppedResponseFooter(in: content),
                       let reply = readableReply(content, copy: replyFooter),
                       turnFailure(in: content, replyText: reply.text, title: title) == nil,
-                      var result = completedReply(replyFooter, readable: reply, conversationID: request.conversationID,
+                      var result = completedReply(replyFooter, readable: reply, conversationID: request.nativeConversationID,
                                                   in: main, done: done) else { continue }
                 let markdown = result["reply_markdown"] as? String ?? reply.markdown
                 result["reply_markdown"] = "> 来自 Gemini 原生会话的「\(continuation.prompt)」续接。\n\n" + markdown
@@ -3553,7 +3801,7 @@ final class Gemini {
     private func observation(marker: String) -> [String: Any]? {
         guard let main = mainWindow() else { return nil }
         let selected: String?
-        if let id = request.conversationID {
+        if let id = request.nativeConversationID {
             guard isSelected(id, in: main, until: request.deadline) else { return nil }
             selected = id
         } else {
@@ -3804,7 +4052,7 @@ final class Gemini {
 
     func answerTaskInput() throws -> [String: Any] {
         let changed = BridgeError("task_input_changed", "The original Gemini question could not be verified.")
-        guard let id = request.conversationID, let question = request.inputQuestion, !question.isEmpty,
+        guard let id = request.nativeConversationID, let question = request.inputQuestion, !question.isEmpty,
               let options = request.inputOptions, let answer = request.inputChoice, let main = mainWindow() else {
             throw changed
         }
@@ -3846,7 +4094,7 @@ final class Gemini {
     }
 
     func stop() throws -> [String: Any] {
-        guard let id = request.conversationID, !id.isEmpty else {
+        guard let id = request.nativeConversationID, !id.isEmpty else {
             throw BridgeError("conversation_not_selected", "Gemini could not identify the task to stop.")
         }
         try activateGemini()
@@ -3895,7 +4143,7 @@ final class Gemini {
     func query() throws -> [String: Any] {
         try yieldToSubmission()
         guard let marker = request.marker else { throw BridgeError("invalid_request", "Missing task marker.") }
-        if let conversationID = request.conversationID {
+        if let conversationID = request.nativeConversationID {
             guard var main = mainWindow() else {
                 throw BridgeError("window_unavailable", "Gemini's main window is not accessible.")
             }
@@ -3908,6 +4156,7 @@ final class Gemini {
                         visible = selected
                     }
                 } catch let error as BridgeError where error.code == "conversation_not_found" {
+                    return ["status": error.code, "detail": error.detail]
                 }
             }
             guard let task = visible else {
@@ -4013,8 +4262,9 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
         var activeGemini: Gemini?
         defer { activeGemini?.restoreFocusIfNeeded() }
         if request.action == "health" {
-            result = ["status": "ready", "keyboard_events": CGPreflightPostEventAccess(),
-                      "allow": AutomaticConfirmation.status(in: supportURL)]
+            result = nativeHealth(deadline: request.deadline)
+            result["keyboard_events"] = CGPreflightPostEventAccess()
+            result["allow"] = AutomaticConfirmation.status(in: supportURL)
         } else {
             let gemini = try Gemini(request, armedURL: armedURL, yieldCheck: yieldCheck, cancelCheck: cancelCheck)
             activeGemini = gemini
@@ -4027,6 +4277,7 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
                 case "answer-input": result = try gemini.answerTaskInput()
                 case "stop": result = try gemini.stop()
                 case "snapshot": result = try gemini.snapshot()
+                case "select": result = try gemini.selectTask()
                 case "discover": result = try gemini.discoverTasks()
                 case "shared-folders": result = try gemini.listSharedFolders()
                 default: throw BridgeError("invalid_request", "Unknown helper action.")

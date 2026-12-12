@@ -174,7 +174,7 @@ def wait_to_poll(task_id, deadline, cancelled, interval=2):
         return False
     remaining = deadline - time.monotonic()
     if remaining > 0:
-        if interval and cancelled.wait(min(interval, remaining)):
+        if cancelled.wait(min(interval, remaining)):
             return False
         if time.monotonic() < deadline:
             return True
@@ -625,6 +625,15 @@ def _git_dir_for(directory):
                     if not target.is_absolute():
                         target = (candidate / target).resolve()
                     if target.is_dir():
+                        commondir_file = target / "commondir"
+                        if commondir_file.is_file():
+                            common_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                            if common_raw:
+                                common = Path(common_raw)
+                                if not common.is_absolute():
+                                    common = (target / common).resolve()
+                                if common.is_dir():
+                                    return common
                         return target
             except (OSError, IndexError):
                 return None
@@ -743,7 +752,7 @@ def detached_task(db, session, *, completed_only=False):
         owner_pid = item.get("acp_owner_pid")
         if owner_pid is not None and not _pid_alive(owner_pid):
             return item
-        if item.get("status") in TRACKING_STATES and not _pid_alive(owner_pid):
+        if item["task_id"].startswith("acp-") and not _pid_alive(owner_pid):
             return item
     return None
 
@@ -937,14 +946,15 @@ class Agent:
                 self.text(session, message["role"], message.get("markdown", message["text"]), replay=True)
         self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": [SYNC_COMMAND]})
 
-    def sync(self, session, cancelled=None):
+    def sync(self, session, cancelled=None, *, emit=None):
         with server.read_journal() as db:
             pending_reply = detached_task(db, session) if db is not None else None
         if pending_reply:
             if cancelled is None:
                 with self.state_lock:
-                    cancelled = self.active.get(session) or threading.Event()
-            return self.sync_task(session, pending_reply["task_id"], cancelled)
+                    active = self.active.get(session)
+                    cancelled = active[0] if active else threading.Event()
+            return self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit)
         item = server.read_conversation(
             session, follow_sidebar=True, select_bound=True, budget=server.BOUND_READ_SECONDS, wait_seconds=4
         )
@@ -960,17 +970,33 @@ class Agent:
                 return "Gemini is still running this task. Sync again once the reply is complete."
             delta = unsynced_messages(db, session, previous, messages,
                                       recovered_tail=stored.pop("sync_tail_recovered", False))
+            reply = "\n\n".join(
+                f"**{'Gemini' if message['role'] == 'assistant' else 'You in Gemini'}**\n\n"
+                + message.get("markdown", message["text"])
+                for message in delta
+            )
+            if emit and reply:
+                emit(reply)
             stored["sync_cursor"] = messages
             server.save_conversation(db, stored)
         if not delta:
             return "No new readable messages in this Gemini task."
-        return "\n\n".join(
-            f"**{'Gemini' if message['role'] == 'assistant' else 'You in Gemini'}**\n\n"
-            + message.get("markdown", message["text"])
-            for message in delta
-        )
+        return "" if emit else reply
 
-    def sync_task(self, session, task_id, cancelled, *, pending=None):
+    @staticmethod
+    def deliver_reply(db, item, result, emit):
+        if item and item.get("acp_delivered"):
+            return "This Gemini reply was already delivered."
+        text = reply_with_media(result)
+        if emit:
+            emit(text)
+        if item:
+            item["acp_delivered"] = True
+            item.pop("acp_track_detached", None)
+            server.save(db, item)
+        return "" if emit else text
+
+    def sync_task(self, session, task_id, cancelled, *, pending=None, emit=None):
         with server.journal(wait_seconds=UI_QUEUE_SECONDS) as db:
             item = server.read_task(db, task_id)
             if not item or not ((session and item.get("binding_id") == session)
@@ -982,9 +1008,7 @@ class Agent:
             if item.get("acp_delivered"):
                 return "This Gemini reply was already delivered."
             if item["status"] == "completed":
-                item["acp_delivered"] = True
-                server.save(db, item)
-                return reply_with_media(server.expose(item))
+                return self.deliver_reply(db, item, server.expose(item), emit)
         deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
         interval = 0
         while wait_to_poll(task_id, deadline, cancelled, interval):
@@ -1006,11 +1030,7 @@ class Agent:
             if result["status"] == "completed" and not cancelled.is_set():
                 with server.journal(wait_seconds=UI_QUEUE_SECONDS) as db:
                     item = server.read_task(db, task_id)
-                    if item.get("acp_delivered"):
-                        return "This Gemini reply was already delivered."
-                    item["acp_delivered"] = True
-                    server.save(db, item)
-                return reply_with_media(result)
+                    return self.deliver_reply(db, item, result, emit)
             if cancelled.is_set():
                 break
             if result["status"] not in TRACKING_STATES:
@@ -1023,7 +1043,7 @@ class Agent:
                               "title": title, "status": "pending"})
         previous_title = title
         use_long_poll = server.daemon_socket_path().exists()
-        interval = 0.2 if use_long_poll else 2
+        interval = 0
         while wait_to_poll(task_id, deadline, cancelled, interval=interval):
             use_long_poll = server.daemon_socket_path().exists()
             poll_started = time.monotonic()
@@ -1041,19 +1061,10 @@ class Agent:
             status = result["status"]
             if status in server.TERMINAL or status == "timed_out":
                 if status == "completed" and not cancelled.is_set():
-                    deliver = False
-                    try:
-                        with server.journal(wait_seconds=4) as db:
-                            item = server.read_task(db, task_id)
-                            if item and not item.get("acp_delivered"):
-                                item["acp_delivered"] = True
-                                item.pop("acp_track_detached", None)
-                                server.save(db, item)
-                                deliver = True
-                    except (OSError, RuntimeError, sqlite3.Error):
-                        deliver = False
-                    if deliver and result.get("reply"):
-                        self.reply(session, result)
+                    with server.journal(wait_seconds=4) as db:
+                        item = server.read_task(db, task_id)
+                        if item and result.get("reply"):
+                            self.deliver_reply(db, item, result, lambda text: self.text(session, "assistant", text))
                 return True
             if status not in TRACKING_STATES:
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or status}")
@@ -1097,16 +1108,23 @@ class Agent:
                 sync_command = None
             restart_task = None if sync_command else t3_restart_task(message)
             if sync_command or restart_task:
+                def emit(text):
+                    self.text(session, "assistant", text)
+
                 task_id = restart_task or sync_command[1]
                 if task_id:
-                    reply = (self.sync_task(binding, task_id, cancelled) if binding
-                             else self.sync_task(None, task_id, cancelled, pending=pending))
+                    reply = self.sync_task(binding, task_id, cancelled, pending=None if binding else pending, emit=emit)
                 elif binding:
-                    reply = self.sync(binding)
+                    reply = self.sync(binding, cancelled, emit=emit)
                 else:
-                    raise ValueError("Send a first message to create the Gemini task before using /sync.")
-                if reply is not None:
-                    self.text(session, "assistant", reply)
+                    with server.read_journal() as db:
+                        first = server.acp_first_task(db, pending)
+                    if not first:
+                        raise ValueError("Send a first message to create the Gemini task before using /sync.")
+                    task_id = first["task_id"]
+                    reply = self.sync_task(None, task_id, cancelled, pending=pending, emit=emit)
+                if reply:
+                    emit(reply)
                 self.result(request_id, {"stopReason": "cancelled" if reply is None else "end_turn"})
                 return
             if cancelled.is_set():
@@ -1132,7 +1150,7 @@ class Agent:
                 if folder is None:
                     raise ValueError("The selected folder is no longer in Gemini Desktop’s shared folder list.")
                 folder_path = folder[0]
-            default_folder = server.default_shared_folder() if selected_folder is None else None
+            default_folder = server.default_shared_folder() if not binding and selected_folder is None else None
             path_folder = folder_path or (default_folder if default_folder in server.read_shared_folders() else None)
             reference_suffix = "\n\nReferenced resources:\n" + "\n".join(references) if references else ""
             files, path_suffix = shared_path_refs(
@@ -1180,7 +1198,10 @@ class Agent:
             if model != MODEL:
                 selected = task_models().get(model)
                 if selected is None:
-                    sys.stderr.write(f"[acp] prompt:stale_model={model} fallback=current_default\n")
+                    effort = "default"
+                    self.update(session, {"sessionUpdate": "agent_thought_chunk", "content": {
+                        "type": "text", "text": "The saved Gemini model is unavailable. Using Gemini’s current selection.",
+                    }})
                 else:
                     args["model"] = selected["label"]
             if effort != "default":
@@ -1198,30 +1219,26 @@ class Agent:
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": "Waiting for the Gemini Desktop window", "status": "pending"})
             waiting_for_binding = False
-            shared_folder_retries = 0
             while True:
                 try:
-                    first_task = {"acp_session": pending} if not binding else {}
+                    first_task = {"acp_session": pending} if not binding else {"queue_bound": True}
                     result = server.call("gemini_submit_task", args, handoff_items=items, cancelled=cancelled, **first_task)
                     if (
-                        shared_folder_retries < 2
-                        and args.get("shared_folder") != "current"
-                        and (
-                            result.get("code") in {"shared_folder_unavailable", "folder_menu_missing", "folder_control_missing"}
-                            or result.get("status") in {"shared_folder_unavailable", "folder_menu_missing", "folder_control_missing"}
-                            or "shared folder menu" in str(result.get("detail") or result.get("error") or "").lower()
-                        )
+                        result["status"] == "not_submitted"
+                        and result.get("code") in {"shared_folder_unavailable", "folder_menu_missing", "folder_control_missing"}
+                        and not binding and selected_folder is None and "shared_folder" not in args
+                        and not files and not using_shared_paths and not cancelled.is_set()
                     ):
-                        shared_folder_retries += 1
-                        old_sf = args.get("shared_folder")
-                        if binding:
-                            args.pop("shared_folder", None)
-                        else:
-                            args["shared_folder"] = "current"
+                        self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
+                                              "title": "Default folder unavailable. Trying the current Gemini folder."})
+                        args["shared_folder"] = "current"
                         task_id = "acp-" + uuid.uuid4().hex
+                        with self.state_lock:
+                            self.active_task_ids[session] = task_id
                         args["task_id"] = task_id
                         tool = {"toolCallId": task_id}
-                        sys.stderr.write("[acp] prompt:shared_folder_fallback old=%s new=%s new_task=%s\n" % (old_sf, args.get("shared_folder"), task_id))
+                        self.update(session, {"sessionUpdate": "tool_call", **tool, "status": "pending",
+                                              "title": "Using the current Gemini folder"})
                         continue
                     if result.get("code") == server.NATIVE_BINDING_PENDING:
                         if not waiting_for_binding:
@@ -1407,7 +1424,9 @@ class Agent:
                 return
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
-            self.reply(session, result)
+            with server.journal(wait_seconds=8) as db:
+                self.deliver_reply(db, server.read_task(db, task_id), result,
+                                   lambda text: self.text(session, "assistant", text))
             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed",
                                   **({"content": []} if prior_progress[1] else {})})
             binding = binding or result.get("binding_id")
@@ -1416,11 +1435,6 @@ class Agent:
                 session_folder = self.folder_selections.get(session)
             try:
                 with server.journal(wait_seconds=8) as db:
-                    encoded = db.execute("SELECT item FROM task WHERE id=?", (task_id,)).fetchone()
-                    if encoded:
-                        task = json.loads(encoded[0])
-                        task["acp_delivered"] = True
-                        server.save(db, task)
                     if binding:
                         stored = server.binding(db, binding)
                         cursor = stored.get("sync_cursor", [])

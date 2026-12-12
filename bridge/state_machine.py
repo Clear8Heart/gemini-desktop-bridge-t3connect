@@ -157,9 +157,7 @@ def apply_convergence(item, target, observed, *, raw_status, status, now, focus_
         item.setdefault("submission_missing_since", now)
         if target.get("allowScrollReveal"):
             item["next_scroll_reveal"] = now + 20
-        # When send was pressed on an unbound session and another task is actively contesting
-        # Gemini.app window focus, do not count focus-stolen polls as missing-submission checks.
-        contested_unbound = send_pressed and not item.get("conversation_id") and focus_contested
+        contested_unbound = not item.get("conversation_id") and focus_contested
         can_count = (
             not contested_unbound
             and now >= item.get("next_submission_missing_check", 0)
@@ -179,20 +177,12 @@ def apply_convergence(item, target, observed, *, raw_status, status, now, focus_
         ):
             for key in ("submission_missing_since", "submission_missing_checks", "next_submission_missing_check", "next_scroll_reveal"):
                 item.pop(key, None)
-            if send_pressed:
-                observed = {
-                    "status": "task_failed",
-                    "code": "submission_unconfirmed",
-                    "detail": "Send was pressed in Gemini Desktop, but the new turn could not be found after repeated checks.",
-                    **window_meta,
-                }
-            else:
-                observed = {
-                    "status": "not_submitted",
-                    "code": "submission_not_observed",
-                    "detail": "Gemini did not show the submitted message after repeated checks.",
-                    **window_meta,
-                }
+            observed = {
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "detail": "Gemini may have received the message. Check the original conversation before sending it again.",
+                **window_meta,
+            }
         else:
             observed["status"] = "submission_unknown"
     elif not is_sidebar_blind:

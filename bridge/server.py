@@ -253,6 +253,8 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
                         "detail": "Gemini submission cancelled before sending.",
                         "may_have_submitted": False,
                     }
+                if time.time() >= payload_dict["deadline"]:
+                    raise TimeoutError("Timed out writing request to bridge daemon")
                 _, writable, _ = select.select([], [sock], [], 0.05)
                 if writable:
                     written = sock.send(view)
@@ -1251,7 +1253,11 @@ def update_conversation(db, item, snapshot):
     status = snapshot.get("status")
     if status not in {"ready", "running"}:
         return {**expose_conversation(item, status), "detail": snapshot.get("detail")}
-    if snapshot.get("conversation_id") != item["conversation_id"]:
+    native_id = snapshot.get("conversation_id")
+    if native_id != item["conversation_id"] and not (
+        isinstance(native_id, str) and native_id.startswith("sidebar.conversation.c_")
+        and item["conversation_id"] in {native_id.removeprefix("sidebar.conversation."), native_id.removeprefix("sidebar.conversation.c_")}
+    ):
         return expose_conversation(item, "not_selected")
     visible = visible_messages(snapshot)
     messages = merge_messages(item["messages"], visible, status == "running")
@@ -1262,7 +1268,8 @@ def update_conversation(db, item, snapshot):
     if messages is None:
         return {**expose_conversation(item, "history_gap"),
                 "detail": "Gemini exposed only part of the conversation. Bridge kept the last verified history."}
-    changes = {"messages": messages, "title": snapshot["title"], "unreadable_rows": snapshot["unreadable_rows"]}
+    changes = {"messages": messages, "title": snapshot["title"], "unreadable_rows": snapshot["unreadable_rows"],
+               "conversation_id": native_id}
     if any(item[key] != value for key, value in changes.items()):
         item.update(changes, updated_at=time.time())
         save_conversation(db, item)
@@ -1531,8 +1538,12 @@ def submit_to_window(mode, args, handoff_items, cancelled, acp_session=None):
             result["status"] = "submission_unknown" if submitted else "not_submitted"
         result["queue_wait_ms"] = round((dispatch_at - queued_at) * 1000)
         result["ui_submit_ms"] = round((time.monotonic() - dispatch_at) * 1000)
-        item.update(result)
         with journal(wait_seconds=4) as db:
+            current = read_task(db, item["task_id"])
+            if current and current["status"] in TERMINAL:
+                return expose(current)
+            item = current or item
+            item.update(result)
             save(db, item)
         return expose(item)
 
@@ -1646,12 +1657,9 @@ def stop_task(task_id, *, cancelled=None):
             recovered = None
         if recovered and recovered.get("status") in TERMINAL | {"timed_out"}:
             return recovered
-        actively_generating = (
-            recovered is not None
-            and recovered.get("status") == "running"
-            and recovered.get("phase") not in {"idle_without_reply", "awaiting_sidebar_status", "sidebar_not_visible"}
-        )
-        if not actively_generating:
+        if not recovered or recovered.get("status") != "running" or recovered.get("phase") != "idle_without_reply":
+            return recovered or expose(current)
+        if not recovered.get("code"):
             with journal(wait_seconds=4) as db:
                 latest = read_task(db, task_id)
                 if latest is None:
@@ -1661,9 +1669,7 @@ def stop_task(task_id, *, cancelled=None):
                 latest.update(
                     status="task_failed",
                     code="gemini_turn_stopped",
-                    detail=(recovered.get("detail") if isinstance(recovered, dict) and recovered.get("detail") else None)
-                    or "Gemini stopped responding before producing a reply.",
-                    window_title=(recovered.get("window_title") if isinstance(recovered, dict) and recovered.get("window_title") else latest.get("window_title", "")),
+                    detail=recovered.get("detail") or "Gemini stopped responding before producing a reply.",
                 )
                 for key in ("phase", "stop_requested", *CONVERGENCE_TRACKING_KEYS):
                     latest.pop(key, None)
@@ -1734,6 +1740,8 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
     query = dict(mode=item["mode"], marker=item["marker"], windowTitle=item.get("window_title"))
     budget = budget if budget is not None else (BOUND_READ_SECONDS if target else 60)
     extra = {"long_poll_ms": long_poll_ms} if long_poll_ms > 0 else {}
+    if cancelled is not None:
+        extra["cancelled"] = cancelled
     observed = invoke("query", budget, **query, **target, **extra)
     observed_launch = observed.pop("observed_launch", None)
     recovery_tail = observed.pop("recovery_tail", None)
@@ -2030,7 +2038,7 @@ def record_observation(db, item, target, observed):
     return expose(item)
 
 
-def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long_poll_ms=0):
+def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long_poll_ms=0, queue_bound=False):
     tool = next((entry for entry in TOOLS if entry["name"] == name), None)
     if not tool:
         raise ValueError("Unknown tool")
@@ -2040,6 +2048,8 @@ def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long
         result.pop("may_have_submitted", None)
         return result
     if name.startswith("gemini_submit_"):
+        if queue_bound and args.get("binding_id"):
+            return submit_to_window(name.removeprefix("gemini_submit_"), args, handoff_items, cancelled, acp_session)
         return submit(name.removeprefix("gemini_submit_"), args, handoff_items, cancelled, acp_session)
     if name == "gemini_get_result":
         return get_result(args["task_id"], cancelled=cancelled, long_poll_ms=long_poll_ms)

@@ -15,11 +15,14 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
 import sys
 import threading
+import time
+import uuid
 
 import acp
 
@@ -327,14 +330,18 @@ class RemoteTunnel:
     def __init__(self, options, popen=subprocess.Popen):
         self.options = options
         self.popen = popen
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.child = None
         self.stdin_eof = False
         self.init_request = None
         self.loaded_session_request = None
         self.active_session_id = None
-        self.inflight_prompt = None  # (request_id, session_id)
-        self.internal_ids = set()
+        self.inflight_prompt = None
+        self.task_id = None
+        self.cancelled = False
+        self.replay = None
+        self.disconnected = False
+        self.pending_requests = set()
 
     def _spawn(self):
         global _ACTIVE_CHILD
@@ -348,13 +355,6 @@ class RemoteTunnel:
             self.child = child
         _ACTIVE_CHILD = child
         return child
-
-    def _write_child(self, payload_bytes):
-        with self.lock:
-            child = self.child
-        if child is None or child.stdin is None:
-            raise BrokenPipeError("SSH tunnel is not connected")
-        write_line(child.stdin, payload_bytes)
 
     def _prepare_request(self, request):
         request = expose_t3_mcp(request)
@@ -371,6 +371,8 @@ class RemoteTunnel:
                 if isinstance(params.get("sessionId"), str):
                     self.active_session_id = params["sessionId"]
         elif method == "session/prompt":
+            if self.inflight_prompt is not None:
+                raise RemoteACPError("Another Gemini prompt is still in progress on this tunnel.")
             request = {
                 **request,
                 "params": {
@@ -382,6 +384,13 @@ class RemoteTunnel:
                 with self.lock:
                     self.active_session_id = params["sessionId"]
                     self.inflight_prompt = (request["id"], params["sessionId"])
+                    self.cancelled = False
+                    self.task_id = None
+        elif method in {"session/cancel", "session/close"}:
+            if self.inflight_prompt and self.inflight_prompt[1] == params.get("sessionId"):
+                self.cancelled = True
+        if method and method != "session/prompt" and "id" in request:
+            self.pending_requests.add(request["id"])
         return request
 
     def _track_response(self, line_bytes):
@@ -393,54 +402,88 @@ class RemoteTunnel:
             return True
         msg_id = msg.get("id")
         with self.lock:
-            if msg_id in self.internal_ids:
-                self.internal_ids.discard(msg_id)
+            if self.replay:
+                child, internal_id, stage, session, deadline = self.replay
+                if msg_id == internal_id and ("result" in msg or "error" in msg):
+                    self.replay = None
+                    if "error" in msg:
+                        self._fail_prompt(f"Gemini reconnect failed at {stage}. Use /sync to check the original turn.")
+                        self.active_session_id = None
+                        child.terminate()
+                    elif stage == "initialize":
+                        self._replay_load(child, session)
+                    else:
+                        self._reattach(child)
                 return False
-            if self.inflight_prompt is not None and msg_id == self.inflight_prompt[0] and ("result" in msg or "error" in msg):
-                self.inflight_prompt = None
+            if "result" in msg or "error" in msg:
+                self.pending_requests.discard(msg_id)
+                if self.inflight_prompt and msg_id == self.inflight_prompt[0]:
+                    self.inflight_prompt = None
+            if self.inflight_prompt and msg.get("method") == "session/update":
+                params = msg.get("params") or {}
+                update = params.get("update") or {}
+                task_id = update.get("toolCallId")
+                if (params.get("sessionId") == self.inflight_prompt[1]
+                        and update.get("sessionUpdate") == "tool_call"
+                        and isinstance(task_id, str) and re.fullmatch(r"acp-[A-Za-z0-9_-]+", task_id)):
+                    self.task_id = task_id
             result = msg.get("result")
             if isinstance(result, dict) and isinstance(result.get("sessionId"), str):
                 self.active_session_id = result["sessionId"]
         return True
 
+    def _fail_prompt(self, message):
+        if self.inflight_prompt:
+            request_id, session = self.inflight_prompt
+            self.inflight_prompt = None
+            if self.cancelled:
+                _send_local_json({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "cancelled"}})
+            else:
+                send_json_error(request_id, message)
+
+    def _internal_request(self, child, request, session):
+        internal_id = "remote-reconnect-" + uuid.uuid4().hex
+        self.replay = (child, internal_id, request["method"], session, time.monotonic() + 45)
+        write_line(child.stdin, (json.dumps({**request, "id": internal_id}) + "\n").encode())
+
+    def _replay_load(self, child, session):
+        params = (self.loaded_session_request or {}).get("params") or {}
+        if params.get("sessionId") != session:
+            params = {"sessionId": session}
+        self._internal_request(child, {"jsonrpc": "2.0", "method": "session/load", "params": params}, session)
+
+    def _reattach(self, child):
+        if not self.inflight_prompt:
+            return
+        if self.cancelled:
+            self._fail_prompt("")
+            return
+        request_id, session = self.inflight_prompt
+        command = f"/sync {self.task_id}" if self.task_id else "/sync"
+        request = {"jsonrpc": "2.0", "id": request_id, "method": "session/prompt",
+                   "params": {"sessionId": session, "prompt": [{"type": "text", "text": command}]}}
+        write_line(child.stdin, (json.dumps(request) + "\n").encode())
+
     def _replay_after_reconnect(self, child):
         with self.lock:
-            init_req = self.init_request
-            session_id = self.active_session_id
-            load_req = self.loaded_session_request
-            inflight = self.inflight_prompt
-        if init_req is not None:
-            replay_id = f"remote-reconnect-init-{os.getpid()}-{id(child)}"
-            with self.lock:
-                self.internal_ids.add(replay_id)
-            write_line(
-                child.stdin,
-                (json.dumps({**init_req, "id": replay_id}, ensure_ascii=False) + "\n").encode("utf-8"),
-            )
-        if session_id and acp.BINDING_ID.fullmatch(session_id):
-            replay_load = load_req or {"jsonrpc": "2.0", "method": "session/load", "params": {"sessionId": session_id}}
-            replay_load_id = f"remote-reconnect-load-{os.getpid()}-{id(child)}"
-            with self.lock:
-                self.internal_ids.add(replay_load_id)
-            write_line(
-                child.stdin,
-                (json.dumps({**replay_load, "id": replay_load_id}, ensure_ascii=False) + "\n").encode("utf-8"),
-            )
-        if inflight is not None:
-            req_id, prompt_session = inflight
-            if acp.BINDING_ID.fullmatch(prompt_session):
-                reattach = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "method": "session/prompt",
-                    "params": {
-                        "sessionId": prompt_session,
-                        "prompt": [{"type": "text", "text": "/sync"}],
-                    },
-                }
-                write_line(child.stdin, (json.dumps(reattach, ensure_ascii=False) + "\n").encode("utf-8"))
-                return True
-        return False
+            self.disconnected = False
+            session = self.inflight_prompt[1] if self.inflight_prompt else self.active_session_id
+            if self.cancelled:
+                self._fail_prompt("")
+            try:
+                valid = session and (acp.BINDING_ID.fullmatch(session) or session == acp.t3_session_id()
+                                     or acp.is_current_acp_session(session))
+            except ValueError:
+                valid = False
+            if not valid:
+                self._fail_prompt("The Gemini session cannot be restored for this T3 Code thread.")
+                self.active_session_id = None
+                child.terminate()
+                return
+            if self.init_request is not None:
+                self._internal_request(child, self.init_request, session)
+            else:
+                self._replay_load(child, session)
 
     def _stdin_loop(self):
         source = getattr(sys.stdin, "buffer", sys.stdin)
@@ -451,21 +494,33 @@ class RemoteTunnel:
                 try:
                     request = json.loads(raw_line)
                 except (UnicodeDecodeError, ValueError):
-                    with contextlib.suppress(BrokenPipeError, OSError):
-                        self._write_child(raw_line)
+                    with self.lock, contextlib.suppress(OSError, ValueError):
+                        if not self.disconnected and not self.replay:
+                            write_line(self.child.stdin, raw_line)
                     continue
                 try:
-                    request = self._prepare_request(request)
+                    with self.lock:
+                        if self.disconnected or self.replay:
+                            if isinstance(request, dict) and request.get("method") in {"session/cancel", "session/close"}:
+                                self._prepare_request(request)
+                                if "id" in request:
+                                    self.pending_requests.discard(request["id"])
+                                    _send_local_json({"jsonrpc": "2.0", "id": request["id"], "result": {}})
+                            elif isinstance(request, dict) and "id" in request and "method" in request:
+                                send_json_error(request["id"], "The Gemini tunnel is reconnecting. Retry shortly.")
+                            continue
+                        request = self._prepare_request(request)
+                        encoded = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
+                        try:
+                            write_line(self.child.stdin, encoded)
+                        except (OSError, ValueError):
+                            self.disconnected = True
+                            self.child.terminate()
                 except (OSError, RemoteACPError, RuntimeError, ValueError) as error:
                     if isinstance(request, dict) and "id" in request:
                         send_json_error(request["id"], str(error))
                         continue
                     raise
-                encoded = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
-                try:
-                    self._write_child(encoded)
-                except (BrokenPipeError, OSError):
-                    pass
         finally:
             self.stdin_eof = True
             with self.lock:
@@ -477,7 +532,12 @@ class RemoteTunnel:
     def _stdout_loop(self, child):
         destination = getattr(sys.stdout, "buffer", sys.stdout)
         for line in child.stdout:
-            if self._track_response(line):
+            try:
+                forward = self._track_response(line)
+            except (OSError, ValueError):
+                child.terminate()
+                return
+            if forward:
                 with STDOUT_LOCK:
                     write_line(destination, line)
 
@@ -505,11 +565,19 @@ class RemoteTunnel:
                     try:
                         child.wait(timeout=0.2)
                     except subprocess.TimeoutExpired:
+                        with self.lock:
+                            if self.replay and time.monotonic() >= self.replay[-1]:
+                                child.terminate()
                         continue
                 out_thread.join(timeout=2)
                 err_thread.join(timeout=2)
                 rc = child.returncode or 0
                 with self.lock:
+                    self.disconnected = True
+                    self.replay = None
+                    for request_id in self.pending_requests:
+                        send_json_error(request_id, "SSH disconnected before Gemini acknowledged the request.")
+                    self.pending_requests.clear()
                     has_inflight = self.inflight_prompt is not None
                     can_reattach = (
                         not self.stdin_eof
@@ -524,7 +592,6 @@ class RemoteTunnel:
                     f"[remote_acp] SSH tunnel exited (code={rc}); reconnecting ({reconnects}/{MAX_RECONNECT_ATTEMPTS}) in {delay}s...",
                     file=sys.stderr,
                 )
-                import time
                 time.sleep(delay)
                 if self.stdin_eof:
                     return rc
@@ -537,6 +604,8 @@ class RemoteTunnel:
         finally:
             with self.lock:
                 active = self.child
+                if not self.stdin_eof:
+                    self._fail_prompt("SSH disconnected. Use /sync to check the original Gemini turn.")
             if active is not None and active.poll() is None:
                 with contextlib.suppress(OSError):
                     active.terminate()

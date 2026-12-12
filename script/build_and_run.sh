@@ -125,12 +125,7 @@ if [[ ! -x "$app/Contents/MacOS/GeminiDesktopBridge" ]] ||
   printf '%s\n' "$fingerprint" > "$support/helper-source.sha256"
 fi
 
-/usr/bin/install -m 600 "$project/bridge/server.py" "$support/server.py.new"
-mv "$support/server.py.new" "$support/server.py"
-/usr/bin/install -m 755 "$project/bridge/acp.py" "$support/acp.py.new"
-mv "$support/acp.py.new" "$support/acp.py"
-/usr/bin/install -m 644 "$project/bridge/remote_acp.py" "$support/remote_acp.py.new"
-mv "$support/remote_acp.py.new" "$support/remote_acp.py"
+/bin/bash "$project/scripts/install_python.sh"
 for runtime_lock in allow.lock confirmation-priority.lock; do
   if [[ -e "$support/$runtime_lock" ]]; then
     chmod 666 "$support/$runtime_lock"

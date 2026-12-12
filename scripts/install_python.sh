@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+source_dir="$(cd "$(dirname "$0")/../bridge" && pwd)"
+support="$HOME/Library/Application Support/Gemini Desktop Bridge"
+target="$support"
+native="$HOME/src/gemini-desktop-bridge-native/bridge"
+if [[ "${1:-}" == "--native" && -d "$native" ]]; then
+  target="$native"
+fi
+mkdir -p "$support/backups"
+stage="$(mktemp -d "$target/.install.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+files=(state_machine.py server.py acp.py remote_acp.py doctor.py)
+for file in "${files[@]}"; do
+  case "$file" in
+    acp.py|remote_acp.py|doctor.py) mode=700 ;;
+    *) mode=600 ;;
+  esac
+  /usr/bin/install -m "$mode" "$source_dir/$file" "$stage/$file"
+done
+
+verify_bridge() {
+  local directory="$1"
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' |
+    "$directory/acp.py" |
+    /usr/bin/python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["result"]["agentInfo"]["name"] != "gemini-desktop-bridge")'
+  "$directory/remote_acp.py" --help >/dev/null
+  "$directory/doctor.py" --help >/dev/null
+}
+
+export PYTHONDONTWRITEBYTECODE=1
+verify_bridge "$stage"
+backup="$(mktemp -d "$support/backups/$(date +%Y%m%d-%H%M%S).XXXXXX")"
+for file in "${files[@]}"; do
+  if [[ -f "$target/$file" ]]; then
+    cp -pL "$target/$file" "$backup/$file"
+  fi
+  mv -f "$stage/$file" "$target/$file"
+  if [[ "$target" != "$support" && "$(readlink "$support/$file" || true)" != "$target/$file" ]]; then
+    if [[ -f "$support/$file" ]]; then
+      cp -pL "$support/$file" "$backup/support-$file"
+    fi
+    ln -sfn "$target/$file" "$support/$file"
+  fi
+  cmp "$source_dir/$file" "$support/$file"
+done
+verify_bridge "$support"
+printf 'Verified ACP startup and installed modules. Backup %s\n' "$backup"

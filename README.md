@@ -144,11 +144,12 @@ Host deemac
 
 先在 lamac 上运行一次 `ssh deemac true`，确认主机指纹并验证密钥登录。远程 ACP 使用 `BatchMode=yes`，不会把密码或主机确认提示读进 ACP stdin。
 
-lamac 不需要安装 Gemini Desktop。将 `acp.py`、`server.py` 和 `remote_acp.py` 放在 lamac 的同一目录即可。若 lamac 也使用仓库的安装脚本，它会同时安装 `remote_acp.py`。手动复制时可以执行下面的命令。
+lamac 不需要安装 Gemini Desktop。在仓库内运行 `./scripts/deploy.sh --local` 可安装 Python 模块并验证 ACP 启动。手动安装时把 `state_machine.py`、`server.py`、`acp.py` 和 `remote_acp.py` 放在同一目录。
 
 ```sh
 support="$HOME/Library/Application Support/Gemini Desktop Bridge"
 mkdir -p "$support"
+install -m 600 bridge/state_machine.py "$support/state_machine.py"
 install -m 600 bridge/server.py "$support/server.py"
 install -m 700 bridge/acp.py "$support/acp.py"
 install -m 700 bridge/remote_acp.py "$support/remote_acp.py"

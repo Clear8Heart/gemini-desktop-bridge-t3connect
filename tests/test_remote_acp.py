@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -297,7 +298,6 @@ class RemoteACPTest(unittest.TestCase):
         self.assertIn("sessionId", error["error"]["message"])
 
     def test_remote_tunnel_reconnects_and_reattaches_inflight_prompt_via_sync(self):
-        import io
         import time
 
         class FakeProc:
@@ -322,6 +322,10 @@ class RemoteACPTest(unittest.TestCase):
                 self._done = True
 
             def _iter_stdout(self):
+                if self._exit_code == 0:
+                    for index in range(2):
+                        internal = json.loads(self.written[index])
+                        yield (json.dumps({"id": internal["id"], "result": {}}) + "\n").encode()
                 for item in self._responses:
                     yield (json.dumps(item) + "\n").encode("utf-8")
                 self.returncode = self._exit_code
@@ -386,6 +390,65 @@ class RemoteACPTest(unittest.TestCase):
         self.assertEqual(replayed[2]["params"]["prompt"], [{"type": "text", "text": "/sync"}])
         delivered = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(delivered[-1], {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+
+    def test_reconnect_scopes_load_and_sync_to_the_actual_inflight_turn(self):
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "new-thread"}):
+            for session in (acp.acp_session_prefix() + "f" * 32, acp.t3_session_id(), "gemini-" + "c" * 24):
+                with self.subTest(session=session):
+                    tunnel = remote_acp.RemoteTunnel(remote_acp.parser().parse_args([]))
+                    tunnel._prepare_request({"method": "initialize", "id": 1})
+                    tunnel._track_response(json.dumps({"id": 1, "result": {}}))
+                    tunnel._prepare_request({"method": "session/load", "id": 2,
+                                             "params": {"sessionId": "gemini-" + "b" * 24, "cwd": "/other"}})
+                    tunnel._track_response(json.dumps({"id": 2, "result": {}}))
+                    tunnel._prepare_request({"method": "session/prompt", "id": 3,
+                                             "params": {"sessionId": session, "prompt": [{"type": "text", "text": "Original"}]}})
+                    tunnel._track_response(json.dumps({"method": "session/update", "params": {
+                        "sessionId": session, "update": {"sessionUpdate": "tool_call", "toolCallId": "acp-observed"},
+                    }}))
+                    child = mock.Mock(stdin=io.BytesIO())
+                    tunnel._replay_after_reconnect(child)
+                    def requests():
+                        return [json.loads(line) for line in child.stdin.getvalue().splitlines()]
+                    self.assertEqual([request["method"] for request in requests()], ["initialize"])
+                    self.assertFalse(tunnel._track_response(json.dumps({"id": requests()[0]["id"], "result": {}})))
+                    load = requests()[1]
+                    self.assertEqual(load["params"]["sessionId"], session)
+                    self.assertNotIn("cwd", load["params"])
+                    self.assertFalse(tunnel._track_response(json.dumps({
+                        "method": "session/update", "params": {"sessionId": session, "_meta": {"isReplay": True}},
+                    })))
+                    self.assertFalse(tunnel._track_response(json.dumps({"id": load["id"], "result": {}})))
+                    self.assertEqual(len(requests()), 3)
+                    self.assertEqual(requests()[-1]["params"]["prompt"][0]["text"], "/sync acp-observed")
+                    self.assertEqual(requests()[-1]["id"], 3)
+
+    def test_cancelled_remote_prompt_is_not_reattached(self):
+        tunnel = remote_acp.RemoteTunnel(remote_acp.parser().parse_args([]))
+        session = "gemini-" + "1" * 24
+        tunnel._prepare_request({"id": 8, "method": "session/prompt", "params": {"sessionId": session, "prompt": []}})
+        tunnel._prepare_request({"method": "session/cancel", "params": {"sessionId": session}})
+        child = mock.Mock(stdin=io.BytesIO())
+        with mock.patch.object(sys, "stdout", io.BytesIO()) as output:
+            tunnel._replay_after_reconnect(child)
+            self.assertNotIn(b"session/prompt", child.stdin.getvalue())
+            self.assertEqual(json.loads(output.getvalue())["result"]["stopReason"], "cancelled")
+
+    def test_failed_replay_load_fails_original_request_without_sync(self):
+        tunnel = remote_acp.RemoteTunnel(remote_acp.parser().parse_args([]))
+        session = "gemini-" + "d" * 24
+        tunnel._prepare_request({"id": 30, "method": "session/prompt",
+                                 "params": {"sessionId": session, "prompt": []}})
+        child = mock.Mock(stdin=io.BytesIO())
+        with mock.patch.object(sys, "stdout", io.BytesIO()) as output:
+            tunnel._replay_after_reconnect(child)
+            load = json.loads(child.stdin.getvalue())
+            self.assertFalse(tunnel._track_response(json.dumps({"id": load["id"], "error": {"code": -32000}})))
+            self.assertNotIn(b"session/prompt", child.stdin.getvalue())
+            reply = json.loads(output.getvalue())
+            self.assertEqual(reply["id"], 30)
+            self.assertIn("session/load", reply["error"]["message"])
+            self.assertIsNone(tunnel.inflight_prompt)
 
 
 if __name__ == "__main__":

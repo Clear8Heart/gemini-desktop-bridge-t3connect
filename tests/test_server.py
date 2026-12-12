@@ -781,8 +781,9 @@ class ServerTest(unittest.TestCase):
                 agent.dispatch({"id": 3, "method": "session/load", "params": {"sessionId": fresh}})
                 self.assertIn("result", frames[-1])
             with mock.patch.object(agent, "sync", return_value="Synced") as sync:
-                agent.prompt(4, fresh, [{"type": "text", "text": "/sync"}], acp.threading.Event())
-                sync.assert_called_once_with(session)
+                cancelled = threading.Event()
+                agent.prompt(4, fresh, [{"type": "text", "text": "/sync"}], cancelled)
+                sync.assert_called_once_with(session, cancelled, emit=mock.ANY)
                 self.assertEqual(frames[-2]["params"]["sessionId"], fresh)
         with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + "gemini-" + "0" * 24}):
             with self.assertRaisesRegex(ValueError, "another T3 Code thread"):
@@ -1282,7 +1283,9 @@ class ServerTest(unittest.TestCase):
         with mock.patch.object(server, "default_shared_folder", return_value=str(root)), \
              mock.patch.object(server, "read_shared_folders", return_value={str(root): "Shared"}), \
              mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=helper):
-            acp.Agent(frames.append).prompt(1, session, [
+            agent = acp.Agent(frames.append)
+            agent.folder_selections[session] = next(iter(acp.task_folders()))
+            agent.prompt(1, session, [
                 {"type": "text", "text": prompt},
                 {"type": "resource_link", "uri": image.as_uri()},
                 {"type": "resource_link", "uri": outside.as_uri()},
@@ -3138,7 +3141,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertNotIn("idle_without_reply_reveals", final)
         self.assertFalse((self.support / "conversation-pins" / "idle-1.json").exists())
 
-    def test_submission_unknown_converges_to_not_submitted_after_repeated_missing(self):
+    def test_lost_submit_response_does_not_prove_the_message_was_not_sent(self):
         with mock.patch.object(server, "invoke", return_value={
             "status": "ready", "conversation_id": "sidebar.conversation.subunk", "title": "SubUnk",
             "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
@@ -3159,12 +3162,11 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
                  mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
                 obs = server.call("gemini_get_result", {"task_id": "subunk-1"})
             self.assertEqual(obs["status"], "submission_unknown")
-        # Check #3 past 90s converges to not_submitted and unblocks next turn
         with mock.patch.object(time, "time", return_value=now + 130), \
              mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
             final = server.call("gemini_get_result", {"task_id": "subunk-1"})
-        self.assertEqual(final["status"], "not_submitted")
-        self.assertEqual(final["code"], "submission_not_observed")
+        self.assertEqual(final["status"], "task_failed")
+        self.assertEqual(final["code"], "submission_unconfirmed")
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
             nxt = server.call("gemini_submit_task", {"task_id": "subunk-2", "binding_id": bound, "message": "next"})
         self.assertEqual(nxt["status"], "running")
@@ -3257,7 +3259,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             second = server.submit("task", {"task_id": "unbound-cancel-2", "message": "world"}, acp_session="acp-s2")
         self.assertEqual(second["status"], "running")
 
-    def test_stop_task_converges_when_stop_returns_not_found_or_error(self):
+    def test_stop_does_not_claim_success_when_neither_stop_nor_query_can_confirm(self):
         with mock.patch.object(server, "invoke", return_value={
             "status": "ready", "conversation_id": "sidebar.conversation.stoperr", "title": "StopErr",
             "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
@@ -3268,8 +3270,26 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "helper_timeout"}), \
              mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
             stopped = server.stop_task("stoperr-1")
-        self.assertEqual(stopped["status"], "task_failed")
-        self.assertEqual(stopped["code"], "gemini_turn_stopped")
+        self.assertEqual(stopped["status"], "conversation_not_found")
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "helper_timeout"}), \
+             mock.patch.object(server, "get_result", side_effect=server.BridgeBusy("busy")):
+            self.assertNotIn(server.stop_task("stoperr-1")["status"], server.TERMINAL)
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Still recoverable"}):
+            self.assertEqual(server.get_result("stoperr-1")["reply"], "Still recoverable")
+
+    def test_late_submit_response_does_not_resurrect_cancelled_task(self):
+        def late_response(*args, **kwargs):
+            with server.journal() as db:
+                item = server.read_task(db, "acp-late")
+                item.update(status="released", code="stopped_before_binding")
+                server.save(db, item)
+            return {"status": "running"}
+
+        with mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=late_response):
+            result = server.submit("task", {"task_id": "acp-late", "message": "hi"}, acp_session="new")
+        self.assertEqual(result["status"], "released")
+        with server.read_journal() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM task WHERE active=1").fetchone()[0], 0)
 
     def test_sync_if_changed_clears_failed_detached_task_and_resumes_normal_sync(self):
         with server.journal() as db:
@@ -3346,6 +3366,33 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertTrue(server.read_task(db, "acp-orphan-running-1").get("acp_delivered"))
             self.assertIsNone(acp.detached_task(db, session))
 
+    def test_dispatched_sync_uses_active_cancellation_event(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.dispatched",
+                "title": "Imported", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+            server.save(db, {
+                "task_id": "acp-recover", "status": "running", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.dispatched", "marker": "recover", "expires_at": time.time() + 120,
+            })
+        frames = []
+        finished = threading.Event()
+
+        def receive(frame):
+            frames.append(frame)
+            if frame.get("id") == 22:
+                finished.set()
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + session}), \
+             mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Delivered"}):
+            acp.Agent(receive).dispatch({"method": "session/prompt", "id": 22, "params": {
+                "sessionId": session, "prompt": [{"type": "text", "text": "/sync"}],
+            }}, async_dispatch=True)
+            self.assertTrue(finished.wait(4))
+        self.assertEqual(frames[-1].get("result"), {"stopReason": "end_turn"}, frames)
+        self.assertEqual(frames[0]["params"]["update"]["content"]["text"], "Delivered")
+
     def test_detached_task_discovers_orphaned_dead_pid_task_without_detached_flag(self):
         with server.journal() as db:
             session = server.remember_conversation(db, {
@@ -3397,6 +3444,47 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         with server.read_journal() as db:
             self.assertTrue(server.read_task(db, "acp-prev-turn").get("acp_delivered"))
 
+    def test_failed_acp_output_leaves_reply_recoverable_and_delivery_is_serialized(self):
+        with server.journal() as db:
+            server.save(db, {"task_id": "acp-output", "mode": "task", "binding_id": "bound",
+                             "status": "completed", "reply": "Original answer"})
+        def fail_text(frame):
+            if frame.get("params", {}).get("update", {}).get("sessionUpdate") == "agent_message_chunk":
+                raise BrokenPipeError("client left")
+
+        prompt = [{"type": "text", "text": "/sync acp-output"}]
+        acp.Agent(fail_text).prompt(1, "bound", prompt, threading.Event())
+        with server.read_journal() as db:
+            self.assertFalse(server.read_task(db, "acp-output").get("acp_delivered"))
+        frames = []
+        agent = acp.Agent(frames.append)
+        with mock.patch.object(acp, "wait_to_poll", return_value=True):
+            agent.wait_for_previous_turn("bound", {}, "acp-output", time.monotonic() + 1, threading.Event())
+        agent.prompt(2, "bound", prompt, threading.Event())
+        self.assertEqual(sum(frame.get("params", {}).get("update", {}).get("content", {}).get("text")
+                             == "Original answer" for frame in frames), 1)
+
+    def test_acp_immediately_completed_previous_turn_is_delivered_before_next_submission(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.immediate",
+                "title": "Queue", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+            server.save(db, {"task_id": "acp-first", "mode": "task", "binding_id": binding,
+                             "conversation_id": "sidebar.conversation.immediate", "marker": "first",
+                             "status": "running", "expires_at": time.time() + 600})
+        frames = []
+        def submitted(*args, **kwargs):
+            self.assertTrue(any(frame.get("params", {}).get("update", {}).get("content", {}).get("text")
+                                == "Previous reply" for frame in frames))
+            return {"status": "completed", "reply": "Next reply"}
+
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Previous reply"}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=submitted), \
+             mock.patch.object(acp, "wait_to_poll", return_value=True):
+            acp.Agent(frames.append).prompt(1, binding, [{"type": "text", "text": "next"}], threading.Event())
+        self.assertEqual(frames[-1].get("result"), {"stopReason": "end_turn"}, frames)
+
     def test_task_events_records_state_transitions_and_doctor_reports_health(self):
         import doctor
 
@@ -3445,6 +3533,31 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             })
         self.assertEqual(updated["binding_id"], "gemini-legacy000000000000000001")
         self.assertEqual(updated["title"], "Legacy Thread")
+        self.assertEqual(updated["status"], "ready")
+        self.assertEqual(updated["messages"][-1]["text"], "new")
+        with server.read_journal() as db:
+            self.assertEqual(server.binding(db, updated["binding_id"])["conversation_id"],
+                             "sidebar.conversation.c_abcd1234")
+
+    def test_folder_error_never_drops_an_explicit_folder_or_retries_uncertain_send(self):
+        with server.journal() as db:
+            bound = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.specific",
+                "title": "Project", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        for status in ("not_submitted", "submission_unknown"):
+            with self.subTest(status=status):
+                frames = []
+                agent = acp.Agent(frames.append)
+                with mock.patch.object(acp, "task_folders", return_value={"folder": ("/project", "Project")}), \
+                     mock.patch.object(server, "call", side_effect=[
+                         {"status": status, "code": "folder_menu_missing", "detail": "Missing menu"},
+                         {"status": "completed", "reply": "already sent"},
+                     ]) as calls, mock.patch.object(acp, "wait_to_poll", return_value=True):
+                    agent.set_option(bound, "shared_folder", "folder", {})
+                    agent.prompt(1, bound, [{"type": "text", "text": "hello"}], threading.Event())
+                self.assertEqual([call.args[0] for call in calls.call_args_list].count("gemini_submit_task"), 1)
+                self.assertIsNone(agent.active_task_ids.get(bound))
 
     def test_acp_prompt_falls_back_on_folder_menu_missing(self):
         frames = []
@@ -3557,6 +3670,18 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             # Outside shared folder falls back to staging
             fallback = acp.handoff_pack_path(staging, cwd=str(repo), path_folder="/nonexistent/shared", task_id="acp-test-789")
             self.assertEqual(fallback, staging / "t3-code-handoff.md")
+            # Git worktree must write exclude into commondir, not per-worktree gitdir
+            worktree_gitdir = repo / ".git" / "worktrees" / "wt1"
+            worktree_gitdir.mkdir(parents=True)
+            (worktree_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+            wt_dir = Path(tmp) / "wt1"
+            wt_dir.mkdir()
+            (wt_dir / ".git").write_text(f"gitdir: {worktree_gitdir}\n", encoding="utf-8")
+            (repo / ".git" / "info" / "exclude").write_text("", encoding="utf-8")
+            wt_pack = acp.handoff_pack_path(staging, cwd=str(wt_dir), path_folder=tmp, task_id="acp-wt-1")
+            self.assertEqual(wt_pack, wt_dir.resolve() / ".gemini-handoff" / "acp-wt-1" / "t3-code-handoff.md")
+            self.assertIn(".gemini-handoff/", (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+            self.assertFalse((worktree_gitdir / "info" / "exclude").exists())
 
     def test_doctor_reads_ui_diagnostics_log(self):
         import doctor
