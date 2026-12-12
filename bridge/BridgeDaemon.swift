@@ -580,7 +580,9 @@ final class BridgeDaemon {
             var nextJob: ClientRequest?
             var isHigh = false
             var isSubmit = false
-            let allowDue = !draining && (ProcessInfo.processInfo.systemUptime - lastAllowScanAt) >= 0.6
+            let urgentAllow = allow.hasPendingSwitch || latestSidebar.entries.values.contains { $0.status == .attention || $0.status == .failed }
+            let allowInterval: TimeInterval = urgentAllow ? 0.20 : 0.60
+            let allowDue = !draining && (ProcessInfo.processInfo.systemUptime - lastAllowScanAt) >= allowInterval
             if !highPriorityQueue.isEmpty {
                 nextJob = highPriorityQueue.removeFirst()
                 isHigh = true
@@ -680,8 +682,8 @@ final class BridgeDaemon {
             let sleepSecs: TimeInterval
             if state != "running" {
                 sleepSecs = 2.0
-            } else if pendingSwitch {
-                sleepSecs = 0.12
+            } else if pendingSwitch || hasFlagged {
+                sleepSecs = 0.10
             } else if activeRecent {
                 sleepSecs = 0.40
             } else {

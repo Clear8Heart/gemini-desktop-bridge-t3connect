@@ -10,7 +10,8 @@ struct ConfirmationRules {
     var proceed = "继续，键盘快捷键为 Command Return"
     var attention = "需要注意"
     var retrySeconds: TimeInterval = 5
-    var switchSeconds: TimeInterval = 0.8
+    var switchSeconds: TimeInterval = 2.5
+    var postSwitchConfirmSeconds: TimeInterval = 1.2
     var heartbeatTicks = 25
 
     init(configuration: String = "") {
@@ -195,7 +196,7 @@ final class AutomaticConfirmation {
     private var lastVisit: [String: TimeInterval] = [:]
     private var lastConfirmationSession: String?
     private var lastPinPrune: TimeInterval = 0
-    private var pendingSwitch: (window: AXUIElement, id: String, started: TimeInterval)?
+    private var pendingSwitch: (window: AXUIElement, id: String, started: TimeInterval, deadline: TimeInterval)?
 
     static func waiting(in support: URL) -> Bool {
         let lock = open(support.appendingPathComponent("confirmation-priority.lock").path, O_RDONLY | O_NOFOLLOW)
@@ -397,16 +398,30 @@ final class AutomaticConfirmation {
             return false
         }
         lastFallbackScan[window] = uptime
-        let found = recentMessageRows(in: window, until: uptime + 0.25)
+        let found = recentMessageRows(in: window, until: uptime + 0.50)
         if !found.rows.isEmpty {
             var recent = Scan(session: session, pending: found.rows.map { ($0, false) })
-            if pressConfirmation(in: &recent, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.35,
+            if pressConfirmation(in: &recent, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.60,
                                  recentOnly: true) { return true }
         }
         if force || status == .attention || status == .failed || found.hasSheet || hasSheet {
             var bounded = Scan(session: session, pending: [(window, false)])
-            if pressConfirmation(in: &bounded, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.15,
+            if pressConfirmation(in: &bounded, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.45,
                                  recentOnly: false) { return true }
+        }
+        return false
+    }
+
+    private func waitAndPressConfirmation(in window: AXUIElement, outline: AXUIElement, session: String) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + rules.postSwitchConfirmSeconds
+        while !interrupted() {
+            if scanConfirmation(in: window, outline: outline, session: session, status: .attention, force: true) {
+                return true
+            }
+            guard ProcessInfo.processInfo.systemUptime < deadline, selectedButton(in: outline)?.id == session else {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.08)
         }
         return false
     }
@@ -418,7 +433,7 @@ final class AutomaticConfirmation {
             var result: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXIdentifier", "AXChildren"] as CFArray, [], &result) == .success,
                   let fields = result as? [Any], fields.count == 3, let role = fields[0] as? String else { continue }
-            guard !["AXOutline", "AXColumn", "AXMenu", "AXSheet", "AXPopover"].contains(role) else { continue }
+            guard !["AXOutline", "AXColumn", "AXMenu", "AXPopover"].contains(role) else { continue }
             let inFailedTurn = parentFailedTurn || fields[1] as? String == ConfirmationRules.failedTurnID
             if role == "AXButton", let button = Button(item) {
                 let retry = rules.isNativeRetry(identifier: button.id, title: button.title, description: button.description,
@@ -526,15 +541,15 @@ final class AutomaticConfirmation {
             return false
         }
         let started = ProcessInfo.processInfo.systemUptime
-        lastVisit[candidate.id] = started
-        pendingSwitch = (window, candidate.id, started)
         let outcome = AXUIElementPerformAction(candidate.element, "AXPress" as CFString)
+        let afterPress = ProcessInfo.processInfo.systemUptime
+        lastVisit[candidate.id] = afterPress
+        pendingSwitch = (window, candidate.id, started, afterPress + rules.switchSeconds)
         log("Allow switch \(candidate.id) AXPress=\(outcome.rawValue)")
-        let fastDeadline = started + min(0.8, rules.switchSeconds)
+        let fastDeadline = afterPress + min(1.0, rules.switchSeconds)
         while !interrupted(), ProcessInfo.processInfo.systemUptime < fastDeadline {
             if confirmSwitch(session: selectedButton(in: outline)?.id) {
-                _ = scanConfirmation(in: window, outline: outline, session: candidate.id,
-                                     status: .attention, force: true)
+                _ = waitAndPressConfirmation(in: window, outline: outline, session: candidate.id)
                 break
             }
             Thread.sleep(forTimeInterval: 0.06)
@@ -571,7 +586,7 @@ final class AutomaticConfirmation {
             return .empty
         }
         defer {
-            if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime - pending.started >= rules.switchSeconds {
+            if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
                 pendingSwitch = nil
             }
             if pendingSwitch == nil || interrupted() { flock(priority, LOCK_UN) }
@@ -608,11 +623,10 @@ final class AutomaticConfirmation {
                 guard window == pending.window else { continue }
                 let now = ProcessInfo.processInfo.systemUptime
                 if confirmSwitch(session: session) {
-                    _ = scanConfirmation(in: window, outline: outline, session: pending.id,
-                                         status: .attention, force: true)
+                    _ = waitAndPressConfirmation(in: window, outline: outline, session: pending.id)
                     break
                 }
-                guard now - pending.started >= rules.switchSeconds else { continue }
+                guard now >= pending.deadline else { continue }
                 pendingSwitch = nil
             }
             let inspected = inspectSidebar(in: outline, window: window)
