@@ -3324,6 +3324,79 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertEqual(r2["status"], "task_failed")
         self.assertEqual(r2["code"], "native_recovery_starved")
 
+    def test_parameterless_sync_reattaches_to_orphaned_running_task(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.reattach1",
+                "title": "Reattach1", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+            server.save(db, {
+                "task_id": "acp-orphan-running-1", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.reattach1", "marker": "[Gemini Bridge reattach1]",
+                "status": "running", "phase": "waiting_for_input", "expires_at": time.time() + 600,
+            })
+        frames = []
+        with mock.patch.object(server, "invoke", side_effect=[
+            {"status": "running", "phase": "generating"},
+            {"status": "completed", "reply": "Finished after reattach"},
+        ]):
+            reply = acp.Agent(frames.append).sync(session, threading.Event())
+        self.assertEqual(reply, "Finished after reattach")
+        with server.read_journal() as db:
+            self.assertTrue(server.read_task(db, "acp-orphan-running-1").get("acp_delivered"))
+            self.assertIsNone(acp.detached_task(db, session))
+
+    def test_detached_task_discovers_orphaned_dead_pid_task_without_detached_flag(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.deadpid",
+                "title": "DeadPid", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+            server.save(db, {
+                "task_id": "acp-live-owner", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.deadpid", "marker": "[Gemini Bridge live]",
+                "status": "running", "acp_owner_pid": os.getpid(), "expires_at": time.time() + 600,
+            })
+            self.assertIsNone(acp.detached_task(db, session))
+            server.save(db, {
+                "task_id": "acp-dead-owner", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.deadpid", "marker": "[Gemini Bridge dead]",
+                "status": "completed", "reply": "Done while disconnected",
+                "acp_owner_pid": 99999999, "expires_at": time.time() + 600,
+            })
+            found = acp.detached_task(db, session)
+            self.assertIsNotNone(found)
+            self.assertEqual(found["task_id"], "acp-dead-owner")
+
+    def test_wait_for_previous_turn_delivers_completed_reply_instead_of_swallowing(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.waitdeliver",
+                "title": "WaitDeliver", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+            server.save(db, {
+                "task_id": "acp-prev-turn", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.waitdeliver", "marker": "[Gemini Bridge prev]",
+                "status": "running", "expires_at": time.time() + 600,
+            })
+        frames = []
+        agent = acp.Agent(frames.append)
+        tool = {"toolCallId": "tool-next"}
+        with mock.patch.object(server, "get_result", return_value={
+            "task_id": "acp-prev-turn", "status": "completed", "reply": "Previous turn answer",
+        }):
+            ok = agent.wait_for_previous_turn(session, tool, "acp-prev-turn", time.monotonic() + 30, threading.Event())
+        self.assertTrue(ok)
+        delivered_texts = [
+            f["params"]["update"]["content"]["text"]
+            for f in frames
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        ]
+        self.assertIn("Previous turn answer", delivered_texts)
+        with server.read_journal() as db:
+            self.assertTrue(server.read_task(db, "acp-prev-turn").get("acp_delivered"))
+
 
 if __name__ == "__main__":
     unittest.main()

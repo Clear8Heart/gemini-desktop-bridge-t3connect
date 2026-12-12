@@ -650,16 +650,37 @@ def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
     return [message for index, message in enumerate(messages) if index >= offset and index not in skip]
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def detached_task(db, session, *, completed_only=False):
     statuses = ("completed",) if completed_only else tuple(sorted(TRACKING_STATES | {"completed"}))
-    row = db.execute(
+    rows = db.execute(
         "SELECT item FROM task WHERE json_extract(item, '$.binding_id')=? "
-        "AND json_extract(item, '$.acp_track_detached')=1 "
         "AND COALESCE(json_extract(item, '$.acp_delivered'), 0)=0 "
         f"AND json_extract(item, '$.status') IN ({','.join('?' for _ in statuses)}) "
-        "ORDER BY rowid LIMIT 1", (session, *statuses),
-    ).fetchone()
-    return json.loads(row[0]) if row else None
+        "ORDER BY rowid DESC",
+        (session, *statuses),
+    ).fetchall()
+    for (encoded,) in rows:
+        item = json.loads(encoded)
+        if item.get("acp_track_detached"):
+            return item
+        owner_pid = item.get("acp_owner_pid")
+        if owner_pid is not None and not _pid_alive(owner_pid):
+            return item
+        if item.get("status") in TRACKING_STATES and not _pid_alive(owner_pid):
+            return item
+    return None
 
 
 class Agent:
@@ -851,11 +872,14 @@ class Agent:
                 self.text(session, message["role"], message.get("markdown", message["text"]), replay=True)
         self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": [SYNC_COMMAND]})
 
-    def sync(self, session):
+    def sync(self, session, cancelled=None):
         with server.read_journal() as db:
-            pending_reply = detached_task(db, session, completed_only=True) if db is not None else None
+            pending_reply = detached_task(db, session) if db is not None else None
         if pending_reply:
-            return self.sync_task(session, pending_reply["task_id"], threading.Event())
+            if cancelled is None:
+                with self.state_lock:
+                    cancelled = self.active.get(session) or threading.Event()
+            return self.sync_task(session, pending_reply["task_id"], cancelled)
         item = server.read_conversation(
             session, follow_sidebar=True, select_bound=True, budget=server.BOUND_READ_SECONDS, wait_seconds=4
         )
@@ -951,6 +975,20 @@ class Agent:
             interval = max(0.2, 2.0 - elapsed) if use_long_poll else 2
             status = result["status"]
             if status in server.TERMINAL or status == "timed_out":
+                if status == "completed" and not cancelled.is_set():
+                    deliver = False
+                    try:
+                        with server.journal(wait_seconds=4) as db:
+                            item = server.read_task(db, task_id)
+                            if item and not item.get("acp_delivered"):
+                                item["acp_delivered"] = True
+                                item.pop("acp_track_detached", None)
+                                server.save(db, item)
+                                deliver = True
+                    except (OSError, RuntimeError, sqlite3.Error):
+                        deliver = False
+                    if deliver and result.get("reply"):
+                        self.reply(session, result)
                 return True
             if status not in TRACKING_STATES:
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or status}")
@@ -1133,6 +1171,14 @@ class Agent:
             if result["status"] in {"busy", "not_submitted"}:
                 raise ValueError(result.get("detail", "Gemini did not submit the prompt."))
             binding = binding or result.get("binding_id")
+            try:
+                with server.journal(wait_seconds=4) as db:
+                    active_item = server.read_task(db, task_id)
+                    if active_item and active_item.get("status") not in server.TERMINAL:
+                        active_item["acp_owner_pid"] = os.getpid()
+                        server.save(db, active_item)
+            except (OSError, RuntimeError, sqlite3.Error):
+                pass
             self.update(session, {"sessionUpdate": "tool_call_update", **tool,
                                   "title": "Gemini Desktop", "status": "in_progress"})
             prior_progress = (None, ())
@@ -1310,6 +1356,15 @@ class Agent:
         finally:
             if task_id is not None and cancelled.is_set() and not stop_waited:
                 self.wait_for_stop(task_id)
+            if task_id is not None and submitted:
+                try:
+                    with server.journal(wait_seconds=2) as db:
+                        finished = server.read_task(db, task_id)
+                        if finished and finished.get("acp_owner_pid") == os.getpid():
+                            finished.pop("acp_owner_pid", None)
+                            server.save(db, finished)
+                except (OSError, RuntimeError, sqlite3.Error):
+                    pass
             if staging is not None and not submitted:
                 shutil.rmtree(staging, ignore_errors=True)
             with self.state_lock:

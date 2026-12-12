@@ -997,7 +997,7 @@ def expose(item):
         "cached_prior_matches", "acp_delivered", "next_sidebar_lookup", "previous_prompt_id", "previous_prompt_text",
         "previous_reply_hash", "handoff_items", "turn_observed", "conversation_updated",
         *CONVERGENCE_TRACKING_KEYS, "last_liveness_at",
-        "submitted_at", "acp_session", "acp_first_prompt", "submission_launch", "recovery_attempted", "recovery_retry_safe",
+        "submitted_at", "acp_session", "acp_first_prompt", "acp_owner_pid", "submission_launch", "recovery_attempted", "recovery_retry_safe",
         "native_failure_observed",
         "native_recovery_marker", "native_recovery_until", "native_recovery_next", "native_stream_sample", "recovery_tail",
         "stop_requested", "reply_media_urls", "reply_media_source",
