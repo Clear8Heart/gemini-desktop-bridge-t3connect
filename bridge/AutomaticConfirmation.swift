@@ -13,6 +13,10 @@ struct ConfirmationRules {
     var switchSeconds: TimeInterval = 2.5
     var postSwitchConfirmSeconds: TimeInterval = 1.2
     var heartbeatTicks = 25
+    var virtualDisplayName = ""
+    var virtualDisplayWidth: CGFloat = 1440
+    var virtualDisplayHeight: CGFloat = 900
+    var virtualDisplayYieldSeconds: TimeInterval = 180
 
     init(configuration: String = "") {
         for line in configuration.split(whereSeparator: \.isNewline) {
@@ -28,6 +32,14 @@ struct ConfirmationRules {
                 if let value = Int(parts[1]), value >= 0 { switchSeconds = TimeInterval(value) / 1000 }
             case "HEARTBEAT_TICKS":
                 if let value = Int(parts[1]), value > 0 { heartbeatTicks = value }
+            case "VIRTUAL_DISPLAY_NAME":
+                virtualDisplayName = parts[1]
+            case "VIRTUAL_DISPLAY_WIDTH":
+                if let value = Int(parts[1]), value >= 800 { virtualDisplayWidth = CGFloat(value) }
+            case "VIRTUAL_DISPLAY_HEIGHT":
+                if let value = Int(parts[1]), value >= 600 { virtualDisplayHeight = CGFloat(value) }
+            case "VIRTUAL_DISPLAY_YIELD_SEC":
+                if let value = Int(parts[1]), value >= 0 { virtualDisplayYieldSeconds = TimeInterval(value) }
             default: break
             }
         }
@@ -95,6 +107,29 @@ func shouldScanSelectedWindow(status: SidebarTaskStatus, hasSheet: Bool,
                               fallbackInterval: TimeInterval = 3.0) -> Bool {
     if status == .attention || status == .failed || hasSheet { return true }
     return now - lastFallbackScan >= fallbackInterval
+}
+
+func matchVirtualDisplay(screens: [(name: String, isPrimary: Bool, axFrame: CGRect)], needle: String) -> CGRect? {
+    let trimmed = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if trimmed.lowercased() == "secondary" {
+        return screens.first(where: { !$0.isPrimary })?.axFrame
+    }
+    return screens.first(where: { !$0.isPrimary && $0.name.localizedCaseInsensitiveContains(trimmed) })?.axFrame
+}
+
+func windowOnDisplay(windowFrame: CGRect, displayFrame: CGRect) -> Bool {
+    guard windowFrame.width > 0, windowFrame.height > 0, displayFrame.width > 0, displayFrame.height > 0 else {
+        return false
+    }
+    let center = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+    return displayFrame.contains(center)
+}
+
+func shouldPinWindowToVirtualDisplay(geminiActive: Bool, onVirtualDisplay: Bool,
+                                     userYieldUntil: TimeInterval, now: TimeInterval) -> Bool {
+    if onVirtualDisplay || geminiActive { return false }
+    return now >= userYieldUntil
 }
 
 func extractRecentRows<Element>(from children: [Element], limit: Int = 6,
@@ -197,6 +232,9 @@ final class AutomaticConfirmation {
     private var lastConfirmationSession: String?
     private var lastPinPrune: TimeInterval = 0
     private var pendingSwitch: (window: AXUIElement, id: String, started: TimeInterval, deadline: TimeInterval)?
+    private var lastDisplayPinCheck: TimeInterval = 0
+    private var userYieldUntil: TimeInterval = 0
+    private var pinnedToVirtualDisplay = false
 
     static func waiting(in support: URL) -> Bool {
         let lock = open(support.appendingPathComponent("confirmation-priority.lock").path, O_RDONLY | O_NOFOLLOW)
@@ -535,7 +573,7 @@ final class AutomaticConfirmation {
             let secondVisit = lastVisit[second.id] ?? -.infinity
             if firstVisit == secondVisit { return tracked.contains(first.id) && !tracked.contains(second.id) }
             return firstVisit < secondVisit
-        }), !hasUnsentDraftOrDialog(window), selectedButton(in: outline)?.id == session, !interrupted(),
+        }), (pinnedToVirtualDisplay || !hasUnsentDraftOrDialog(window)), selectedButton(in: outline)?.id == session, !interrupted(),
         let verified = Button(candidate.element), verified.id == candidate.id, verified.enabled != false,
         verified.selected != true, [verified.description, verified.title].contains(where: rules.needsAttention) else {
             return false
@@ -607,6 +645,9 @@ final class AutomaticConfirmation {
         var sawSidebar = false
         for window in windows {
             guard !interrupted() else { break }
+            if !rules.virtualDisplayName.isEmpty {
+                updateVirtualDisplayPin(for: window, geminiActive: app.isActive)
+            }
             guard let outline = sidebar(in: window) else { continue }
             sawSidebar = true
             let selected = selectedButton(in: outline)
@@ -653,5 +694,63 @@ final class AutomaticConfirmation {
         guard sawSidebar, !interrupted() else { return .empty }
         return SidebarSnapshot(entries: combinedEntries, selectedID: activeSelectedID,
                                updatedAt: Date().timeIntervalSince1970, windowFound: true)
+    }
+
+    private func targetVirtualDisplayFrame() -> CGRect? {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return nil }
+        let primaryHeight = primary.frame.height
+        let mapped: [(name: String, isPrimary: Bool, axFrame: CGRect)] = screens.enumerated().map { idx, screen in
+            let f = screen.frame
+            let axRect = CGRect(x: f.origin.x, y: primaryHeight - (f.origin.y + f.height), width: f.width, height: f.height)
+            return (name: screen.localizedName, isPrimary: idx == 0, axFrame: axRect)
+        }
+        return matchVirtualDisplay(screens: mapped, needle: rules.virtualDisplayName)
+    }
+
+    private func axWindowFrame(_ window: AXUIElement) -> CGRect? {
+        guard let rawPos = attr(window, "AXPosition"), let rawSize = attr(window, "AXSize"),
+              CFGetTypeID(rawPos) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(rawPos as! AXValue, .cgPoint, &pos), AXValueGetValue(rawSize as! AXValue, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: pos, size: size)
+    }
+
+    private func updateVirtualDisplayPin(for window: AXUIElement, geminiActive: Bool) {
+        guard let displayFrame = targetVirtualDisplayFrame(), let winFrame = axWindowFrame(window) else {
+            pinnedToVirtualDisplay = false
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let onVirtual = windowOnDisplay(windowFrame: winFrame, displayFrame: displayFrame)
+        if geminiActive && !onVirtual {
+            userYieldUntil = now + rules.virtualDisplayYieldSeconds
+            pinnedToVirtualDisplay = false
+            return
+        }
+        pinnedToVirtualDisplay = onVirtual && !geminiActive
+        guard now - lastDisplayPinCheck >= 12.0 || lastDisplayPinCheck == 0 else { return }
+        lastDisplayPinCheck = now
+        guard shouldPinWindowToVirtualDisplay(geminiActive: geminiActive, onVirtualDisplay: onVirtual,
+                                              userYieldUntil: userYieldUntil, now: now) else { return }
+        var targetSize = CGSize(width: min(rules.virtualDisplayWidth, displayFrame.width),
+                                height: min(rules.virtualDisplayHeight, displayFrame.height))
+        var targetOrigin = CGPoint(
+            x: displayFrame.origin.x + max(0, (displayFrame.width - targetSize.width) / 2),
+            y: displayFrame.origin.y + max(0, (displayFrame.height - targetSize.height) / 2)
+        )
+        if let posVal = AXValueCreate(.cgPoint, &targetOrigin) {
+            AXUIElementSetAttributeValue(window, "AXPosition" as CFString, posVal)
+        }
+        if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
+            AXUIElementSetAttributeValue(window, "AXSize" as CFString, sizeVal)
+        }
+        pinnedToVirtualDisplay = true
+        log("Allow pin_virtual_display target=\(rules.virtualDisplayName) frame=\(Int(targetOrigin.x)),\(Int(targetOrigin.y)),\(Int(targetSize.width))x\(Int(targetSize.height))")
     }
 }

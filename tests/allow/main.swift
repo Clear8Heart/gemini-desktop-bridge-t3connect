@@ -92,3 +92,31 @@ precondition(extractRecentRows(from: tooManyTrailing, limit: 6, roleOf: \.role).
 let onlyNonRows = [MockAXNode(role: "AXStaticText", id: 1), MockAXNode(role: "AXButton", id: 2)]
 precondition(extractRecentRows(from: onlyNonRows, limit: 6, roleOf: \.role).isEmpty)
 precondition(extractRecentRows(from: [MockAXNode](), limit: 6, roleOf: \.role).isEmpty)
+
+let vdRules = ConfirmationRules(configuration: """
+VIRTUAL_DISPLAY_NAME=BetterDisplay
+VIRTUAL_DISPLAY_WIDTH=1600
+VIRTUAL_DISPLAY_HEIGHT=1000
+VIRTUAL_DISPLAY_YIELD_SEC=120
+""")
+precondition(vdRules.virtualDisplayName == "BetterDisplay")
+precondition(vdRules.virtualDisplayWidth == 1600)
+precondition(vdRules.virtualDisplayHeight == 1000)
+precondition(vdRules.virtualDisplayYieldSeconds == 120)
+
+let mockScreens: [(name: String, isPrimary: Bool, axFrame: CGRect)] = [
+    (name: "Built-in Retina Display", isPrimary: true, axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982)),
+    (name: "BetterDisplay Dummy 1440", isPrimary: false, axFrame: CGRect(x: 1512, y: 0, width: 1440, height: 900)),
+]
+precondition(matchVirtualDisplay(screens: mockScreens, needle: "") == nil)
+precondition(matchVirtualDisplay(screens: mockScreens, needle: "Retina") == nil, "Must never match primary display")
+precondition(matchVirtualDisplay(screens: mockScreens, needle: "betterdisplay") == CGRect(x: 1512, y: 0, width: 1440, height: 900))
+precondition(matchVirtualDisplay(screens: mockScreens, needle: "secondary") == CGRect(x: 1512, y: 0, width: 1440, height: 900))
+
+let vdFrame = CGRect(x: 1512, y: 0, width: 1440, height: 900)
+precondition(windowOnDisplay(windowFrame: CGRect(x: 1520, y: 20, width: 1400, height: 860), displayFrame: vdFrame))
+precondition(!windowOnDisplay(windowFrame: CGRect(x: 100, y: 50, width: 1200, height: 800), displayFrame: vdFrame))
+precondition(!shouldPinWindowToVirtualDisplay(geminiActive: false, onVirtualDisplay: true, userYieldUntil: 0, now: 100))
+precondition(!shouldPinWindowToVirtualDisplay(geminiActive: true, onVirtualDisplay: false, userYieldUntil: 0, now: 100))
+precondition(!shouldPinWindowToVirtualDisplay(geminiActive: false, onVirtualDisplay: false, userYieldUntil: 200, now: 100))
+precondition(shouldPinWindowToVirtualDisplay(geminiActive: false, onVirtualDisplay: false, userYieldUntil: 200, now: 200))

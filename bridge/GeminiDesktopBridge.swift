@@ -677,6 +677,7 @@ final class Gemini {
     private var root: AXUIElement!
     private var previousFrontmostApp: NSRunningApplication?
     private var activatedForeground = false
+    private var savedMouseLocation: CGPoint?
     private var pickerCopies: [URL] = []
     private var submissionCheckpoint = ProcessInfo.processInfo.systemUptime
     private var submissionTimings: [String: Int] = [:]
@@ -758,6 +759,10 @@ final class Gemini {
     }
 
     func restoreFocusIfNeeded() {
+        if let saved = savedMouseLocation {
+            savedMouseLocation = nil
+            CGWarpMouseCursorPosition(saved)
+        }
         guard activatedForeground, let prev = previousFrontmostApp else { return }
         activatedForeground = false
         previousFrontmostApp = nil
@@ -945,6 +950,9 @@ final class Gemini {
             throw BridgeError("ax_control_unavailable", "Gemini did not expose usable attachment bounds.")
         }
         let center = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+        if savedMouseLocation == nil {
+            savedMouseLocation = CGEvent(source: nil)?.location
+        }
         CGWarpMouseCursorPosition(center)
         CGEvent(
             mouseEventSource: nil,
