@@ -1243,6 +1243,8 @@ class Agent:
                     self.update(session, update)
                     prior_progress = (label, options)
             if cancelled.is_set():
+                self.wait_for_stop(task_id)
+                stop_waited = True
                 detail = f"Stopped waiting in T3 Code. Use /sync {task_id} to retrieve the original Gemini reply."
                 if binding and thread == THREAD_PREFIX + binding:
                     try:
@@ -1268,8 +1270,6 @@ class Agent:
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
                                       "title": detail})
                 self.result(request_id, {"stopReason": "cancelled"})
-                self.wait_for_stop(task_id)
-                stop_waited = True
                 return
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
@@ -1787,6 +1787,33 @@ def watch_once(session):
         return sync_if_changed(session)
 
 
+def fallback_t3_cli():
+    for candidate in (
+        Path("/Applications/T3 Code.app/Contents/Resources/bin/t3"),
+        Path("/Applications/T3 Code (Beta).app/Contents/Resources/bin/t3"),
+        Path.home() / "Applications/T3 Code.app/Contents/Resources/bin/t3",
+        Path.home() / "Applications/T3 Code (Beta).app/Contents/Resources/bin/t3",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("t3")
+    if found and Path(found) != T3:
+        return Path(found)
+    return None
+
+
+def run_t3_cli(*args, timeout=12):
+    try:
+        return subprocess.run([T3, *args], check=True, capture_output=True, timeout=timeout)
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        if isinstance(error, subprocess.CalledProcessError) and error.returncode != 127:
+            raise
+        alt = fallback_t3_cli()
+        if alt is None or alt == T3:
+            raise
+        return subprocess.run([alt, *args], check=True, capture_output=True, timeout=timeout)
+
+
 def sync_if_changed(session):
     if remote_mode():
         raise ValueError("Automatic T3 sync is unavailable in remote mode. Use /sync in the ACP session.")
@@ -1796,11 +1823,18 @@ def sync_if_changed(session):
         pending_reply = detached_task(db, session) if db is not None else None
     if pending_reply:
         task_id = pending_reply["task_id"]
-        if server.get_result(task_id)["status"] == "completed" and not t3_status(session)["running"]:
-            subprocess.run([T3, "thread", "send", THREAD_PREFIX + session, f"/sync {task_id}"],
-                           check=True, capture_output=True, timeout=12)
+        observed = server.get_result(task_id)
+        if observed["status"] == "completed" and not t3_status(session)["running"]:
+            run_t3_cli("thread", "send", THREAD_PREFIX + session, f"/sync {task_id}")
             return "detached_dispatched"
-        return "detached_waiting"
+        if observed["status"] in server.TERMINAL | {"timed_out"}:
+            with server.journal(wait_seconds=4) as db:
+                task = server.read_task(db, task_id)
+                if task and task.get("acp_track_detached"):
+                    task.pop("acp_track_detached", None)
+                    server.save(db, task)
+        else:
+            return "detached_waiting"
     item = server.read_conversation(session, follow_sidebar=True, budget=server.BOUND_READ_SECONDS, wait_seconds=4)
     with server.journal(wait_seconds=4) as db:
         stored = server.binding(db, session)
@@ -1816,8 +1850,7 @@ def sync_if_changed(session):
         if not changed and item["status"] in {"accessibility_required", "helper_timeout", "helper_launch_failed"}:
             raise RuntimeError(item.get("detail") or item["status"])
     if changed:
-        subprocess.run([T3, "thread", "send", THREAD_PREFIX + session, "/sync"],
-                       check=True, capture_output=True, timeout=12)
+        run_t3_cli("thread", "send", THREAD_PREFIX + session, "/sync")
         return "changed"
     return "idle"
 

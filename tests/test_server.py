@@ -3138,6 +3138,192 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertNotIn("idle_without_reply_reveals", final)
         self.assertFalse((self.support / "conversation-pins" / "idle-1.json").exists())
 
+    def test_submission_unknown_converges_to_not_submitted_after_repeated_missing(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.subunk", "title": "SubUnk",
+            "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        now = 2_000_000.0
+        with mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+                 "status": "helper_timeout", "may_have_submitted": True, "window_title": "Gemini - SubUnk",
+             }):
+            submitted = server.call("gemini_submit_task", {
+                "task_id": "subunk-1", "binding_id": bound, "message": "lost send",
+            })
+        self.assertEqual(submitted["status"], "submission_unknown")
+        # Checks #1 and #2 stay submission_unknown
+        for offset in (35, 70):
+            with mock.patch.object(time, "time", return_value=now + offset), \
+                 mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+                obs = server.call("gemini_get_result", {"task_id": "subunk-1"})
+            self.assertEqual(obs["status"], "submission_unknown")
+        # Check #3 past 90s converges to not_submitted and unblocks next turn
+        with mock.patch.object(time, "time", return_value=now + 130), \
+             mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+            final = server.call("gemini_get_result", {"task_id": "subunk-1"})
+        self.assertEqual(final["status"], "not_submitted")
+        self.assertEqual(final["code"], "submission_not_observed")
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            nxt = server.call("gemini_submit_task", {"task_id": "subunk-2", "binding_id": bound, "message": "next"})
+        self.assertEqual(nxt["status"], "running")
+
+    def test_result_unavailable_converges_after_max_scroll_reveals_across_sidebar_waiting(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.resunavail", "title": "ResUnavail",
+            "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        now = 2_100_000.0
+        with mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running", "prior_matches": 0}):
+            server.call("gemini_submit_task", {"task_id": "resunavail-1", "binding_id": bound, "message": "card only"})
+        with mock.patch.object(time, "time", return_value=now + 1), \
+             mock.patch.object(server, "invoke", return_value={"status": "result_unavailable", "phase": "completed_reply_unavailable"}):
+            self.assertEqual(server.call("gemini_get_result", {"task_id": "resunavail-1"})["status"], "result_unavailable")
+        # Intervening sidebar_waiting must not clear result_unavailable_since
+        with mock.patch.object(time, "time", return_value=now + 5), \
+             mock.patch.object(server, "invoke", return_value={"status": "sidebar_waiting", "phase": "awaiting_sidebar_status"}):
+            server.call("gemini_get_result", {"task_id": "resunavail-1"})
+        # 4 scroll-reveal attempts at +12, +33, +54, +75 converge to task_failed
+        for idx, offset in enumerate((12, 33, 54, 75), 1):
+            with mock.patch.object(time, "time", return_value=now + offset), \
+                 mock.patch.object(server, "invoke", return_value={"status": "result_unavailable", "phase": "completed_reply_unavailable"}) as q:
+                obs = server.call("gemini_get_result", {"task_id": "resunavail-1"})
+                self.assertTrue(q.call_args.kwargs.get("allowScrollReveal"))
+            if idx < server.RESULT_UNAVAILABLE_MAX_REVEALS:
+                self.assertEqual(obs["status"], "result_unavailable")
+            else:
+                self.assertEqual(obs["status"], "task_failed")
+                self.assertEqual(obs["code"], "reply_unavailable")
+
+    def test_conversation_not_found_converges_to_task_failed(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.notfound", "title": "NotFound",
+            "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        now = 2_200_000.0
+        with mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running", "prior_matches": 0}):
+            server.call("gemini_submit_task", {"task_id": "nf-1", "binding_id": bound, "message": "deleted thread"})
+        for offset in (35, 70, 105):
+            with mock.patch.object(time, "time", return_value=now + offset), \
+                 mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+                self.assertEqual(server.call("gemini_get_result", {"task_id": "nf-1"})["status"], "conversation_not_found")
+        with mock.patch.object(time, "time", return_value=now + 160), \
+             mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+            final = server.call("gemini_get_result", {"task_id": "nf-1"})
+        self.assertEqual(final["status"], "task_failed")
+        self.assertEqual(final["code"], "conversation_not_found")
+
+    def test_transient_status_reply_converges_to_failed_when_stuck(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.transstuck", "title": "TransStuck",
+            "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        now = 2_300_000.0
+        with mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running", "prior_matches": 0}):
+            server.call("gemini_submit_task", {"task_id": "trans-stuck-1", "binding_id": bound, "message": "check"})
+        for idx in range(1, server.TRANSIENT_REPLY_MAX_OBSERVATIONS):
+            with mock.patch.object(time, "time", return_value=now + idx * 10), \
+                 mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "正在等待输入"}):
+                obs = server.call("gemini_get_result", {"task_id": "trans-stuck-1"})
+            self.assertEqual(obs["status"], "running")
+            self.assertEqual(obs["phase"], "waiting_for_input")
+        with mock.patch.object(time, "time", return_value=now + 75), \
+             mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "正在等待输入"}):
+            final = server.call("gemini_get_result", {"task_id": "trans-stuck-1"})
+        self.assertEqual(final["status"], "task_failed")
+        self.assertEqual(final["code"], "gemini_transient_reply_stuck")
+
+    def test_stop_task_releases_unbound_submission_unknown_and_unblocks_new_sessions(self):
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "helper_timeout", "may_have_submitted": True,
+        }):
+            first = server.submit("task", {"task_id": "unbound-cancel-1", "message": "hello"}, acp_session="acp-s1")
+        self.assertEqual(first["status"], "submission_unknown")
+        # Cancel before any conversation_id is ever bound
+        ticks = iter([0.0, 4.0, 4.0, 4.0, 4.0, 4.0])
+        with mock.patch.object(time, "monotonic", side_effect=lambda: next(ticks, 4.0)):
+            stopped = server.stop_task("unbound-cancel-1")
+        self.assertEqual(stopped["status"], "released")
+        self.assertEqual(stopped["code"], "stopped_before_binding")
+        # Another unbound session must NOT be blocked by NATIVE_BINDING_PENDING
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}):
+            second = server.submit("task", {"task_id": "unbound-cancel-2", "message": "world"}, acp_session="acp-s2")
+        self.assertEqual(second["status"], "running")
+
+    def test_stop_task_converges_when_stop_returns_not_found_or_error(self):
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "ready", "conversation_id": "sidebar.conversation.stoperr", "title": "StopErr",
+            "messages": [{"role": "user", "text": "older"}], "unreadable_rows": 0,
+        }):
+            bound = server.call("gemini_bind_conversation", {})["binding_id"]
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running", "prior_matches": 0}):
+            server.call("gemini_submit_task", {"task_id": "stoperr-1", "binding_id": bound, "message": "cancel me"})
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "helper_timeout"}), \
+             mock.patch.object(server, "invoke", return_value={"status": "conversation_not_found"}):
+            stopped = server.stop_task("stoperr-1")
+        self.assertEqual(stopped["status"], "task_failed")
+        self.assertEqual(stopped["code"], "gemini_turn_stopped")
+
+    def test_sync_if_changed_clears_failed_detached_task_and_resumes_normal_sync(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.detachfail",
+                "title": "DetachFail", "unreadable_rows": 0,
+                "messages": [{"role": "user", "text": "hi"}],
+            })["binding_id"]
+            stored = server.binding(db, session)
+            stored["sync_cursor"] = list(stored["messages"])
+            server.save_conversation(db, stored)
+            server.save(db, {
+                "task_id": "detach-fail-1", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.detachfail", "marker": "[Gemini Bridge detachfail]",
+                "status": "running", "acp_track_detached": True, "expires_at": time.time() + 600,
+            })
+        with mock.patch.object(acp, "t3_status", return_value={"running": False}), \
+             mock.patch.object(server, "get_result", return_value={"task_id": "detach-fail-1", "status": "task_failed"}), \
+             mock.patch.object(server, "read_conversation", return_value={"status": "ready"}) as read_conv:
+            outcome = acp.sync_if_changed(session)
+        self.assertEqual(outcome, "idle")
+        read_conv.assert_called_once()
+        with server.read_journal() as db:
+            self.assertNotIn("acp_track_detached", server.read_task(db, "detach-fail-1"))
+
+    def test_native_recovery_starvation_converges_to_task_failed(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.starve1",
+                "title": "Starve1", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+            now = 2_400_000.0
+            server.save(db, {
+                "task_id": "starve-1", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.starve1", "marker": "[Gemini Bridge starve1]",
+                "status": "attention_required", "code": server.NATIVE_TURN_ERROR,
+                "expires_at": now + 3600,
+            })
+            server.save(db, {
+                "task_id": "blocker-other", "mode": "task",
+                "conversation_id": "sidebar.conversation.other", "marker": "[Gemini Bridge other]",
+                "status": "running", "expires_at": now + 3600,
+            })
+            item = server.read_task(db, "starve-1")
+        with mock.patch.object(time, "time", return_value=now):
+            r1 = server.continue_native_turn(item, "tail", cancelled=None)
+        self.assertEqual(r1["status"], "attention_required")
+        with server.read_journal() as db:
+            item2 = server.read_task(db, "starve-1")
+        with mock.patch.object(time, "time", return_value=now + server.NATIVE_RECOVERY_STARVATION_SECONDS + 5):
+            r2 = server.continue_native_turn(item2, "tail", cancelled=None)
+        self.assertEqual(r2["status"], "task_failed")
+        self.assertEqual(r2["code"], "native_recovery_starved")
+
 
 if __name__ == "__main__":
     unittest.main()
