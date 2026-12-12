@@ -139,16 +139,16 @@ def check_t3_cli():
 
 def check_remote_drift(host, local_dir):
     local = file_hashes(local_dir)
-    cmd = (
-        "python3 -c 'import hashlib, json, pathlib; "
-        "root = pathlib.Path.home() / \"Library/Application Support/Gemini Desktop Bridge\"; "
-        f"files = {TRACKED_FILES!r}; "
-        "print(json.dumps({f: hashlib.sha256((root/f).read_bytes()).hexdigest()[:16] if (root/f).is_file() else None for f in files}))'"
+    script = (
+        "import hashlib, json, pathlib\n"
+        'root = pathlib.Path.home() / "Library/Application Support/Gemini Desktop Bridge"\n'
+        f"files = {TRACKED_FILES!r}\n"
+        "print(json.dumps({f: hashlib.sha256((root/f).read_bytes()).hexdigest()[:16] if (root/f).is_file() else None for f in files}))\n"
     )
     try:
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, cmd],
-            check=True, capture_output=True, text=True, timeout=15,
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, "python3", "-"],
+            input=script, check=True, capture_output=True, text=True, timeout=15,
         )
         remote = json.loads(proc.stdout)
         drifted = [f for f in TRACKED_FILES if local.get(f) != remote.get(f)]
