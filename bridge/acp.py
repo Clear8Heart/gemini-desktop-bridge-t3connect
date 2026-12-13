@@ -799,6 +799,148 @@ def detached_task(db, session, *, completed_only=False):
     return None
 
 
+
+RETRYABLE_NOT_SUBMITTED_CODES = frozenset({
+    "gemini_not_frontmost",
+    "window_unavailable",
+    "gemini_main_window_not_focused",
+    "conversation_not_selected",
+    "app_starting",
+    "app_restarted",
+    "daemon_restarting",
+    "helper_busy",
+    "submission_pending",
+    "ui_deadline",
+})
+MAX_SUBMIT_TRANSIENT_RETRIES = 2
+
+T3_ACP_MCP_STATE = server.SUPPORT / "t3-acp-mcp.json"
+
+
+def save_t3_acp_mcp_context():
+    """Persist active T3 Code ACP MCP credentials (0600) so t3-sudo can invoke request_secret."""
+    endpoint = os.environ.get("T3_ACP_MCP_ENDPOINT", "").strip()
+    authorization = os.environ.get("T3_ACP_MCP_AUTHORIZATION", "").strip()
+    if not endpoint or not authorization:
+        return
+    payload = {
+        "endpoint": endpoint,
+        "authorization": authorization,
+        "cli_path": os.environ.get("T3CODE_CLI_PATH") or str(T3),
+        "node_path": os.environ.get("T3_ACP_MCP_NODE") or "",
+        "entrypoint": os.environ.get("T3_ACP_MCP_ENTRYPOINT") or "",
+        "pid": os.getpid(),
+        "updated_at": time.time(),
+    }
+    try:
+        server.SUPPORT.mkdir(parents=True, exist_ok=True)
+        tmp = T3_ACP_MCP_STATE.with_name(f".t3-acp-mcp.{os.getpid()}.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, T3_ACP_MCP_STATE)
+    except OSError:
+        pass
+
+
+_ERROR_ZH_EXACT = {
+    "Close Gemini's separate dialog and bring its main window forward.": "请先关闭 Gemini 的独立弹窗或搜索浮窗，并将主窗口切到前台。",
+    "Gemini could not become the active app.": "无法将 Gemini 切换到前台，请检查桌面状态后重试。",
+    "Gemini has no accessible window. Unlock the Mac and check Gemini.": "未找到可用的 Gemini 窗口，请确认 Mac 未锁屏且 Gemini 已打开。",
+    "Gemini's main window did not become accessible. Open Gemini and check that its main window is visible.": "Gemini 主窗口未能就绪，请打开 Gemini 并确认主窗口可见。",
+    "Gemini's main window lost focus before submission.": "发送前 Gemini 主窗口失去焦点，请重试。",
+    "Gemini's main window is not accessible.": "无法访问 Gemini 主窗口。",
+    "Bring Gemini's main window forward and retry.": "请将 Gemini 主窗口切到前台后重试。",
+    "Gemini has an open dialog. Review it before continuing.": "Gemini 当前有未关闭的弹窗，请处理后再继续。",
+    "Gemini has an open dialog. Review it in Gemini, then query the same task.": "Gemini 当前有未关闭的弹窗，请在 Gemini 中处理后再重试。",
+    "Gemini has an open file picker. Finish or cancel it in Gemini.": "Gemini 当前打开了文件选择器，请先完成或取消。",
+    "Close the existing file picker in Gemini and retry.": "请先关闭 Gemini 中已打开的文件选择器后重试。",
+    "Could not verify that Gemini's file picker is closed.": "无法确认 Gemini 文件选择器已关闭。",
+    "Gemini is starting. Bridge will check the original task again.": "Gemini 正在启动，Bridge 稍后会自动重新检查原任务。",
+    "Gemini submission cancelled before sending.": "发送前已取消本次 Gemini 提交。",
+    "Gemini did not finish the requested read in time.": "读取 Gemini 页面内容超时。",
+    "A Gemini submission is waiting for the window.": "当前有另一条 Gemini 发送任务正在等待窗口。",
+    "The launcher could not open Gemini Desktop.": "启动器无法打开 Gemini Desktop。",
+    "Launch Services could not open Gemini Desktop.": "系统 Launch Services 无法打开 Gemini Desktop。",
+    "Gemini exited while Bridge was waiting for its window.": "等待窗口期间 Gemini 进程已退出。",
+    "The desktop operation ran out of time.": "桌面自动化操作超时。",
+    "Gemini must be active and the bridge must have keyboard event permission.": "Gemini 必须处于前台，且 Bridge 需要具备键盘事件（辅助功能）权限。",
+    "Gemini did not expose its window controls.": "Gemini 未暴露窗口控件，请检查辅助功能权限或窗口状态。",
+    "Gemini's controls are unavailable.": "Gemini 界面控件暂不可用。",
+    "Gemini did not expose the bound task in the sidebar or search. Open the original task in Gemini Desktop.": "在侧边栏和搜索中未找到绑定的会话，请在 Gemini Desktop 中手动打开原会话。",
+    "Gemini has an unsent draft in the selected task.": "目标会话输入框中存在未发送的草稿，为避免覆盖已暂停发送。",
+    "This task already has a prompt in progress.": "当前会话已有正在进行中的请求，请等待完成或取消后再发。",
+    "Gemini did not submit the prompt.": "未能确认消息已提交到 Gemini。",
+    "Gemini turn stopped in Gemini Desktop.": "该轮回复已在 Gemini Desktop 中停止。",
+    "T3 Code stopped waiting. Bridge will keep tracking the original Gemini task in the background.": "T3 Code 已停止等待，Bridge 将继续在后台跟踪原 Gemini 任务。",
+    "Invalid request": "无效的 ACP 请求。",
+    "Invalid params": "无效的请求参数。",
+    "Open Gemini's main window before refreshing folders.": "刷新共享文件夹前请先打开 Gemini 主窗口。",
+    "Review Gemini's open dialog before switching tasks.": "切换会话前请先处理 Gemini 中的弹窗。",
+    "Waiting for other Gemini tasks before restarting.": "正在等待其他 Gemini 任务结束后再重启。",
+    "Gemini did not accept the restart request.": "Gemini 未接受重启请求。",
+    "Gemini did not finish quitting.": "Gemini 未在规定时间内完成退出。",
+    "Gemini did not start after restarting.": "Gemini 重启后未能正常启动。",
+    "This exact folder is no longer in Gemini's shared folder menu.": "该目录已不在 Gemini 的共享文件夹菜单中。",
+    "Gemini did not select the exact shared folder.": "Gemini 未能选中指定的共享文件夹。",
+    "Gemini did not close the shared folder menu.": "Gemini 未能关闭共享文件夹菜单。",
+    "Bridge could not read the referenced messages from the local T3 Code history.": "Bridge 无法读取本机 T3 Code 历史引用消息。",
+}
+
+_ERROR_ZH_SUBSTRINGS = [
+    ("Gemini has no accessible window", "未找到可用的 Gemini 窗口，请确认 Mac 未锁屏且 Gemini 已打开。"),
+    ("Gemini could not become the active app", "无法将 Gemini 切换到前台，请检查桌面状态后重试。"),
+    ("Close Gemini's separate dialog", "请先关闭 Gemini 的独立弹窗或搜索浮窗，并将主窗口切到前台。"),
+    ("accessibility permission", "缺少 macOS 辅助功能权限，请在系统设置中为 Gemini Desktop Bridge 授权。"),
+    ("login_required", "Gemini 需要重新登录账号，请在 Gemini Desktop 中完成登录后重试。"),
+    ("account_unavailable", "当前 Gemini 账号不可用，请检查 Gemini Desktop 登录状态。"),
+    ("search_open", "Gemini 当前处于搜索浮窗状态，请关闭搜索栏后重试。"),
+    ("window_unavailable", "未找到可用的 Gemini 窗口，请确认 Mac 未锁屏且 Gemini 已打开。"),
+    ("gemini_not_frontmost", "无法将 Gemini 切换到前台，请检查桌面状态后重试。"),
+    ("gemini_dialog", "Gemini 当前有未关闭的弹窗，请处理后再继续。"),
+    ("composer_missing", "未找到 Gemini 输入框，请确认主窗口已加载完成。"),
+    ("send_button_missing", "未找到 Gemini 发送按钮，请检查输入框状态。"),
+    ("model_unavailable", "请求的模型当前不可用，请在 Gemini 中检查可用模型列表。"),
+    ("ui_deadline", "等待 Gemini 界面响应超时，请稍后重试。"),
+    ("submission_cancelled", "本次发送已取消。"),
+    ("helper_busy", "Bridge 正在处理其他桌面操作，请稍后重试。"),
+]
+
+
+def localize_error_zh(message):
+    if not isinstance(message, str) or not message.strip():
+        return "发生未知错误。"
+    text = message.strip()
+    if text in _ERROR_ZH_EXACT:
+        return _ERROR_ZH_EXACT[text]
+    m = re.match(r"^Gemini did not receive ([^.]+)\. (.+?) No reply exists for this turn\. Nothing was resent\.$", text)
+    if m:
+        tid, inner = m.group(1), localize_error_zh(m.group(2))
+        return f"Gemini 未收到任务 {tid}：{inner} 本轮未生成回复，也未重复发送。"
+    m = re.match(r"^Gemini returned AX error (-?\d+)\.$", text)
+    if m:
+        return f"Gemini 辅助功能接口返回错误码 {m.group(1)}，请检查窗口状态或重试。"
+    m = re.match(r"^Attachment must be an existing regular file: (.+)$", text)
+    if m:
+        return f"附件必须是存在的普通文件：{m.group(1)}"
+    m = re.match(r"^Gemini task ([^:]+): (.+)$", text)
+    if m:
+        tid, inner = m.group(1), localize_error_zh(m.group(2))
+        return f"Gemini 任务 {tid} 异常：{inner}"
+    for key, zh in _ERROR_ZH_SUBSTRINGS:
+        if key in text:
+            return zh
+    return text
+
+
 class Agent:
     def __init__(self, write=server.send):
         self.write = write
@@ -880,7 +1022,7 @@ class Agent:
         self.send({"id": request_id, "result": result})
 
     def error(self, request_id, message, code=-32000):
-        self.send({"id": request_id, "error": {"code": code, "message": message}})
+        self.send({"id": request_id, "error": {"code": code, "message": localize_error_zh(message)}})
 
     def selection(self, session):
         if BINDING_ID.fullmatch(session or ""):
@@ -965,6 +1107,10 @@ class Agent:
             if latest and latest["status"] == "not_submitted":
                 return self.report_failure(session, latest["task_id"], emit)
             pending_reply = detached_task(db, session)
+            if latest and server.unconfirmed_bound_failure(latest):
+                pending_reply = latest
+            if not pending_reply and latest and latest["status"] == "submission_unknown":
+                return f"Bridge is checking whether Gemini received {latest['task_id']}. Nothing was resent."
             if not pending_reply and latest and latest["status"] in TRACKING_STATES:
                 return f"Gemini is still processing {latest['task_id']}. No previous reply was replayed."
             if not pending_reply and latest and latest["status"] == "completed" and not latest.get("acp_delivered"):
@@ -1006,6 +1152,11 @@ class Agent:
     @staticmethod
     def failure_message(item):
         detail = item.get("detail") or item.get("code") or "Submission failed."
+        if item.get("code") == "submission_not_observed" and "press" in (item.get("submission_timings_ms") or {}):
+            return (
+                f"Bridge attempted to send {item['task_id']}, but could not verify delivery. "
+                "Check the original Gemini conversation before retrying. Nothing was resent."
+            )
         return f"Gemini did not receive {item['task_id']}. {detail} No reply exists for this turn. Nothing was resent."
 
     @staticmethod
@@ -1070,6 +1221,15 @@ class Agent:
                 return "This Gemini reply was already delivered."
             if item["status"] == "completed":
                 return self.deliver_reply(db, item, server.expose(item), emit)
+        if server.unconfirmed_bound_failure(item):
+            result = server.get_result(task_id, cancelled=cancelled, recheck_delivery=True, budget=30)
+            if cancelled.is_set():
+                return None
+            if result["status"] != "completed":
+                return (f"Bridge could not verify a reply for {task_id} in the original Gemini conversation. "
+                        "Nothing was resent. Check Gemini before retrying.")
+            with server.journal(wait_seconds=UI_QUEUE_SECONDS) as db:
+                return self.deliver_reply(db, server.read_task(db, task_id), result, emit)
         deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
         interval = 0
         while wait_to_poll(task_id, deadline, cancelled, interval):
@@ -1225,6 +1385,7 @@ class Agent:
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": "Waiting for the Gemini Desktop window", "status": "pending"})
             waiting_for_binding = False
+            transient_retries = 0
             while True:
                 try:
                     first_task = {"acp_session": pending} if not binding else {"queue_bound": True}
@@ -1246,6 +1407,25 @@ class Agent:
                         deadline = time.monotonic() + UI_QUEUE_SECONDS
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
                                               "title": "Waiting for the Gemini Desktop window"})
+                        continue
+                    if (
+                        result.get("status") == "not_submitted"
+                        and not result.get("may_have_submitted")
+                        and result.get("code") in RETRYABLE_NOT_SUBMITTED_CODES
+                        and transient_retries < MAX_SUBMIT_TRANSIENT_RETRIES
+                        and not cancelled.is_set()
+                    ):
+                        transient_retries += 1
+                        delay = 1.5 * transient_retries
+                        self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
+                                              "title": f"Gemini 界面暂未就绪，正在自动重试 ({transient_retries}/{MAX_SUBMIT_TRANSIENT_RETRIES})…"})
+                        if cancelled.wait(delay):
+                            self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
+                                                  "title": "Gemini submission cancelled"})
+                            self.result(request_id, {"stopReason": "cancelled"})
+                            return
+                        task_id = f"acp-{uuid.uuid4().hex}"
+                        args["task_id"] = task_id
                         continue
                     submitted = result["status"] not in {"busy", "not_submitted"}
                     break
@@ -1273,8 +1453,10 @@ class Agent:
                         server.save(db, active_item)
             except (OSError, RuntimeError, sqlite3.Error):
                 pass
+            verifying = "Checking whether Gemini received this message"
             self.update(session, {"sessionUpdate": "tool_call_update", **tool,
-                                  "title": "Gemini Desktop", "status": "in_progress"})
+                                  "title": verifying if result["status"] == "submission_unknown" else "Gemini Desktop",
+                                  "status": "in_progress"})
             prior_progress = (None, ())
             asked_card = None
             answer = None
@@ -1300,6 +1482,7 @@ class Agent:
                 interval = max(0.2, 2.0 - elapsed) if use_long_poll else 2
                 label = {
                     "running": "Gemini Desktop is running",
+                    "submission_unknown": verifying,
                     "attention_required": "Gemini Desktop needs attention",
                     "conversation_not_found": "Open the bound task in Gemini Desktop",
                 }.get(result["status"])
@@ -1364,7 +1547,11 @@ class Agent:
                         input_request = None
                 if result["status"] in TRACKING_STATES:
                     code = result.get("code")
-                    if code == "submission_pending":
+                    if result["status"] == "submission_unknown":
+                        label = verifying
+                    elif code == "helper_busy" and result.get("phase") == "read_yielded":
+                        label = "Gemini window read paused for a confirmation check"
+                    elif code == "submission_pending":
                         label = "Waiting for queued Gemini sends before reading the reply"
                     elif code == "stop_pending":
                         label = "Waiting for Gemini to stop before reading the reply"
@@ -1503,6 +1690,7 @@ class Agent:
             reject()
             return
         if method == "initialize":
+            save_t3_acp_mcp_context()
             capabilities = params.get("clientCapabilities")
             if capabilities is not None and not isinstance(capabilities, dict):
                 reject()
@@ -1610,6 +1798,7 @@ class Agent:
                 self.error(request_id, "This task already has a prompt in progress.")
             else:
                 def run_prompt():
+                    save_t3_acp_mcp_context()
                     try:
                         if previous:
                             previous[1].wait()

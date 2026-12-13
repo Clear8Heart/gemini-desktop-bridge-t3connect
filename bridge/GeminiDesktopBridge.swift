@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import ApplicationServices
 import CryptoKit
 
@@ -136,6 +137,7 @@ struct Request: Decodable {
     let recoverStalledTurn: Bool?
     let recoverUniquePrompt: Bool?
     let requireTrailingPrompt: Bool?
+    let verifyDelivery: Bool?
     let allowUnlabelledLookup: Bool?
     let followSidebar: Bool?
     var allowScrollReveal: Bool?
@@ -751,6 +753,13 @@ func canDismissBridgeSearch(newWindow: Bool, currentText: String?, ownedText: St
     return currentText.isEmpty || currentText == ownedText
 }
 
+func verifiedFirstConversation(_ id: String, previousID: String?,
+                               markerVisible: () -> Bool, selectedID: () -> String?) -> String? {
+    guard conversationSearchRowID(for: id) != nil, id != previousID,
+          markerVisible(), selectedID() == id else { return nil }
+    return id
+}
+
 func sleepBriefly() {
     if Thread.isMainThread {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.035))
@@ -910,13 +919,19 @@ final class Gemini {
            current.processIdentifier != app.processIdentifier {
             previousFrontmostApp = current
         }
-        app.activate()
         activatedForeground = true
+        if app.isHidden {
+            _ = app.unhide()
+        }
+        _ = app.activate()
+        _ = AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         if (try? waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: 0.6, {
             self.app.isActive ? true : nil
         })) == true { return }
         try openGemini(inBackground: false)
-        _ = try waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: 4) {
+        _ = app.activate()
+        _ = AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = try waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: usesNativeLauncher ? 8 : 4) {
             self.app.isActive ? true : nil
         } as Bool
     }
@@ -989,7 +1004,7 @@ final class Gemini {
     private func openGemini(inBackground: Bool) throws {
         let launch = Process()
         launch.executableURL = usesNativeLauncher ? nativeLauncher : URL(fileURLWithPath: "/usr/bin/open")
-        launch.arguments = usesNativeLauncher ? [] : (inBackground ? ["-g"] : []) + ["-b", geminiID]
+        launch.arguments = usesNativeLauncher ? (inBackground ? ["--background"] : []) : (inBackground ? ["-g"] : []) + ["-b", geminiID]
         try launch.run()
         launch.waitUntilExit()
         guard launch.terminationStatus == 0 else {
@@ -1141,7 +1156,9 @@ final class Gemini {
         }
         var position = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(rawPosition as! AXValue, .cgPoint, &position),
+        guard CFGetTypeID(rawPosition) == AXValueGetTypeID(),
+              CFGetTypeID(rawSize) == AXValueGetTypeID(),
+              AXValueGetValue(rawPosition as! AXValue, .cgPoint, &position),
               AXValueGetValue(rawSize as! AXValue, .cgSize, &size) else {
             throw BridgeError("ax_control_unavailable", "Gemini did not expose usable attachment bounds.")
         }
@@ -1823,6 +1840,12 @@ final class Gemini {
         }
     }
 
+    private func isSearchWindow(_ window: AXUIElement) -> Bool {
+        nodes(window, skipSidebar: false, skipRows: true, deadline: request.deadline, interrupted: shouldYield).contains {
+            !shouldYield() && Date().timeIntervalSince1970 < request.deadline && label($0, "AXIdentifier") == "gemini_search_view"
+        }
+    }
+
     private func checkForSheet(in window: AXUIElement) throws {
         let controls = pickerControls(in: window)
         try yieldToSubmission()
@@ -1865,6 +1888,19 @@ final class Gemini {
             try checkForSheet(in: main)
             _ = AXUIElementPerformAction(main, "AXRaise" as CFString)
             _ = try waitFor("gemini_main_window_not_focused", "Bring Gemini's main window forward and retry.", seconds: 3) {
+                self.window().map { CFEqual($0, main) } == true ? true : nil
+            } as Bool
+            return main
+        }
+        if isSearchWindow(focused) {
+            try checkForSheet(in: main)
+            try? key(53)
+            _ = AXUIElementPerformAction(main, "AXRaise" as CFString)
+            if (try? waitFor("gemini_main_window_not_focused", "Bring Gemini's main window forward and retry.", seconds: 2) {
+                self.window().map { CFEqual($0, main) } == true ? true : nil
+            }) == true { return main }
+            _ = AXUIElementPerformAction(main, "AXRaise" as CFString)
+            _ = try waitFor("gemini_main_window_not_focused", "Bring Gemini's main window forward and retry.", seconds: 2) {
                 self.window().map { CFEqual($0, main) } == true ? true : nil
             } as Bool
             return main
@@ -1934,6 +1970,18 @@ final class Gemini {
         for (element, role) in pairs where role == "AXHeading" || role == "AXButton" {
             guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return false }
             if isPrompt(element, marker: marker, role: role) { return true }
+        }
+        return false
+    }
+
+    private func recentPromptMatches(_ marker: String, in main: AXUIElement, until deadline: TimeInterval) -> Bool {
+        let rows = nodesWithRoles(main, skipRows: true, deadline: deadline, interrupted: shouldYield)
+            .reversed().lazy.filter { $0.1 == "AXRow" }.prefix(6)
+        for (row, _) in rows {
+            guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return false }
+            if let heading = taskPromptHeading(in: row, until: deadline) {
+                return isPrompt(heading, marker: marker, role: "AXHeading")
+            }
         }
         return false
     }
@@ -2281,6 +2329,52 @@ final class Gemini {
         return nil
     }
 
+    private func conversationHexID(from id: String) -> String? {
+        var raw = id
+        if raw.hasPrefix("sidebar.conversation.") {
+            raw = String(raw.dropFirst("sidebar.conversation.".count))
+        }
+        if raw.hasPrefix("c_") {
+            raw = String(raw.dropFirst(2))
+        }
+        guard !raw.isEmpty,
+              raw.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" }) else {
+            return nil
+        }
+        return raw
+    }
+
+    private func openConversationDeepLink(_ id: String, in window: AXUIElement, seconds: TimeInterval) -> Bool {
+        guard let hexID = conversationHexID(from: id) else { return false }
+        let urlStr = "googlegemini://conversation/\(hexID)"
+        let target = NSAppleEventDescriptor(processIdentifier: app.processIdentifier)
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kInternetEventClass),
+            eventID: AEEventID(kAEGetURL),
+            targetDescriptor: target,
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(NSAppleEventDescriptor(string: urlStr), forKeyword: AEKeyword(keyDirectObject))
+        let status = AESendMessage(event.aeDesc, nil, AESendMode(kAENoReply), kAEDefaultTimeout)
+        guard status == noErr else { return false }
+        let expectedTitle = (request.conversationTitle ?? request.windowTitle?.replacingOccurrences(
+            of: "Gemini - ", with: ""
+        ))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched: Bool = (try? waitFor("conversation_not_selected", "Gemini did not open the deep-linked conversation.", seconds: min(seconds, 6)) { () -> Bool? in
+            guard let current = self.mainWindow(), CFEqual(current, window) else { return nil }
+            if self.isSelected(id, in: current) { return true }
+            if let expectedTitle, !expectedTitle.isEmpty {
+                let winTitle = label(current, "AXTitle")
+                if winTitle == "Gemini - \(expectedTitle)" || winTitle == expectedTitle {
+                    return true
+                }
+            }
+            return nil
+        }) ?? false
+        return matched
+    }
+
     private func selectConversation(_ id: String, in window: AXUIElement? = nil, knownTarget: AXUIElement? = nil) throws {
         let main = try window ?? focusMainWindow()
         if isSelected(id, in: main) { return }
@@ -2290,6 +2384,7 @@ final class Gemini {
             var target = knownTarget.flatMap { CFEqual(window, main) && label($0, "AXIdentifier") == id ? $0 : nil }
                 ?? sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 10 : nil)
             if target == nil {
+                if openConversationDeepLink(id, in: window, seconds: seconds) { return }
                 if try selectFromSearch(id, in: window) { return }
                 target = sidebarTask(id, in: window)
                 if target == nil {
@@ -3412,7 +3507,7 @@ final class Gemini {
             ? selectedConversation(main).map { label($0, "AXIdentifier") }
             : nil
         let arm = bound ? try JSONSerialization.data(withJSONObject: baseline) : Data()
-        try press(send) {
+        try press(send, verifyEffect: bound || request.captureConversation == true) {
             try arm.write(to: armedURL, options: .atomic)
             try checkCancellation()
             sendAttempted = true
@@ -3420,16 +3515,23 @@ final class Gemini {
         recordSubmissionStage("press")
         applied["submission_timings_ms"] = submissionTimings
         if bound {
-            applied["status"] = "running"
+            applied["status"] = "submission_unknown"
+            applied["phase"] = "verifying_delivery"
             return applied
         }
-        if request.captureConversation == true {
-            if let newID: String = try? waitFor("submission_unconfirmed", "", seconds: 2.0, {
-                guard let currentMain = self.mainWindow(),
-                      let sel = self.selectedConversation(currentMain) else { return nil }
-                let sid = label(sel, "AXIdentifier")
-                guard sid.hasPrefix("sidebar.conversation."), sid != priorSelectedID else { return nil }
-                return sid
+        if request.captureConversation == true && request.mode == "task" {
+            let captureWait = usesNativeLauncher ? 12.0 : 2.0
+            let captureDeadline = min(request.deadline, Date().timeIntervalSince1970 + captureWait)
+            if let newID: String = try? waitFor("submission_unconfirmed", "", seconds: captureWait, {
+                guard let current = self.mainWindow(),
+                      let selected = self.selectedConversation(current, until: captureDeadline) else { return nil }
+                return verifiedFirstConversation(label(selected, "AXIdentifier"), previousID: priorSelectedID) {
+                    self.recentPromptMatches(marker, in: current, until: captureDeadline)
+                } selectedID: {
+                    guard let latest = self.mainWindow(), CFEqual(current, latest),
+                          let verified = self.selectedConversation(latest, until: captureDeadline) else { return nil }
+                    return label(verified, "AXIdentifier")
+                }
             }) {
                 return applied.merging([
                     "status": "running",
@@ -3445,7 +3547,7 @@ final class Gemini {
             return observation.merging(applied) { current, _ in current }
         } catch {
             applied["status"] = "submission_unknown"
-            applied["detail"] = "Gemini received the press, but the task heading has not appeared. Query the same task ID."
+            applied["detail"] = "Bridge attempted to send, but could not verify the submitted turn. Query the same task ID."
             return applied
         }
     }
@@ -3730,7 +3832,7 @@ final class Gemini {
         var unanchoredMatcher = UnanchoredPromptMatcher(
             priorMatches: priorMatches ?? 0,
             recoverUniquePrompt: request.recoverUniquePrompt == true,
-            requireTrailing: request.requireTrailingPrompt == true
+            requireTrailing: request.requireTrailingPrompt == true || request.verifyDelivery == true
         )
         if !recovering, request.action == "query", request.mode == "task", let taskMarker = request.marker {
             let recoveryPrefix = String(taskMarker.dropLast()) + " recovery "
@@ -3795,9 +3897,20 @@ final class Gemini {
         try yieldToSubmission()
         guard Date().timeIntervalSince1970 < deadline else { return waiting }
         let title = label(main)
+        let recoverable = request.recoverUniquePrompt == true && matches == 1 && promptIndex == latestPromptIndex
+        if request.verifyDelivery == true && !recovering && marker == nil {
+            if anchored {
+                guard matches == 1, promptIndex == latestPromptIndex else { return nil }
+            } else {
+                guard let priorMatches, matches > priorMatches, matches - priorMatches == 1 else { return nil }
+            }
+            guard sawAnchor || recoverable, promptIndex != nil else { return nil }
+            if sidebarStatus == .running && !hasSheet {
+                return ["status": "running", "phase": "generating", "window_title": title]
+            }
+        }
         let toolbar = toolbarRoot.map { nodes($0, deadline: deadline, interrupted: shouldYield) } ?? []
         let toolbarDone = button(toolbar, ["已完成", "Completed", "Done"]) != nil
-        let recoverable = request.recoverUniquePrompt == true && matches == 1 && promptIndex == latestPromptIndex
         guard sawAnchor || recoverable, let promptIndex else {
             if let baseline = request.previousReplyHash,
                button(toolbar, ["失败", "任务失败", "Failed", "Canceled", "Cancelled", "已取消"]) == nil,
@@ -4103,7 +4216,8 @@ final class Gemini {
             }
         }
         if request.captureConversation == true {
-            guard let selected, isSelected(selected, in: main) else { return nil }
+            guard let selected, conversationSearchRowID(for: selected) != nil,
+                  let latest = mainWindow(), CFEqual(main, latest), isSelected(selected, in: latest) else { return nil }
             result["new_conversation_id"] = selected
         }
         return result
@@ -4366,14 +4480,14 @@ final class Gemini {
                 return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
             }
             let status = SidebarTaskStatus(description: fields[1] as? String ?? "")
-            if status == .running, request.recoveryMarker == nil {
+            if status == .running, request.recoveryMarker == nil, request.verifyDelivery != true {
                 return ["status": "sidebar_waiting", "phase": "generating"]
             }
             var isCurrent = isSelected(conversationID, in: main)
             if status == .running, !isCurrent, request.allowUnlabelledLookup == false {
                 return ["status": "sidebar_waiting", "phase": "generating"]
             }
-            if status == .attention {
+            if status == .attention && request.verifyDelivery != true {
                 let flagged = ["status": "attention_required", "phase": "sidebar_attention"]
                 if !isCurrent {
                     guard request.allowUnlabelledLookup != false else { return flagged }
@@ -4416,13 +4530,16 @@ final class Gemini {
                 result = observation(marker: marker)
             }
             try yieldToSubmission()
-            if isSelected(conversationID, in: main), var result {
-                if ["running", "attention_required", "completed", "task_failed"].contains(result["status"] as? String ?? "") {
+            if var result, let latest = mainWindow(), CFEqual(main, latest), isSelected(conversationID, in: latest) {
+                if ["running", "attention_required", "completed", "task_failed"].contains(result["status"] as? String ?? "") ||
+                    result["phase"] as? String == "completed_reply_unavailable" {
                     result["turn_observed"] = true
                 }
                 return result
             }
-            if status == .attention { return ["status": "attention_required", "phase": "sidebar_attention"] }
+            if status == .attention && request.verifyDelivery != true {
+                return ["status": "attention_required", "phase": "sidebar_attention"]
+            }
             return ["status": "conversation_not_found", "detail": "Gemini has not exposed the submitted turn in the bound conversation yet."]
         }
         if let observation = observation(marker: marker) { return observation }

@@ -90,10 +90,9 @@ def evaluate_transient_reply(item, observed, now):
 
 def apply_convergence(item, target, observed, *, raw_status, status, now, focus_contested=False):
     """Apply bounded convergence transitions for all non-terminal observation states."""
-    is_sidebar_blind = raw_status == "sidebar_waiting" and observed.get("phase") in {
-        "awaiting_sidebar_status",
-        "sidebar_not_visible",
-    }
+    is_sidebar_blind = raw_status == "sidebar_waiting" and (
+        target.get("verifyDelivery") or observed.get("phase") in {"awaiting_sidebar_status", "sidebar_not_visible"}
+    )
     window_meta = {"window_title": observed["window_title"]} if observed.get("window_title") else {}
 
     # 1. Track real liveness separately from sidebar-blind polls.

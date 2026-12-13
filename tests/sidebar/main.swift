@@ -34,6 +34,15 @@ precondition(!canDismissBridgeSearch(newWindow: true, currentText: nil, ownedTex
 precondition(!canDismissBridgeSearch(newWindow: true, currentText: "edited", ownedText: "Demo", userInteracted: false))
 precondition(!canDismissBridgeSearch(newWindow: true, currentText: "", ownedText: "", userInteracted: true))
 
+let candidate = "sidebar.conversation.c_new"
+let previous = "sidebar.conversation.c_old"
+precondition(verifiedFirstConversation(candidate, previousID: previous, markerVisible: { true }, selectedID: { candidate }) == candidate)
+precondition(verifiedFirstConversation(previous, previousID: previous, markerVisible: { fatalError() }, selectedID: { previous }) == nil)
+precondition(verifiedFirstConversation(candidate, previousID: nil, markerVisible: { false }, selectedID: { fatalError() }) == nil)
+precondition(verifiedFirstConversation(candidate, previousID: nil, markerVisible: { true }, selectedID: { previous }) == nil)
+precondition(verifiedFirstConversation(candidate, previousID: nil, markerVisible: { true }, selectedID: { nil }) == nil)
+precondition(verifiedFirstConversation("sidebar.conversation.", previousID: nil, markerVisible: { fatalError() }, selectedID: { nil }) == nil)
+
 precondition(isNativeQuestionAnswerSummary("回答了 1 个问题\n\n输出示例要哪种形式？\n只保留字段说明"))
 precondition(isNativeQuestionAnswerSummary("Answered 2 questions\n\nWhich format?\nXML\nInclude examples?\nNo"))
 precondition(!isNativeQuestionAnswerSummary("回答了 1 个问题"))

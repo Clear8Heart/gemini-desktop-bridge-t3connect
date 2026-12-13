@@ -252,7 +252,9 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(server.call("gemini_submit_task", {
                 "task_id": "uncertain", "binding_id": binding, "message": "Unique request",
             })["status"], "submission_unknown")
-        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "Recovered"}) as query:
+        with mock.patch.object(server, "invoke", return_value={
+            "status": "completed", "reply": "Recovered", "turn_observed": True,
+        }) as query:
             self.assertEqual(server.call("gemini_get_result", {"task_id": "uncertain"})["reply"], "Recovered")
             self.assertEqual(query.call_args.kwargs.get("message"), "Unique request")
             self.assertEqual(query.call_args.kwargs.get("priorMatches"), 0)
@@ -272,7 +274,7 @@ class ServerTest(unittest.TestCase):
         with mock.patch.object(server, "invoke", side_effect=[
             {"status": "sidebar_waiting", "phase": "sidebar_not_visible"},
             {"status": "sidebar_waiting", "phase": "awaiting_sidebar_status"},
-            {"status": "completed", "reply": "Result"},
+            {"status": "completed", "reply": "Result", "turn_observed": True},
         ]) as helper:
             args = {"task_id": "sidebar"}
             missed = server.call("gemini_get_result", args)
@@ -285,6 +287,115 @@ class ServerTest(unittest.TestCase):
                              [True, False, False])
             self.assertEqual([call.kwargs.get("conversationTitle") for call in helper.call_args_list],
                              ["Task", None, None])
+
+    def test_bound_press_needs_turn_evidence_despite_sidebar_and_timeouts(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.bound",
+                "title": "Bound", "messages": [{"role": "user", "text": "Earlier"}], "unreadable_rows": 0,
+            })["binding_id"]
+        args = {"task_id": "acp-bound-check", "binding_id": binding, "message": "Next"}
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "running", "previous_prompt_text": "Earlier", "submission_timings_ms": {"press": 0},
+        }) as send:
+            self.assertEqual(server.call("gemini_submit_task", args)["status"], "submission_unknown")
+            with mock.patch.object(server, "invoke", side_effect=[
+                {"status": "sidebar_waiting", "phase": "generating"},
+                {"status": "submission_pending"},
+                {"status": "result_unavailable"},
+                {"status": "conversation_not_found", "observed_launch": 20},
+                {"status": "sidebar_waiting", "phase": "awaiting_sidebar_status"},
+                {"status": "attention_required", "phase": "user_input_required", "input_options": ["A", "B"]},
+                {"status": "running", "turn_observed": True},
+                {"status": "completed", "turn_observed": True, "reply": "New reply"},
+            ]) as query:
+                for _ in range(6):
+                    result = server.get_result(args["task_id"], force_lookup=True)
+                    self.assertEqual(result["status"], "submission_unknown")
+                    self.assertNotIn("input_options", result)
+                    self.assertTrue(query.call_args.kwargs["verifyDelivery"])
+                self.assertEqual(server.get_result(args["task_id"])["status"], "running")
+                self.assertEqual(server.get_result(args["task_id"])["reply"], "New reply")
+                self.assertNotIn("verifyDelivery", query.call_args.kwargs)
+            send.assert_called_once()
+
+    def test_preempted_read_after_five_minutes_does_not_lose_late_reply(self):
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.bound",
+                "title": "Bound", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        args = {"task_id": "acp-stalled", "binding_id": binding, "message": "Check", "timeout_seconds": 86400}
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={
+            "status": "submission_unknown", "submission_timings_ms": {"press": 5}, "prior_matches": 0,
+        }) as submit:
+            server.call("gemini_submit_task", args)
+            with mock.patch.object(time, "time", return_value=time.time() + 301), \
+                 mock.patch.object(server, "invoke", return_value={"status": "submission_pending"}):
+                result = server.get_result("acp-stalled")
+            self.assertEqual(result["status"], "submission_unknown")
+            self.assertEqual(server.call("gemini_submit_task", args)["status"], "submission_unknown")
+            with mock.patch.object(time, "time", return_value=time.time() + 410), \
+                 mock.patch.object(server, "invoke", return_value={
+                     "status": "completed", "reply": "Late reply", "turn_observed": True,
+                 }):
+                self.assertEqual(server.get_result("acp-stalled")["reply"], "Late reply")
+            submit.assert_called_once()
+
+    def test_confirmation_scan_yield_does_not_report_a_queued_send(self):
+        with server.journal() as db:
+            item = {"task_id": "acp-yield", "binding_id": "bound", "status": "running",
+                    "phase": "generating", "expires_at": time.time() + 60}
+            server.save(db, item)
+            response = server.record_observation(db, item, {}, {"status": "helper_busy", "phase": "read_yielded"})
+            self.assertEqual(response["code"], "helper_busy")
+            self.assertEqual(response["phase"], "read_yielded")
+            self.assertEqual(server.read_task(db, "acp-yield")["phase"], "generating")
+
+    def test_bound_failed_delivery_sync_only_reads_matching_turn(self):
+        with server.journal() as db:
+            item = {
+                "task_id": "acp-late", "binding_id": "bound", "conversation_id": "sidebar.conversation.bound",
+                "mode": "task", "marker": "marker", "status": "task_failed", "code": "conversation_not_found",
+                "submission_timings_ms": {"press": 2}, "prompt_text": "Repeat", "prior_matches": 1,
+                "expires_at": time.time() - 10,
+            }
+            server.save(db, item)
+        agent = acp.Agent()
+        with mock.patch.object(server, "invoke_with_foreground_recovery") as submit, \
+             mock.patch.object(server, "invoke", side_effect=[
+                 {"status": "completed", "reply": "Old reply"},
+                 {"status": "completed", "reply": "Recovered", "turn_observed": True},
+             ]) as query:
+            self.assertIn("could not verify", agent.sync("bound"))
+            self.assertEqual(query.call_args.args[0], "query")
+            self.assertEqual(query.call_args.kwargs["priorMatches"], 1)
+            self.assertTrue(query.call_args.kwargs["verifyDelivery"])
+            with server.read_journal() as db:
+                self.assertEqual(server.read_task(db, "acp-late")["status"], "task_failed")
+            self.assertEqual(agent.sync_task("bound", "acp-late", threading.Event()), "Recovered")
+            self.assertIn("already delivered", agent.sync_task("bound", "acp-late", threading.Event()))
+            self.assertEqual(query.call_count, 2)
+            submit.assert_not_called()
+
+    def test_delivery_recheck_rejects_a_newer_turn_during_read(self):
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-old", "binding_id": "bound", "conversation_id": "sidebar.conversation.bound",
+                "mode": "task", "marker": "original", "status": "task_failed", "code": "submission_unconfirmed",
+                "prompt_text": "Again", "previous_prompt_id": "userMessage.anchor", "expires_at": time.time(),
+            })
+
+        def observe(*args, **kwargs):
+            with server.journal() as db:
+                server.save(db, {"task_id": "acp-new", "binding_id": "bound", "status": "running"})
+            return {"status": "completed", "turn_observed": True, "reply": "Wrong turn"}
+
+        with mock.patch.object(server, "invoke", side_effect=observe) as query:
+            for _ in range(2):
+                result = acp.Agent().sync_task("bound", "acp-old", threading.Event())
+                self.assertIn("could not verify", result)
+            query.assert_called_once()
 
     def test_acp_sync_recovers_a_completed_reply_without_resending(self):
         with server.journal() as db:
@@ -339,6 +450,22 @@ class ServerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not belong"):
                 acp.Agent().sync_task("other", "acp-picker", threading.Event())
             invoke.assert_not_called()
+
+    def test_failure_message_distinguishes_unverified_send_from_rejected_send(self):
+        item = {
+            "task_id": "acp-unverified",
+            "code": "submission_not_observed",
+            "detail": "Gemini did not receive this task.",
+            "submission_timings_ms": {"press": 6506},
+        }
+        text = acp.Agent.failure_message(item)
+        self.assertIn("attempted to send", text)
+        self.assertIn("could not verify delivery", text)
+        self.assertNotIn("did not receive", text)
+        item["submission_timings_ms"]["press"] = 0
+        self.assertIn("could not verify delivery", acp.Agent.failure_message(item))
+        item.pop("submission_timings_ms")
+        self.assertIn("did not receive", acp.Agent.failure_message(item))
 
     def test_sync_never_replays_cached_delta_from_unverified_window(self):
         with server.journal() as db:
@@ -812,7 +939,7 @@ class ServerTest(unittest.TestCase):
         cancelled.wait.return_value = False
         with mock.patch.object(server, "invoke", side_effect=[
             {"status": "sidebar_waiting", "phase": "generating"},
-            {"status": "completed", "reply": "Done"},
+            {"status": "completed", "reply": "Done", "turn_observed": True},
         ]) as helper, mock.patch.object(server, "invoke_with_foreground_recovery") as submit:
             acp.Agent(frames.append).prompt(1, "bound", [{"type": "text", "text": "/sync acp-expired"}], cancelled)
         submit.assert_not_called()
@@ -2409,6 +2536,12 @@ extension BridgeDaemon {
         precondition(!shouldDeferUnboundLookup(original, now: 139))
         recordUnboundMiss(marker: "first", now: 140)
         precondition(!shouldDeferUnboundLookup(original, now: 145))
+        let entry = SidebarEntry(id: "demo", status: .running, selected: true, title: "Demo", description: "Running")
+        latestSidebar = SidebarSnapshot(entries: ["demo": entry], selectedID: "demo",
+                                         updatedAt: Date().timeIntervalSince1970, windowFound: true)
+        let bound = "\"marker\":\"first\",\"conversationID\":\"demo\""
+        precondition(cachedSidebarQueryResponse(lookup(bound)) != nil)
+        precondition(cachedSidebarQueryResponse(lookup(bound + ",\"verifyDelivery\":true")) == nil)
     }
 }
 
@@ -2421,6 +2554,17 @@ requestData.withUnsafeBytes { raw in
 }
 let daemon = BridgeDaemon(support: URL(fileURLWithPath: NSTemporaryDirectory()))
 daemon.testUnboundCooldown()
+var backoff = AXUnresponsiveBackoff()
+precondition(!backoff.isActive && backoff.remaining(at: 100) == 0)
+precondition(backoff.recordTimeout(at: 100) == 2.0)
+precondition(backoff.isActive && backoff.remaining(at: 101) == 1.0 && backoff.remaining(at: 102) == 0)
+precondition(backoff.recordTimeout(at: 102) == 4.0)
+precondition(backoff.recordTimeout(at: 106) == 8.0)
+precondition(backoff.recordTimeout(at: 114) == 16.0)
+precondition(backoff.recordTimeout(at: 130) == 20.0)
+precondition(backoff.recordTimeout(at: 150) == 20.0)
+backoff.recordHealthy()
+precondition(!backoff.isActive && backoff.remaining(at: 151) == 0)
 let frame = daemon.testReadLine(from: sockets[1])!
 precondition(String(data: frame.line, encoding: .utf8) == "{\"action\":\"submit\",\"deadline\":9999999999}")
 precondition(String(data: frame.remainder, encoding: .utf8) == "{\"cancel\":true}\n")
@@ -2453,6 +2597,7 @@ precondition(original != queryIdentity("\"marker\":\"first\",\"previousReplyHash
 precondition(original != queryIdentity("\"marker\":\"first\",\"previousPromptText\":\"earlier\""))
 precondition(original != queryIdentity("\"marker\":\"first\",\"recoverUniquePrompt\":true"))
 precondition(original != queryIdentity("\"marker\":\"first\",\"requireTrailingPrompt\":true"))
+precondition(original != queryIdentity("\"marker\":\"first\",\"verifyDelivery\":true"))
 precondition(queryIdentity("\"marker\":\"\"") == nil)
 var schedule = BridgeDaemon.ConfirmationSchedule()
 precondition(!schedule.reservesWindow)
@@ -3986,6 +4131,31 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertEqual(len(entries), 1)
             self.assertEqual(entries[0]["code"], "folder_menu_missing")
             self.assertEqual(entries[0]["elements"][0]["title"], "文件夹")
+
+    def test_doctor_checks_gemini_process_overload(self):
+        import doctor
+
+        self.assertEqual(doctor.parse_etime_hours("01-16:30:00"), 40.5)
+        self.assertEqual(doctor.parse_etime_hours("02:15:00"), 2.2)
+        self.assertEqual(doctor.parse_etime_hours("30:00"), 0.5)
+        overloaded = doctor.check_gemini_process(
+            "86673 105.4 1331200 01-16:16:02 /Applications/Gemini.app/Contents/MacOS/Gemini\n"
+        )
+        self.assertTrue(overloaded["running"])
+        self.assertTrue(overloaded["overloaded"])
+        self.assertEqual(overloaded["pid"], 86673)
+        self.assertEqual(overloaded["warnings"], ["high_cpu", "high_memory", "long_uptime"])
+
+        healthy = doctor.check_gemini_process(
+            "12345 3.2 262144 01:30:00 /Applications/Gemini.app/Contents/MacOS/Gemini\n"
+        )
+        self.assertTrue(healthy["running"])
+        self.assertFalse(healthy["overloaded"])
+        self.assertEqual(healthy["warnings"], [])
+
+        missing = doctor.check_gemini_process("100 0.1 1024 00:05:00 /usr/sbin/syslogd\n")
+        self.assertFalse(missing["running"])
+        self.assertFalse(missing["overloaded"])
 
 
 if __name__ == "__main__":

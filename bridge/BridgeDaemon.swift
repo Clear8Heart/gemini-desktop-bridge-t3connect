@@ -109,6 +109,7 @@ final class BridgeDaemon {
         let previousReplyHash: String?
         let recoverUniquePrompt: Bool?
         let requireTrailingPrompt: Bool?
+        let verifyDelivery: Bool?
         let priorMatches: Int?
 
         init?(_ request: Request) {
@@ -122,6 +123,7 @@ final class BridgeDaemon {
             previousReplyHash = request.previousReplyHash
             recoverUniquePrompt = request.recoverUniquePrompt
             requireTrailingPrompt = request.requireTrailingPrompt
+            verifyDelivery = request.verifyDelivery
             priorMatches = request.priorMatches
         }
     }
@@ -345,6 +347,7 @@ final class BridgeDaemon {
             Darwin.close(fd)
             throw BridgeError("daemon_socket_failed", "Could not bind bridge Unix socket (errno \(err)).")
         }
+        _ = Darwin.chmod(socketURL.path, 0o700)
         guard Darwin.listen(fd, 64) == 0 else {
             let err = errno
             Darwin.close(fd)
@@ -564,7 +567,8 @@ final class BridgeDaemon {
             return nil
         }
         let allowUnlabelled = request.allowUnlabelledLookup != false
-        if entry.status == .running && (request.recoveryMarker == nil || (!entry.selected && !allowUnlabelled)) {
+        if entry.status == .running && ((request.recoveryMarker == nil && request.verifyDelivery != true) ||
+                                      (!entry.selected && !allowUnlabelled)) {
             return ["status": "sidebar_waiting", "phase": "generating"]
         }
         if !entry.selected && !entry.status.hasResult && entry.status != .attention && !allowUnlabelled {
@@ -630,6 +634,8 @@ final class BridgeDaemon {
             result["ui_busy"] = inFlightUI
             result["queued"] = highPriorityQueue.count + normalQueue.count
             condition.unlock()
+            result["ax_backoff_s"] = (allow.axBackoffRemaining * 10).rounded() / 10
+            result["ax_consecutive_timeouts"] = allow.axConsecutiveTimeouts
             return sendJSON(result, to: fd)
         }
         guard AXIsProcessTrusted() else {
@@ -777,12 +783,13 @@ final class BridgeDaemon {
             var nextJob: ClientRequest?
             var isHigh = false
             var isSubmit = false
-            let axTriggered = axEventPending
-            let urgentAllow = allow.hasPendingSwitch || confirmations.reservesWindow
+            let backoffRemaining = allow.axBackoffRemaining
+            let axTriggered = axEventPending && backoffRemaining <= 0
+            let urgentAllow = (allow.hasPendingSwitch || confirmations.reservesWindow) && backoffRemaining <= 0
             let sinceAllow = ProcessInfo.processInfo.systemUptime - lastAllowScanAt
             let normalInterval: TimeInterval = usesNativeLauncher ? (hasPins ? 1.5 : 5) : 0.60
             let allowInterval: TimeInterval = axTriggered ? 0.15 : (urgentAllow ? 0.25 : normalInterval)
-            let allowPreemptsNormal = !draining && sinceAllow >= allowInterval
+            let allowPreemptsNormal = !draining && backoffRemaining <= 0 && sinceAllow >= allowInterval
             if !highPriorityQueue.isEmpty {
                 nextJob = highPriorityQueue.removeFirst()
                 isHigh = true
@@ -792,7 +799,8 @@ final class BridgeDaemon {
             } else if !normalQueue.isEmpty && !draining && !urgentAllow && !allowPreemptsNormal {
                 nextJob = normalQueue.removeFirst()
             } else if !allowPreemptsNormal && !draining {
-                condition.wait(until: Date(timeIntervalSinceNow: allowInterval - sinceAllow))
+                let waitSecs = max(allowInterval - sinceAllow, backoffRemaining)
+                condition.wait(until: Date(timeIntervalSinceNow: max(0.05, waitSecs)))
                 condition.unlock()
                 continue
             }
@@ -808,7 +816,9 @@ final class BridgeDaemon {
                 let unbound = unboundMarker(job.request)
                 let allowDeadline: TimeInterval?
                 if job.request.action == "query" {
-                    if hasPins && unbound != nil {
+                    if usesNativeLauncher && job.request.verifyDelivery == true && !urgentAllow {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + 24
+                    } else if hasPins && unbound != nil {
                         allowDeadline = ProcessInfo.processInfo.systemUptime + 12
                     } else if hasPins || urgentAllow {
                         allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 4.0 : 2.0)
@@ -914,10 +924,11 @@ final class BridgeDaemon {
             let now = Date().timeIntervalSince1970
             hasPins = allow.hasActivePins()
             let pendingSwitch = allow.hasPendingSwitch
+            let postBackoff = allow.axBackoffRemaining
             condition.lock()
             let recentActivity = (now - lastActivityTime < 10)
             let activeRecent = recentActivity || hasPins
-            let sleepSecs: TimeInterval
+            var sleepSecs: TimeInterval
             if state != "running" {
                 sleepSecs = 2.0
             } else if pendingSwitch || confirmations.reservesWindow {
@@ -927,7 +938,10 @@ final class BridgeDaemon {
             } else {
                 sleepSecs = usesNativeLauncher ? 5.0 : 2.0
             }
-            if !draining && !axEventPending && highPriorityQueue.isEmpty && normalQueue.isEmpty {
+            if postBackoff > 0 {
+                sleepSecs = max(sleepSecs, postBackoff)
+            }
+            if !draining && (!axEventPending || postBackoff > 0) && highPriorityQueue.isEmpty && normalQueue.isEmpty {
                 condition.wait(until: Date(timeIntervalSinceNow: sleepSecs))
             }
             condition.unlock()
@@ -1004,7 +1018,8 @@ final class BridgeDaemon {
         let support = self.support
         var lastExternalCheck: TimeInterval = 0
         var cachedExternalSubmit = false
-        return executeBridgeAction(
+        var yieldedForConfirmation = false
+        let result = executeBridgeAction(
             request: effectiveRequest,
             callFolder: folder,
             supportURL: support,
@@ -1012,7 +1027,10 @@ final class BridgeDaemon {
                 if isHigh { return self?.hasPendingStops() == true }
                 if self?.hasPendingHighPriority() == true { return true }
                 let now = ProcessInfo.processInfo.systemUptime
-                if let allowDeadline, job.request.action == "query", now >= allowDeadline { return true }
+                if let allowDeadline, job.request.action == "query", now >= allowDeadline {
+                    yieldedForConfirmation = true
+                    return true
+                }
                 if now - lastExternalCheck >= 0.05 {
                     lastExternalCheck = now
                     cachedExternalSubmit = submissionPending(in: support)
@@ -1021,5 +1039,10 @@ final class BridgeDaemon {
             },
             cancelCheck: { job.isCancelled() }
         )
+        if yieldedForConfirmation && result["status"] as? String == "submission_pending" {
+            return ["status": "helper_busy", "phase": "read_yielded",
+                    "detail": "Gemini window read paused for the next confirmation scan."]
+        }
+        return result
     }
 }

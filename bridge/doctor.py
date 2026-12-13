@@ -198,6 +198,80 @@ def check_remote_drift(host, local_dir):
         return {"host": host, "ok": False, "error": str(error)}
 
 
+def parse_etime_hours(etime):
+    """Parse ps etime format ([[dd-]hh:]mm:ss) into hours."""
+    text = (etime or "").strip()
+    if not text:
+        return None
+    days = 0
+    if "-" in text:
+        day_part, text = text.split("-", 1)
+        try:
+            days = int(day_part)
+        except ValueError:
+            return None
+    parts = text.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        hours, minutes, seconds = 0, nums[0], nums[1]
+    elif len(nums) == 3:
+        hours, minutes, seconds = nums
+    else:
+        return None
+    return round(days * 24 + hours + minutes / 60.0 + seconds / 3600.0, 1)
+
+
+def check_gemini_process(ps_output=None):
+    """Inspect running Gemini.app process for CPU/memory/uptime overload signals."""
+    if ps_output is None:
+        try:
+            proc = subprocess.run(
+                ["ps", "-axo", "pid=,pcpu=,rss=,etime=,comm="],
+                check=True, capture_output=True, text=True, timeout=5,
+            )
+            ps_output = proc.stdout
+        except Exception as error:
+            return {"running": False, "overloaded": False, "warnings": [], "error": str(error)}
+    for raw_line in ps_output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        pid_s, cpu_s, rss_s, etime_s, comm = parts
+        if not comm.endswith("/Gemini.app/Contents/MacOS/Gemini"):
+            continue
+        try:
+            pid = int(pid_s)
+            cpu_percent = round(float(cpu_s), 1)
+            rss_mb = round(int(rss_s) / 1024.0, 1)
+        except ValueError:
+            continue
+        uptime_hours = parse_etime_hours(etime_s)
+        warnings = []
+        if cpu_percent >= 80.0:
+            warnings.append("high_cpu")
+        if rss_mb >= 1200.0:
+            warnings.append("high_memory")
+        if uptime_hours is not None and uptime_hours >= 24.0:
+            warnings.append("long_uptime")
+        overloaded = cpu_percent >= 80.0 or rss_mb >= 1500.0
+        return {
+            "running": True,
+            "pid": pid,
+            "cpu_percent": cpu_percent,
+            "rss_mb": rss_mb,
+            "uptime_hours": uptime_hours,
+            "warnings": warnings,
+            "overloaded": overloaded,
+        }
+    return {"running": False, "overloaded": False, "warnings": []}
+
+
 def check_ui_diagnostics(limit=5, log_path=None):
     path = Path(log_path) if log_path else Path.home() / "Library/Logs/gemini-desktop-bridge.ui-diag.log"
     if not path.is_file():
@@ -223,6 +297,7 @@ def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
     report = {
         "support_dir": str(server.SUPPORT),
         "daemon": check_daemon_socket(),
+        "gemini_process": check_gemini_process(),
         "tasks": check_tasks_and_events(),
         "t3_cli": check_t3_cli(),
         "hashes": file_hashes(base_dir),
@@ -265,6 +340,14 @@ def main(argv=None):
     else:
         print(f"Bridge Doctor: {'OK' if report['ok'] else 'ISSUES FOUND'}")
         print(f"  Daemon socket: {report['daemon']}")
+        gp = report.get("gemini_process") or {}
+        if gp.get("running"):
+            status_tag = f"OVERLOADED ({', '.join(gp['warnings'])})" if gp.get("overloaded") else (
+                f"WARN ({', '.join(gp['warnings'])})" if gp.get("warnings") else "OK"
+            )
+            print(f"  Gemini.app: pid={gp['pid']} cpu={gp['cpu_percent']}% rss={gp['rss_mb']}MB uptime={gp['uptime_hours']}h [{status_tag}]")
+        else:
+            print(f"  Gemini.app: not running")
         print(f"  Active tasks: {len(report['tasks']['active_tasks'])} (orphaned: {len(report['tasks']['orphaned_tasks'])})")
         print(f"  Expired inactive records: {len(report['tasks']['expired_tasks'])}")
         for t in report["tasks"]["active_tasks"]:

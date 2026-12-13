@@ -139,6 +139,30 @@ func shouldPinWindowToVirtualDisplay(geminiActive: Bool, onVirtualDisplay: Bool,
     return now >= userYieldUntil
 }
 
+struct AXUnresponsiveBackoff {
+    private(set) var consecutiveTimeouts = 0
+    private(set) var backoffUntil: TimeInterval = 0
+
+    var isActive: Bool { consecutiveTimeouts > 0 }
+
+    func remaining(at now: TimeInterval) -> TimeInterval {
+        max(0, backoffUntil - now)
+    }
+
+    @discardableResult
+    mutating func recordTimeout(at now: TimeInterval) -> TimeInterval {
+        consecutiveTimeouts = min(5, consecutiveTimeouts + 1)
+        let delay = min(20.0, Double(1 << consecutiveTimeouts))
+        backoffUntil = max(backoffUntil, now + delay)
+        return delay
+    }
+
+    mutating func recordHealthy() {
+        consecutiveTimeouts = 0
+        backoffUntil = 0
+    }
+}
+
 func extractRecentRows<Element>(from children: [Element], limit: Int = 6,
                                 roleOf: (Element) -> String) -> [Element] {
     guard !children.isEmpty, limit > 0 else { return [] }
@@ -243,6 +267,42 @@ final class AutomaticConfirmation {
     private var lastDisplayPinCheck: TimeInterval = 0
     private var lastActiveYieldCheck: TimeInterval = 0
     private var userYieldUntil: TimeInterval = 0
+    private let axBackoffLock = NSLock()
+    private var axBackoff = AXUnresponsiveBackoff()
+
+    var axBackoffRemaining: TimeInterval {
+        axBackoffLock.lock()
+        defer { axBackoffLock.unlock() }
+        return axBackoff.remaining(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    var axConsecutiveTimeouts: Int {
+        axBackoffLock.lock()
+        defer { axBackoffLock.unlock() }
+        return axBackoff.consecutiveTimeouts
+    }
+
+    private func recordAXTimeout(reason: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        axBackoffLock.lock()
+        let delay = axBackoff.recordTimeout(at: now)
+        let count = axBackoff.consecutiveTimeouts
+        axBackoffLock.unlock()
+        log("Allow ax_backoff reason=\(reason) consecutive=\(count) delay_s=\(Int(delay))")
+    }
+
+    private func recordAXHealthy() {
+        axBackoffLock.lock()
+        let wasActive = axBackoff.isActive
+        let previousCount = axBackoff.consecutiveTimeouts
+        if wasActive {
+            axBackoff.recordHealthy()
+        }
+        axBackoffLock.unlock()
+        if wasActive {
+            log("Allow ax_recovered after=\(previousCount)")
+        }
+    }
 
     static func waiting(in support: URL) -> Bool {
         let lock = open(support.appendingPathComponent("confirmation-priority.lock").path, O_RDONLY | O_NOFOLLOW)
@@ -335,6 +395,7 @@ final class AutomaticConfirmation {
         pendingSwitch = nil
         lastPinsCheck = 0
         cachedHasPins = false
+        recordAXHealthy()
         flock(priority, LOCK_UN)
     }
 
@@ -521,6 +582,7 @@ final class AutomaticConfirmation {
                     let outcome = AXUIElementPerformAction(button.element, "AXPress" as CFString)
                     lastVisit[scan.session] = ProcessInfo.processInfo.systemUptime
                     if outcome == .success { emptyVisitCount.removeValue(forKey: scan.session) }
+                    if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_confirm=-25204") }
                     actionCount &+= 1
                     let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
                     log("Allow \(action) \(scan.session) AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
@@ -633,6 +695,10 @@ final class AutomaticConfirmation {
         emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
         pendingSwitch = (window, candidate.id, started, afterPress + rules.switchSeconds)
         log("Allow switch \(candidate.id) AXPress=\(outcome.rawValue)")
+        if outcome == .cannotComplete {
+            recordAXTimeout(reason: "AXPress_switch=-25204")
+            return true
+        }
         let fastDeadline = afterPress + min(usesNativeLauncher ? 2.0 : 1.0, rules.switchSeconds)
         while !interrupted(), ProcessInfo.processInfo.systemUptime < fastDeadline {
             if confirmSwitch(session: selectedButton(in: outline)?.id) {
@@ -682,9 +748,18 @@ final class AutomaticConfirmation {
             if pendingSwitch == nil || interrupted() { flock(priority, LOCK_UN) }
         }
         guard !interrupted() else { return .empty }
+        let scanStarted = ProcessInfo.processInfo.systemUptime
+        let timeoutsBefore = axConsecutiveTimeouts
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.8)
-        guard let windows = attr(root, "AXWindows") as? [AXUIElement],
+        var rawWindows: CFTypeRef?
+        let windowsErr = AXUIElementCopyAttributeValue(root, "AXWindows" as CFString, &rawWindows)
+        if windowsErr == .cannotComplete {
+            pendingSwitch = nil
+            recordAXTimeout(reason: "AXWindows=-25204")
+            return .empty
+        }
+        guard windowsErr == .success, let windows = rawWindows as? [AXUIElement],
               !windows.contains(where: { label($0, "AXIdentifier") == "open-panel" }) else {
             pendingSwitch = nil
             return .empty
@@ -743,7 +818,15 @@ final class AutomaticConfirmation {
                 break
             }
         }
-        guard sawSidebar, !interrupted() else { return .empty }
+        guard sawSidebar, !interrupted() else {
+            if !interrupted(), !windows.isEmpty, ProcessInfo.processInfo.systemUptime - scanStarted >= 1.2 {
+                recordAXTimeout(reason: "sidebar_timeout")
+            }
+            return .empty
+        }
+        if axConsecutiveTimeouts == timeoutsBefore {
+            recordAXHealthy()
+        }
         return SidebarSnapshot(entries: combinedEntries, selectedID: activeSelectedID,
                                updatedAt: Date().timeIntervalSince1970, windowFound: true)
     }
@@ -767,7 +850,8 @@ final class AutomaticConfirmation {
         }
         var pos = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(rawPos as! AXValue, .cgPoint, &pos), AXValueGetValue(rawSize as! AXValue, .cgSize, &size) else {
+        guard CFGetTypeID(rawPos) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID(),
+              AXValueGetValue(rawPos as! AXValue, .cgPoint, &pos), AXValueGetValue(rawSize as! AXValue, .cgSize, &size) else {
             return nil
         }
         return CGRect(origin: pos, size: size)
