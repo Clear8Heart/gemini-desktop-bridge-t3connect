@@ -867,7 +867,7 @@ final class Gemini {
         }
         root = AXUIElementCreateApplication(app.processIdentifier)
         let isSubmit = request.action == "submit"
-        AXUIElementSetMessagingTimeout(root, usesNativeLauncher && (needsForeground || isSubmit) ? 8.0 : 1.3)
+        AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 8.0 : (needsForeground || isSubmit ? 2.5 : 1.3))
         let startupRemaining: TimeInterval = (usesNativeLauncher ? app.launchDate.map { max(0, 50 - Date().timeIntervalSince($0)) } : nil) ?? 0
         if usesNativeLauncher && request.action == "query", startupRemaining > 5 {
             throw BridgeError("app_starting", "Gemini is starting. Bridge will check the original task again.")
@@ -1083,11 +1083,19 @@ final class Gemini {
     private var cachedMainWindow: AXUIElement?
 
     private func mainWindow() -> AXUIElement? {
-        if let cached = cachedMainWindow,
-           let vals = batchAttrs(cached, ["AXRole", "AXIdentifier"]),
-           (vals[0] as? String) == "AXWindow",
-           (vals[1] as? String ?? "") != "open-panel" {
-            return cached
+        if let cached = cachedMainWindow {
+            let role: String
+            let ident: String
+            if let vals = batchAttrs(cached, ["AXRole", "AXIdentifier"]) {
+                role = vals[0] as? String ?? ""
+                ident = vals[1] as? String ?? ""
+            } else {
+                role = label(cached, "AXRole")
+                ident = label(cached, "AXIdentifier")
+            }
+            if role == "AXWindow" && ident != "open-panel" {
+                return cached
+            }
         }
         let windows = attr(root, "AXWindows") as? [AXUIElement] ?? []
         if let named = windows.first(where: {
@@ -1752,9 +1760,12 @@ final class Gemini {
             attachmentRow(in: current, named: targetNames[0], continuing: {
                 Date().timeIntervalSince1970 < request.deadline && cancelCheck?() != true
             }) { element in
-                guard let fields = batchAttrs(element, ["AXRole", "AXChildren", "AXValue"]),
-                      let role = fields[0] as? String else { return nil }
-                return (role, fields[2] as? String, fields[1] as? [AXUIElement] ?? [])
+                if let fields = batchAttrs(element, ["AXRole", "AXChildren", "AXValue"]),
+                   let role = fields[0] as? String {
+                    return (role, fields[2] as? String, fields[1] as? [AXUIElement] ?? [])
+                }
+                guard let role = attr(element, "AXRole") as? String else { return nil }
+                return (role, attr(element, "AXValue") as? String, attr(element, "AXChildren") as? [AXUIElement] ?? [])
             }
         }
         func openButton(in current: AXUIElement) -> AXUIElement? {
@@ -2145,11 +2156,12 @@ final class Gemini {
     }
 
     private func dismissBridgeSearch(previous: [AXUIElement], ownedText: String, openedAt: TimeInterval) {
-        let end = ProcessInfo.processInfo.systemUptime + 2.5
+        let end = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 6.0 : 2.5)
+        let maxStepTimeout = usesNativeLauncher ? 2.5 : 0.7
         func read(_ element: AXUIElement, _ keys: [String]) -> [Any]? {
             let remaining = end - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { return nil }
-            AXUIElementSetMessagingTimeout(element, Float(max(0.01, min(remaining, 0.7))))
+            AXUIElementSetMessagingTimeout(element, Float(max(0.01, min(remaining, maxStepTimeout))))
             return batchAttrs(element, keys)
         }
         let application = AXUIElementCreateApplication(app.processIdentifier)
@@ -2629,15 +2641,33 @@ final class Gemini {
         var identifiers: [String] = []
         var mediaURLs: [String] = []
         let fragments = body.compactMap { element -> (text: String, markdown: String)? in
-            guard let values = batchAttrs(element, [
+            let role: String
+            let identifier: String
+            let title: String
+            let description: String
+            let val: String
+            let placeholder: String
+            let children: [AXUIElement]
+            if let values = batchAttrs(element, [
                 "AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXChildren"
-            ]) else { return nil }
-            let role = values[0] as? String ?? ""
-            let identifier = values[1] as? String ?? ""
-            let title = values[2] as? String ?? ""
-            let description = values[3] as? String ?? ""
-            let val = values[4] as? String ?? ""
-            let placeholder = values[5] as? String ?? ""
+            ]) {
+                role = values[0] as? String ?? ""
+                identifier = values[1] as? String ?? ""
+                title = values[2] as? String ?? ""
+                description = values[3] as? String ?? ""
+                val = values[4] as? String ?? ""
+                placeholder = values[5] as? String ?? ""
+                children = values[6] as? [AXUIElement] ?? []
+            } else {
+                role = label(element, "AXRole")
+                guard !role.isEmpty else { return nil }
+                identifier = label(element, "AXIdentifier")
+                title = label(element, "AXTitle")
+                description = label(element, "AXDescription")
+                val = label(element, "AXValue")
+                placeholder = label(element, "AXPlaceholderValue")
+                children = attr(element, "AXChildren") as? [AXUIElement] ?? []
+            }
             roles.append(role)
             identifiers.append(identifier)
             if role == "AXImage", let source = MarkdownReply.imageSource(attr(element, "AXURL")) {
@@ -2650,13 +2680,11 @@ final class Gemini {
                 }
             }
             guard ["AXTextArea", "AXStaticText"].contains(role) else { return nil }
-            if let children = values[6] as? [AXUIElement] {
-                for child in children {
-                    let childRole = label(child, "AXRole")
-                    if !childRole.isEmpty { roles.append(childRole) }
-                    if childRole == "AXImage", let source = MarkdownReply.imageSource(attr(child, "AXURL")) {
-                        mediaURLs.append(source)
-                    }
+            for child in children {
+                let childRole = label(child, "AXRole")
+                if !childRole.isEmpty { roles.append(childRole) }
+                if childRole == "AXImage", let source = MarkdownReply.imageSource(attr(child, "AXURL")) {
+                    mediaURLs.append(source)
                 }
             }
             guard let text = [val, description, title].first(where: { !$0.isEmpty }) else {
@@ -3537,7 +3565,7 @@ final class Gemini {
             return applied
         }
         if request.captureConversation == true && request.mode == "task" {
-            let captureWait = usesNativeLauncher ? 12.0 : 2.0
+            let captureWait = usesNativeLauncher ? 20.0 : 4.0
             let captureDeadline = min(request.deadline, Date().timeIntervalSince1970 + captureWait)
             if let newID: String = try? waitFor("submission_unconfirmed", "", seconds: captureWait, {
                 guard let current = self.mainWindow(),
@@ -3558,7 +3586,7 @@ final class Gemini {
             }
         }
         do {
-            let observation: [String: Any] = try waitFor("submission_unconfirmed", "Gemini did not expose the submitted task yet. Query this task ID.", seconds: 6) {
+            let observation: [String: Any] = try waitFor("submission_unconfirmed", "Gemini did not expose the submitted task yet. Query this task ID.", seconds: usesNativeLauncher ? 15.0 : 6.0) {
                 self.observation(marker: marker)
             }
             return observation.merging(applied) { current, _ in current }
@@ -3666,23 +3694,40 @@ final class Gemini {
         let rules = ConfirmationRules()
         let confirmIDs: Set<String> = [
             "tab_stop_允许", "tab_stop_取消", "tab_stop_继续", "tab_stop_提交",
-            "tab_stop_Allow", "tab_stop_Cancel", "tab_stop_Deny", "tab_stop_Continue", "tab_stop_Submit",
+            "tab_stop_始终允许", "tab_stop_允许一次", "tab_stop_一律允許", "tab_stop_允許一次",
+            "tab_stop_Allow", "tab_stop_Always allow", "tab_stop_Always Allow",
+            "tab_stop_Allow once", "tab_stop_Allow Once",
+            "tab_stop_Cancel", "tab_stop_Deny", "tab_stop_Continue", "tab_stop_Submit",
         ]
         for element in content {
-            guard let values = batchAttrs(element, ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXEnabled"]) else {
-                continue
+            let role: String
+            let id: String
+            let title: String
+            let desc: String
+            let valText: String?
+            let enabled: Bool?
+            if let values = batchAttrs(element, ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXEnabled"]) {
+                role = values[0] as? String ?? ""
+                id = values[1] as? String ?? ""
+                title = values[2] as? String ?? ""
+                desc = values[3] as? String ?? ""
+                valText = values[4] as? String
+                enabled = values[5] as? Bool
+            } else {
+                role = label(element, "AXRole")
+                guard !role.isEmpty else { continue }
+                id = label(element, "AXIdentifier")
+                title = label(element, "AXTitle")
+                desc = label(element, "AXDescription")
+                valText = attr(element, "AXValue") as? String
+                enabled = attr(element, "AXEnabled") as? Bool
             }
-            let role = values[0] as? String ?? ""
             if role == "AXStaticText" {
-                let texts = [values[2], values[3], values[4]].compactMap { $0 as? String }
+                let texts = [title, desc, valText ?? ""].filter { !$0.isEmpty }
                 if texts.contains(where: isGeminiWaitingForInputStatus) { return true }
             } else if role == "AXButton" {
-                let enabled = values[5] as? Bool
                 guard enabled != false else { continue }
-                let id = values[1] as? String ?? ""
                 if confirmIDs.contains(id) { return true }
-                let title = values[2] as? String ?? ""
-                let desc = values[3] as? String ?? ""
                 if rules.action(title: title, description: desc, identifier: id, enabled: enabled) != nil {
                     return true
                 }
@@ -4473,7 +4518,7 @@ final class Gemini {
             if let immediate = mainWindow() {
                 main = immediate
             } else {
-                main = try waitFor("window_unavailable", "Gemini's main window is not accessible.", seconds: usesNativeLauncher ? 3.0 : 1.0) {
+                main = try waitFor("window_unavailable", "Gemini's main window is not accessible.", seconds: usesNativeLauncher ? 10.0 : 2.5) {
                     self.cachedMainWindow = nil
                     return self.mainWindow()
                 }
@@ -4492,11 +4537,22 @@ final class Gemini {
                 }
             }
             try yieldToSubmission()
-            guard let task = visible, let fields = batchAttrs(task, ["AXIdentifier", "AXDescription"]),
-                  fields[0] as? String == conversationID else {
+            guard let task = visible else {
                 return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
             }
-            let status = SidebarTaskStatus(description: fields[1] as? String ?? "")
+            let taskID: String
+            let taskDesc: String
+            if let fields = batchAttrs(task, ["AXIdentifier", "AXDescription"]) {
+                taskID = fields[0] as? String ?? ""
+                taskDesc = fields[1] as? String ?? ""
+            } else {
+                taskID = label(task, "AXIdentifier")
+                taskDesc = label(task, "AXDescription")
+            }
+            guard taskID == conversationID else {
+                return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
+            }
+            let status = SidebarTaskStatus(description: taskDesc)
             if status == .running, request.recoveryMarker == nil, request.verifyDelivery != true {
                 return ["status": "sidebar_waiting", "phase": "generating"]
             }
