@@ -949,6 +949,11 @@ final class AutomaticConfirmation {
         })
     }
 
+    private func incrementEmptyVisit(for id: String) {
+        let cap = canonicalConversationID(id).map { trackedSessions().contains($0) } == true ? 3 : 6
+        emptyVisitCount[id] = min(cap, (emptyVisitCount[id] ?? 0) + 1)
+    }
+
     private func hasUnsentDraftOrDialog(_ window: AXUIElement) -> Bool {
         let until = ProcessInfo.processInfo.systemUptime + 0.5
         if windowHasSheet(window, until: until) { return true }
@@ -961,7 +966,7 @@ final class AutomaticConfirmation {
                   let values = result as? [Any], values.count == 2, let role = values.first as? String else { continue }
             if ["AXSheet", "AXDialog", "AXMenu", "AXPopover"].contains(role) { return true }
             if role == "AXTextArea", (attr(item, "AXEnabled") as? Bool) != false {
-                if let value = attr(item, "AXValue") as? String, !isBlankComposerText(value) { return true }
+                if readComposerDraftState(item, retries: 0).isDraft { return true }
             }
             if !["AXOutline", "AXRow", "AXColumn", "AXTable", "AXToolbar", "AXMenuBar"].contains(role),
                let children = values[1] as? [AXUIElement] {
@@ -1071,7 +1076,7 @@ final class AutomaticConfirmation {
                 let pressed = waitAndPressConfirmation(in: window, outline: outline, session: candidate.id,
                                                        expectedTitle: expectedTitle)
                 if !pressed && !interrupted() {
-                    emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
+                    incrementEmptyVisit(for: candidate.id)
                 }
                 break
             }
@@ -1091,7 +1096,7 @@ final class AutomaticConfirmation {
             if now >= afterPress + switchProtection {
                 pendingSwitch = nil
                 lastVisit[candidate.id] = now
-                emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
+                incrementEmptyVisit(for: candidate.id)
             }
         }
         return true
@@ -1189,7 +1194,7 @@ final class AutomaticConfirmation {
                     let pressed = waitAndPressConfirmation(in: pending.window, outline: outline,
                                                            session: pending.id, expectedTitle: pending.expectedTitle)
                     if !pressed && !interrupted() {
-                        emptyVisitCount[pending.id] = min(6, (emptyVisitCount[pending.id] ?? 0) + 1)
+                        incrementEmptyVisit(for: pending.id)
                     }
                 }
                 return .transientSkip
@@ -1198,7 +1203,7 @@ final class AutomaticConfirmation {
                 return .transientSkip
             }
             lastVisit[pending.id] = ProcessInfo.processInfo.systemUptime
-            emptyVisitCount[pending.id] = min(6, (emptyVisitCount[pending.id] ?? 0) + 1)
+            incrementEmptyVisit(for: pending.id)
             pendingSwitch = nil
         }
         let root = AXUIElementCreateApplication(app.processIdentifier)
@@ -1269,7 +1274,7 @@ final class AutomaticConfirmation {
                     let pressed = waitAndPressConfirmation(in: window, outline: outline, session: pending.id,
                                                            expectedTitle: pending.expectedTitle)
                     if !pressed && !interrupted() {
-                        emptyVisitCount[pending.id] = min(6, (emptyVisitCount[pending.id] ?? 0) + 1)
+                        incrementEmptyVisit(for: pending.id)
                     }
                     allWindowsFullyInspected = false
                     break

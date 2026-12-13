@@ -344,12 +344,75 @@ func normalizedPrompt(_ text: String) -> String {
     text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
 }
 
-func isBlankComposerText(_ text: String) -> Bool {
-    text.replacingOccurrences(of: "\u{200B}", with: "")
+private let composerKnownPlaceholders: Set<String> = [
+    "问问 gemini", "ask gemini", "向 gemini 提问",
+    "问问 gemini...", "ask gemini...", "问问 gemini…", "ask gemini…",
+    "输入提示", "enter a prompt", "enter a prompt here"
+]
+
+func isBlankComposerText(_ text: String, placeholder: String? = nil) -> Bool {
+    let cleaned = text
+        .replacingOccurrences(of: "\u{200B}", with: "")
+        .replacingOccurrences(of: "\u{200C}", with: "")
+        .replacingOccurrences(of: "\u{200D}", with: "")
         .replacingOccurrences(of: "\u{2060}", with: "")
         .replacingOccurrences(of: "\u{FEFF}", with: "")
+        .replacingOccurrences(of: "\u{00AD}", with: "")
+        .replacingOccurrences(of: "\u{FFFC}", with: "")
+        .replacingOccurrences(of: "\u{00A0}", with: " ")
+        .replacingOccurrences(of: "\u{2028}", with: "\n")
+        .replacingOccurrences(of: "\u{2029}", with: "\n")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-        .isEmpty
+    if cleaned.isEmpty { return true }
+    if let placeholder {
+        let cleanedPlaceholder = placeholder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedPlaceholder.isEmpty && cleaned == cleanedPlaceholder { return true }
+    }
+    return composerKnownPlaceholders.contains(cleaned.lowercased())
+}
+
+enum ComposerDraftState {
+    case blank(String)
+    case draft(String)
+    case unreadable(AXError)
+
+    var isBlank: Bool {
+        if case .blank = self { return true }
+        return false
+    }
+
+    var isDraft: Bool {
+        if case .draft = self { return true }
+        return false
+    }
+}
+
+func readComposerDraftState(_ input: AXUIElement, retries: Int = 1) -> ComposerDraftState {
+    var lastError: AXError = .failure
+    for attempt in 0...max(0, retries) {
+        var raw: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(input, "AXValue" as CFString, &raw)
+        switch err {
+        case .success:
+            let text = raw as? String ?? ""
+            if isBlankComposerText(text) {
+                return .blank(text)
+            }
+            let placeholder = attr(input, "AXPlaceholderValue") as? String
+            if isBlankComposerText(text, placeholder: placeholder) {
+                return .blank(text)
+            }
+            return .draft(text)
+        case .noValue, .attributeUnsupported:
+            return .blank("")
+        default:
+            lastError = err
+            if attempt < retries {
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+        }
+    }
+    return .unreadable(lastError)
 }
 
 func replyFingerprint(_ text: String) -> String {

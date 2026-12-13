@@ -1649,8 +1649,8 @@ final class BridgeDaemon {
                 if job.request.action == "query", let rawConvID = job.request.conversationID {
                     let st = result["status"] as? String ?? ""
                     let phase = result["phase"] as? String ?? ""
-                    let shouldPiggyback = ["attention_required", "running", "submission_unknown", "failed", "idle_without_reply"].contains(st)
-                        || phase == "native_retry"
+                    let shouldPiggyback = ["attention_required", "running", "submission_unknown", "failed", "idle_without_reply", "conversation_not_found"].contains(st)
+                        || phase == "native_retry" || phase == "read_yielded"
                     if shouldPiggyback && !isDraining() && allow.axBackoffRemaining <= 0 {
                         piggybackedConfirm = allow.piggybackCheckActiveWindow(expectedConvID: rawConvID)
                         if piggybackedConfirm {

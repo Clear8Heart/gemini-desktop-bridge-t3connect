@@ -1006,7 +1006,7 @@ extension Gemini {
         let visible = items()
         let previous = mainWindow().flatMap { selectedConversation($0) }.map { label($0, "AXIdentifier") }
         let inBoundTask = request.mode == "task" && previous != nil && composer(visible) != nil
-        if button(visible, ["stop_button"]) != nil || composer(visible).map({ !isBlankComposerText(label($0, "AXValue")) }) == true {
+        if button(visible, ["stop_button"]) != nil || composer(visible).map({ readComposerDraftState($0, retries: 0).isDraft }) == true {
             throw BridgeError("composer_busy", "Finish the current Gemini turn or draft before refreshing the model list.")
         }
         defer {
@@ -1112,8 +1112,13 @@ extension Gemini {
                 conversationMatches() ? self.composer(self.pickerControls(in: main).compactMap { $0.1 == "AXTextArea" ? $0.0 : nil }) : nil
             }
         }
-        guard isBlankComposerText(label(originalInput, "AXValue")) else {
+        switch readComposerDraftState(originalInput) {
+        case .blank:
+            break
+        case .draft:
             throw BridgeError("draft_present", "Finish or clear the unsent draft in Gemini first.")
+        case .unreadable(let err):
+            throw BridgeError("ax_control_unavailable", "Gemini did not expose the composer text (AX error \(err.rawValue)).")
         }
         func checkTarget() throws {
             if conversationMatches() { return }
@@ -1138,7 +1143,7 @@ extension Gemini {
             let controls = pickerElements(in: main)
             try checkForSheet(controls)
             guard let input = composer(controls), bound || CFEqual(input, originalInput),
-                  isBlankComposerText(label(input, "AXValue")) else {
+                  readComposerDraftState(input).isBlank else {
                 throw BridgeError("composer_changed", "The original Gemini composer did not return after reopening the menu.")
             }
         }
@@ -1271,8 +1276,14 @@ extension Gemini {
         guard let input = composer(items), attached, conversationMatches(), button(items, ["stop_button"]) == nil else {
             throw BridgeError("composer_changed", "Gemini no longer has the expected task composer and directory.")
         }
-        guard let initialText = attr(input, "AXValue") as? String, isBlankComposerText(initialText) else {
+        let initialText: String
+        switch readComposerDraftState(input) {
+        case .blank(let text):
+            initialText = text
+        case .draft:
             throw BridgeError("draft_present", "Finish or clear the unsent draft in Gemini first.")
+        case .unreadable(let err):
+            throw BridgeError("ax_control_unavailable", "Gemini did not expose the composer text before pasting (AX error \(err.rawValue)).")
         }
         let normalizedMessage = message.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -1304,18 +1315,34 @@ extension Gemini {
             try activateGemini()
             let controls = pickerElements(in: main)
             try checkForSheet(controls)
-            guard composer(controls).map({ CFEqual($0, input) }) == true, conversationMatches(),
-                  let current = attr(input, "AXValue") as? String, isBlankComposerText(current) || current == prompt else {
+            guard composer(controls).map({ CFEqual($0, input) }) == true, conversationMatches() else {
                 throw BridgeError("composer_changed", "The Gemini composer changed before pasting.")
+            }
+            switch readComposerDraftState(input) {
+            case .blank:
+                break
+            case .draft(let current) where current == prompt:
+                break
+            case .draft:
+                throw BridgeError("composer_changed", "The Gemini composer changed before pasting.")
+            case .unreadable(let err):
+                throw BridgeError("ax_control_unavailable", "Gemini's composer value was unreadable before pasting (AXError \(err.rawValue)).")
             }
             _ = AXUIElementSetAttributeValue(input, "AXFocused" as CFString, kCFBooleanTrue)
             _ = try waitFor("composer_changed", "The Gemini composer could not be focused for pasting.", seconds: 1) {
                 self.isFocused(input) && conversationMatches() ? true : nil
             } as Bool
-            let focusedText = label(input, "AXValue")
-            if focusedText == prompt && !replacingBridgeDraft { return }
-            guard focusedText == prompt || isBlankComposerText(focusedText) else {
+            let focusedText: String
+            switch readComposerDraftState(input) {
+            case .blank(let raw):
+                focusedText = raw
+            case .draft(let current) where current == prompt:
+                if !replacingBridgeDraft { return }
+                focusedText = current
+            case .draft:
                 throw BridgeError("composer_changed", "Gemini's draft changed before pasting.")
+            case .unreadable(let err):
+                throw BridgeError("ax_control_unavailable", "Gemini's composer value was unreadable after focusing (AXError \(err.rawValue)).")
             }
             if !focusedText.isEmpty { try key(0, flags: .maskCommand) }
             try checkTarget()
@@ -1503,8 +1530,15 @@ extension Gemini {
         if request.recoveryAfter != nil { try verifyNativeRecovery() }
         let finalControls = pickerElements(in: main)
         try checkForSheet(finalControls)
-        guard label(input, "AXValue") == prompt,
-              composer(finalControls).map({ CFEqual($0, input) }) == true,
+        switch readComposerDraftState(input) {
+        case .draft(let current) where current == prompt:
+            break
+        case .unreadable(let err):
+            throw BridgeError("ax_control_unavailable", "Gemini's composer value was unreadable before submission (AXError \(err.rawValue)).")
+        default:
+            throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
+        }
+        guard composer(finalControls).map({ CFEqual($0, input) }) == true,
               button(finalControls, ["send_button"]).map({ CFEqual($0, send) }) == true,
               button(finalControls, ["stop_button"]) == nil,
               conversationMatches() else {

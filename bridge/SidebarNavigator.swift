@@ -636,7 +636,7 @@ extension Gemini {
         }
         if controls.contains(where: {
             $0.1 == "AXTextArea" && (attr($0.0, "AXEnabled") as? Bool) != false &&
-                !isBlankComposerText(label($0.0, "AXValue"))
+                readComposerDraftState($0.0, retries: 0).isDraft
         }) {
             throw BridgeError("draft_present", "Gemini has an unsent draft in the selected task.")
         }
@@ -674,7 +674,7 @@ extension Gemini {
               button(visible, ["stop_button"]) == nil,
               !((draft ?? []).contains(where: {
                   label($0, "AXRole") == "AXTextArea" &&
-                  !isBlankComposerText(label($0, "AXValue"))
+                  readComposerDraftState($0, retries: 0).isDraft
               })) else {
             throw BridgeError("composer_busy", "Open an idle Gemini conversation with an empty composer before scanning the sidebar.")
         }

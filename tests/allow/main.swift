@@ -189,3 +189,13 @@ precondition(!shouldPinWindowToVirtualDisplay(geminiActive: false, onVirtualDisp
 precondition(!shouldPinWindowToVirtualDisplay(geminiActive: true, onVirtualDisplay: false, userYieldUntil: 0, now: 100))
 precondition(!shouldPinWindowToVirtualDisplay(geminiActive: false, onVirtualDisplay: false, userYieldUntil: 200, now: 100))
 precondition(shouldPinWindowToVirtualDisplay(geminiActive: false, onVirtualDisplay: false, userYieldUntil: 200, now: 200))
+
+// Composer blank/placeholder/invisible-character handling
+precondition(isBlankComposerText(""))
+precondition(isBlankComposerText("   \n\t  "))
+precondition(isBlankComposerText("\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}\u{00AD}\u{FFFC}\u{00A0}\u{2028}\u{2029}"))
+precondition(isBlankComposerText("问问 Gemini"))
+precondition(isBlankComposerText("  Ask Gemini...  "))
+precondition(isBlankComposerText("Enter a prompt here", placeholder: "Enter a prompt here"))
+precondition(!isBlankComposerText("真实草稿内容", placeholder: "问问 Gemini"))
+precondition(!isBlankComposerText("hello"))
