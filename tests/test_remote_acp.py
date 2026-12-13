@@ -191,6 +191,10 @@ class RemoteACPTest(unittest.TestCase):
         self.assertEqual(arguments[0], remote_acp.DEFAULT_SSH)
         self.assertIn("dee@deemac.example.ts.net", arguments)
         self.assertEqual(arguments[arguments.index("-p") + 1], "22")
+        self.assertIn("ControlMaster=no", arguments)
+        self.assertIn("ControlPath=none", arguments)
+        self.assertIn("ServerAliveInterval=15", arguments)
+        self.assertIn("ServerAliveCountMax=3", arguments)
 
     def test_remote_mode_does_not_query_t3_cli(self):
         binding = "gemini-" + "3" * 24
@@ -467,6 +471,186 @@ class RemoteACPTest(unittest.TestCase):
             self.assertEqual(reply["id"], 30)
             self.assertIn("session/load", reply["error"]["message"])
             self.assertIsNone(tunnel.inflight_prompt)
+
+    def test_request_during_reconnect_waits_and_forwards_after_replay(self):
+        import threading
+        import time
+
+        session = "gemini-" + "e" * 24
+        tunnel = remote_acp.RemoteTunnel(remote_acp.parser().parse_args([]))
+        tunnel._prepare_request({"method": "initialize", "id": 1})
+        tunnel._track_response(json.dumps({"id": 1, "result": {}}))
+        tunnel._prepare_request({"method": "session/load", "id": 2, "params": {"sessionId": session}})
+        tunnel._track_response(json.dumps({"id": 2, "result": {}}))
+        tunnel.disconnected = True
+
+        class CaptureStdin:
+            def __init__(self):
+                self.lines = []
+
+            def write(self, data):
+                self.lines.append(data.decode("utf-8") if isinstance(data, bytes) else data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                pass
+
+        new_child = mock.Mock(stdin=CaptureStdin())
+        tunnel.child = new_child
+
+        def finish_reconnect():
+            time.sleep(0.05)
+            tunnel._replay_after_reconnect(new_child)
+            sent = [json.loads(line) for line in new_child.stdin.lines]
+            tunnel._track_response(json.dumps({"id": sent[0]["id"], "result": {}}))
+            sent = [json.loads(line) for line in new_child.stdin.lines]
+            tunnel._track_response(json.dumps({"id": sent[1]["id"], "result": {}}))
+
+        prompt_line = (json.dumps({
+            "jsonrpc": "2.0", "id": 9, "method": "session/prompt",
+            "params": {"sessionId": session, "prompt": [{"type": "text", "text": "After blip"}]},
+        }) + "\n").encode("utf-8")
+
+        reconnector = threading.Thread(target=finish_reconnect)
+        reconnector.start()
+        out_buf = io.BytesIO()
+        with mock.patch.object(sys, "stdin", io.BytesIO(prompt_line)), \
+             mock.patch.object(sys, "stdout", out_buf):
+            tunnel._stdin_loop()
+        reconnector.join(timeout=2)
+
+        self.assertEqual(out_buf.getvalue(), b"")
+        forwarded = [json.loads(line) for line in new_child.stdin.lines]
+        self.assertEqual([m["method"] for m in forwarded], ["initialize", "session/load", "session/prompt"])
+        self.assertEqual(forwarded[2]["id"], 9)
+        self.assertEqual(forwarded[2]["params"]["prompt"][0]["text"], "After blip")
+
+    def test_reconnect_counter_resets_after_successful_replay_and_survives_clean_drop(self):
+        import threading
+        import time
+
+        class ScriptedProc:
+            def __init__(self, exit_code, auto_reply_replay=True, wait_for_prompt_id=None):
+                self.written = []
+                self.stdin = self
+                self._exit_code = exit_code
+                self._auto_reply_replay = auto_reply_replay
+                self._wait_for_prompt_id = wait_for_prompt_id
+                self._cond = threading.Condition()
+                self.returncode = None
+                self._done = False
+                self.stdout = self._iter_stdout()
+                self.stderr = io.BytesIO(b"")
+
+            def write(self, data):
+                with self._cond:
+                    self.written.append(data.decode("utf-8") if isinstance(data, bytes) else data)
+                    self._cond.notify_all()
+
+            def flush(self):
+                pass
+
+            def close(self):
+                with self._cond:
+                    self.returncode = self._exit_code
+                    self._done = True
+                    self._cond.notify_all()
+
+            def _wait_written(self, count):
+                deadline = time.monotonic() + 3.0
+                with self._cond:
+                    while len(self.written) < count and not self._done and time.monotonic() < deadline:
+                        self._cond.wait(timeout=0.05)
+                    return self.written[count - 1] if len(self.written) >= count else None
+
+            def _iter_stdout(self):
+                if self._auto_reply_replay:
+                    for idx in (1, 2):
+                        raw = self._wait_written(idx)
+                        if not raw:
+                            break
+                        req = json.loads(raw)
+                        yield (json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}) + "\n").encode()
+                else:
+                    raw1 = self._wait_written(1)
+                    if raw1:
+                        yield (json.dumps({"jsonrpc": "2.0", "id": json.loads(raw1)["id"], "result": {"protocolVersion": 1}}) + "\n").encode()
+                    raw2 = self._wait_written(2)
+                    if raw2:
+                        req2 = json.loads(raw2)
+                        yield (json.dumps({"jsonrpc": "2.0", "id": req2["id"], "result": {"sessionId": req2["params"]["sessionId"]}}) + "\n").encode()
+                if self._wait_for_prompt_id is not None:
+                    raw3 = self._wait_written(3)
+                    if raw3:
+                        req3 = json.loads(raw3)
+                        yield (json.dumps({"jsonrpc": "2.0", "id": req3["id"], "result": {"stopReason": "end_turn"}}) + "\n").encode()
+                with self._cond:
+                    self.returncode = self._exit_code
+                    self._done = True
+                    self._cond.notify_all()
+
+            def poll(self):
+                return self.returncode if self._done else None
+
+            def wait(self, timeout=None):
+                deadline = time.monotonic() + (timeout or 3.0)
+                with self._cond:
+                    while not self._done and time.monotonic() < deadline:
+                        self._cond.wait(timeout=0.02)
+                if not self._done:
+                    raise subprocess.TimeoutExpired("fake", timeout)
+                return self.returncode
+
+            def terminate(self):
+                self.close()
+
+        session_id = "gemini-" + "f" * 24
+        # 5 spawns (> MAX_RECONNECT_ATTEMPTS=3), including an unexpected rc=0 drop in the middle
+        procs = [
+            ScriptedProc(exit_code=255, auto_reply_replay=False),
+            ScriptedProc(exit_code=0, auto_reply_replay=True),
+            ScriptedProc(exit_code=255, auto_reply_replay=True),
+            ScriptedProc(exit_code=255, auto_reply_replay=True),
+            ScriptedProc(exit_code=0, auto_reply_replay=True, wait_for_prompt_id=99),
+        ]
+        spawn_count = 0
+
+        def fake_popen(*args, **kwargs):
+            nonlocal spawn_count
+            proc = procs[spawn_count]
+            spawn_count += 1
+            return proc
+
+        class StagedStdin:
+            def __iter__(self):
+                yield (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n").encode()
+                yield (json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": session_id}}) + "\n").encode()
+                # Wait until 5th proc has spawned, then send a prompt and hold open until it finishes
+                deadline = time.monotonic() + 5.0
+                while spawn_count < len(procs) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                yield (json.dumps({
+                    "jsonrpc": "2.0", "id": 99, "method": "session/prompt",
+                    "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "Still alive"}]},
+                }) + "\n").encode()
+                while not procs[-1]._done and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+        out_buf = io.BytesIO()
+        opts = remote_acp.parser().parse_args(["--host", "win-mac"])
+        tunnel = remote_acp.RemoteTunnel(opts, popen=fake_popen)
+        with mock.patch.object(sys, "stdin", StagedStdin()), \
+             mock.patch.object(sys, "stdout", out_buf), \
+             mock.patch.object(remote_acp, "RECONNECT_BACKOFF_SECONDS", (0.01,)):
+            rc = tunnel.run()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(spawn_count, 5)
+        self.assertEqual(tunnel.reconnects, 0)
+        delivered = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(delivered[-1], {"jsonrpc": "2.0", "id": 99, "result": {"stopReason": "end_turn"}})
 
 
 if __name__ == "__main__":

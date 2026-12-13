@@ -242,11 +242,17 @@ def ssh_arguments(options):
         "-o",
         "LogLevel=ERROR",
         "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlPersist=no",
+        "-o",
         "ConnectTimeout=10",
         "-o",
-        "ServerAliveInterval=30",
+        "ServerAliveInterval=15",
         "-o",
-        "ServerAliveCountMax=10",
+        "ServerAliveCountMax=3",
         "-o",
         "TCPKeepAlive=yes",
     ]
@@ -314,6 +320,8 @@ def expose_t3_mcp(request):
 
 MAX_RECONNECT_ATTEMPTS = 3
 RECONNECT_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+RECONNECT_WAIT_TIMEOUT_SECONDS = 15.0
+STABLE_CONNECTION_SECONDS = 30.0
 
 
 def _send_local_json(payload):
@@ -332,8 +340,10 @@ class RemoteTunnel:
         self.popen = popen
         self.transport = transport or sys.modules[__name__]
         self.lock = threading.RLock()
+        self.state_changed = threading.Condition(self.lock)
         self.child = None
         self.stdin_eof = False
+        self.exiting = False
         self.init_request = None
         self.loaded_session_request = None
         self.active_session_id = None
@@ -343,6 +353,7 @@ class RemoteTunnel:
         self.replay = None
         self.disconnected = False
         self.pending_requests = set()
+        self.reconnects = 0
 
     def _spawn(self):
         global _ACTIVE_CHILD
@@ -416,11 +427,14 @@ class RemoteTunnel:
                     if "error" in msg:
                         self._fail_prompt(f"Gemini reconnect failed at {stage}. Use /sync to check the original turn.")
                         self.active_session_id = None
+                        self.state_changed.notify_all()
                         child.terminate()
                     elif stage == "initialize":
                         self._replay_load(child, session)
                     else:
+                        self.reconnects = 0
                         self._reattach(child)
+                        self.state_changed.notify_all()
                 return False
             if "result" in msg or "error" in msg:
                 self.pending_requests.discard(msg_id)
@@ -516,9 +530,17 @@ class RemoteTunnel:
                                 if "id" in request:
                                     self.pending_requests.discard(request["id"])
                                     _send_local_json({"jsonrpc": "2.0", "id": request["id"], "result": {}})
-                            elif isinstance(request, dict) and "id" in request and "method" in request:
-                                send_json_error(request["id"], "The Gemini tunnel is reconnecting. Retry shortly.")
-                            continue
+                                continue
+                            deadline = time.monotonic() + RECONNECT_WAIT_TIMEOUT_SECONDS
+                            while (self.disconnected or self.replay) and not self.exiting:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                self.state_changed.wait(timeout=min(0.25, remaining))
+                            if self.disconnected or self.replay or self.exiting:
+                                if isinstance(request, dict) and "id" in request and "method" in request:
+                                    send_json_error(request["id"], "The Gemini tunnel is reconnecting. Retry shortly.")
+                                continue
                         request = self._prepare_request(request)
                         encoded = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
                         try:
@@ -559,12 +581,12 @@ class RemoteTunnel:
     def run(self):
         try:
             child = self._spawn()
+            spawned_at = time.monotonic()
         except OSError as error:
             print(f"Unable to start SSH ACP tunnel: {error}", file=sys.stderr)
             return 1
         stdin_thread = threading.Thread(target=self._stdin_loop, daemon=True)
         stdin_thread.start()
-        reconnects = 0
         try:
             while True:
                 out_thread = threading.Thread(target=self._stdout_loop, args=(child,), daemon=True)
@@ -582,7 +604,12 @@ class RemoteTunnel:
                 out_thread.join(timeout=2)
                 err_thread.join(timeout=2)
                 rc = child.returncode or 0
+                if rc == 0 and not self.stdin_eof:
+                    stdin_thread.join(timeout=0.05)
+                lived = time.monotonic() - spawned_at
                 with self.lock:
+                    if lived >= STABLE_CONNECTION_SECONDS:
+                        self.reconnects = 0
                     self.disconnected = True
                     self.replay = None
                     for request_id in self.pending_requests:
@@ -591,15 +618,17 @@ class RemoteTunnel:
                     has_inflight = self.inflight_prompt is not None
                     can_reattach = (
                         not self.stdin_eof
-                        and reconnects < MAX_RECONNECT_ATTEMPTS
-                        and (has_inflight or (rc != 0 and self.active_session_id is not None))
+                        and self.reconnects < MAX_RECONNECT_ATTEMPTS
+                        and (has_inflight or self.active_session_id is not None)
                     )
+                    attempt_idx = self.reconnects
+                    if can_reattach:
+                        self.reconnects += 1
                 if not can_reattach:
                     return rc
-                delay = RECONNECT_BACKOFF_SECONDS[min(reconnects, len(RECONNECT_BACKOFF_SECONDS) - 1)]
-                reconnects += 1
+                delay = RECONNECT_BACKOFF_SECONDS[min(attempt_idx, len(RECONNECT_BACKOFF_SECONDS) - 1)]
                 print(
-                    f"[remote_acp] SSH tunnel exited (code={rc}); reconnecting ({reconnects}/{MAX_RECONNECT_ATTEMPTS}) in {delay}s...",
+                    f"[remote_acp] SSH tunnel exited (code={rc}); reconnecting ({attempt_idx + 1}/{MAX_RECONNECT_ATTEMPTS}) in {delay}s...",
                     file=sys.stderr,
                 )
                 time.sleep(delay)
@@ -607,15 +636,18 @@ class RemoteTunnel:
                     return rc
                 try:
                     child = self._spawn()
+                    spawned_at = time.monotonic()
                     self._replay_after_reconnect(child)
                 except OSError as error:
                     print(f"[remote_acp] reconnect failed: {error}", file=sys.stderr)
                     return rc
         finally:
             with self.lock:
+                self.exiting = True
                 active = self.child
                 if not self.stdin_eof:
                     self._fail_prompt("SSH disconnected. Use /sync to check the original Gemini turn.")
+                self.state_changed.notify_all()
             if active is not None and active.poll() is None:
                 with contextlib.suppress(OSError):
                     active.terminate()
