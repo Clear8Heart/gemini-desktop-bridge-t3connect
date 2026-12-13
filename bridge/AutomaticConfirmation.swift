@@ -811,11 +811,8 @@ final class AutomaticConfirmation {
             recordAXTimeout(reason: "AXPress_switch=-25204")
             return true
         }
-        if outcome == .attributeUnsupported {
-            pendingSwitch = nil
-            emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 1) + 1)
-            return true
-        }
+        // SwiftUI sidebar conversation buttons routinely return .attributeUnsupported (-25205)
+        // from AXPress even when the selection actually succeeds; fall through to confirmSwitch.
         let fastDeadline = afterPress + min(usesNativeLauncher ? 2.0 : 1.0, rules.switchSeconds)
         while !interrupted(), ProcessInfo.processInfo.systemUptime < fastDeadline {
             if confirmSwitch(session: selectedButton(in: outline)?.id) {
