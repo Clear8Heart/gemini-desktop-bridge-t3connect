@@ -12,10 +12,10 @@ fi
 mkdir -p "$support/backups"
 stage="$(mktemp -d "$target/.install.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-files=(state_machine.py server.py acp.py remote_acp.py doctor.py api_server.py)
+files=(state_machine.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py)
 for file in "${files[@]}"; do
   case "$file" in
-    acp.py|remote_acp.py|doctor.py|api_server.py) mode=700 ;;
+    acp.py|remote_acp.py|doctor.py|api_server.py|gemini_watchdog.py) mode=700 ;;
     *) mode=600 ;;
   esac
   /usr/bin/install -m "$mode" "$source_dir/$file" "$stage/$file"
@@ -29,6 +29,7 @@ verify_bridge() {
   "$directory/remote_acp.py" --help >/dev/null
   "$directory/doctor.py" --help >/dev/null
   "$directory/api_server.py" --help >/dev/null
+  "$directory/gemini_watchdog.py" --help >/dev/null
 }
 
 export PYTHONDONTWRITEBYTECODE=1

@@ -19,7 +19,7 @@ import acp
 import server
 import state_machine
 
-TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "doctor.py", "api_server.py")
+TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "doctor.py", "api_server.py", "gemini_watchdog.py")
 
 
 def file_hashes(directory):

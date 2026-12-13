@@ -4157,6 +4157,54 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertFalse(missing["running"])
         self.assertFalse(missing["overloaded"])
 
+    def test_gemini_watchdog_policy(self):
+        import gemini_watchdog as wd
+
+        healthy = {"running": True, "pid": 100, "cpu_percent": 5.0, "rss_mb": 400.0, "uptime_hours": 2.0, "overloaded": False}
+        aged = {"running": True, "pid": 100, "cpu_percent": 10.0, "rss_mb": 600.0, "uptime_hours": 19.0, "overloaded": False}
+        bloated = {"running": True, "pid": 100, "cpu_percent": 10.0, "rss_mb": 1300.0, "uptime_hours": 5.0, "overloaded": False}
+        wedged = {"running": True, "pid": 100, "cpu_percent": 98.0, "rss_mb": 900.0, "uptime_hours": 3.0, "overloaded": True}
+        idle_ping = {"ui_busy": False, "queued": 0, "ax_consecutive_timeouts": 0}
+        wedged_ping = {"ui_busy": False, "queued": 0, "ax_consecutive_timeouts": 3}
+
+        res = wd.evaluate_watchdog(healthy, idle_ping, 0, False, None, {}, 10000)
+        self.assertEqual(res["action"], "noop")
+        self.assertEqual(res["reason"], "healthy")
+
+        # Aged but bridge busy -> defer
+        res = wd.evaluate_watchdog(aged, idle_ping, 1, False, None, {}, 10000)
+        self.assertEqual(res["action"], "defer")
+        self.assertEqual(res["reason"], "bridge_busy")
+
+        # Aged and user active in frontmost Gemini -> defer
+        res = wd.evaluate_watchdog(aged, idle_ping, 0, True, 30.0, {}, 10000)
+        self.assertEqual(res["action"], "defer")
+        self.assertEqual(res["reason"], "user_active_in_gemini")
+
+        # Aged and idle -> restart (idle_rotation_uptime)
+        res = wd.evaluate_watchdog(aged, idle_ping, 0, False, None, {}, 10000)
+        self.assertEqual(res["action"], "restart")
+        self.assertEqual(res["reason"], "idle_rotation_uptime")
+
+        # Within cooldown -> noop
+        res2 = wd.evaluate_watchdog(bloated, idle_ping, 0, False, None, res["state"], 10500)
+        self.assertEqual(res2["action"], "noop")
+        self.assertEqual(res2["reason"], "cooldown")
+
+        # Bloated after cooldown -> restart (idle_rotation_memory)
+        res3 = wd.evaluate_watchdog(bloated, idle_ping, 0, True, 240.0, res["state"], 12000)
+        self.assertEqual(res3["action"], "restart")
+        self.assertEqual(res3["reason"], "idle_rotation_memory")
+
+        # Emergency freeze requires 2 consecutive wedged ticks
+        f1 = wd.evaluate_watchdog(wedged, wedged_ping, 2, True, 5.0, {}, 20000)
+        self.assertEqual(f1["action"], "noop")
+        self.assertEqual(f1["state"]["consecutive_freeze"], 1)
+        f2 = wd.evaluate_watchdog(wedged, wedged_ping, 2, True, 5.0, f1["state"], 20060)
+        self.assertEqual(f2["action"], "restart")
+        self.assertEqual(f2["reason"], "emergency_freeze")
+        self.assertEqual(f2["state"]["consecutive_freeze"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

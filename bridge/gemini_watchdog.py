@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Preventive idle-rotation and hard-freeze recovery watchdog for Gemini.app."""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import doctor
+import server
+
+GEMINI_APP_PATH = "/Applications/Gemini.app"
+GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
+STOP_FILE = Path.home() / ".gemini-watchdog.STOP"
+LOG_PATH = Path.home() / "Library/Logs/gemini-desktop-bridge.watchdog.log"
+MAX_LOG_BYTES = 2 * 1024 * 1024
+
+DEFAULT_POLICY = {
+    "max_uptime_hours": 18.0,
+    "rss_rotate_mb": 1200.0,
+    "rss_rotate_min_uptime_hours": 4.0,
+    "cooldown_s": 1800.0,
+    "frontmost_idle_s": 180.0,
+    "freeze_ax_timeouts": 3,
+    "freeze_consecutive_ticks": 2,
+}
+
+
+def state_path():
+    return server.SUPPORT / "watchdog-state.json"
+
+
+def load_state(path=None):
+    target = Path(path) if path else state_path()
+    if not target.is_file():
+        return {"consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {
+                "consecutive_freeze": int(data.get("consecutive_freeze", 0)),
+                "last_restart_at": float(data.get("last_restart_at", 0.0)),
+                "last_reason": data.get("last_reason"),
+                "restart_count": int(data.get("restart_count", 0)),
+            }
+    except (OSError, ValueError, TypeError):
+        pass
+    return {"consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None, "restart_count": 0}
+
+
+def save_state(state, path=None):
+    target = Path(path) if path else state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def log_line(message, log_file=None):
+    target = Path(log_file) if log_file else LOG_PATH
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and target.stat().st_size >= MAX_LOG_BYTES:
+            backup = target.with_name(target.name + ".1")
+            try:
+                backup.unlink()
+            except OSError:
+                pass
+            target.rename(backup)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(f"{ts} {message}\n")
+    except OSError:
+        pass
+
+
+def is_gemini_frontmost():
+    """Return True if Gemini.app is currently the frontmost macOS application."""
+    try:
+        front = subprocess.run(
+            ["/usr/bin/lsappinfo", "front"],
+            check=True, capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        if not front:
+            return False
+        info = subprocess.run(
+            ["/usr/bin/lsappinfo", "info", "-only", "bundleid", front],
+            check=True, capture_output=True, text=True, timeout=3,
+        ).stdout
+        return GEMINI_BUNDLE_ID in info
+    except Exception:
+        return False
+
+
+def hid_idle_seconds():
+    """Return macOS HID user idle duration in seconds, or None if unavailable."""
+    try:
+        out = subprocess.run(
+            ["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
+            check=True, capture_output=True, text=True, timeout=3,
+        ).stdout
+        match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', out)
+        if match:
+            return round(int(match.group(1)) / 1_000_000_000.0, 1)
+    except Exception:
+        pass
+    return None
+
+
+def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, idle_seconds, state, now, policy=None):
+    """Pure decision function for whether Gemini.app should be restarted."""
+    cfg = {**DEFAULT_POLICY, **(policy or {})}
+    next_state = dict(state)
+    next_state.setdefault("consecutive_freeze", 0)
+    next_state.setdefault("last_restart_at", 0.0)
+    next_state.setdefault("restart_count", 0)
+
+    if not proc or not proc.get("running") or not proc.get("pid"):
+        next_state["consecutive_freeze"] = 0
+        return {"action": "noop", "reason": "not_running", "state": next_state}
+
+    ax_timeouts = int((daemon_ping or {}).get("ax_consecutive_timeouts") or 0)
+    is_wedged = bool(proc.get("overloaded")) and ax_timeouts >= int(cfg["freeze_ax_timeouts"])
+    if is_wedged:
+        next_state["consecutive_freeze"] = int(next_state.get("consecutive_freeze", 0)) + 1
+    else:
+        next_state["consecutive_freeze"] = 0
+
+    last_restart_at = float(next_state.get("last_restart_at", 0.0))
+    cooldown_remaining = cfg["cooldown_s"] - (now - last_restart_at)
+    if last_restart_at > 0 and cooldown_remaining > 0:
+        return {
+            "action": "noop",
+            "reason": "cooldown",
+            "cooldown_remaining_s": round(cooldown_remaining, 1),
+            "state": next_state,
+        }
+
+    # Trigger B: sustained hard UI freeze (overloaded + consecutive AX IPC timeouts)
+    if next_state["consecutive_freeze"] >= int(cfg["freeze_consecutive_ticks"]):
+        next_state["consecutive_freeze"] = 0
+        next_state["last_restart_at"] = now
+        next_state["last_reason"] = "emergency_freeze"
+        next_state["restart_count"] = int(next_state.get("restart_count", 0)) + 1
+        return {
+            "action": "restart",
+            "reason": "emergency_freeze",
+            "detail": (
+                f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB "
+                f"uptime={proc.get('uptime_hours')}h ax_timeouts={ax_timeouts}"
+            ),
+            "state": next_state,
+        }
+
+    # Trigger A: preventive idle rotation before memory/XPC accumulation degrades UI
+    uptime = proc.get("uptime_hours")
+    rss_mb = float(proc.get("rss_mb") or 0.0)
+    aged = uptime is not None and uptime >= cfg["max_uptime_hours"]
+    bloated = uptime is not None and uptime >= cfg["rss_rotate_min_uptime_hours"] and rss_mb >= cfg["rss_rotate_mb"]
+    if not (aged or bloated):
+        return {"action": "noop", "reason": "healthy", "state": next_state}
+
+    ui_busy = bool((daemon_ping or {}).get("ui_busy"))
+    queued = int((daemon_ping or {}).get("queued") or 0)
+    if active_task_count > 0 or ui_busy or queued > 0:
+        return {
+            "action": "defer",
+            "reason": "bridge_busy",
+            "active_tasks": active_task_count,
+            "ui_busy": ui_busy,
+            "queued": queued,
+            "state": next_state,
+        }
+
+    if frontmost_gemini and (idle_seconds is None or idle_seconds < cfg["frontmost_idle_s"]):
+        return {
+            "action": "defer",
+            "reason": "user_active_in_gemini",
+            "idle_seconds": idle_seconds,
+            "state": next_state,
+        }
+
+    reason = "idle_rotation_uptime" if aged else "idle_rotation_memory"
+    next_state["last_restart_at"] = now
+    next_state["last_reason"] = reason
+    next_state["restart_count"] = int(next_state.get("restart_count", 0)) + 1
+    return {
+        "action": "restart",
+        "reason": reason,
+        "detail": f"cpu={proc.get('cpu_percent')}% rss={rss_mb}MB uptime={uptime}h",
+        "state": next_state,
+    }
+
+
+def restart_gemini(pid, app_path=GEMINI_APP_PATH):
+    """Gracefully terminate Gemini.app and relaunch it in the background (-g)."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.25)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    time.sleep(1.0)
+    subprocess.run(["/usr/bin/open", "-g", "-a", app_path], check=False, timeout=10)
+
+
+def run_once(*, dry_run=False, verbose=False):
+    if STOP_FILE.exists():
+        return {"action": "noop", "reason": "paused_by_stop_file"}
+    proc = doctor.check_gemini_process()
+    daemon_ping = server.invoke_daemon("ping", 2) or {}
+    tasks = doctor.check_tasks_and_events(limit_events=0)
+    active_count = len(tasks.get("active_tasks") or [])
+    frontmost = is_gemini_frontmost() if proc.get("running") else False
+    idle_s = hid_idle_seconds() if frontmost else None
+    prev_state = load_state()
+    now = time.time()
+    decision = evaluate_watchdog(
+        proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now
+    )
+    decision["gemini_process"] = proc
+    decision["daemon_ping"] = {
+        "status": daemon_ping.get("status"),
+        "allow": daemon_ping.get("allow"),
+        "ui_busy": daemon_ping.get("ui_busy"),
+        "queued": daemon_ping.get("queued"),
+        "ax_consecutive_timeouts": daemon_ping.get("ax_consecutive_timeouts"),
+    }
+    if not dry_run:
+        save_state(decision["state"])
+        if decision["action"] == "restart":
+            log_line(
+                f"RESTART pid={proc.get('pid')} reason={decision['reason']} {decision.get('detail', '')}"
+            )
+            restart_gemini(int(proc["pid"]))
+            log_line(f"RELAUNCHED reason={decision['reason']}")
+        elif verbose or decision["action"] == "defer" or decision["state"].get("consecutive_freeze", 0) > 0:
+            log_line(
+                f"CHECK action={decision['action']} reason={decision['reason']} "
+                f"freeze_ticks={decision['state'].get('consecutive_freeze', 0)} "
+                f"cpu={proc.get('cpu_percent')} rss={proc.get('rss_mb')} uptime={proc.get('uptime_hours')}"
+            )
+    return decision
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Gemini.app idle-rotation and freeze-recovery watchdog")
+    parser.add_argument("--dry-run", action="store_true", help="Evaluate without writing state or restarting")
+    parser.add_argument("--json", action="store_true", help="Print JSON output")
+    parser.add_argument("--verbose", action="store_true", help="Log every check even when noop")
+    parser.add_argument("--status", action="store_true", help="Show current watchdog state")
+    args = parser.parse_args(argv)
+    if args.status:
+        payload = {
+            "paused": STOP_FILE.exists(),
+            "state_file": str(state_path()),
+            "state": load_state(),
+            "gemini_process": doctor.check_gemini_process(),
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    result = run_once(dry_run=args.dry_run, verbose=args.verbose)
+    if args.json or args.dry_run:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
