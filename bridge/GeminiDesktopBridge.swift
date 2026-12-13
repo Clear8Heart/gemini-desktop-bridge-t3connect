@@ -3168,9 +3168,14 @@ final class Gemini {
             throw BridgeError("draft_present", "Finish or clear the unsent draft in Gemini first.")
         }
         func checkTarget() throws {
-            guard conversationMatches() else {
-                throw BridgeError("composer_changed", "Gemini switched conversations before the message could be sent.")
+            if conversationMatches() { return }
+            let grace = min(1.5, max(0, request.deadline - Date().timeIntervalSince1970))
+            if grace > 0, (try? waitFor("composer_changed", "Gemini switched conversations before the message could be sent.", seconds: grace) {
+                conversationMatches() ? true : nil
+            }) != nil {
+                return
             }
+            throw BridgeError("composer_changed", "Gemini switched conversations before the message could be sent.")
         }
         func restoreComposer() throws {
             try activateGemini()
