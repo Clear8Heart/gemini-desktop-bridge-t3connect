@@ -1264,7 +1264,7 @@ class Agent:
             poll_started = time.monotonic()
             try:
                 result = (
-                    server.get_result(task_id, cancelled=cancelled, long_poll_ms=2000)
+                    server.get_result(task_id, cancelled=cancelled, long_poll_ms=5000)
                     if use_long_poll
                     else server.get_result(task_id, cancelled=cancelled)
                 )
@@ -1274,7 +1274,7 @@ class Agent:
                 interval = 0.5
                 continue
             elapsed = time.monotonic() - poll_started
-            interval = max(0.2, 2.0 - elapsed) if use_long_poll else 2
+            interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
             if result["status"] == "completed" and not cancelled.is_set():
                 with server.journal(wait_seconds=UI_QUEUE_SECONDS) as db:
                     item = server.read_task(db, task_id)
@@ -1297,7 +1297,7 @@ class Agent:
             poll_started = time.monotonic()
             try:
                 result = (
-                    server.get_result(task_id, cancelled=cancelled, long_poll_ms=2000)
+                    server.get_result(task_id, cancelled=cancelled, long_poll_ms=5000)
                     if use_long_poll
                     else server.get_result(task_id, cancelled=cancelled)
                 )
@@ -1305,7 +1305,7 @@ class Agent:
                 interval = 0.5
                 continue
             elapsed = time.monotonic() - poll_started
-            interval = max(0.2, 2.0 - elapsed) if use_long_poll else 2
+            interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
             status = result["status"]
             if status in server.TERMINAL or status == "timed_out":
                 if status == "completed" and not cancelled.is_set():
@@ -1497,7 +1497,7 @@ class Agent:
                 poll_started = time.monotonic()
                 try:
                     if use_long_poll:
-                        result = server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled, long_poll_ms=2000)
+                        result = server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled, long_poll_ms=5000)
                     else:
                         result = server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled)
                     binding = binding or result.get("binding_id")
@@ -1506,7 +1506,7 @@ class Agent:
                     interval = 0.5
                     continue
                 elapsed = time.monotonic() - poll_started
-                interval = max(0.2, 2.0 - elapsed) if use_long_poll else 2
+                interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
                 label = {
                     "running": "Gemini Desktop is running",
                     "submission_unknown": verifying,

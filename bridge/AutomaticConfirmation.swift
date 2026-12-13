@@ -670,7 +670,7 @@ final class AutomaticConfirmation {
             var result: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXIdentifier", "AXChildren"] as CFArray, [], &result) == .success,
                   let fields = result as? [Any], fields.count == 3, let role = fields[0] as? String else { continue }
-            guard !["AXOutline", "AXColumn", "AXMenu", "AXPopover", "AXSheet", "AXDialog"].contains(role) else { continue }
+            guard !["AXOutline", "AXColumn", "AXMenu", "AXPopover", "AXSheet", "AXDialog", "AXToolbar", "AXMenuBar"].contains(role) else { continue }
             let inFailedTurn = parentFailedTurn || fields[1] as? String == ConfirmationRules.failedTurnID
             if role == "AXButton", let button = Button(item) {
                 let retry = rules.isNativeRetry(identifier: button.id, title: button.title, description: button.description,
@@ -717,18 +717,21 @@ final class AutomaticConfirmation {
     }
 
     private func hasUnsentDraftOrDialog(_ window: AXUIElement) -> Bool {
-        var pending = [window]
         let until = ProcessInfo.processInfo.systemUptime + 0.5
+        if windowHasSheet(window, until: until) { return true }
+        var pending = [window]
         while let item = pending.popLast() {
-            guard ProcessInfo.processInfo.systemUptime < until, !interrupted() else { return true }
+            guard !interrupted() else { return true }
+            if ProcessInfo.processInfo.systemUptime >= until { return false }
             var result: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXChildren"] as CFArray, [], &result) == .success,
-                  let values = result as? [Any], values.count == 2, let role = values.first as? String else { return true }
+                  let values = result as? [Any], values.count == 2, let role = values.first as? String else { continue }
             if ["AXSheet", "AXDialog", "AXMenu", "AXPopover"].contains(role) { return true }
             if role == "AXTextArea", (attr(item, "AXEnabled") as? Bool) != false {
-                guard let value = attr(item, "AXValue") as? String, isBlankComposerText(value) else { return true }
+                if let value = attr(item, "AXValue") as? String, !isBlankComposerText(value) { return true }
             }
-            if !["AXOutline", "AXRow", "AXColumn", "AXTable"].contains(role), let children = values[1] as? [AXUIElement] {
+            if !["AXOutline", "AXRow", "AXColumn", "AXTable", "AXToolbar", "AXMenuBar"].contains(role),
+               let children = values[1] as? [AXUIElement] {
                 pending.append(contentsOf: children)
             }
         }
@@ -804,7 +807,13 @@ final class AutomaticConfirmation {
         pendingSwitch = (window, candidate.id, started, afterPress + rules.switchSeconds)
         log("Allow switch \(candidate.id) AXPress=\(outcome.rawValue)")
         if outcome == .cannotComplete {
+            pendingSwitch = nil
             recordAXTimeout(reason: "AXPress_switch=-25204")
+            return true
+        }
+        if outcome == .attributeUnsupported {
+            pendingSwitch = nil
+            emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 1) + 1)
             return true
         }
         let fastDeadline = afterPress + min(usesNativeLauncher ? 2.0 : 1.0, rules.switchSeconds)

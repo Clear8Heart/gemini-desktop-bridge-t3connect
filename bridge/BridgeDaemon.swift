@@ -824,7 +824,7 @@ final class BridgeDaemon {
             let axTriggered = axEventPending && backoffRemaining <= 0
             let urgentAllow = (allow.hasPendingSwitch || confirmations.reservesWindow) && backoffRemaining <= 0
             let sinceAllow = ProcessInfo.processInfo.systemUptime - lastAllowScanAt
-            let normalInterval: TimeInterval = usesNativeLauncher ? (hasPins ? 1.5 : 5) : 0.60
+            let normalInterval: TimeInterval = usesNativeLauncher ? (hasPins ? 1.5 : 5.0) : (hasPins ? 1.2 : 3.0)
             let allowInterval: TimeInterval = axTriggered ? 0.15 : (urgentAllow ? 0.25 : normalInterval)
             let allowPreemptsNormal = !draining && backoffRemaining <= 0 && sinceAllow >= allowInterval
             if !highPriorityQueue.isEmpty {
@@ -857,10 +857,12 @@ final class BridgeDaemon {
                         allowDeadline = ProcessInfo.processInfo.systemUptime + 24
                     } else if hasPins && unbound != nil {
                         allowDeadline = ProcessInfo.processInfo.systemUptime + 12
-                    } else if hasPins || urgentAllow {
+                    } else if urgentAllow {
                         allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 4.0 : 2.0)
+                    } else if hasPins {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 8.0 : 5.0)
                     } else {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 8.0 : 4.0)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 8.0)
                     }
                 } else {
                     allowDeadline = nil
