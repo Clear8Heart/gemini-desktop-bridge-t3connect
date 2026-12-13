@@ -111,7 +111,7 @@ func nativeHealth(deadline: TimeInterval) -> [String: Any] {
 }
 
 struct Request: Decodable {
-    let action: String
+    var action: String
     let mode: String?
     let model: String?
     let modelSelectorLabel: String?
@@ -146,9 +146,14 @@ struct Request: Decodable {
     let inputQuestion: String?
     let inputOptions: [String]?
     let inputChoice: String?
+    let inputChoices: [String]?
     let windowTitle: String?
     let limit: Int?
-    let deadline: TimeInterval
+    let watchPriority: Int?
+    let watchTTL: Double?
+    let sinceVersion: UInt64?
+    var skipBaselineScan: Bool?
+    var deadline: TimeInterval
 }
 
 struct BridgeError: Error {
@@ -372,10 +377,9 @@ func isGeminiWaitingForInputStatus(_ text: String) -> Bool {
     let normalized = normalizedPrompt(MarkdownReply.cleanAX(text))
     let compact = normalized.replacingOccurrences(of: #"[，。！？,.!?…]"#, with: "", options: .regularExpression)
     let lower = compact.lowercased()
-    return lower == "waiting for input" ||
-        lower == "waiting for your input" ||
-        compact.replacingOccurrences(of: " ", with: "") == "正在等待输入" ||
-        compact.replacingOccurrences(of: " ", with: "") == "等待输入"
+    let tight = compact.replacingOccurrences(of: " ", with: "")
+    return ["waiting for input", "waiting for your input", "needs input", "needs your input", "input required"].contains(lower) ||
+        ["正在等待输入", "等待输入", "需要输入", "需要输入内容", "需要輸入", "需要輸入內容", "等待确认", "等待確認"].contains(tight)
 }
 
 func isGeminiThinkingStatus(_ text: String) -> Bool {
@@ -719,7 +723,8 @@ enum SidebarTaskStatus {
         switch suffix.dropFirst().trimmingCharacters(in: .whitespaces).lowercased() {
         case "进行中", "正在运行", "正在启动", "in progress", "running", "starting": self = .running
         case "准备就绪", "已完成", "ready", "completed", "done": self = .ready
-        case "需要注意", "需要确认", "needs attention", "attention required": self = .attention
+        case "需要注意", "需要确认", "需要输入", "需要输入内容", "需要輸入", "需要輸入內容",
+             "needs attention", "attention required", "needs input", "input required": self = .attention
         case "失败", "任务失败", "已取消", "failed", "canceled", "cancelled": self = .failed
         default: self = .unlabelled
         }

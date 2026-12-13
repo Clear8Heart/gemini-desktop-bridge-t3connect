@@ -92,10 +92,16 @@ extension Gemini {
         return labels(item).contains { matchesBoundPromptText($0, prompt: prompt) }
     }
 
+    private static let taskPromptLeafRoles: Set<String> = [
+        "AXStaticText", "AXButton", "AXImage", "AXScrollBar", "AXLink",
+        "AXCheckBox", "AXTextField", "AXTextArea", "AXMenuButton"
+    ]
+
     func taskPromptHeading(in element: AXUIElement, until deadline: TimeInterval, depth: Int = 0, preloadedChildren: [AXUIElement]? = nil) -> AXUIElement? {
         guard depth < 4, !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
         let children = preloadedChildren ?? (attr(element, "AXChildren") as? [AXUIElement] ?? [])
-        let leafRoles: Set<String> = ["AXStaticText", "AXButton", "AXImage", "AXScrollBar", "AXLink", "AXCheckBox", "AXTextField", "AXTextArea", "AXMenuButton"]
+        let leafRoles = Self.taskPromptLeafRoles
+        let canDescendAtDepth2 = depth == 2 && children.count == 1
         for child in children {
             guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
             if depth < 2 {
@@ -112,10 +118,20 @@ extension Gemini {
                 let role: String
                 let ident: String
                 let grandChildren: [AXUIElement]?
-                if let vals = batchAttrs(child, ["AXRole", "AXIdentifier", "AXChildren"]) {
+                if canDescendAtDepth2 {
+                    if let vals = batchAttrs(child, ["AXRole", "AXIdentifier", "AXChildren"]) {
+                        role = vals[0] as? String ?? ""
+                        ident = vals[1] as? String ?? ""
+                        grandChildren = vals[2] as? [AXUIElement] ?? []
+                    } else {
+                        role = label(child, "AXRole")
+                        ident = role == "AXHeading" ? label(child, "AXIdentifier") : ""
+                        grandChildren = nil
+                    }
+                } else if let vals = batchAttrs(child, ["AXRole", "AXIdentifier"]) {
                     role = vals[0] as? String ?? ""
                     ident = vals[1] as? String ?? ""
-                    grandChildren = vals[2] as? [AXUIElement] ?? []
+                    grandChildren = nil
                 } else {
                     role = label(child, "AXRole")
                     ident = role == "AXHeading" ? label(child, "AXIdentifier") : ""
@@ -124,7 +140,7 @@ extension Gemini {
                 if role == "AXHeading" {
                     if children.count == 1 || ident.hasPrefix("userMessage.") ||
                         isPrompt(child, marker: "[Gemini Bridge ") { return child }
-                } else if children.count == 1 && !leafRoles.contains(role),
+                } else if canDescendAtDepth2 && !leafRoles.contains(role),
                           let heading = taskPromptHeading(in: child, until: deadline, depth: depth + 1, preloadedChildren: grandChildren) {
                     return heading
                 }
@@ -553,7 +569,7 @@ extension Gemini {
         func switchToTarget(in window: AXUIElement, seconds: TimeInterval) throws {
             try yieldToSubmission()
             var target = knownTarget.flatMap { CFEqual(window, main) && label($0, "AXIdentifier") == id ? $0 : nil }
-                ?? sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 10 : nil)
+                ?? sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 24 : nil)
             if target == nil {
                 if openConversationDeepLink(id, in: window, seconds: seconds) { return }
                 if try selectFromSearch(id, in: window) { return }
@@ -567,13 +583,20 @@ extension Gemini {
                 throw BridgeError("conversation_not_found", "Gemini did not expose the bound task in the sidebar or search. Open the original task in Gemini Desktop.")
             }
             try yieldToSubmission()
-            guard label(target, "AXIdentifier") == id else {
+            let targetFields = batchAttrs(target, ["AXIdentifier", "AXDescription", "AXTitle"])
+            let targetID = targetFields.map { $0[0] as? String ?? "" } ?? label(target, "AXIdentifier")
+            guard targetID == id else {
                 throw BridgeError(code, "The target sidebar row changed before selection.")
             }
+            let targetDesc = targetFields.map { $0[1] as? String ?? "" } ?? label(target, "AXDescription")
+            let targetTitle = targetFields.map { $0[2] as? String ?? "" } ?? label(target, "AXTitle")
+            let expectedTitle = normalizedSidebarTitle(targetDesc.isEmpty ? targetTitle : targetDesc)
             try press(target, verifyEffect: true)
             _ = try waitFor(code, "Gemini did not confirm the bound conversation was selected.", seconds: seconds) {
-                guard let current = self.mainWindow(), CFEqual(current, window) else { return nil as Bool? }
-                return self.isSelected(id, in: current, target: target) ? true : nil
+                if !expectedTitle.isEmpty, normalizedWindowTitle(label(window)) == expectedTitle {
+                    return true
+                }
+                return self.isSelected(id, in: window, target: target) ? true : nil
             } as Bool
         }
         do {
@@ -591,6 +614,20 @@ extension Gemini {
 
     func checkSwitchControls(in main: AXUIElement) throws {
         try yieldToSubmission()
+        if !app.isActive {
+            if let sheets = attr(main, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
+                throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
+            }
+            if let children = attr(main, "AXChildren") as? [AXUIElement] {
+                for child in children {
+                    let role = label(child, "AXRole")
+                    if ["AXSheet", "AXDialog", "AXPopover", "AXMenu"].contains(role) {
+                        throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
+                    }
+                }
+            }
+            return
+        }
         let controls = nodesWithRoles(main, skipRows: true, deadline: request.deadline, interrupted: shouldYield)
         try yieldToSubmission()
         guard !controls.isEmpty else { throw BridgeError("window_unavailable", "Gemini's controls are unavailable.") }

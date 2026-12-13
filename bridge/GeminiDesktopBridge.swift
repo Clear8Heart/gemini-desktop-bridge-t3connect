@@ -3,6 +3,9 @@ import Carbon
 import ApplicationServices
 import CryptoKit
 
+private let uiDiagThrottleLock = NSLock()
+private var uiDiagLastDump: [String: TimeInterval] = [:]
+
 final class Gemini {
     let request: Request
     let armedURL: URL
@@ -45,7 +48,11 @@ final class Gemini {
         }
         root = AXUIElementCreateApplication(app.processIdentifier)
         let isSubmit = request.action == "submit"
-        AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 8.0 : (needsForeground || isSubmit ? 2.5 : 1.3))
+        let isReadOnlyAX = ["query", "snapshot", "discover", "shared-folders"].contains(request.action)
+        let axTimeout: Float = usesNativeLauncher
+            ? (isReadOnlyAX ? 2.0 : 8.0)
+            : (needsForeground || isSubmit ? 2.5 : 1.3)
+        AXUIElementSetMessagingTimeout(root, axTimeout)
         let startupRemaining: TimeInterval = (usesNativeLauncher ? app.launchDate.map { max(0, 50 - Date().timeIntervalSince($0)) } : nil) ?? 0
         if usesNativeLauncher && request.action == "query", startupRemaining > 5 {
             throw BridgeError("app_starting", "Gemini is starting. Bridge will check the original task again.")
@@ -89,10 +96,10 @@ final class Gemini {
     func yieldToSubmission() throws {
         try checkCancellation()
         if ["query", "snapshot"].contains(request.action), Date().timeIntervalSince1970 >= request.deadline {
-            throw BridgeError("ui_deadline", "Gemini did not finish the requested read in time.")
+            throw BridgeError("ui_deadline", "Gemini did not finish the requested read in time (stage=\(queryStage)).")
         }
         if shouldYield() {
-            throw BridgeError("submission_pending", "A Gemini submission is waiting for the window.")
+            throw BridgeError("submission_pending", "A Gemini submission is waiting for the window (stage=\(queryStage)).")
         }
     }
 
@@ -141,6 +148,14 @@ final class Gemini {
             "model_control_missing", "window_unavailable", "ax_control_unavailable"
         ]
         guard diagCodes.contains(code) else { return }
+        let diagKey = "\(request.action)|\(code)"
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        uiDiagThrottleLock.lock()
+        let lastDump = uiDiagLastDump[diagKey] ?? -.infinity
+        let shouldDump = nowUptime - lastDump >= 60.0
+        if shouldDump { uiDiagLastDump[diagKey] = nowUptime }
+        uiDiagThrottleLock.unlock()
+        guard shouldDump else { return }
         let interestingRoles: Set<String> = [
             "AXButton", "AXPopUpButton", "AXMenuButton", "AXMenu", "AXMenuItem", "AXTextArea", "AXSheet"
         ]
@@ -259,6 +274,7 @@ final class Gemini {
     }
 
     var cachedMainWindow: AXUIElement?
+    var queryStage = "init"
 
     func mainWindow() -> AXUIElement? {
         if let cached = cachedMainWindow {

@@ -272,3 +272,60 @@ class BridgeProtocolTest(unittest.TestCase):
         handler.do_POST()
         self.assertEqual(errors, [(api_server.HTTPStatus.TOO_MANY_REQUESTS, "queue_full")])
         self.assertEqual(state.limiter.check_and_record("full")[0], True)
+
+    def test_sessions_endpoint_scope_validation_and_lookup(self):
+        import server as bridge_server
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            orig_support = bridge_server.SUPPORT
+            orig_db = getattr(bridge_server, "DB", None)
+            bridge_server.SUPPORT = tmp_path
+            if orig_db is not None:
+                bridge_server.DB = tmp_path / "tasks.sqlite3"
+            try:
+                b1 = "gemini-111111111111111111111111"
+                with bridge_server.journal() as db:
+                    bridge_server.save_conversation(db, {
+                        "binding_id": b1, "title": "T1",
+                        "messages": [{"role": "user", "text": "u1"}, {"role": "assistant", "text": "a1"}],
+                        "sync_cursor": [{"role": "user", "text": "u1"}],
+                    })
+                    bridge_server.save(db, {
+                        "task_id": "t-1", "binding_id": b1, "status": "completed",
+                        "reply": "a1", "acp_delivered": False, "created_at": 100.0, "updated_at": 101.0,
+                    })
+                state = api_server.ApiState(
+                    sock_path=tmp_path / "unused.sock",
+                    keys={"api_key": "k_full", "chat_only_key": "k_chat"},
+                    sessions=api_server.SessionStore(tmp_path / "sessions.json"),
+                    limiter=api_server.RateLimiter(rpm=60, rph=600),
+                )
+
+                def call_get(path, token):
+                    handler = object.__new__(api_server.GeminiApiHandler)
+                    handler.state = state
+                    handler.path = path
+                    handler.headers = mock.MagicMock()
+                    handler.headers.get.side_effect = lambda k, d=None: {"Authorization": f"Bearer {token}"}.get(k, d)
+                    out = []
+                    handler._send_json = lambda status, payload: out.append((int(status), payload))
+                    handler._send_error = lambda status, msg, err_type="invalid_request_error", code=None, extra_headers=None: out.append((int(status), {"error": msg, "code": code}))
+                    handler.do_GET()
+                    return out[0]
+
+                self.assertEqual(call_get("/v1/sessions", "k_chat")[0], 403)
+                self.assertEqual(call_get(f"/v1/sessions/{b1}", "k_chat")[0], 403)
+                self.assertEqual(call_get("/v1/sessions/not-a-valid-id", "k_full")[0], 400)
+                self.assertEqual(call_get("/v1/sessions/gemini-999999999999999999999999", "k_full")[0], 404)
+                code, body = call_get(f"/v1/sessions/{b1}", "k_full")
+                self.assertEqual(code, 200)
+                self.assertEqual(body["binding_id"], b1)
+                self.assertEqual(body["unsynced_count"], 1)
+                self.assertEqual(body["latest_task"]["task_id"], "t-1")
+                code_all, body_all = call_get("/v1/sessions", "k_full")
+                self.assertEqual(code_all, 200)
+                self.assertEqual(len(body_all["data"]), 1)
+            finally:
+                bridge_server.SUPPORT = orig_support
+                if orig_db is not None:
+                    bridge_server.DB = orig_db

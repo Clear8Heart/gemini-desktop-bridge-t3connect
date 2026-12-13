@@ -58,13 +58,14 @@ extension Gemini {
         return siblings[index + 1]
     }
 
-    func sharedFolderMenu(in main: AXUIElement) -> AXUIElement? {
-        pickerElements(in: main).first {
-            label($0, "AXRole") == "AXMenu" && nodes($0).contains {
+    func sharedFolderMenu(in main: AXUIElement, preloadedControls: [(AXUIElement, String)]? = nil) -> AXUIElement? {
+        let controls = preloadedControls ?? pickerControls(in: main)
+        return controls.first { element, role in
+            role == "AXMenu" && nodes(element).contains {
                 label($0, "AXIdentifier") == "performAction" &&
                 !Set(labels($0)).isDisjoint(with: ["添加新文件夹…", "Add new folder…", "Add New Folder…", "Add new folder..."])
             }
-        }
+        }?.0
     }
 
     func recoverSubmissionMenu<T>(_ codes: Set<String>, canRetry: () -> Bool = { true },
@@ -78,8 +79,9 @@ extension Gemini {
         }
     }
 
-    func closeSharedFolderMenu(in main: AXUIElement) throws {
-        guard let menu = sharedFolderMenu(in: main) else { return }
+    @discardableResult
+    func closeSharedFolderMenu(in main: AXUIElement, preloadedControls: [(AXUIElement, String)]? = nil) throws -> Bool {
+        guard let menu = sharedFolderMenu(in: main, preloadedControls: preloadedControls) else { return false }
         let code = "folder_menu_still_open"
         let detail = "Gemini did not close the shared folder menu."
         try checkCancellation()
@@ -91,13 +93,14 @@ extension Gemini {
             _ = try waitFor(code, detail, seconds: 0.6, closed)
         } catch let error as BridgeError where error.code == code {
             try activateGemini()
-            guard let remaining = sharedFolderMenu(in: main) else { return }
+            guard let remaining = sharedFolderMenu(in: main) else { return true }
             guard CFEqual(remaining, menu), window().map({ CFEqual($0, main) }) == true,
                   openPanel() == nil else { throw error }
             try checkForSheet(pickerElements(in: main))
             try key(53)
             _ = try waitFor(code, detail, seconds: 2, closed)
         }
+        return true
     }
 
     func openSharedFolderMenu(in main: AXUIElement) throws -> AXUIElement {
@@ -700,10 +703,15 @@ extension Gemini {
         let selected: Bool
     }
 
+    private static let pickerLeafRoles: Set<String> = [
+        "AXScrollBar", "AXImage", "AXSplitter", "AXStaticText"
+    ]
+
     func pickerControls(in rootElement: AXUIElement, deadline: TimeInterval? = nil) -> [(AXUIElement, String)] {
         let limit = deadline ?? request.deadline
         var result: [(AXUIElement, String)] = []
         var stack: [(AXUIElement, Int)] = [(rootElement, 0)]
+        let leafRoles = Self.pickerLeafRoles
         while let (element, depth) = stack.popLast() {
             guard depth < 12, !shouldYield(), Date().timeIntervalSince1970 < limit else { break }
             let role: String
@@ -717,7 +725,7 @@ extension Gemini {
             }
             guard !["AXOutline", "AXRow", "AXTable"].contains(role) else { continue }
             result.append((element, role))
-            if depth + 1 < 12 {
+            if depth + 1 < 12 && !leafRoles.contains(role) {
                 for child in children.reversed() {
                     stack.append((child, depth + 1))
                 }
@@ -1032,22 +1040,29 @@ extension Gemini {
             if !retainPickerCopies { removePickerCopies() }
         }
         let continuing = request.continueMarker != nil || request.conversationID != nil
+        var focusedMain: AXUIElement?
         if let conversationID = request.nativeConversationID {
-            try selectTaskForTracking(conversationID, in: focusMainWindow())
+            var targetWindow = try focusMainWindow()
+            try selectTaskForTracking(conversationID, in: targetWindow)
             if request.restartNativeRecovery == true, request.recoveryAfter != nil {
                 try verifyNativeRecovery()
                 try restartGeminiForRecovery(in: focusMainWindow(), conversationID: conversationID)
-                try selectTaskForTracking(conversationID, in: focusMainWindow())
+                targetWindow = try focusMainWindow()
+                try selectTaskForTracking(conversationID, in: targetWindow)
                 recordSubmissionStage("recovery_restart")
             }
+            focusedMain = targetWindow
         } else if let continueMarker = request.continueMarker {
             try prepareContinuation(continueMarker)
         } else {
             try prepareComposer()
         }
         recordSubmissionStage("window_and_selection")
-        let main = try focusMainWindow()
-        try closeSharedFolderMenu(in: main)
+        let main = try focusedMain ?? focusMainWindow()
+        var beforeControls = pickerControls(in: main)
+        if try closeSharedFolderMenu(in: main, preloadedControls: beforeControls) {
+            beforeControls = pickerControls(in: main)
+        }
         let bound = request.conversationID != nil
         func sidebarSelection(until: TimeInterval?) -> String? {
             sidebarOutline(main, until: until).flatMap { selectedSidebarRow($0, until: until) }
@@ -1064,23 +1079,38 @@ extension Gemini {
             }
             return sidebarSelection(until: until) == originalSelection
         }
-        func stopButtonPresent() -> Bool {
-            button(pickerElements(in: main), ["stop_button"]) != nil
+        func hasStopButton(in controls: [(AXUIElement, String)]) -> Bool {
+            let candidates = controls.compactMap { ($0.1 == "AXButton" || $0.1.isEmpty) ? $0.0 : nil }
+            return button(candidates, ["stop_button"]) != nil
         }
-        if stopButtonPresent() {
+        if hasStopButton(in: beforeControls) {
             // A long Gemini turn can still be streaming while the bridge has no task to
             // track. Wait for it to finish instead of failing the new message outright.
             let idleSeconds = min(600, max(0, request.deadline - Date().timeIntervalSince1970 - 5))
             _ = try? waitFor("composer_busy", "Gemini is still running in the target conversation.",
-                             seconds: idleSeconds) { stopButtonPresent() ? nil : true }
-            guard !stopButtonPresent() else {
+                             seconds: idleSeconds) {
+                let latest = self.pickerControls(in: main)
+                if !hasStopButton(in: latest) {
+                    beforeControls = latest
+                    return true
+                }
+                return nil
+            }
+            guard !hasStopButton(in: beforeControls) else {
                 throw BridgeError("composer_busy", "Gemini is still running in the target conversation.")
             }
         }
-        let before = pickerElements(in: main)
-        try checkForSheet(before)
-        let originalInput = try waitFor("composer_changed", "Gemini did not expose the target task composer.", seconds: 12) {
-            conversationMatches() ? self.composer(self.pickerElements(in: main)) : nil
+        if beforeControls.contains(where: { $0.1 == "AXSheet" }) {
+            throw BridgeError("gemini_dialog", "Gemini has an open dialog. Review it in Gemini, then query the same task.")
+        }
+        let beforeTextAreas = beforeControls.compactMap { $0.1 == "AXTextArea" ? $0.0 : nil }
+        let originalInput: AXUIElement
+        if conversationMatches(), let immediateInput = composer(beforeTextAreas) {
+            originalInput = immediateInput
+        } else {
+            originalInput = try waitFor("composer_changed", "Gemini did not expose the target task composer.", seconds: 12) {
+                conversationMatches() ? self.composer(self.pickerControls(in: main).compactMap { $0.1 == "AXTextArea" ? $0.0 : nil }) : nil
+            }
         }
         guard isBlankComposerText(label(originalInput, "AXValue")) else {
             throw BridgeError("draft_present", "Finish or clear the unsent draft in Gemini first.")
@@ -1114,12 +1144,67 @@ extension Gemini {
         }
         let matchText = normalizedPrompt(message)
         let countDeadline = request.deadline - 2
-        let history = bound ? self.items(skipRows: true) : []
+        func recentMessageRowsFast(in window: AXUIElement, until deadline: TimeInterval) -> [AXUIElement] {
+            var level = [(window, false)]
+            for _ in 0..<10 {
+                var next: [(AXUIElement, Bool)] = []
+                for (item, inScroll) in level {
+                    guard Date().timeIntervalSince1970 < deadline else { return [] }
+                    guard let fields = batchAttrs(item, ["AXRole", "AXChildren"]),
+                          fields.count == 2,
+                          let role = fields[0] as? String,
+                          let children = fields[1] as? [AXUIElement], !children.isEmpty else { continue }
+                    guard ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXTable", "AXList", "AXUnknown"].contains(role) else { continue }
+                    if inScroll, ["AXGroup", "AXTable", "AXList"].contains(role) {
+                        var rows: [AXUIElement] = []
+                        for child in children.reversed() {
+                            guard Date().timeIntervalSince1970 < deadline else { break }
+                            if label(child, "AXRole") == "AXRow" {
+                                rows.append(child)
+                                if rows.count >= 24 { break }
+                            }
+                        }
+                        if !rows.isEmpty {
+                            return rows.reversed()
+                        }
+                    }
+                    next.append(contentsOf: children.map { ($0, inScroll || role == "AXScrollArea") })
+                }
+                if next.isEmpty { break }
+                level = next
+            }
+            return []
+        }
+        var baseline: [String: Any] = [:]
+        var usedFastBaseline = false
+        if bound && request.skipBaselineScan == true
+            && request.recoverStalledTurn != true
+            && request.recoveryAfter == nil
+            && (request.files ?? []).isEmpty {
+            usedFastBaseline = true
+            if let prevID = request.previousPromptID, !prevID.isEmpty {
+                baseline["previousPromptID"] = prevID
+            }
+            if let prevText = request.previousPromptText, !prevText.isEmpty {
+                baseline["previousPromptText"] = prevText
+            }
+        } else if bound && request.recoverStalledTurn != true && request.recoveryAfter == nil && (request.files ?? []).isEmpty {
+            let fastDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 6.0 : 2.0))
+            let recentRows = recentMessageRowsFast(in: main, until: fastDeadline)
+            if !recentRows.isEmpty,
+               let fastAnchor = try? submissionAnchor(prompt: matchText, in: recentRows, until: fastDeadline, assumeRows: true),
+               fastAnchor["previousPromptID"] != nil || fastAnchor["previousPromptText"] != nil {
+                baseline = fastAnchor
+                usedFastBaseline = true
+            }
+        }
+        let history = (bound && !usedFastBaseline) ? self.items(skipRows: true) : []
         if request.recoverStalledTurn == true {
             try verifyRecoveryTail(in: history, prompt: matchText, until: countDeadline)
         }
-        var baseline: [String: Any] = bound && request.recoveryAfter == nil
-            ? try submissionAnchor(prompt: matchText, in: history, until: countDeadline) : [:]
+        if bound && request.recoveryAfter == nil && !usedFastBaseline {
+            baseline = try submissionAnchor(prompt: matchText, in: history, until: countDeadline)
+        }
         if request.recoveryAfter != nil { try verifyNativeRecovery() }
         if bound, !(request.files ?? []).isEmpty {
             for row in history.reversed() where label(row, "AXRole") == "AXRow" {

@@ -371,6 +371,91 @@ class GeminiApiHandler(BaseHTTPRequestHandler):
             ]
             self._send_json(HTTPStatus.OK, {"object": "list", "data": models})
             return
+        if path == "/v1/sessions" or path.startswith("/v1/sessions/"):
+            scope = self._require_auth()
+            if scope is None:
+                return
+            if scope != "full":
+                self._send_error(HTTPStatus.FORBIDDEN, "Session inspection requires a full-scope API key.", "permission_error", "insufficient_scope")
+                return
+            target = path[len("/v1/sessions/"):].strip("/") if path.startswith("/v1/sessions/") else ""
+            if target and not re.fullmatch(r"gemini-[a-f0-9]{24}", target):
+                self._send_error(HTTPStatus.BAD_REQUEST, f"Invalid session binding ID: {target}", "invalid_request_error", "invalid_session_id")
+                return
+            try:
+                bridge_dir = str(Path(__file__).resolve().parent)
+                if bridge_dir not in sys.path:
+                    sys.path.insert(0, bridge_dir)
+                import server as bridge_server
+                with bridge_server.read_journal() as db:
+                    if db is None:
+                        self._send_json(HTTPStatus.OK, {"object": "list", "data": []})
+                        return
+                    convs = {}
+                    latest_by_binding = {}
+                    if target:
+                        row = db.execute("SELECT id, item FROM conversation WHERE id=?", (target,)).fetchone()
+                        if row:
+                            convs[row[0]] = json.loads(row[1])
+                        trow = db.execute(
+                            "SELECT id, active, item FROM task WHERE json_extract(item, '$.binding_id')=? ORDER BY rowid DESC LIMIT 1",
+                            (target,),
+                        ).fetchone()
+                        if trow:
+                            item = json.loads(trow[2])
+                            latest_by_binding[target] = {
+                                "task_id": item.get("task_id") or trow[0],
+                                "active": bool(trow[1]),
+                                "status": item.get("status"),
+                                "phase": item.get("phase"),
+                                "code": item.get("code"),
+                                "acp_delivered": bool(item.get("acp_delivered")),
+                                "acp_track_detached": bool(item.get("acp_track_detached")),
+                                "updated_at": item.get("updated_at") or item.get("submitted_at"),
+                            }
+                    else:
+                        for cid, raw in db.execute("SELECT id, item FROM conversation"):
+                            convs[cid] = json.loads(raw)
+                        for tid, active, raw in db.execute("SELECT id, active, item FROM task ORDER BY rowid DESC LIMIT 200"):
+                            item = json.loads(raw)
+                            bid = item.get("binding_id")
+                            if bid and bid not in latest_by_binding:
+                                latest_by_binding[bid] = {
+                                    "task_id": item.get("task_id") or tid,
+                                    "active": bool(active),
+                                    "status": item.get("status"),
+                                    "phase": item.get("phase"),
+                                    "code": item.get("code"),
+                                    "acp_delivered": bool(item.get("acp_delivered")),
+                                    "acp_track_detached": bool(item.get("acp_track_detached")),
+                                    "updated_at": item.get("updated_at") or item.get("submitted_at"),
+                                }
+                def summarize(bid):
+                    c = convs.get(bid) or {}
+                    msgs = c.get("messages") or []
+                    cursor = c.get("sync_cursor") or []
+                    return {
+                        "binding_id": bid,
+                        "conversation_id": c.get("conversation_id"),
+                        "title": c.get("title"),
+                        "message_count": len(msgs),
+                        "sync_cursor_count": len(cursor),
+                        "unsynced_count": max(0, len(msgs) - len(cursor)),
+                        "last_role": msgs[-1]["role"] if msgs else None,
+                        "updated_at": c.get("updated_at"),
+                        "latest_task": latest_by_binding.get(bid),
+                    }
+                if target:
+                    if target not in convs and target not in latest_by_binding:
+                        self._send_error(HTTPStatus.NOT_FOUND, f"Unknown session: {target}")
+                        return
+                    self._send_json(HTTPStatus.OK, summarize(target))
+                    return
+                all_ids = list(dict.fromkeys(list(latest_by_binding.keys()) + list(convs.keys())))
+                self._send_json(HTTPStatus.OK, {"object": "list", "data": [summarize(bid) for bid in all_ids[:50]]})
+            except Exception as exc:  # noqa: BLE001
+                self._send_error(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
+            return
         self._send_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}")
 
     def do_POST(self) -> None:
@@ -567,65 +652,133 @@ class GeminiApiHandler(BaseHTTPRequestHandler):
         emitted = ""
         last_beat = time.time()
         missing_since = None
-        while time.time() < deadline:
-            poll_started = time.monotonic()
-            res = bridge_call(
+        watch_registered_cid: str | None = None
+        watch_version = 0
+        use_watch = isinstance(self.state.sock_path, Path) and self.state.sock_path.exists()
+
+        def ensure_watch_registered(target_cid: str | None) -> None:
+            nonlocal watch_registered_cid, watch_version
+            if not use_watch or not target_cid or watch_registered_cid == target_cid:
+                return
+            reg = bridge_call(
                 self.state.sock_path,
                 {
-                    "action": "query",
+                    "action": "watch_register",
+                    "conversationID": target_cid,
+                    "watchPriority": 1,
+                    "watchTTL": max(60.0, min(300.0, deadline - time.time() + 15.0)),
                     "mode": mode,
                     "marker": marker,
-                    **({"conversationID": cid} if cid else {"captureConversation": True}),
                     **anchor,
                     "message": prompt,
-                    "longPollMs": 2000,
-                    "deadline": min(deadline, time.time() + 20.0),
+                    "deadline": min(deadline, time.time() + 5.0),
                 },
-                timeout=max(0.01, min(22.0, deadline - time.time())),
+                timeout=max(0.5, min(6.0, deadline - time.time())),
             )
-            status = str(res.get("status") or "")
-            observed_id = res.get("new_conversation_id") or res.get("conversation_id")
-            if not cid and observed_id:
-                if not self.reservations.enter_context(self.state.reserve_turn("", observed_id)):
-                    return "turn_pending", "The recovered conversation is already in use.", None
-                cid = observed_id
-                if on_conversation_id is not None:
-                    on_conversation_id(cid)
-                if user_key:
-                    self.state.sessions.set(user_key, cid)
-            text = res.get("reply_markdown") or res.get("reply") or ""
-            if text and len(text) > len(emitted) and text.startswith(emitted):
-                delta = text[len(emitted):]
-                emitted = text
-                if on_delta is not None:
-                    on_delta(delta)
-                    last_beat = time.time()
-            elif on_heartbeat is not None and time.time() - last_beat >= SSE_HEARTBEAT_S:
-                on_heartbeat()
-                last_beat = time.time()
+            if reg.get("status") in {"ok", "ready"}:
+                watch_registered_cid = target_cid
+                if isinstance(reg.get("version"), int) and watch_version == 0:
+                    watch_version = reg["version"]
 
-            if status == "completed":
-                final_text = res.get("reply_markdown") or res.get("reply") or emitted
-                if final_text.startswith(emitted) and len(final_text) > len(emitted) and on_delta is not None:
-                    on_delta(final_text[len(emitted):])
-                    emitted = final_text
-                return "completed", final_text, res.get("conversation_id") or cid
-            if status in ("conversation_not_found", "result_unavailable", "ui_deadline", "window_unavailable",
-                          "bridge_unreachable", "app_unresponsive", "helper_timeout"):
-                if missing_since is None:
-                    missing_since = poll_started
-                if time.monotonic() - missing_since >= 90:
-                    return status, res.get("detail") or "Gemini did not expose the submitted turn.", cid
-            elif status in ("running", "pending", "waiting_for_input", "sidebar_waiting", "submission_pending", "submission_unknown",
-                            "stop_pending", "helper_busy", "app_starting", "daemon_restarting", "attention_required"):
-                missing_since = None
-            else:
-                return status or "error", res.get("detail") or f"Bridge returned {status}", res.get("conversation_id") or cid
-            interval = 2.0 if missing_since is not None else 0.4
-            delay = min(deadline - time.time(), interval - (time.monotonic() - poll_started))
-            if delay > 0:
-                time.sleep(delay)
-        return "timed_out", "Gemini task timed out before completion.", cid
+        try:
+            ensure_watch_registered(cid)
+            while time.time() < deadline:
+                poll_started = time.monotonic()
+                res: dict[str, Any] | None = None
+                if use_watch and cid and watch_registered_cid == cid and missing_since is None:
+                    snap = bridge_call(
+                        self.state.sock_path,
+                        {
+                            "action": "watch_snapshot",
+                            "conversationID": cid,
+                            "sinceVersion": watch_version,
+                            "longPollMs": 2000,
+                            "deadline": min(deadline, time.time() + 5.0),
+                        },
+                        timeout=max(0.5, min(6.0, deadline - time.time())),
+                    )
+                    if snap.get("status") in {"ready", "unchanged"}:
+                        ver = int(snap.get("version") or 0)
+                        if ver > watch_version:
+                            watch_version = ver
+                        payload = snap.get("payload")
+                        if snap.get("status") == "ready" and isinstance(payload, dict) and payload.get("status"):
+                            res = payload
+                        elif on_heartbeat is not None and time.time() - last_beat >= SSE_HEARTBEAT_S:
+                            on_heartbeat()
+                            last_beat = time.time()
+                        if res is None and snap.get("sidebar_status") in {"running", "generating"}:
+                            continue
+                if res is None:
+                    res = bridge_call(
+                        self.state.sock_path,
+                        {
+                            "action": "query",
+                            "mode": mode,
+                            "marker": marker,
+                            **({"conversationID": cid} if cid else {"captureConversation": True}),
+                            **anchor,
+                            "message": prompt,
+                            "longPollMs": 2000,
+                            "deadline": min(deadline, time.time() + 20.0),
+                        },
+                        timeout=max(0.01, min(22.0, deadline - time.time())),
+                    )
+                status = str(res.get("status") or "")
+                observed_id = res.get("new_conversation_id") or res.get("conversation_id")
+                if not cid and observed_id:
+                    if not self.reservations.enter_context(self.state.reserve_turn("", observed_id)):
+                        return "turn_pending", "The recovered conversation is already in use.", None
+                    cid = observed_id
+                    if on_conversation_id is not None:
+                        on_conversation_id(cid)
+                    if user_key:
+                        self.state.sessions.set(user_key, cid)
+                    ensure_watch_registered(cid)
+                text = res.get("reply_markdown") or res.get("reply") or ""
+                if text and len(text) > len(emitted) and text.startswith(emitted):
+                    delta = text[len(emitted):]
+                    emitted = text
+                    if on_delta is not None:
+                        on_delta(delta)
+                        last_beat = time.time()
+                elif on_heartbeat is not None and time.time() - last_beat >= SSE_HEARTBEAT_S:
+                    on_heartbeat()
+                    last_beat = time.time()
+
+                if status == "completed":
+                    final_text = res.get("reply_markdown") or res.get("reply") or emitted
+                    if final_text.startswith(emitted) and len(final_text) > len(emitted) and on_delta is not None:
+                        on_delta(final_text[len(emitted):])
+                        emitted = final_text
+                    return "completed", final_text, res.get("conversation_id") or cid
+                if status in ("conversation_not_found", "result_unavailable", "ui_deadline", "window_unavailable",
+                              "bridge_unreachable", "app_unresponsive", "helper_timeout"):
+                    if missing_since is None:
+                        missing_since = poll_started
+                    if time.monotonic() - missing_since >= 90:
+                        return status, res.get("detail") or "Gemini did not expose the submitted turn.", cid
+                elif status in ("running", "pending", "waiting_for_input", "sidebar_waiting", "submission_pending", "submission_unknown",
+                                "stop_pending", "helper_busy", "app_starting", "daemon_restarting", "attention_required"):
+                    missing_since = None
+                else:
+                    return status or "error", res.get("detail") or f"Bridge returned {status}", res.get("conversation_id") or cid
+                interval = 2.0 if missing_since is not None else 0.4
+                delay = min(deadline - time.time(), interval - (time.monotonic() - poll_started))
+                if delay > 0:
+                    time.sleep(delay)
+            return "timed_out", "Gemini task timed out before completion.", cid
+        finally:
+            if watch_registered_cid:
+                bridge_call(
+                    self.state.sock_path,
+                    {
+                        "action": "watch_unregister",
+                        "conversationID": watch_registered_cid,
+                        "deadline": time.time() + 3.0,
+                    },
+                    timeout=3.0,
+                )
 
     def _non_stream_response(
         self,

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import SQLite3
 
 private func containsCancelFrame(_ data: Data) -> Bool {
     data.split(separator: 0x0A, omittingEmptySubsequences: true).contains { line in
@@ -20,6 +21,7 @@ final class ClientRequest {
     private var recvBuffer: Data
     private let completion = DispatchSemaphore(value: 0)
     private var payload: [String: Any]?
+    private var waiters: [ClientRequest] = []
 
     init(fd: Int32, request: Request, initialBuffer: Data = Data()) {
         self.fd = fd
@@ -33,7 +35,25 @@ final class ClientRequest {
         return !recvBuffer.isEmpty
     }
 
-    func isCancelled() -> Bool {
+    /// Attach a duplicate in-flight or queued query caller so it reuses this request's AX result.
+    func attachWaiter(_ waiter: ClientRequest) -> Bool {
+        stateLock.lock()
+        if finished {
+            let result = payload ?? ["status": "helper_error", "detail": "Bridge daemon request finished without payload."]
+            stateLock.unlock()
+            waiter.finish(with: result)
+            return true
+        }
+        if cancelled {
+            stateLock.unlock()
+            return false
+        }
+        waiters.append(waiter)
+        stateLock.unlock()
+        return true
+    }
+
+    private func isSelfCancelled() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         if cancelled { return true }
@@ -68,6 +88,16 @@ final class ClientRequest {
         return false
     }
 
+    func isCancelled() -> Bool {
+        let selfGone = isSelfCancelled()
+        if !selfGone { return false }
+        stateLock.lock()
+        let attached = waiters
+        stateLock.unlock()
+        if attached.isEmpty { return true }
+        return attached.allSatisfy { $0.isCancelled() }
+    }
+
     func finish(with result: [String: Any]) {
         stateLock.lock()
         guard !finished else {
@@ -76,8 +106,13 @@ final class ClientRequest {
         }
         finished = true
         payload = result
+        let attached = waiters
+        waiters.removeAll()
         stateLock.unlock()
         completion.signal()
+        for waiter in attached {
+            waiter.finish(with: result)
+        }
     }
 
     func wait() -> [String: Any] {
@@ -133,7 +168,96 @@ final class BridgeDaemon {
         let finishedAt: TimeInterval
         let sidebarFingerprint: String
         let allowActionVersion: UInt64
+        let terminal: Bool
         let payload: [String: Any]
+    }
+
+    private struct WatchEntry {
+        let convID: String
+        let rawConvID: String
+        var priority: Int
+        var expiresAt: TimeInterval
+        var lastPolledAt: TimeInterval
+        var snapshotVersion: UInt64
+        var lastPayload: [String: Any]?
+        var sampleRequest: Request?
+    }
+
+    private func queryCacheTTL(terminal: Bool) -> TimeInterval {
+        if usesNativeLauncher {
+            return terminal ? 4.0 : 5.0
+        }
+        return terminal ? 2.0 : 2.5
+    }
+
+    private func watchPollInterval(priority: Int) -> TimeInterval {
+        if priority >= 2 {
+            return usesNativeLauncher ? 5.0 : 2.5
+        }
+        if priority == 1 {
+            return usesNativeLauncher ? 10.0 : 5.0
+        }
+        return usesNativeLauncher ? 18.0 : 8.0
+    }
+
+    private struct ChatStoreSummary {
+        let updatedAt: Double
+        let totalMessages: Int
+        let userTurns: Int
+        let assistantTurns: Int
+        let maxIndex: Int
+        let totalBytes: Int64
+    }
+
+    private func nextDueWatchJobLocked(now: TimeInterval, accelerated: Bool = false) -> ClientRequest? {
+        watchedSessions = watchedSessions.filter { $0.value.expiresAt > now }
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        var best: WatchEntry?
+        var bestDirty = 0
+        for entry in watchedSessions.values {
+            guard entry.sampleRequest != nil else { continue }
+            let isLocal = (entry.convID == lastActiveConvID)
+            let isDirty = chatStoreDirtyConvs.contains(entry.convID) ? 1 : 0
+            // Zero-AX incomplete-turn gating: if a non-active conversation is actively streaming
+            // bytes into ChatInfo2.store WAL and completion hasn't fired, avoid switching the window.
+            if !isLocal && !accelerated,
+               let growthAt = chatStoreLastBytesGrowthAt[entry.convID],
+               uptimeNow - growthAt < 2.0 {
+                let sbStatus = latestSidebar.entries[entry.convID]?.status
+                if sbStatus == nil || sbStatus == .running || sbStatus == .unlabelled {
+                    continue
+                }
+            }
+            let baseInterval = watchPollInterval(priority: entry.priority)
+            let interval: TimeInterval
+            if isDirty == 1 {
+                interval = min(baseInterval, 0.5)
+            } else if accelerated && entry.priority >= 1 {
+                interval = min(baseInterval, 1.5)
+            } else {
+                interval = baseInterval
+            }
+            guard now - entry.lastPolledAt >= interval else { continue }
+            if let existing = best {
+                let entryLocal = isLocal ? 1 : 0
+                let existingLocal = (existing.convID == lastActiveConvID) ? 1 : 0
+                if (entryLocal, isDirty, entry.priority, -entry.lastPolledAt) >
+                    (existingLocal, bestDirty, existing.priority, -existing.lastPolledAt) {
+                    best = entry
+                    bestDirty = isDirty
+                }
+            } else {
+                best = entry
+                bestDirty = isDirty
+            }
+        }
+        guard var chosen = best, var req = chosen.sampleRequest else { return nil }
+        chosen.lastPolledAt = now
+        watchedSessions[chosen.convID] = chosen
+        chatStoreDirtyConvs.remove(chosen.convID)
+        req.action = "query"
+        req.deadline = now + (usesNativeLauncher ? 25.0 : 12.0)
+        return ClientRequest(fd: -1, request: req)
     }
 
     private let support: URL
@@ -149,12 +273,26 @@ final class BridgeDaemon {
     private var inFlightStop = false
     private var draining = false
     private var inFlightUI = false
+    private var inFlightQuery: (convID: String, identity: QueryIdentity, job: ClientRequest)?
+    private var lastActiveConvID: String?
+    private var consecutiveLocalityHits = 0
     private var activeHandlers = 0
     private var axEventPending = false
     private var lastAXWakeAt: TimeInterval = 0
+    private var diagnosticAllowPending = false
+    private var diagnosticCompletionPending = false
+    private var lastDiagnosticLogAliveAt: TimeInterval = 0
+    private var chatStoreDirtyConvs: Set<String> = []
+    private var chatStoreSummaries: [String: ChatStoreSummary] = [:]
+    private var chatStoreLastBytesGrowthAt: [String: TimeInterval] = [:]
+    private var submitBaselineTurns: [String: (userTurns: Int, assistantTurns: Int, recordedAt: TimeInterval)] = [:]
+    private var lastChatStoreAliveAt: TimeInterval = 0
     private var latestSidebar: SidebarSnapshot = .empty
     private var sidebarVersion: UInt64 = 0
-    private var recentNonTerminalQueries: [String: QueryCooldownEntry] = [:]
+    private var recentQueryResults: [String: QueryCooldownEntry] = [:]
+    private var watchedSessions: [String: WatchEntry] = [:]
+    private var watchSnapshotSeq: UInt64 = 0
+    private var completedReadCooldown: [String: TimeInterval] = [:]
     private var lastUnboundMiss: (marker: String, selection: String?, delay: TimeInterval, until: TimeInterval)?
     private var allowActionVersion: UInt64 = 0
     private var lastScrollRevealAt: [String: TimeInterval] = [:]
@@ -180,12 +318,250 @@ final class BridgeDaemon {
     private func notifyAXEvent() {
         let now = ProcessInfo.processInfo.systemUptime
         condition.lock()
-        if now - lastAXWakeAt >= 0.15 {
+        if now - lastAXWakeAt >= 0.05 {
             lastAXWakeAt = now
             axEventPending = true
             condition.broadcast()
         }
         condition.unlock()
+    }
+
+    private func discoverChatStorePath() -> String? {
+        let base = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini")
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ) else { return nil }
+        var bestPath: String?
+        var bestMtime: Double = -1
+        for dir in entries where dir.lastPathComponent.hasPrefix("user") {
+            let store = dir.appendingPathComponent("ChatInfo2.store")
+            var st = stat()
+            if stat(store.path, &st) == 0 {
+                var walSt = stat()
+                let mtime = (stat(store.path + "-wal", &walSt) == 0)
+                    ? Double(walSt.st_mtimespec.tv_sec) + Double(walSt.st_mtimespec.tv_nsec) / 1e9
+                    : Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
+                if mtime > bestMtime {
+                    bestMtime = mtime
+                    bestPath = store.path
+                }
+            }
+        }
+        return bestPath
+    }
+
+    private func readChatStoreSummaries(at storePath: String) -> [String: ChatStoreSummary]? {
+        var db: OpaquePointer?
+        let uri = "file:\(storePath)?mode=ro"
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let handle = db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(handle) }
+        sqlite3_busy_timeout(handle, 100)
+        let sql = """
+            SELECT c.ZROBINCONVERSATIONID, c.ZLASTUPDATEDTIME,
+                   COUNT(m.Z_PK),
+                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 1 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(MAX(m.ZMESSAGEINDEX), -1),
+                   COALESCE(SUM(m.ZBYTESIZE), 0)
+            FROM ZCHATINFOSTOREDMODEL c
+            LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON m.ZCHATUUID = c.ZCHATUUID
+            WHERE c.ZROBINCONVERSATIONID IS NOT NULL
+            GROUP BY c.Z_PK
+            ORDER BY c.ZLASTUPDATEDTIME DESC
+            LIMIT 24;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(prepared) }
+        var result: [String: ChatStoreSummary] = [:]
+        while sqlite3_step(prepared) == SQLITE_ROW {
+            guard let cStr = sqlite3_column_text(prepared, 0) else { continue }
+            let rawID = String(cString: cStr)
+            let canon = canonicalKey(rawID)
+            if !canon.isEmpty {
+                result[canon] = ChatStoreSummary(
+                    updatedAt: sqlite3_column_double(prepared, 1),
+                    totalMessages: Int(sqlite3_column_int64(prepared, 2)),
+                    userTurns: Int(sqlite3_column_int64(prepared, 3)),
+                    assistantTurns: Int(sqlite3_column_int64(prepared, 4)),
+                    maxIndex: Int(sqlite3_column_int64(prepared, 5)),
+                    totalBytes: sqlite3_column_int64(prepared, 6)
+                )
+            }
+        }
+        return result
+    }
+
+    private func diagnosticLogLoop() {
+        let logsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Logs")
+        var currentPath = ""
+        var currentOffset: off_t = 0
+        var lastDirScanAt: TimeInterval = 0
+        var chatStorePath: String?
+        var lastChatStoreStamp: (Int64, Int64) = (0, 0)
+        var lastChatStoreMap: [String: ChatStoreSummary] = [:]
+        var chatStoreSeeded = false
+        var chunk = [UInt8](repeating: 0, count: 16384)
+        while true {
+            condition.lock()
+            let stop = draining
+            condition.unlock()
+            if stop { break }
+            let now = ProcessInfo.processInfo.systemUptime
+            if currentPath.isEmpty || now - lastDirScanAt >= 5.0 {
+                lastDirScanAt = now
+                if chatStorePath == nil {
+                    chatStorePath = discoverChatStorePath()
+                }
+                if let entries = try? FileManager.default.contentsOfDirectory(
+                    at: logsDir,
+                    includingPropertiesForKeys: [.contentModificationDateKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    let diagFiles = entries.filter {
+                        $0.lastPathComponent.hasPrefix("diagnostic") && $0.pathExtension == "log"
+                    }
+                    if let newest = diagFiles.max(by: { a, b in
+                        let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        return da < db
+                    }) {
+                        let newestMod = (try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        if Date().timeIntervalSince(newestMod) < 60.0 {
+                            condition.lock()
+                            lastDiagnosticLogAliveAt = now
+                            condition.unlock()
+                        }
+                        if newest.path != currentPath {
+                            currentPath = newest.path
+                            var st = stat()
+                            currentOffset = (stat(currentPath, &st) == 0) ? st.st_size : 0
+                        }
+                    }
+                }
+            }
+            if !currentPath.isEmpty {
+                var st = stat()
+                if stat(currentPath, &st) == 0 {
+                    if st.st_size < currentOffset {
+                        currentOffset = 0
+                    }
+                    if st.st_size > currentOffset {
+                        let fd = open(currentPath, O_RDONLY | O_NOFOLLOW)
+                        if fd >= 0 {
+                            defer { close(fd) }
+                            var allowSignal = false
+                            var completionSignal = false
+                            if lseek(fd, currentOffset, SEEK_SET) == currentOffset {
+                                var totalRead = 0
+                                while totalRead < 262144 {
+                                    let n = Darwin.read(fd, &chunk, chunk.count)
+                                    if n <= 0 { break }
+                                    currentOffset += off_t(n)
+                                    totalRead += n
+                                    let text = String(decoding: chunk[..<n], as: UTF8.self)
+                                    if text.contains("DesktopToolServiceImpl") || text.contains("handleSessionRequest") {
+                                        allowSignal = true
+                                    }
+                                    if text.contains("isMessageTreeCompleted=true") ||
+                                        text.contains("removePollingConversation") ||
+                                        text.contains("syncGoalStatusFromProcessingStates") {
+                                        completionSignal = true
+                                    }
+                                }
+                            }
+                            condition.lock()
+                            lastDiagnosticLogAliveAt = ProcessInfo.processInfo.systemUptime
+                            var wake = false
+                            if allowSignal && !diagnosticAllowPending {
+                                diagnosticAllowPending = true
+                                wake = true
+                            }
+                            if completionSignal && !diagnosticCompletionPending {
+                                diagnosticCompletionPending = true
+                                chatStoreLastBytesGrowthAt.removeAll()
+                                wake = true
+                            }
+                            if wake {
+                                condition.broadcast()
+                            }
+                            condition.unlock()
+                        }
+                    }
+                } else {
+                    currentPath = ""
+                    currentOffset = 0
+                }
+            }
+            if let storePath = chatStorePath {
+                var walSt = stat()
+                var mainSt = stat()
+                let stamp: (Int64, Int64)?
+                if stat(storePath + "-wal", &walSt) == 0 {
+                    stamp = (Int64(walSt.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(walSt.st_mtimespec.tv_nsec), Int64(walSt.st_size))
+                } else if stat(storePath, &mainSt) == 0 {
+                    stamp = (Int64(mainSt.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(mainSt.st_mtimespec.tv_nsec), Int64(mainSt.st_size))
+                } else {
+                    stamp = nil
+                }
+                if let stamp, stamp != lastChatStoreStamp {
+                    lastChatStoreStamp = stamp
+                    if let currentSummaries = readChatStoreSummaries(at: storePath) {
+                        var changed: [String] = []
+                        var bytesGrew: [String] = []
+                        if chatStoreSeeded {
+                            for (convID, summary) in currentSummaries {
+                                if let prev = lastChatStoreMap[convID] {
+                                    if summary.updatedAt > prev.updatedAt + 0.001 ||
+                                        summary.totalMessages != prev.totalMessages ||
+                                        summary.totalBytes != prev.totalBytes {
+                                        changed.append(convID)
+                                    }
+                                    if summary.totalBytes > prev.totalBytes && summary.assistantTurns >= prev.assistantTurns {
+                                        bytesGrew.append(convID)
+                                    }
+                                } else {
+                                    changed.append(convID)
+                                }
+                            }
+                        } else {
+                            chatStoreSeeded = true
+                        }
+                        lastChatStoreMap = currentSummaries
+                        let uptimeNow = ProcessInfo.processInfo.systemUptime
+                        condition.lock()
+                        lastChatStoreAliveAt = uptimeNow
+                        chatStoreSummaries = currentSummaries
+                        for convID in bytesGrew {
+                            chatStoreLastBytesGrowthAt[convID] = uptimeNow
+                        }
+                        if chatStoreLastBytesGrowthAt.count > 64 {
+                            chatStoreLastBytesGrowthAt = chatStoreLastBytesGrowthAt.filter { uptimeNow - $0.value < 30.0 }
+                        }
+                        if !changed.isEmpty {
+                            for convID in changed {
+                                chatStoreDirtyConvs.insert(convID)
+                                recentQueryResults.removeValue(forKey: convID)
+                            }
+                            if chatStoreDirtyConvs.count > 64 {
+                                chatStoreDirtyConvs = Set(changed)
+                            }
+                            condition.broadcast()
+                        }
+                        condition.unlock()
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
     }
 
     private func axObserverLoop() {
@@ -265,11 +641,31 @@ final class BridgeDaemon {
             !highPriorityQueue.isEmpty || inFlightHighPriority
     }
 
+    private func isCompletedResultQueryLocked(_ request: Request) -> Bool {
+        guard request.action == "query",
+              let rawID = request.conversationID,
+              let convID = canonicalConversationID(rawID),
+              let entry = latestSidebar.entries[convID] else {
+            return false
+        }
+        // Gemini Desktop clears the "准备就绪" badge as soon as a completed session is selected
+        // (or if it finished while already selected), leaving its sidebar status `.unlabelled`.
+        let readable = entry.status.hasResult ||
+            (entry.status == .unlabelled && request.allowUnlabelledLookup != false)
+        guard readable else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let until = completedReadCooldown[convID], now < until {
+            return false
+        }
+        return true
+    }
+
     func hasPendingAllowPreempt() -> Bool {
         condition.lock()
         defer { condition.unlock() }
         return draining || pendingSubmits > 0 || pendingStops > 0 ||
-            !highPriorityQueue.isEmpty || inFlightHighPriority || inFlightStop
+            !highPriorityQueue.isEmpty || inFlightHighPriority || inFlightStop ||
+            (!allow.hasPendingSwitch && normalQueue.contains(where: { isCompletedResultQueryLocked($0.request) }))
     }
 
     private func isDraining() -> Bool {
@@ -419,6 +815,9 @@ final class BridgeDaemon {
         Thread.detachNewThread { [weak self] in
             self?.axObserverLoop()
         }
+        Thread.detachNewThread { [weak self] in
+            self?.diagnosticLogLoop()
+        }
 
         uiWorkerLoop(priorityLock: priority)
 
@@ -563,7 +962,8 @@ final class BridgeDaemon {
     private func cachedSidebarQueryResponse(_ request: Request) -> [String: Any]? {
         guard request.action == "query", let convID = request.conversationID, request.marker?.isEmpty == false else { return nil }
         let age = Date().timeIntervalSince1970 - latestSidebar.updatedAt
-        guard latestSidebar.windowFound, age < 3.5, let entry = sidebarEntry(for: convID) else {
+        let maxAge: TimeInterval = usesNativeLauncher ? 6.0 : 3.5
+        guard latestSidebar.windowFound, age < maxAge, let entry = sidebarEntry(for: convID) else {
             return nil
         }
         let allowUnlabelled = request.allowUnlabelledLookup != false
@@ -621,6 +1021,242 @@ final class BridgeDaemon {
     }
 
     private func handleSingleRequest(fd: Int32, frame: (line: Data, remainder: Data), pending: inout Data, request: Request) -> Bool {
+        if request.action == "watch_register" {
+            pending = frame.remainder
+            guard let rawConvID = request.conversationID, !rawConvID.isEmpty else {
+                return sendJSON(["status": "invalid_request", "detail": "watch_register requires conversationID."], to: fd)
+            }
+            let convID = canonicalKey(rawConvID)
+            let priority = min(max(request.watchPriority ?? 1, 0), 2)
+            let ttl = min(max(request.watchTTL ?? 60.0, 10.0), 300.0)
+            let now = Date().timeIntervalSince1970
+            condition.lock()
+            watchedSessions = watchedSessions.filter { $0.value.expiresAt > now }
+            if var existing = watchedSessions[convID] {
+                existing.priority = priority
+                existing.expiresAt = max(existing.expiresAt, now + ttl)
+                if request.marker?.isEmpty == false {
+                    if existing.sampleRequest?.marker != request.marker {
+                        existing.lastPayload = nil
+                        watchSnapshotSeq &+= 1
+                        existing.snapshotVersion = watchSnapshotSeq
+                    }
+                    existing.sampleRequest = request
+                }
+                watchedSessions[convID] = existing
+            } else {
+                watchSnapshotSeq &+= 1
+                watchedSessions[convID] = WatchEntry(
+                    convID: convID,
+                    rawConvID: rawConvID,
+                    priority: priority,
+                    expiresAt: now + ttl,
+                    lastPolledAt: 0,
+                    snapshotVersion: watchSnapshotSeq,
+                    lastPayload: nil,
+                    sampleRequest: request.marker?.isEmpty == false ? request : nil
+                )
+            }
+            let ver = watchedSessions[convID]?.snapshotVersion ?? watchSnapshotSeq
+            let count = watchedSessions.count
+            condition.broadcast()
+            condition.unlock()
+            return sendJSON(["status": "ok", "conv_id": convID, "version": ver, "watched_count": count], to: fd)
+        }
+        if request.action == "watch_unregister" {
+            pending = frame.remainder
+            guard let rawConvID = request.conversationID, !rawConvID.isEmpty else {
+                return sendJSON(["status": "invalid_request", "detail": "watch_unregister requires conversationID."], to: fd)
+            }
+            let convID = canonicalKey(rawConvID)
+            condition.lock()
+            watchedSessions.removeValue(forKey: convID)
+            let count = watchedSessions.count
+            condition.unlock()
+            return sendJSON(["status": "ok", "conv_id": convID, "watched_count": count], to: fd)
+        }
+        if request.action == "watch_snapshot" {
+            pending = frame.remainder
+            guard let rawConvID = request.conversationID, !rawConvID.isEmpty else {
+                return sendJSON(["status": "invalid_request", "detail": "watch_snapshot requires conversationID."], to: fd)
+            }
+            let convID = canonicalKey(rawConvID)
+            let sinceVer = request.sinceVersion ?? 0
+            let longPollSecs = TimeInterval(min(max(request.longPollMs ?? 0, 0), 5000)) / 1000.0
+            let pollUntil = min(request.deadline - 0.5, Date().timeIntervalSince1970 + longPollSecs)
+            condition.lock()
+            while true {
+                let now = Date().timeIntervalSince1970
+                let entry = watchedSessions[convID]
+                let ver = entry?.snapshotVersion ?? 0
+                let payload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
+                let sbEntry = sidebarEntry(for: convID)
+                if draining {
+                    condition.unlock()
+                    return sendJSON(["status": "daemon_restarting", "version": ver], to: fd)
+                }
+                let hasFreshVersion = payload != nil && (sinceVer == 0 || ver > sinceVer)
+                if hasFreshVersion || now >= pollUntil {
+                    var resp: [String: Any] = [
+                        "status": hasFreshVersion ? "ready" : "unchanged",
+                        "conv_id": convID,
+                        "version": ver,
+                        "cached": true,
+                        "sidebar_version": sidebarVersion,
+                    ]
+                    if let sbEntry {
+                        resp["sidebar_status"] = "\(sbEntry.status)"
+                        resp["sidebar_selected"] = sbEntry.selected
+                    }
+                    if hasFreshVersion, let payload {
+                        resp["payload"] = payload
+                    }
+                    condition.unlock()
+                    return sendJSON(resp, to: fd)
+                }
+                let slice = Date(timeIntervalSinceNow: min(0.1, max(0.02, pollUntil - now)))
+                condition.wait(until: slice)
+            }
+        }
+        if request.action == "watch_subscribe" {
+            pending = frame.remainder
+            guard let rawConvID = request.conversationID, !rawConvID.isEmpty else {
+                return sendJSON(["status": "invalid_request", "detail": "watch_subscribe requires conversationID."], to: fd)
+            }
+            let convID = canonicalKey(rawConvID)
+            let priority = min(max(request.watchPriority ?? 2, 0), 2)
+            let ttl = min(max(request.watchTTL ?? 120.0, 15.0), 600.0)
+            let startNow = Date().timeIntervalSince1970
+            let streamDeadline = min(request.deadline, startNow + 300.0)
+            condition.lock()
+            watchedSessions = watchedSessions.filter { $0.value.expiresAt > startNow }
+            if var existing = watchedSessions[convID] {
+                existing.priority = max(existing.priority, priority)
+                existing.expiresAt = max(existing.expiresAt, startNow + ttl)
+                if request.marker?.isEmpty == false {
+                    if existing.sampleRequest?.marker != request.marker {
+                        existing.lastPayload = nil
+                        watchSnapshotSeq &+= 1
+                        existing.snapshotVersion = watchSnapshotSeq
+                    }
+                    existing.sampleRequest = request
+                }
+                watchedSessions[convID] = existing
+            } else {
+                watchSnapshotSeq &+= 1
+                watchedSessions[convID] = WatchEntry(
+                    convID: convID,
+                    rawConvID: rawConvID,
+                    priority: priority,
+                    expiresAt: startNow + ttl,
+                    lastPolledAt: 0,
+                    snapshotVersion: watchSnapshotSeq,
+                    lastPayload: nil,
+                    sampleRequest: request.marker?.isEmpty == false ? request : nil
+                )
+            }
+            condition.broadcast()
+            condition.unlock()
+
+            var lastSentVer = request.sinceVersion ?? 0
+            var lastSentSidebarVer: UInt64 = 0
+            var lastSentSidebarStatus = ""
+            var lastHeartbeatAt = startNow
+            var peekByte: UInt8 = 0
+            while true {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+                if Darwin.poll(&pfd, 1, 0) > 0 {
+                    if (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 { return false }
+                    if (pfd.revents & Int16(POLLIN)) != 0 {
+                        let peeked = Darwin.recv(fd, &peekByte, 1, MSG_PEEK)
+                        if peeked <= 0 { return false }
+                    }
+                }
+                let now = Date().timeIntervalSince1970
+                condition.lock()
+                if draining {
+                    let ver = watchedSessions[convID]?.snapshotVersion ?? lastSentVer
+                    condition.unlock()
+                    sendJSON(["event": "daemon_restarting", "status": "daemon_restarting", "conv_id": convID, "version": ver], to: fd)
+                    return false
+                }
+                if var entry = watchedSessions[convID], entry.expiresAt - now < 30.0 {
+                    entry.expiresAt = now + ttl
+                    watchedSessions[convID] = entry
+                }
+                let entry = watchedSessions[convID]
+                let ver = entry?.snapshotVersion ?? 0
+                let payload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
+                let sbEntry = sidebarEntry(for: convID)
+                let sbStatus = sbEntry.map { "\($0.status)" } ?? ""
+                let sbVer = sidebarVersion
+                let hasNewPayload = payload != nil && ver > lastSentVer
+                let hasSidebarChange = sbVer > lastSentSidebarVer && !sbStatus.isEmpty && sbStatus != lastSentSidebarStatus
+                let needsHeartbeat = (now - lastHeartbeatAt) >= 15.0
+                if hasNewPayload, let payload {
+                    condition.unlock()
+                    var msg: [String: Any] = [
+                        "event": "snapshot",
+                        "status": "ready",
+                        "conv_id": convID,
+                        "version": ver,
+                        "sidebar_version": sbVer,
+                        "payload": payload,
+                    ]
+                    if let sbEntry {
+                        msg["sidebar_status"] = sbStatus
+                        msg["sidebar_selected"] = sbEntry.selected
+                    }
+                    if !sendJSON(msg, to: fd) { return false }
+                    lastSentVer = ver
+                    lastSentSidebarVer = sbVer
+                    lastSentSidebarStatus = sbStatus
+                    lastHeartbeatAt = now
+                    continue
+                }
+                if hasSidebarChange {
+                    condition.unlock()
+                    var msg: [String: Any] = [
+                        "event": "sidebar",
+                        "status": "unchanged",
+                        "conv_id": convID,
+                        "version": ver,
+                        "sidebar_version": sbVer,
+                        "sidebar_status": sbStatus,
+                    ]
+                    if let sbEntry {
+                        msg["sidebar_selected"] = sbEntry.selected
+                    }
+                    if !sendJSON(msg, to: fd) { return false }
+                    lastSentSidebarVer = sbVer
+                    lastSentSidebarStatus = sbStatus
+                    lastHeartbeatAt = now
+                    continue
+                }
+                if now >= streamDeadline {
+                    condition.unlock()
+                    sendJSON(["event": "timeout", "status": "unchanged", "conv_id": convID, "version": lastSentVer], to: fd)
+                    return false
+                }
+                if needsHeartbeat {
+                    condition.unlock()
+                    var msg: [String: Any] = [
+                        "event": "heartbeat",
+                        "status": "unchanged",
+                        "conv_id": convID,
+                        "version": ver,
+                        "sidebar_version": sbVer,
+                    ]
+                    if !sbStatus.isEmpty { msg["sidebar_status"] = sbStatus }
+                    if !sendJSON(msg, to: fd) { return false }
+                    lastHeartbeatAt = now
+                    continue
+                }
+                let slice = Date(timeIntervalSinceNow: min(0.2, max(0.02, streamDeadline - now)))
+                condition.wait(until: slice)
+                condition.unlock()
+            }
+        }
         if request.action == "health" || request.action == "ping" {
             let state = !AXIsProcessTrusted() ? "accessibility_required" : (allow.paused ? "paused" : "running")
             pending = frame.remainder
@@ -630,9 +1266,28 @@ final class BridgeDaemon {
             result["allow"] = state
             result["daemon"] = true
             result["pid"] = getpid()
+            let uptimeNow = ProcessInfo.processInfo.systemUptime
+            let wallNow = Date().timeIntervalSince1970
             condition.lock()
+            if request.action == "health",
+               result["status"] as? String == "app_unresponsive",
+               allow.axConsecutiveTimeouts == 0,
+               latestSidebar.windowFound,
+               latestSidebar.updatedAt > 0,
+               wallNow - latestSidebar.updatedAt < 10.0 {
+                result["status"] = "ready"
+                result["health_cached"] = true
+            }
             result["ui_busy"] = inFlightUI
             result["queued"] = highPriorityQueue.count + normalQueue.count
+            result["diag_watcher_active"] = lastDiagnosticLogAliveAt > 0 &&
+                (uptimeNow - lastDiagnosticLogAliveAt) < 60.0
+            result["chat_store_active"] = lastChatStoreAliveAt > 0 &&
+                (uptimeNow - lastChatStoreAliveAt) < 120.0
+            result["chat_store_tracked"] = chatStoreSummaries.count
+            if let leaseConv = lastActiveConvID {
+                result["window_lease_conv"] = leaseConv
+            }
             condition.unlock()
             result["ax_backoff_s"] = (allow.axBackoffRemaining * 10).rounded() / 10
             result["ax_consecutive_timeouts"] = allow.axConsecutiveTimeouts
@@ -745,22 +1400,45 @@ final class BridgeDaemon {
                     continue
                 }
                 let now = Date().timeIntervalSince1970
-                let cooldownSecs: TimeInterval = 2.0
-                if longPollSecs > 0,
-                   let recent = recentNonTerminalQueries[convID],
+                // Zero-AX delivery verification via ChatInfo2.store WAL: if a new user turn was
+                // persisted after submit and no assistant reply row exists yet, confirm running without AX.
+                if request.verifyDelivery == true,
+                   let baseline = submitBaselineTurns[convID],
+                   ProcessInfo.processInfo.systemUptime - baseline.recordedAt < 120.0,
+                   let summary = chatStoreSummaries[convID],
+                   summary.userTurns > baseline.userTurns,
+                   summary.assistantTurns == baseline.assistantTurns {
+                    let sbStatus = latestSidebar.entries[convID]?.status
+                    let needsImmediateAX = sbStatus?.hasResult == true || sbStatus == .attention || sbStatus == .failed
+                    if !needsImmediateAX {
+                        submitBaselineTurns.removeValue(forKey: convID)
+                        let walResp: [String: Any] = [
+                            "status": "running",
+                            "phase": "wal_delivery_confirmed",
+                            "turn_observed": true,
+                            "conversation_id": rawConvID,
+                        ]
+                        condition.unlock()
+                        return sendJSON(walResp, to: fd)
+                    }
+                }
+                if request.verifyDelivery != true,
+                   let recent = recentQueryResults[convID],
                    recent.identity == identity,
-                   now - recent.finishedAt < cooldownSecs,
                    recent.sidebarFingerprint == sidebarFingerprint(for: convID),
                    recent.allowActionVersion == allowActionVersion {
-                    let cooldownUntil = recent.finishedAt + cooldownSecs
-                    if now >= pollUntil {
-                        condition.unlock()
-                        return sendJSON(recent.payload, to: fd)
+                    let cooldownSecs = queryCacheTTL(terminal: recent.terminal)
+                    if now - recent.finishedAt < cooldownSecs {
+                        if longPollSecs == 0 || recent.terminal || now >= pollUntil {
+                            condition.unlock()
+                            return sendJSON(recent.payload, to: fd)
+                        }
+                        let cooldownUntil = recent.finishedAt + cooldownSecs
+                        let waitTarget = min(cooldownUntil, pollUntil)
+                        let slice = Date(timeIntervalSinceNow: min(0.05, max(0.01, waitTarget - now)))
+                        condition.wait(until: slice)
+                        continue
                     }
-                    let waitTarget = min(cooldownUntil, pollUntil)
-                    let slice = Date(timeIntervalSinceNow: min(0.05, max(0.01, waitTarget - now)))
-                    condition.wait(until: slice)
-                    continue
                 }
                 break
             }
@@ -770,6 +1448,7 @@ final class BridgeDaemon {
         let isHigh = ["submit", "answer-input", "stop"].contains(request.action)
         let isSubmit = request.action == "submit"
         let isStop = request.action == "stop"
+        var coalesced = false
         condition.lock()
         if draining {
             condition.unlock()
@@ -795,9 +1474,25 @@ final class BridgeDaemon {
                 highPriorityQueue.append(job)
             }
         } else {
-            normalQueue.append(job)
+            if request.action == "query", let rawConvID = request.conversationID, let identity = QueryIdentity(request) {
+                let convID = canonicalKey(rawConvID)
+                if let active = inFlightQuery, active.convID == convID, active.identity == identity, active.job.attachWaiter(job) {
+                    coalesced = true
+                } else if let existing = normalQueue.first(where: {
+                    $0.request.action == "query"
+                    && $0.request.conversationID.map(canonicalKey) == convID
+                    && QueryIdentity($0.request) == identity
+                }), existing.attachWaiter(job) {
+                    coalesced = true
+                }
+            }
+            if !coalesced {
+                normalQueue.append(job)
+            }
         }
-        condition.broadcast()
+        if !coalesced {
+            condition.broadcast()
+        }
         condition.unlock()
 
         let result = job.wait()
@@ -811,6 +1506,7 @@ final class BridgeDaemon {
         var lastAllowScanAt: TimeInterval = 0
         var confirmations = ConfirmationSchedule()
         var hasPins = false
+        var lastJobWasCompletedRead = false
         while true {
             condition.lock()
             if draining && highPriorityQueue.isEmpty && normalQueue.isEmpty {
@@ -820,55 +1516,167 @@ final class BridgeDaemon {
             var nextJob: ClientRequest?
             var isHigh = false
             var isSubmit = false
+            var isCompletedRead = false
             let backoffRemaining = allow.axBackoffRemaining
+            let allowNeedsWindow = allow.hasPendingSwitch || confirmations.reservesWindow
             let axTriggered = axEventPending && backoffRemaining <= 0
-            let urgentAllow = (allow.hasPendingSwitch || confirmations.reservesWindow) && backoffRemaining <= 0
+            let diagAllow = diagnosticAllowPending && backoffRemaining <= 0
+            let diagComplete = diagnosticCompletionPending && backoffRemaining <= 0
+            let diagHealthy = lastDiagnosticLogAliveAt > 0 && (ProcessInfo.processInfo.systemUptime - lastDiagnosticLogAliveAt) < 60.0
+            let urgentAllow = (allowNeedsWindow || diagAllow) && backoffRemaining <= 0
             let sinceAllow = ProcessInfo.processInfo.systemUptime - lastAllowScanAt
-            let normalInterval: TimeInterval = usesNativeLauncher ? (hasPins ? 1.5 : 5.0) : (hasPins ? 1.2 : 3.0)
-            let allowInterval: TimeInterval = axTriggered ? 0.15 : (urgentAllow ? 0.25 : normalInterval)
+            let normalInterval: TimeInterval = usesNativeLauncher
+                ? (hasPins ? (diagHealthy ? 2.5 : 0.40) : 2.5)
+                : (hasPins ? (diagHealthy ? 1.0 : 0.25) : 1.5)
+            let allowInterval: TimeInterval = (axTriggered || diagAllow) ? 0.05 : (urgentAllow ? (allow.hasPendingSwitch && usesNativeLauncher ? 0.20 : 0.08) : normalInterval)
             let allowPreemptsNormal = !draining && backoffRemaining <= 0 && sinceAllow >= allowInterval
+            let holdNormalForAllow = allowNeedsWindow || diagAllow || backoffRemaining > 0
+            let completedQueryIndex: Int?
+            if !draining {
+                if let preferredConv = lastActiveConvID,
+                   let localIdx = normalQueue.firstIndex(where: {
+                       $0.request.conversationID.map(canonicalKey) == preferredConv &&
+                       isCompletedResultQueryLocked($0.request)
+                   }) {
+                    completedQueryIndex = localIdx
+                } else {
+                    completedQueryIndex = normalQueue.firstIndex(where: { isCompletedResultQueryLocked($0.request) })
+                }
+            } else {
+                completedQueryIndex = nil
+            }
+            let yieldCompletedForFairAllow = lastJobWasCompletedRead && allowPreemptsNormal && sinceAllow >= 2.0
+            let leaseActive = lastActiveConvID != nil && consecutiveLocalityHits < 3
             if !highPriorityQueue.isEmpty {
-                nextJob = highPriorityQueue.removeFirst()
+                if let preferredConv = lastActiveConvID, leaseActive,
+                   highPriorityQueue.first?.request.action != "stop",
+                   let localHighIdx = highPriorityQueue.firstIndex(where: {
+                       $0.request.action != "stop" && $0.request.conversationID.map(canonicalKey) == preferredConv
+                   }) {
+                    nextJob = highPriorityQueue.remove(at: localHighIdx)
+                    consecutiveLocalityHits += 1
+                } else {
+                    nextJob = highPriorityQueue.removeFirst()
+                    if nextJob?.request.conversationID.map(canonicalKey) == lastActiveConvID {
+                        consecutiveLocalityHits += 1
+                    } else {
+                        consecutiveLocalityHits = 0
+                    }
+                }
                 isHigh = true
                 isSubmit = nextJob?.request.action == "submit"
                 inFlightStop = nextJob?.request.action == "stop"
                 inFlightHighPriority = true
-            } else if !normalQueue.isEmpty && !draining && !urgentAllow && !allowPreemptsNormal {
-                nextJob = normalQueue.removeFirst()
+            } else if let idx = completedQueryIndex, !allow.hasPendingSwitch, backoffRemaining <= 0, !yieldCompletedForFairAllow {
+                nextJob = normalQueue.remove(at: idx)
+                isCompletedRead = true
+                if nextJob?.request.conversationID.map(canonicalKey) == lastActiveConvID {
+                    consecutiveLocalityHits += 1
+                } else {
+                    consecutiveLocalityHits = 0
+                }
+            } else if !normalQueue.isEmpty && !draining && !holdNormalForAllow && !allowPreemptsNormal {
+                if let preferredConv = lastActiveConvID, leaseActive,
+                   let localIdx = normalQueue.firstIndex(where: { $0.request.conversationID.map(canonicalKey) == preferredConv }) {
+                    nextJob = normalQueue.remove(at: localIdx)
+                    consecutiveLocalityHits += 1
+                } else {
+                    nextJob = normalQueue.removeFirst()
+                    consecutiveLocalityHits = 0
+                }
+            } else if !draining && !holdNormalForAllow && !allowPreemptsNormal,
+                      let watchJob = nextDueWatchJobLocked(now: Date().timeIntervalSince1970, accelerated: diagComplete) {
+                diagnosticCompletionPending = false
+                nextJob = watchJob
+                if watchJob.request.conversationID.map(canonicalKey) == lastActiveConvID {
+                    consecutiveLocalityHits += 1
+                } else {
+                    consecutiveLocalityHits = 0
+                }
             } else if !allowPreemptsNormal && !draining {
                 let waitSecs = max(allowInterval - sinceAllow, backoffRemaining)
-                condition.wait(until: Date(timeIntervalSinceNow: max(0.05, waitSecs)))
+                condition.wait(until: Date(timeIntervalSinceNow: max(0.03, waitSecs)))
                 condition.unlock()
                 continue
             }
-            if nextJob != nil {
+            if let job = nextJob {
                 inFlightUI = true
+                if isSubmit, let rawConvID = job.request.conversationID {
+                    let convID = canonicalKey(rawConvID)
+                    if let summary = chatStoreSummaries[convID] {
+                        submitBaselineTurns[convID] = (
+                            userTurns: summary.userTurns,
+                            assistantTurns: summary.assistantTurns,
+                            recordedAt: ProcessInfo.processInfo.systemUptime
+                        )
+                    } else {
+                        submitBaselineTurns.removeValue(forKey: convID)
+                    }
+                }
+                if job.request.action == "query", let rawConvID = job.request.conversationID, let identity = QueryIdentity(job.request) {
+                    inFlightQuery = (convID: canonicalKey(rawConvID), identity: identity, job: job)
+                }
                 lastActivityTime = Date().timeIntervalSince1970
             } else {
                 axEventPending = false
+                diagnosticAllowPending = false
             }
             condition.unlock()
 
             if let job = nextJob {
+                lastJobWasCompletedRead = isCompletedRead
                 let unbound = unboundMarker(job.request)
                 let allowDeadline: TimeInterval?
                 if job.request.action == "query" {
-                    if usesNativeLauncher && job.request.verifyDelivery == true && !urgentAllow {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + 24
+                    if isCompletedRead {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 45.0 : 10.0)
+                    } else if job.request.verifyDelivery == true && !allowNeedsWindow {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 18.0 : 4.5)
                     } else if hasPins && unbound != nil {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + 12
-                    } else if urgentAllow {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 4.0 : 2.0)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 3.5)
+                    } else if allowNeedsWindow {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 4.0 : 1.0)
                     } else if hasPins {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 8.0 : 5.0)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 14.0 : 4.0)
                     } else {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 8.0)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 20.0 : 3.5)
                     }
                 } else {
                     allowDeadline = nil
                 }
                 let result = runQueuedJob(job, allowDeadline: allowDeadline)
+                var piggybackedConfirm = false
+                if job.request.action == "query", let rawConvID = job.request.conversationID {
+                    let st = result["status"] as? String ?? ""
+                    let phase = result["phase"] as? String ?? ""
+                    let shouldPiggyback = ["attention_required", "running", "submission_unknown", "failed", "idle_without_reply"].contains(st)
+                        || phase == "native_retry"
+                    if shouldPiggyback && !isDraining() && allow.axBackoffRemaining <= 0 {
+                        piggybackedConfirm = allow.piggybackCheckActiveWindow(expectedConvID: rawConvID)
+                        if piggybackedConfirm {
+                            lastAllowScanAt = ProcessInfo.processInfo.systemUptime
+                        }
+                    }
+                }
                 condition.lock()
+                inFlightQuery = nil
+                if piggybackedConfirm {
+                    allowActionVersion = allow.actionCount
+                }
+                if let rawConvID = job.request.conversationID {
+                    lastActiveConvID = canonicalKey(rawConvID)
+                }
+                if isCompletedRead, let rawConvID = job.request.conversationID,
+                   let convID = canonicalConversationID(rawConvID) {
+                    let st = result["status"] as? String ?? ""
+                    if ["helper_busy", "result_unavailable", "window_unavailable", "conversation_not_found"].contains(st) {
+                        completedReadCooldown[convID] = ProcessInfo.processInfo.systemUptime + 4.0
+                    } else if ["running", "attention_required"].contains(st) {
+                        completedReadCooldown[convID] = ProcessInfo.processInfo.systemUptime + 8.0
+                    } else {
+                        completedReadCooldown.removeValue(forKey: convID)
+                    }
+                }
                 if isSubmit { pendingSubmits = max(0, pendingSubmits - 1) }
                 if job.request.action == "stop" { pendingStops = max(0, pendingStops - 1) }
                 if job.request.action == "stop" { inFlightStop = false }
@@ -884,28 +1692,51 @@ final class BridgeDaemon {
                 if let rawConvID = job.request.conversationID {
                     let convID = canonicalKey(rawConvID)
                     if job.request.action == "query" {
+                        let now = Date().timeIntervalSince1970
                         let status = result["status"] as? String ?? ""
-                        if let identity = QueryIdentity(job.request),
-                           ["running", "attention_required", "result_unavailable", "conversation_not_found"].contains(status) {
-                            let now = Date().timeIntervalSince1970
-                            recentNonTerminalQueries = recentNonTerminalQueries.filter { now - $0.value.finishedAt < 2 }
-                            recentNonTerminalQueries[convID] = QueryCooldownEntry(
+                        let isNonTerminal = ["running", "attention_required", "result_unavailable", "conversation_not_found"].contains(status)
+                        let isTerminal = ["completed", "ready"].contains(status)
+                        if var watched = watchedSessions[convID] {
+                            watched.lastPolledAt = now
+                            if isNonTerminal || isTerminal {
+                                watched.lastPayload = result
+                                watchSnapshotSeq &+= 1
+                                watched.snapshotVersion = watchSnapshotSeq
+                            }
+                            watchedSessions[convID] = watched
+                        }
+                        if !piggybackedConfirm, let identity = QueryIdentity(job.request), (isNonTerminal || isTerminal) {
+                            recentQueryResults = recentQueryResults.filter { now - $0.value.finishedAt < 6.0 }
+                            recentQueryResults[convID] = QueryCooldownEntry(
                                 identity: identity,
                                 finishedAt: now,
                                 sidebarFingerprint: sidebarFingerprint(for: convID),
                                 allowActionVersion: allowActionVersion,
+                                terminal: isTerminal,
                                 payload: result
                             )
                         } else {
-                            recentNonTerminalQueries.removeValue(forKey: convID)
+                            recentQueryResults.removeValue(forKey: convID)
                             lastScrollRevealAt.removeValue(forKey: convID)
                         }
                     } else if ["submit", "answer-input", "stop"].contains(job.request.action) {
-                        recentNonTerminalQueries.removeValue(forKey: convID)
+                        recentQueryResults.removeValue(forKey: convID)
+                        if var watched = watchedSessions[convID] {
+                            watched.lastPayload = nil
+                            watchSnapshotSeq &+= 1
+                            watched.snapshotVersion = watchSnapshotSeq
+                            watchedSessions[convID] = watched
+                        }
+                        if isSubmit {
+                            let st = result["status"] as? String ?? ""
+                            if !["running", "completed", "submission_unknown"].contains(st) {
+                                submitBaselineTurns.removeValue(forKey: convID)
+                            }
+                        }
                         if job.request.action != "answer-input" {
                             lastScrollRevealAt.removeValue(forKey: convID)
                         }
-                        latestSidebar = .empty
+                        latestSidebar = latestSidebar.invalidating(conversationID: convID)
                     }
                 }
                 condition.broadcast()
@@ -915,6 +1746,7 @@ final class BridgeDaemon {
             }
 
             let trusted = AXIsProcessTrusted()
+            lastJobWasCompletedRead = false
             let kbAccess = CGPreflightPostEventAccess()
             let state = !trusted ? "accessibility_required" : (allow.paused ? "paused" : "running")
             if state != previousState {
@@ -927,33 +1759,43 @@ final class BridgeDaemon {
             }
             if state == "running" {
                 let previousActions = allow.actionCount
-                let snap = autoreleasepool { allow.scanCycle(priority: priorityLock) }
+                condition.lock()
+                let suppressIdlePark = (Date().timeIntervalSince1970 - lastActivityTime < 15)
+                condition.unlock()
+                let snap = autoreleasepool { allow.scanCycle(priority: priorityLock, suppressIdlePark: suppressIdlePark) }
                 lastAllowScanAt = ProcessInfo.processInfo.systemUptime
-                confirmations.scanned(actionable: allow.hasActionableAttention(in: snap.entries),
-                                      madeProgress: allow.actionCount != previousActions)
+                let allowActions = allow.actionCount
+                let madeProgress = allowActions != previousActions
                 ticks += 1
                 if ticks % allow.rules.heartbeatTicks == 0 { allow.log("Allow heartbeat") }
-                let allowActions = allow.actionCount
                 condition.lock()
                 var notifyClients = false
                 if allowActions != allowActionVersion {
                     allowActionVersion = allowActions
-                    recentNonTerminalQueries.removeAll()
+                    recentQueryResults.removeAll()
                     notifyClients = true
                 }
                 if snap.windowFound {
-                    latestSidebar = snap
+                    latestSidebar = snap.merged(over: latestSidebar)
+                    if let selectedID = snap.selectedID {
+                        lastActiveConvID = canonicalKey(selectedID)
+                    }
                     sidebarVersion &+= 1
                     notifyClients = true
-                } else if latestSidebar.windowFound {
+                } else if !snap.isTransientSkip && latestSidebar.windowFound {
                     latestSidebar = .empty
-                    recentNonTerminalQueries.removeAll()
+                    recentQueryResults.removeAll()
                     notifyClients = true
                 }
+                let mergedEntries = latestSidebar.entries
                 if notifyClients {
                     condition.broadcast()
                 }
                 condition.unlock()
+                if !snap.isTransientSkip || madeProgress {
+                    confirmations.scanned(actionable: allow.hasActionableAttention(in: snap.isTransientSkip ? mergedEntries : snap.entries),
+                                          madeProgress: madeProgress)
+                }
             } else {
                 allow.resetState(priority: priorityLock)
                 confirmations.scanned(actionable: false, madeProgress: false)
@@ -967,20 +1809,23 @@ final class BridgeDaemon {
             condition.lock()
             let recentActivity = (now - lastActivityTime < 10)
             let activeRecent = recentActivity || hasPins
+            let diagHealthyPost = lastDiagnosticLogAliveAt > 0 && (ProcessInfo.processInfo.systemUptime - lastDiagnosticLogAliveAt) < 60.0
             var sleepSecs: TimeInterval
             if state != "running" {
                 sleepSecs = 2.0
-            } else if pendingSwitch || confirmations.reservesWindow {
-                sleepSecs = 0.25
+            } else if pendingSwitch {
+                sleepSecs = usesNativeLauncher ? 0.20 : 0.08
+            } else if confirmations.reservesWindow {
+                sleepSecs = 0.08
             } else if activeRecent {
-                sleepSecs = usesNativeLauncher ? 1.5 : 0.60
+                sleepSecs = usesNativeLauncher ? (diagHealthyPost ? 2.5 : 0.40) : (diagHealthyPost ? 1.0 : 0.25)
             } else {
-                sleepSecs = usesNativeLauncher ? 5.0 : 2.0
+                sleepSecs = usesNativeLauncher ? 2.5 : 1.5
             }
             if postBackoff > 0 {
                 sleepSecs = max(sleepSecs, postBackoff)
             }
-            if !draining && (!axEventPending || postBackoff > 0) && highPriorityQueue.isEmpty && normalQueue.isEmpty {
+            if !draining && ((!axEventPending && !diagnosticAllowPending && !diagnosticCompletionPending) || postBackoff > 0) && highPriorityQueue.isEmpty && normalQueue.isEmpty {
                 condition.wait(until: Date(timeIntervalSinceNow: sleepSecs))
             }
             condition.unlock()
@@ -1042,6 +1887,21 @@ final class BridgeDaemon {
         defer { flock(lockFD, LOCK_UN) }
 
         var effectiveRequest = job.request
+        if effectiveRequest.action == "submit",
+           effectiveRequest.skipBaselineScan == nil,
+           let rawConvID = effectiveRequest.conversationID, !rawConvID.isEmpty,
+           effectiveRequest.recoverStalledTurn != true,
+           effectiveRequest.recoveryAfter == nil,
+           (effectiveRequest.files ?? []).isEmpty {
+            let convID = canonicalKey(rawConvID)
+            let uptimeNow = ProcessInfo.processInfo.systemUptime
+            condition.lock()
+            let walFresh = lastChatStoreAliveAt > 0 && (uptimeNow - lastChatStoreAliveAt) < 60.0 && chatStoreSummaries[convID] != nil
+            condition.unlock()
+            if walFresh {
+                effectiveRequest.skipBaselineScan = true
+            }
+        }
         if effectiveRequest.action == "query", effectiveRequest.allowScrollReveal == true,
            let rawConvID = effectiveRequest.conversationID {
             let convID = canonicalKey(rawConvID)
@@ -1058,6 +1918,7 @@ final class BridgeDaemon {
         var lastExternalCheck: TimeInterval = 0
         var cachedExternalSubmit = false
         var yieldedForConfirmation = false
+        let actionStarted = ProcessInfo.processInfo.systemUptime
         let result = executeBridgeAction(
             request: effectiveRequest,
             callFolder: folder,
@@ -1078,10 +1939,32 @@ final class BridgeDaemon {
             },
             cancelCheck: { job.isCancelled() }
         )
+        let finalResult: [String: Any]
+        let yieldedStage: String
         if yieldedForConfirmation && result["status"] as? String == "submission_pending" {
-            return ["status": "helper_busy", "phase": "read_yielded",
-                    "detail": "Gemini window read paused for the next confirmation scan."]
+            let rawDetail = result["detail"] as? String ?? ""
+            if let range = rawDetail.range(of: "stage="), let end = rawDetail[range.upperBound...].firstIndex(of: ")") {
+                yieldedStage = String(rawDetail[range.upperBound..<end])
+            } else {
+                yieldedStage = ""
+            }
+            finalResult = ["status": "helper_busy", "phase": "read_yielded",
+                           "detail": "Gemini window read paused for the next confirmation scan."]
+        } else {
+            yieldedStage = ""
+            finalResult = result
         }
-        return result
+        let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - actionStarted) * 1000)
+        if elapsedMs >= 1500 {
+            let finalStatus = finalResult["status"] as? String ?? "unknown"
+            let phase = finalResult["phase"] as? String ?? ""
+            let conv = effectiveRequest.conversationID ?? ""
+            var stageSummary = ""
+            if let timings = finalResult["submission_timings_ms"] as? [String: Int], !timings.isEmpty {
+                stageSummary = " stages=" + timings.sorted { $0.value > $1.value }.map { "\($0.key):\($0.value)" }.joined(separator: ",")
+            }
+            allow.log("BridgeDaemon slow action=\(effectiveRequest.action) status=\(finalStatus)\(phase.isEmpty ? "" : " phase=\(phase)")\(yieldedStage.isEmpty ? "" : " stage=\(yieldedStage)")\(conv.isEmpty ? "" : " conv=\(conv)") elapsed_ms=\(elapsedMs)\(stageSummary)")
+        }
+        return finalResult
     }
 }

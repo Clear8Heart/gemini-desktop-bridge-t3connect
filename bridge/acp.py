@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import random
 import re
 import shlex
 import shutil
@@ -20,6 +21,11 @@ import sys
 import threading
 import time
 import uuid
+
+try:
+    import local_tools  # 文字协议：<tool_call> 解析与执行（deemac 精简实现）
+except Exception:  # noqa: BLE001 - 缺模块不影响桥本身
+    local_tools = None
 from urllib.parse import quote, unquote, urlsplit
 
 import server
@@ -28,8 +34,11 @@ import server
 MODEL = "gemini-desktop"
 DEFAULT = {"value": MODEL, "name": "Use Gemini’s current model"}
 DEFAULT_EFFORT = {"value": "default", "name": "Use Gemini’s current thinking level"}
-SYNC_COMMAND = {"name": "sync", "description": "Read new Gemini messages, or recover one reply by its Bridge task ID",
-                "input": {"hint": "Optional Bridge task ID"}}
+SYNC_COMMAND = {
+    "name": "sync",
+    "description": "Read new Gemini messages, recover a task by ID, or inspect session status (/sync status | /sync all)",
+    "input": {"hint": "Optional: status | all | acp-<task_id> | <session_id>"},
+}
 T3 = Path.home() / ".local/bin/t3"
 THREAD_PREFIX = "thread:provider:acpRegistry:provider-instance:gemini-desktop-bridge:native-thread:"
 PROBE_SESSION = "gemini-acp-probe"
@@ -62,6 +71,21 @@ AUTO_SYNC_LOG_MAX_BYTES = 2 * 1024 * 1024
 STOP_SETTLE_SECONDS = 45
 DELIVERY_GRACE_SECONDS = 20.0
 DELIVERY_CLAIM_SECONDS = 30.0
+
+BUSY_RETRY_SECONDS = 90
+BUSY_DETAIL = "Gemini Desktop is busy with another task."
+MAX_TOOL_ITERATIONS = None
+TOOL_OUTPUT_LIMIT = 12000
+CHAT_TOOL_LOOP = os.environ.get("GEMINI_BRIDGE_CHAT_TOOL_LOOP", "1") != "0"
+
+
+def clamp_tool_output(text, limit=TOOL_OUTPUT_LIMIT):
+    text = text or ""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n...[截断，共 {len(text)} 字符]"
+
+
 
 
 def remote_mode():
@@ -420,6 +444,209 @@ def t3_restart_task(message):
     return None
 
 
+def remember_t3_thread(binding, thread_id=None, acp_session=None, *, allow_env=False):
+    """Persist the T3 Code thread UUID and ACP session ID onto the bound conversation."""
+    if not binding or not BINDING_ID.fullmatch(binding):
+        return
+    tid = (thread_id or (os.environ.get("T3CODE_THREAD_ID") if allow_env else "") or "").strip()
+    if not tid and not acp_session:
+        return
+    try:
+        with server.journal(wait_seconds=2) as db:
+            stored = server.binding(db, binding)
+            changed = False
+            if tid and stored.get("t3_thread_id") != tid:
+                stored["t3_thread_id"] = tid
+                changed = True
+            if acp_session and stored.get("acp_session_id") != acp_session:
+                stored["acp_session_id"] = acp_session
+                changed = True
+            if changed:
+                server.save_conversation(db, stored)
+    except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+        pass
+
+
+def _collect_binding_session_candidates(binding):
+    """Return stored t3_thread_id, nativeThreadId prefixes, and recent task IDs for a binding."""
+    candidates = [binding]
+    prefixes = []
+    task_ids = []
+    stored_thread = None
+    try:
+        with server.read_journal() as db:
+            if db is not None:
+                try:
+                    stored = server.binding(db, binding)
+                    if stored.get("t3_thread_id"):
+                        stored_thread = stored["t3_thread_id"]
+                    if stored.get("acp_session_id") and stored["acp_session_id"] not in candidates:
+                        candidates.append(stored["acp_session_id"])
+                except ValueError:
+                    pass
+                for tid, raw_sess in db.execute(
+                    "SELECT id, json_extract(item, '$.acp_session') FROM task "
+                    "WHERE json_extract(item, '$.binding_id')=? ORDER BY rowid DESC LIMIT 12",
+                    (binding,),
+                ):
+                    if isinstance(tid, str) and tid.startswith("acp-") and tid not in task_ids:
+                        task_ids.append(tid)
+                    if isinstance(raw_sess, str) and raw_sess:
+                        if raw_sess not in candidates:
+                            candidates.append(raw_sess)
+                        if raw_sess.startswith(NEW_SESSION_PREFIX):
+                            core = raw_sess[len(NEW_SESSION_PREFIX):]
+                            if core:
+                                pref = f"{ACP_SESSION_PREFIX}{core}-%"
+                                if pref not in prefixes:
+                                    prefixes.append(pref)
+    except (OSError, sqlite3.Error):
+        pass
+    return stored_thread, candidates, prefixes, task_ids
+
+
+def resolve_t3_thread_id(session, *, persist=True):
+    """Resolve the real T3 Code thread ID (legacy prefixed or modern UUID) for a binding."""
+    if not session or not BINDING_ID.fullmatch(session):
+        return None
+    stored_thread, candidates, prefixes, task_ids = _collect_binding_session_candidates(session)
+    legacy_thread = THREAD_PREFIX + session
+    database = t3_userdata() / "statev2.sqlite"
+    if database.is_file():
+        try:
+            with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
+                # 1. Fast path: stored t3_thread_id or legacy prefixed thread_id
+                for candidate_tid in (stored_thread, legacy_thread):
+                    if not candidate_tid:
+                        continue
+                    row = db.execute(
+                        "SELECT thread_id FROM orchestration_v2_projection_threads "
+                        "WHERE thread_id=? AND deleted_at IS NULL AND provider_instance_id='gemini-desktop-bridge'",
+                        (candidate_tid,),
+                    ).fetchone()
+                    if row:
+                        if persist and stored_thread != row[0]:
+                            remember_t3_thread(session, row[0])
+                        return row[0]
+                # 2. Modern UUID thread lookup via run_attempts nativeThreadId (exact or gemini-acp-session-<core>-%)
+                placeholders = ",".join("?" for _ in candidates)
+                row = db.execute(
+                    f"SELECT a.thread_id FROM orchestration_v2_projection_run_attempts a "
+                    f"JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id "
+                    f"WHERE a.provider='gemini-desktop-bridge' AND t.deleted_at IS NULL "
+                    f"AND json_extract(a.payload_json, '$.nativeThreadId') IN ({placeholders}) "
+                    f"ORDER BY a.rowid DESC LIMIT 1",
+                    candidates,
+                ).fetchone()
+                if not row and prefixes:
+                    like_clause = " OR ".join("json_extract(a.payload_json, '$.nativeThreadId') LIKE ?" for _ in prefixes)
+                    row = db.execute(
+                        f"SELECT a.thread_id FROM orchestration_v2_projection_run_attempts a "
+                        f"JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id "
+                        f"WHERE a.provider='gemini-desktop-bridge' AND t.deleted_at IS NULL "
+                        f"AND ({like_clause}) ORDER BY a.rowid DESC LIMIT 1",
+                        prefixes,
+                    ).fetchone()
+                # 3. Fallback: match by recent acp-* task_id in turn_items (nativeItemRef.nativeId)
+                if not row and task_ids:
+                    t_placeholders = ",".join("?" for _ in task_ids[:8])
+                    row = db.execute(
+                        f"SELECT ti.thread_id FROM orchestration_v2_projection_turn_items ti "
+                        f"JOIN orchestration_v2_projection_threads t ON t.thread_id = ti.thread_id "
+                        f"WHERE t.deleted_at IS NULL AND t.provider_instance_id='gemini-desktop-bridge' "
+                        f"AND ti.type='dynamic_tool' "
+                        f"AND json_extract(ti.payload_json, '$.nativeItemRef.nativeId') IN ({t_placeholders}) "
+                        f"ORDER BY ti.rowid DESC LIMIT 1",
+                        task_ids[:8],
+                    ).fetchone()
+                if row:
+                    if persist and stored_thread != row[0]:
+                        remember_t3_thread(session, row[0])
+                    return row[0]
+        except (OSError, sqlite3.Error):
+            pass
+    return stored_thread or legacy_thread
+
+
+def detect_t3_divergence(binding, stored):
+    """Check whether T3 Code rolled back at least one completed turn ahead of its latest completed run."""
+    database = t3_userdata() / "statev2.sqlite"
+    if not binding or not database.is_file():
+        return False, ""
+    thread = resolve_t3_thread_id(binding, persist=False)
+    if not thread:
+        return False, ""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
+            comp_row = db.execute(
+                "SELECT SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END), "
+                "MAX(CASE WHEN status='completed' THEN ordinal ELSE 0 END) "
+                "FROM orchestration_v2_projection_runs "
+                "WHERE thread_id=? AND provider_instance_id='gemini-desktop-bridge'",
+                (thread,),
+            ).fetchone()
+            completed_runs = int((comp_row[0] if comp_row else 0) or 0)
+            max_completed_ord = int((comp_row[1] if comp_row else 0) or 0)
+            rb_row = db.execute(
+                "SELECT COUNT(DISTINCT r.run_id), MAX(r.ordinal) "
+                "FROM orchestration_v2_projection_runs r "
+                "JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id "
+                "WHERE r.thread_id=? AND r.provider_instance_id='gemini-desktop-bridge' "
+                "AND r.status='rolled_back' AND a.status='completed' AND r.ordinal > ?",
+                (thread, max_completed_ord),
+            ).fetchone()
+            rolled_completed = int((rb_row[0] if rb_row else 0) or 0)
+            max_rolled_ord = int((rb_row[1] if rb_row else 0) or 0)
+            if rolled_completed > 0:
+                detail = (
+                    f"T3 Code rolled back {rolled_completed} completed turn(s) "
+                    f"(up to #{max_rolled_ord}, active completed={completed_runs}) that remain in Gemini's history."
+                )
+                return True, detail
+    except (OSError, sqlite3.Error):
+        pass
+    return False, ""
+
+
+def _bridge_locks_busy():
+    """Non-blocking probe to yield background polling when foreground UI locks are held."""
+    for name in ("send-window.lock", "helper.lock", "send-priority.lock"):
+        lock_file = server.SUPPORT / name
+        if not lock_file.exists():
+            continue
+        try:
+            with lock_file.open("a") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _remote_api_get(path, timeout=4.0):
+    """Optional read-only HTTP query to a remote bridge api_server (for remote_mode auto-sync)."""
+    base = os.environ.get("GEMINI_BRIDGE_REMOTE_URL", "").strip().rstrip("/")
+    if not base:
+        return None
+    token = os.environ.get("GEMINI_BRIDGE_REMOTE_API_KEY", "").strip()
+    if not token:
+        key_file = server.SUPPORT / "remote-api-key.json"
+        if key_file.is_file():
+            try:
+                token = json.loads(key_file.read_text(encoding="utf-8")).get("key", "")
+            except (OSError, ValueError):
+                token = ""
+    import urllib.request
+    req = urllib.request.Request(f"{base}{path}")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def recover_t3_turn(thread, binding, task_id, *, cancelled=None, retry_blocked=False):
     return server.recover_bound_turn(task_id, binding, lambda: t3_active_task(thread) == task_id,
                                      cancelled=cancelled, retry_blocked=retry_blocked)
@@ -458,11 +685,42 @@ def handoff_diffs(matches, threads):
     return {item_id: diff for item_id, thread, diff in rows if thread in threads and isinstance(diff, str) and diff.strip()}
 
 
+def _is_own_provider_thread(provider_thread, session, threads, has_prior_turns):
+    """Return True if a T3 historical item came from this same Gemini Desktop session."""
+    if not provider_thread:
+        return False
+    thread = THREAD_PREFIX + session
+    own = {
+        thread,
+        "provider-" + thread,
+        f"provider-thread:provider:acpRegistry:native-thread:{session}",
+        f"thread:provider:acpRegistry:native-thread:{session}",
+    }
+    if provider_thread in own:
+        return True
+    if has_prior_turns and provider_thread.startswith("provider-thread:provider:acpRegistry:"):
+        marker = ":native-thread:pending%3Arun%3Athread%3A"
+        idx = provider_thread.find(marker)
+        if idx >= 0:
+            rest = provider_thread[idx + len(marker):]
+            tid = rest.split("%3A", 1)[0]
+            if tid and tid in threads:
+                return True
+    return False
+
+
 def handoff_history(context, session):
     matches = list(HISTORY_ITEM.finditer(context))
     if not matches:
         return [], []
+    has_prior_turns = False
     with server.read_journal() as db:
+        if db is not None:
+            has_prior_turns = db.execute(
+                "SELECT 1 FROM task WHERE json_extract(item, '$.binding_id')=? AND "
+                "(json_extract(item, '$.status')='completed' OR json_extract(item, '$.turn_observed')=1) LIMIT 1",
+                (session,),
+            ).fetchone() is not None
         sent = {
             item_id
             for (encoded,) in db.execute(
@@ -475,14 +733,19 @@ def handoff_history(context, session):
     items = []
     paragraphs = []
     thread = THREAD_PREFIX + session
-    threads = {thread, os.environ.get("T3CODE_THREAD_ID")} - {None, ""}
-    own_providers = {thread, "provider-" + thread}
-    pending = [match for match in matches if match[3] not in sent and match[4] not in own_providers]
+    resolved_tid = None if remote_mode() else resolve_t3_thread_id(session, persist=False)
+    threads = {thread, os.environ.get("T3CODE_THREAD_ID"), resolved_tid} - {None, ""}
+    pending = [
+        match for match in matches
+        if match[3] not in sent and not _is_own_provider_thread(match[4], session, threads, has_prior_turns)
+    ]
     diffs = handoff_diffs(pending, threads)
     diff_bytes = 0
     for index, match in enumerate(matches):
         kind, _, item_id, provider_thread = match.groups()
-        if item_id in sent or provider_thread in own_providers or kind not in HISTORY_LABELS:
+        if (item_id in sent
+                or _is_own_provider_thread(provider_thread, session, threads, has_prior_turns)
+                or kind not in HISTORY_LABELS):
             continue
         end = matches[index + 1].start() if index + 1 < len(matches) else len(context)
         content = context[match.end():end].strip()
@@ -677,17 +940,24 @@ def handoff_pack_path(staging, *, cwd, path_folder, task_id):
     return cwd_path / HANDOFF_DIR_NAME / safe_id / "t3-code-handoff.md"
 
 
-def bridge_prompt(message, files, references, history, cwd, staging):
+def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False):
     if len(files) > server.FILES["maxItems"]:
         raise ValueError("An ACP prompt cannot contain more than 10 attachments.")
     if not message.strip() and not files and not references:
         raise ValueError("Gemini Desktop ACP requires a text or attachment prompt.")
     if "\0" in message or len(message) > server.MAX_MESSAGE_CHARS:
         raise ValueError(f"Gemini request exceeds {server.MAX_MESSAGE_CHARS} characters or contains NUL.")
-    prefix = server.bridge_file_prefix(files)
-    if cwd:
-        location = "T3 client only, not a Gemini host path" if remote_mode() else "Gemini host"
-        prefix += f"T3 Code working directory ({location}): {json.dumps(cwd, ensure_ascii=False)}\n"
+    if compact and not files:
+        if cwd:
+            location = "T3 client only" if remote_mode() else "Gemini host"
+            prefix = f"{server.BRIDGE_FILE_HEADER_COMPACT.rstrip()} | cwd ({location}): {json.dumps(cwd, ensure_ascii=False)}\n"
+        else:
+            prefix = server.BRIDGE_FILE_HEADER_COMPACT
+    else:
+        prefix = server.bridge_file_prefix(files)
+        if cwd:
+            location = "T3 client only" if remote_mode() else "Gemini host"
+            prefix += f"cwd ({location}): {json.dumps(cwd, ensure_ascii=False)}\n"
     if references:
         prefix += "Referenced resources:\n" + "\n".join(references) + "\n"
     message = expand_t3_thread_references(
@@ -1032,12 +1302,19 @@ class Agent:
         """Deliver Gemini text with markdown links for generated files."""
         self.text(session, "assistant", reply_with_media(result))
 
-    def ask_task_input(self, session, task_id, question, options):
+    def ask_task_input(self, session, task_id, question, options, *, multi_select=False, text_mode=False):
         request_id = "gemini-input-" + uuid.uuid4().hex
         with self.state_lock:
             self.elicitations[request_id] = None
-        field = {"type": "string", "title": "Gemini Desktop", "description": question,
-                 "oneOf": [{"const": str(index), "title": option} for index, option in enumerate(options)]}
+        titled = [{"const": str(index), "title": option} for index, option in enumerate(options)]
+        if text_mode and not options:
+            field = {"type": "string", "title": "Gemini Desktop", "description": question}
+        elif multi_select:
+            field = {"type": "array", "title": "Gemini Desktop", "description": question,
+                     "minItems": 1, "items": {"anyOf": titled}}
+        else:
+            field = {"type": "string", "title": "Gemini Desktop", "description": question,
+                     "oneOf": titled}
         self.send({
             "id": request_id, "method": "elicitation/create",
             "params": {"sessionId": session, "toolCallId": task_id, "mode": "form", "message": question,
@@ -1096,6 +1373,127 @@ class Agent:
             current = self.selections.get(key, DEFAULT_SELECTION)
             self.selections[key] = updated_selection(current, option, value, models)
 
+    def reconcile_on_load(self, session, binding, *, replayed=False):
+        """Lightweight state reconciliation on session/load (local + remote safe).
+
+        Never mutates an existing sync_cursor or marks acp_delivered=True during
+        session/load, because T3 Code ignores session/load replay on already-open
+        threads and does not attach non-replay chunks to a prompt turn. Actual
+        delivery happens deterministically in preflight_reconcile() or /sync.
+        """
+        if not binding:
+            return
+        remember_t3_thread(binding, acp_session=session, allow_env=True)
+        try:
+            with server.read_journal() as db:
+                if db is None:
+                    return
+                stored = server.binding(db, binding)
+                latest = latest_acp_task(db, binding)
+                orphan = detached_task(db, binding)
+                if not orphan and latest and not latest.get("acp_delivered") and latest.get("status") in TRACKING_STATES:
+                    owner_pid = latest.get("acp_owner_pid")
+                    if not _pid_alive(owner_pid):
+                        orphan = latest
+        except (OSError, ValueError, sqlite3.Error):
+            return
+
+        # 1. Initialize sync_cursor only if absent; never advance an existing cursor on load.
+        if "sync_cursor" not in stored and stored.get("messages"):
+            try:
+                with server.journal(wait_seconds=2) as db:
+                    fresh = server.binding(db, binding)
+                    if "sync_cursor" not in fresh and fresh.get("messages"):
+                        fresh["sync_cursor"] = fresh["messages"]
+                        fresh.pop("sync_tail_recovered", None)
+                        server.save_conversation(db, fresh)
+                        stored = fresh
+            except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+                pass
+
+        # 2. Detect orphaned or undelivered task left behind by SIGTERM / disconnect.
+        notified_pending = False
+        if orphan:
+            task_id = orphan["task_id"]
+            if orphan.get("status") == "completed" and not orphan.get("acp_delivered") and orphan.get("reply"):
+                notified_pending = True
+                self.update(session, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": f"Pending unsynced Gemini reply ready ({task_id}); next message or /sync will deliver it.",
+                    },
+                })
+            elif orphan.get("status") in TRACKING_STATES:
+                notified_pending = True
+                if not orphan.get("acp_track_detached"):
+                    try:
+                        with server.journal(wait_seconds=2) as db:
+                            item = server.read_task(db, task_id)
+                            if item and item.get("status") in TRACKING_STATES:
+                                item["acp_track_detached"] = True
+                                server.save(db, item)
+                    except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+                        pass
+                self.update(session, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": f"Detected in-progress Gemini task {task_id} ({orphan.get('status')}). Next message or /sync will auto-attach.",
+                    },
+                })
+                if not remote_mode():
+                    self.ensure_background_watch(binding)
+        elif latest and latest.get("status") == "completed" and not latest.get("acp_delivered") and latest.get("reply"):
+            notified_pending = True
+            self.update(session, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                    "type": "text",
+                    "text": f"Pending unsynced Gemini reply ready ({latest['task_id']}); next message or /sync will deliver it.",
+                },
+            })
+
+        if (
+            not notified_pending
+            and stored.get("sync_cursor") is not None
+            and stored.get("messages")
+            and stored.get("messages") != stored.get("sync_cursor")
+            and stored["messages"][-1].get("role") == "assistant"
+        ):
+            self.update(session, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "Pending unsynced Gemini reply ready; next message or /sync will deliver it.",
+                },
+            })
+
+        # 3. Check T3 Code rollback divergence against Gemini history.
+        diverged, detail = detect_t3_divergence(binding, stored)
+        if diverged:
+            try:
+                with server.journal(wait_seconds=2) as db:
+                    fresh = server.binding(db, binding)
+                    fresh["diverged_from_t3"] = True
+                    fresh["diverged_detail"] = detail
+                    server.save_conversation(db, fresh)
+            except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+                pass
+            self.update(session, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": f"Session state divergence detected: {detail}"},
+            })
+        elif stored.get("diverged_from_t3"):
+            try:
+                with server.journal(wait_seconds=2) as db:
+                    fresh = server.binding(db, binding)
+                    fresh.pop("diverged_from_t3", None)
+                    fresh.pop("diverged_detail", None)
+                    server.save_conversation(db, fresh)
+            except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+                pass
+
     def load(self, session, replay):
         binding = session_binding(session)
         if not binding:
@@ -1126,6 +1524,7 @@ class Agent:
                 self.text(session, "assistant", "Some Gemini messages are unavailable in macOS Accessibility.", replay=True)
             for message in item["messages"]:
                 self.text(session, message["role"], message.get("markdown", message["text"]), replay=True)
+        self.reconcile_on_load(session, binding, replayed=bool(replay))
         self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": [SYNC_COMMAND]})
 
     def sync(self, session, cancelled=None, *, emit=None):
@@ -1139,7 +1538,9 @@ class Agent:
             if not pending_reply and latest and latest["status"] == "submission_unknown":
                 return f"Bridge is checking whether Gemini received {latest['task_id']}. Nothing was resent."
             if not pending_reply and latest and latest["status"] in TRACKING_STATES:
-                return f"Gemini is still processing {latest['task_id']}. No previous reply was replayed."
+                extra = self._format_task_inline(latest)
+                base = f"Gemini is still processing {latest['task_id']}. No previous reply was replayed."
+                return f"{base}\n{extra}" if extra else base
             if not pending_reply and latest and latest["status"] == "completed" and not latest.get("acp_delivered"):
                 return "The latest Gemini reply is being delivered. Sync again shortly."
         if pending_reply:
@@ -1175,6 +1576,212 @@ class Agent:
         if not delta:
             return "No new readable messages in this Gemini task."
         return "" if emit else reply
+
+    @staticmethod
+    def _bridge_runtime_summary():
+        allow_state = "unknown"
+        allow_pid = None
+        try:
+            data = json.loads((server.SUPPORT / "allow-state.json").read_text(encoding="utf-8"))
+            allow_state = data.get("status", "unknown")
+            allow_pid = data.get("pid")
+        except (OSError, ValueError):
+            pass
+        pins = 0
+        now = time.time()
+        try:
+            for pin_file in (server.SUPPORT / "conversation-pins").glob("*.json"):
+                try:
+                    pin = json.loads(pin_file.read_text(encoding="utf-8"))
+                    if pin.get("expires_at", 0) > now:
+                        pins += 1
+                except (OSError, ValueError):
+                    pass
+        except OSError:
+            pass
+        watchdog_paused = (Path.home() / ".gemini-watchdog.STOP").exists()
+        pid_part = f" (pid={allow_pid})" if allow_pid else ""
+        return f"Allow={allow_state}{pid_part} | active_pins={pins} | watchdog={'paused' if watchdog_paused else 'enabled'}"
+
+    @staticmethod
+    def _format_task_inline(item):
+        parts = [f"status={item.get('status')}"]
+        if item.get("phase"):
+            parts.append(f"phase={item['phase']}")
+        if item.get("code"):
+            parts.append(f"code={item['code']}")
+        if item.get("native_recovery_attempts"):
+            parts.append(f"recovery_attempts={item['native_recovery_attempts']}")
+        if item.get("acp_track_detached"):
+            parts.append("detached=true")
+        lines = ["- " + " | ".join(parts)]
+        if item.get("detail"):
+            lines.append(f"- detail: {str(item['detail'])[:240]}")
+        if item.get("input_question"):
+            opts = item.get("input_options") or []
+            opt_text = f" ({', '.join(map(str, opts[:5]))})" if opts else ""
+            lines.append(f"- waiting_input: {str(item['input_question'])[:200]}{opt_text}")
+        sample = item.get("stream_sample") or item.get("native_stream_sample")
+        if sample:
+            snippet = " ".join(str(sample).split())[:180]
+            lines.append(f"- stream: {snippet}")
+        return "\n".join(lines)
+
+    def sync_status(self, session, *, pending=None, target=None):
+        now = time.time()
+        with server.read_journal() as db:
+            resolved_binding = session
+            conv_row = None
+            latest = None
+            if target:
+                if BINDING_ID.fullmatch(target):
+                    resolved_binding = target
+                    conv_row = server.binding(db, target)
+                else:
+                    norm = target if target.startswith("sidebar.conversation.") else f"sidebar.conversation.{target}"
+                    for row in db.execute("SELECT id, item FROM conversation ORDER BY rowid DESC"):
+                        c = json.loads(row[1])
+                        cid = c.get("conversation_id") or ""
+                        if cid in {target, norm} or cid.endswith(target):
+                            resolved_binding = row[0]
+                            conv_row = c
+                            break
+                    if not conv_row:
+                        for row in db.execute("SELECT item FROM task ORDER BY rowid DESC LIMIT 100"):
+                            t = json.loads(row[0])
+                            cid = t.get("conversation_id") or ""
+                            if cid in {target, norm} or cid.endswith(target):
+                                latest = t
+                                resolved_binding = t.get("binding_id")
+                                if resolved_binding:
+                                    conv_row = server.binding(db, resolved_binding)
+                                break
+            elif resolved_binding:
+                conv_row = server.binding(db, resolved_binding)
+
+            if latest is None:
+                if resolved_binding:
+                    latest = latest_acp_task(db, resolved_binding)
+                elif pending:
+                    latest = latest_acp_task(db, pending, pending=True)
+
+            if not conv_row and not latest:
+                target_desc = target or resolved_binding or pending or "current session"
+                return (
+                    f"### Bridge Session Status\n"
+                    f"- Target: `{target_desc}` (no bound conversation or task recorded yet)\n"
+                    f"- Bridge: {self._bridge_runtime_summary()}"
+                )
+
+            lines = ["### Bridge Session Status"]
+            title = (conv_row or {}).get("title") or (latest or {}).get("window_title") or "(untitled)"
+            conv_id = (conv_row or {}).get("conversation_id") or (latest or {}).get("conversation_id") or "-"
+            lines.append(f"- **Title**: {title}")
+            lines.append(f"- **Binding**: `{resolved_binding or '-'}` | **Conversation**: `{conv_id}`")
+            if conv_row:
+                msgs = conv_row.get("messages") or []
+                cursor = conv_row.get("sync_cursor") or []
+                unsynced = max(0, len(msgs) - len(cursor))
+                auto_sync = "on" if is_watched(resolved_binding) else "off"
+                lines.append(f"- **History**: {len(msgs)} messages (unsynced≈{unsynced}) | **Auto-sync**: {auto_sync}")
+                t3_tid = conv_row.get("t3_thread_id") or resolve_t3_thread_id(resolved_binding, persist=False)
+                if t3_tid:
+                    try:
+                        t3_info = t3_status(resolved_binding)
+                        lines.append(f"- **T3 Thread**: `{t3_info.get('thread_id') or t3_tid}` | **T3 Status**: `{t3_info.get('t3_status', 'unknown')}`")
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        lines.append(f"- **T3 Thread**: `{t3_tid}`")
+                diverged, div_detail = detect_t3_divergence(resolved_binding, conv_row)
+                if diverged or conv_row.get("diverged_from_t3"):
+                    lines.append(f"- **Divergence**: ⚠️ {div_detail or conv_row.get('diverged_detail') or 'T3 Code history diverged from Gemini'}")
+            if latest:
+                exp = latest.get("expires_at")
+                rem = f"{max(0, int(exp - now))}s" if isinstance(exp, (int, float)) else "-"
+                model = latest.get("model") or latest.get("selected_model") or "-"
+                effort = latest.get("effort") or "-"
+                lines.append(
+                    f"- **Latest Task**: `{latest['task_id']}` | **Model**: `{model}` (`{effort}`) | "
+                    f"**Delivered**: `{bool(latest.get('acp_delivered'))}` | **TTL**: {rem}"
+                )
+                lines.append(self._format_task_inline(latest))
+            else:
+                lines.append("- **Latest Task**: none")
+            lines.append(f"- **Bridge**: {self._bridge_runtime_summary()}")
+            return "\n".join(lines)
+
+    def sync_all(self, *, limit=15):
+        now = time.time()
+        with server.read_journal() as db:
+            convs = {}
+            for row in db.execute("SELECT id, item FROM conversation"):
+                convs[row[0]] = json.loads(row[1])
+            seen = {}
+            order = []
+            for row in db.execute("SELECT id, active, item FROM task ORDER BY rowid DESC LIMIT 200"):
+                t = json.loads(row[2])
+                key = t.get("binding_id") or t.get("conversation_id") or t.get("acp_session") or row[0]
+                if key in seen:
+                    continue
+                seen[key] = (bool(row[1]), t)
+                order.append(key)
+
+        priority_rank = {
+            "attention_required": 0,
+            "running": 1,
+            "submission_unknown": 2,
+            "result_unavailable": 3,
+            "conversation_not_found": 4,
+            "task_failed": 5,
+            "not_submitted": 6,
+            "timed_out": 7,
+            "completed": 8,
+        }
+        ranked = sorted(
+            order,
+            key=lambda k: (
+                0 if seen[k][0] else 1,
+                priority_rank.get(seen[k][1].get("status", ""), 9),
+                order.index(k),
+            ),
+        )[:limit]
+
+        counts = {}
+        for k in order:
+            st = seen[k][1].get("status", "unknown")
+            counts[st] = counts.get(st, 0) + 1
+        summary_bits = [f"{k}={v}" for k, v in sorted(counts.items())]
+
+        lines = [
+            f"### Bridge Sessions Overview ({len(order)} tracked, showing {len(ranked)})",
+            f"- **Bridge**: {self._bridge_runtime_summary()}",
+            f"- **Totals**: {', '.join(summary_bits) if summary_bits else 'none'}",
+            "",
+            "| Session | Status | Phase / Code | Task ID | Delivered |",
+            "|---|---|---|---|---|",
+        ]
+        highlights = []
+        for k in ranked:
+            is_active, t = seen[k]
+            bid = t.get("binding_id")
+            conv = convs.get(bid) if bid else None
+            title = ((conv or {}).get("title") or t.get("window_title") or t.get("conversation_id") or k)
+            title = " ".join(str(title).split())[:32].replace("|", "/")
+            st = t.get("status", "?")
+            if is_active:
+                st = f"{st}*"
+            phase_code = "/".join(x for x in (t.get("phase"), t.get("code")) if x) or "-"
+            delivered = "yes" if t.get("acp_delivered") else ("detached" if t.get("acp_track_detached") else "no")
+            lines.append(f"| {title} | `{st}` | `{phase_code}` | `{t.get('task_id', '-')}` | {delivered} |")
+            if t.get("status") in (TRACKING_STATES | {"task_failed", "not_submitted"}):
+                detail = t.get("input_question") or t.get("detail") or t.get("stream_sample") or ""
+                if detail:
+                    snippet = " ".join(str(detail).split())[:140]
+                    highlights.append(f"- `{t.get('task_id')}` ({t.get('status')}): {snippet}")
+        if highlights:
+            lines.append("")
+            lines.append("**Active / Error Details**")
+            lines.extend(highlights[:6])
+        return "\n".join(lines)
 
     @staticmethod
     def failure_message(item):
@@ -1259,6 +1866,7 @@ class Agent:
                 return self.deliver_reply(db, server.read_task(db, task_id), result, emit)
         deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
         interval = 0
+        yielded_streak = 0
         while wait_to_poll(task_id, deadline, cancelled, interval):
             use_long_poll = server.daemon_socket_path().exists()
             poll_started = time.monotonic()
@@ -1274,7 +1882,12 @@ class Agent:
                 interval = 0.5
                 continue
             elapsed = time.monotonic() - poll_started
-            interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
+            if result.get("code") == "helper_busy" and result.get("phase") == "read_yielded":
+                yielded_streak += 1
+                interval = min(5.0, 1.5 * (2 ** min(yielded_streak - 1, 2))) + random.uniform(0.1, 0.6)
+            else:
+                yielded_streak = 0
+                interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
             if result["status"] == "completed" and not cancelled.is_set():
                 with server.journal(wait_seconds=UI_QUEUE_SECONDS) as db:
                     item = server.read_task(db, task_id)
@@ -1324,6 +1937,216 @@ class Agent:
                 previous_title = title
         return False
 
+
+    def submit_tool_followup(self, session, args, cancelled, tool):
+        deadline = time.monotonic() + UI_QUEUE_SECONDS
+        busy_deadline = time.monotonic() + BUSY_RETRY_SECONDS
+        while True:
+            try:
+                result = server.call("gemini_submit_task", args, cancelled=cancelled)
+                if result.get("code") == server.BOUND_TASK_PENDING:
+                    pending = result.get("active_task_id")
+                    if not pending:
+                        raise server.BridgeBusy(
+                            result.get("detail") or "Gemini is still tracking another task."
+                        )
+                    if not self.wait_for_previous_turn(
+                        session, tool, pending,
+                        time.monotonic() + server.MAX_TRACKING_SECONDS, cancelled,
+                    ):
+                        raise ValueError("Gemini tool follow-up cancelled.")
+                    continue
+                if result.get("status") == "busy" and not result.get("active_task_id") and time.monotonic() < busy_deadline:
+                    if cancelled.wait(2.0):
+                        raise ValueError("Gemini tool follow-up cancelled.")
+                    deadline = time.monotonic() + UI_QUEUE_SECONDS
+                    continue
+                break
+            except server.BridgeBusy:
+                if cancelled.wait(0.5):
+                    raise ValueError("Gemini tool follow-up cancelled.")
+                if time.monotonic() >= deadline:
+                    raise
+        if result["status"] in {"busy", "not_submitted", "google_blocked", "login_required"}:
+            detail = result.get("detail") if result["status"] != "busy" else BUSY_DETAIL
+            raise ValueError(detail or "Gemini did not submit the tool follow-up.")
+        task_id = args["task_id"]
+        deadline = time.monotonic() + args["timeout_seconds"]
+        interval = 0.2 if server.daemon_socket_path().exists() else 2
+        while result["status"] in TRACKING_STATES and wait_to_poll(
+            task_id, deadline, cancelled, interval=interval,
+        ):
+            started = time.monotonic()
+            result = (
+                server.call("gemini_get_result", {"task_id": task_id},
+                            cancelled=cancelled, long_poll_ms=2000)
+                if server.daemon_socket_path().exists()
+                else server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled)
+            )
+            interval = max(0.1, 0.4 - (time.monotonic() - started))
+        return result
+
+    def run_tool_loop(self, session, task_id, result, binding, cancelled, cwd, tool):
+        # 默认不限轮数，但连续 4 轮给出完全相同的 <tool_call> 就停，防止卡死。
+        last_signature = None
+        repeat_count = 0
+        iterations = 0
+        while MAX_TOOL_ITERATIONS is None or iterations < MAX_TOOL_ITERATIONS:
+            if cancelled.is_set():
+                raise ValueError("Gemini tool loop cancelled.")
+            reply = result.get("reply_markdown") or result.get("reply") or ""
+            calls = local_tools.parse_tool_calls(reply)
+            if not calls:
+                return result, binding, task_id
+            signature = json.dumps(calls, sort_keys=True, ensure_ascii=False)
+            if signature == last_signature:
+                repeat_count += 1
+                if repeat_count >= 3:
+                    break
+            else:
+                last_signature = signature
+                repeat_count = 0
+            iterations += 1
+            outputs = []
+            # 回灌是一条 ACP 消息，整体受 16000 字符上限约束，多个结果平分预算。
+            budget = max(1200, (server.MAX_MESSAGE_CHARS - 800) // max(1, len(calls)))
+            for call in calls:
+                call_id = "tool-" + uuid.uuid4().hex[:16]
+                title = f"本机工具：{call['name']}"
+                self.update(session, {"sessionUpdate": "tool_call", "toolCallId": call_id,
+                                      "title": title, "status": "in_progress", "kind": "execute"})
+                try:
+                    output = local_tools.execute_tool(call["name"], call["arguments"], cwd)
+                    status = "completed"
+                except Exception as error:  # noqa: BLE001 - 把工具失败如实回给模型
+                    output = f"{type(error).__name__}: {error}"
+                    status = "failed"
+                self.update(session, {"sessionUpdate": "tool_call_update", "toolCallId": call_id,
+                                      "status": status,
+                                      "content": [{"type": "content",
+                                                   "content": {"type": "text", "text": output[:4000]}}]})
+                outputs.append((call["name"], clamp_tool_output(output, budget)))
+            follow_message = (
+                local_tools.format_tool_results(outputs)
+                + "\n\n请根据工具结果继续完成任务。如果还需要调用工具，继续输出 <tool_call>；"
+                  "否则给出最终回答。"
+            )
+            if len(follow_message) > server.MAX_MESSAGE_CHARS:
+                notice = "\n\n…（工具输出过长，前文已截断）\n\n"
+                keep = max(0, server.MAX_MESSAGE_CHARS - len(notice))
+                follow_message = notice + follow_message[len(follow_message) - keep:]
+            follow_id = "acp-" + uuid.uuid4().hex
+            args = {
+                "task_id": follow_id,
+                "message": follow_message,
+                "timeout_seconds": server.MAX_TRACKING_SECONDS,
+                "continue_from_task_id": task_id,
+            }
+            result = self.submit_tool_followup(session, args, cancelled, tool)
+            task_id = follow_id
+            binding = binding or result.get("binding_id")
+            if result["status"] != "completed":
+                raise ValueError(f"Gemini tool follow-up: {result.get('detail') or result['status']}")
+        # 轮数上限到了还在要工具：标记一下，让交付的文本解释为什么停。
+        return {**(result or {}), "tool_loop_exhausted": True}, binding, task_id
+
+    def preflight_reconcile(self, session, binding, tool, prior_turn_deadline, cancelled):
+        """Reconcile orphaned tasks and unsynced assistant turns before submitting a new prompt."""
+        if not binding:
+            return True
+        remember_t3_thread(binding, acp_session=session, allow_env=True)
+        orphan_task_id = None
+        undelivered_task_id = None
+        unsynced_reply = ""
+        diverged_detail = ""
+        try:
+            with server.read_journal() as db:
+                if db is None:
+                    return True
+                stored = server.binding(db, binding)
+                latest = latest_acp_task(db, binding)
+                orphan = detached_task(db, binding)
+                if not orphan and latest and not latest.get("acp_delivered") and latest.get("status") in TRACKING_STATES:
+                    if not _pid_alive(latest.get("acp_owner_pid")):
+                        orphan = latest
+                if orphan and orphan.get("status") in TRACKING_STATES:
+                    orphan_task_id = orphan["task_id"]
+                elif latest and latest.get("status") == "completed" and not latest.get("acp_delivered") and latest.get("reply"):
+                    undelivered_task_id = latest["task_id"]
+                else:
+                    previous = stored.get("sync_cursor")
+                    messages = stored.get("messages") or []
+                    if previous is not None and messages != previous and messages and messages[-1].get("role") == "assistant":
+                        delta = unsynced_messages(
+                            db, binding, previous, messages,
+                            recovered_tail=stored.get("sync_tail_recovered", False),
+                        )
+                        assistant_delta = [m for m in delta if m.get("role") == "assistant"]
+                        if assistant_delta:
+                            unsynced_reply = "\n\n".join(
+                                "**Gemini (auto-synced prior reply)**\n\n" + m.get("markdown", m["text"])
+                                for m in assistant_delta
+                            )
+                diverged, div_detail = detect_t3_divergence(binding, stored)
+                if diverged:
+                    diverged_detail = div_detail
+        except (OSError, ValueError, sqlite3.Error):
+            return True
+
+        if diverged_detail:
+            self.update(session, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": f"Session state divergence detected: {diverged_detail}"},
+            })
+
+        if orphan_task_id:
+            try:
+                if not self.wait_for_previous_turn(session, tool, orphan_task_id, prior_turn_deadline, cancelled):
+                    return False
+            except (ValueError, RuntimeError, OSError, server.BridgeBusy) as error:
+                if cancelled.is_set():
+                    return False
+                try:
+                    with server.journal(wait_seconds=2) as db:
+                        item = server.read_task(db, orphan_task_id)
+                        if item and item.get("acp_track_detached"):
+                            item.pop("acp_track_detached", None)
+                            server.save(db, item)
+                except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+                    pass
+                self.update(session, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": f"Skipped stale prior Gemini task {orphan_task_id} ({error}); continuing with your new prompt.",
+                    },
+                })
+            self.update(session, {"sessionUpdate": "tool_call_update", **tool,
+                                  "title": "Waiting for the Gemini Desktop window", "status": "pending"})
+            return True
+
+        if undelivered_task_id:
+            try:
+                with server.journal(wait_seconds=2) as db:
+                    item = server.read_task(db, undelivered_task_id)
+                    if item and item.get("status") == "completed" and not item.get("acp_delivered") and item.get("reply"):
+                        self.deliver_reply(db, item, item, lambda text: self.text(session, "assistant", text))
+            except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+                pass
+            return True
+
+        if unsynced_reply:
+            self.text(session, "assistant", unsynced_reply)
+            try:
+                with server.journal(wait_seconds=2) as db:
+                    fresh = server.binding(db, binding)
+                    fresh["sync_cursor"] = fresh.get("messages") or []
+                    fresh.pop("sync_tail_recovered", None)
+                    server.save_conversation(db, fresh)
+            except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+                pass
+        return True
+
     def prompt(self, request_id, session, parts, cancelled):
         staging = None
         submitted = False
@@ -1331,6 +2154,8 @@ class Agent:
         input_request = None
         task_id = None
         stop_waited = False
+        registered_watch_conv_id = None
+        watch_stream = None
         try:
             if not parts or any(not isinstance(part, dict) for part in parts):
                 raise ValueError("Gemini Desktop ACP requires a text or attachment prompt.")
@@ -1351,7 +2176,10 @@ class Agent:
             )
             context, _ = split_handoff(raw, context_session)
             message = user_prompt(raw, context_session)
-            sync_command = re.fullmatch(r"/sync(?:\s+(acp-[A-Za-z0-9_-]+))?", message.strip())
+            sync_command = re.fullmatch(
+                r"/sync(?:\s+(status|info|all|sessions|list|acp-[A-Za-z0-9_-]+|gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+))?",
+                message.strip(),
+            )
             if sync_command and not all(part.get("type") == "text" for part in parts):
                 sync_command = None
             restart_task = None if sync_command else t3_restart_task(message)
@@ -1359,8 +2187,15 @@ class Agent:
                 def emit(text):
                     self.text(session, "assistant", text)
 
-                task_id = restart_task or sync_command[1]
-                if task_id:
+                arg = sync_command[1] if sync_command else None
+                task_id = restart_task or (arg if arg and arg.startswith("acp-") else None)
+                if not restart_task and arg in {"status", "info"}:
+                    reply = self.sync_status(binding, pending=pending)
+                elif not restart_task and arg in {"all", "sessions", "list"}:
+                    reply = self.sync_all()
+                elif not restart_task and arg and not task_id:
+                    reply = self.sync_status(binding, pending=pending, target=arg)
+                elif task_id:
                     reply = self.sync_task(binding, task_id, cancelled, pending=None if binding else pending, emit=emit)
                 elif binding:
                     reply = self.sync(binding, cancelled, emit=emit)
@@ -1390,7 +2225,21 @@ class Agent:
             message = t3_saved_attachments(message, files)
             with self.state_lock:
                 cwd = self.working_directories.get(session)
-            message = bridge_prompt(message, files, references, history, cwd, staging)
+            is_followup = bool(binding)
+            message = bridge_prompt(message, files, references, history, cwd, staging, compact=is_followup)
+            # 文字协议：首轮注入精简规则，续轮仅 1 行提醒，避免每轮刷屏
+            tools_cwd = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
+            preamble = ""
+            if local_tools is not None and cwd:
+                try:
+                    preamble = local_tools.preamble(tools_cwd, compact=is_followup)
+                except Exception:  # noqa: BLE001 - 引导失败不该拖垮这一轮
+                    preamble = ""
+            if preamble:
+                if len(preamble) + len(message) > server.MAX_MESSAGE_CHARS:
+                    keep = max(0, server.MAX_MESSAGE_CHARS - len(preamble))
+                    message = message[len(message) - keep:] if keep else ""
+                message = preamble + message
             model, effort = self.selection(context_session)
             args = {"task_id": task_id, "message": message, "timeout_seconds": server.MAX_TRACKING_SECONDS}
             if binding:
@@ -1411,6 +2260,11 @@ class Agent:
             tool = {"toolCallId": task_id}
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": "Waiting for the Gemini Desktop window", "status": "pending"})
+            if binding and not self.preflight_reconcile(session, binding, tool, prior_turn_deadline, cancelled):
+                self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
+                                      "title": "Gemini submission cancelled"})
+                self.result(request_id, {"stopReason": "cancelled"})
+                return
             waiting_for_binding = False
             transient_retries = 0
             while True:
@@ -1490,14 +2344,86 @@ class Agent:
             tracking_deadline = time.monotonic() + args["timeout_seconds"]
             use_long_poll = server.daemon_socket_path().exists()
             interval = 0.2 if use_long_poll else 2
+            read_yielded_streak = 0
+            last_watch_reg = 0.0
+            watch_version = 0
             while result["status"] in TRACKING_STATES and wait_to_poll(
                 task_id, tracking_deadline, cancelled, interval=interval,
             ):
                 use_long_poll = server.daemon_socket_path().exists()
                 poll_started = time.monotonic()
+                if use_long_poll and not remote_mode() and (poll_started - last_watch_reg >= 30.0):
+                    native_conv_id = None
+                    watch_marker = None
+                    watch_mode = None
+                    watch_extra = {}
+                    try:
+                        with server.read_journal() as db:
+                            if db is not None:
+                                task_rec = server.read_task(db, task_id) if task_id else None
+                                if task_rec:
+                                    native_conv_id = task_rec.get("conversation_id")
+                                    watch_marker = task_rec.get("marker")
+                                    watch_mode = task_rec.get("mode")
+                                    for src, dst in (
+                                        ("previous_prompt_id", "previousPromptID"),
+                                        ("previous_prompt_text", "previousPromptText"),
+                                        ("prior_matches", "priorMatches"),
+                                        ("prompt_text", "message"),
+                                    ):
+                                        if task_rec.get(src) is not None:
+                                            watch_extra[dst] = task_rec[src]
+                                if not native_conv_id and binding:
+                                    bind_rec = server.binding(db, binding)
+                                    native_conv_id = bind_rec.get("conversation_id") if bind_rec else None
+                    except (OSError, ValueError, sqlite3.Error):
+                        pass
+                    if native_conv_id:
+                        if watch_stream is None or watch_stream.closed or watch_stream.conv_id != str(native_conv_id):
+                            if watch_stream is not None:
+                                watch_stream.close()
+                            watch_stream = server.DaemonWatchStream(
+                                native_conv_id, priority=2, ttl=120.0,
+                                since_version=watch_version,
+                                marker=watch_marker, mode=watch_mode, extra=watch_extra,
+                            )
+                        if watch_stream.closed:
+                            reg = server.daemon_watch_register(
+                                native_conv_id, priority=2, ttl=90.0,
+                                marker=watch_marker, mode=watch_mode, extra=watch_extra,
+                            )
+                            if isinstance(reg, dict) and isinstance(reg.get("version"), int) and watch_version == 0:
+                                watch_version = reg["version"]
+                        last_watch_reg = poll_started
+                        registered_watch_conv_id = native_conv_id
                 try:
                     if use_long_poll:
-                        result = server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled, long_poll_ms=5000)
+                        pushed_payload = None
+                        skip_query_this_tick = False
+                        if (watch_stream is not None and not watch_stream.closed
+                                and result.get("status") != "submission_unknown"):
+                            ev = watch_stream.next_event(timeout=5.0, cancelled=cancelled)
+                            if isinstance(ev, dict):
+                                ev_ver = int(ev.get("version") or 0)
+                                if ev_ver > watch_version:
+                                    watch_version = ev_ver
+                                if (ev.get("event") == "snapshot"
+                                        and isinstance(ev.get("payload"), dict)
+                                        and ev["payload"].get("status")):
+                                    pushed_payload = ev["payload"]
+                                elif (ev.get("event") in {"sidebar", "heartbeat"}
+                                      and ev.get("sidebar_status") in {"running", "generating"}
+                                      and result.get("turn_observed")):
+                                    skip_query_this_tick = True
+                        if not skip_query_this_tick:
+                            result = server.get_result(
+                                task_id, cancelled=cancelled, long_poll_ms=5000,
+                                use_watch_snapshot=bool(registered_watch_conv_id) and pushed_payload is None,
+                                watch_version=watch_version,
+                                pre_observed=pushed_payload,
+                            )
+                            if isinstance(result.get("_watch_version"), int):
+                                watch_version = result.pop("_watch_version")
                     else:
                         result = server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled)
                     binding = binding or result.get("binding_id")
@@ -1506,13 +2432,23 @@ class Agent:
                     interval = 0.5
                     continue
                 elapsed = time.monotonic() - poll_started
-                interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
+                if result.get("code") == "helper_busy" and result.get("phase") == "read_yielded":
+                    read_yielded_streak += 1
+                    interval = min(5.0, 1.5 * (2 ** min(read_yielded_streak - 1, 2))) + random.uniform(0.1, 0.6)
+                else:
+                    read_yielded_streak = 0
+                    if use_long_poll:
+                        interval = 0.25 if (elapsed < 0.8 or result.get("phase") in {"user_input_required", "completed_reply_unavailable"}) else 0.35
+                    else:
+                        interval = 2
                 label = {
                     "running": "Gemini Desktop is running",
                     "submission_unknown": verifying,
                     "attention_required": "Gemini Desktop needs attention",
                     "conversation_not_found": "Open the bound task in Gemini Desktop",
                 }.get(result["status"])
+                if result.get("phase") == "wal_delivery_confirmed":
+                    label = "Gemini Desktop confirmed delivery"
                 if result.get("phase") == "awaiting_sidebar_status":
                     label = "Waiting for the Gemini task in the sidebar"
                 if result.get("phase") == "waiting_for_input":
@@ -1536,10 +2472,13 @@ class Agent:
                     label = "Gemini Desktop is waiting for your answer"
                     options = tuple(result.get("input_options", ()))
                     question = result.get("input_question")
-                    card = (question, options)
-                    if self.elicitation_supported and question and len(options) >= 2 and not cancelled.is_set():
+                    multi_select = bool(result.get("input_multi_select"))
+                    text_mode = bool(result.get("input_text_mode"))
+                    card = (question, options, multi_select, text_mode)
+                    if self.elicitation_supported and question and (len(options) >= 2 or text_mode) and not cancelled.is_set():
                         if input_request is None and card != asked_card:
-                            input_request = self.ask_task_input(session, task_id, question, options)
+                            input_request = self.ask_task_input(session, task_id, question, options,
+                                                                multi_select=multi_select, text_mode=text_mode)
                             asked_card = card
                         if input_request is not None:
                             with self.state_lock:
@@ -1551,9 +2490,17 @@ class Agent:
                                 value = response.get("result") or {}
                                 content = value.get("content") or {}
                                 index = content.get("choice")
-                                if (value.get("action") == "accept" and isinstance(index, str)
-                                        and index in {str(i) for i in range(len(options))}):
-                                    answer = (card, options[int(index)])
+                                valid_indices = {str(i) for i in range(len(options))}
+                                if value.get("action") == "accept":
+                                    if text_mode and not options and isinstance(index, str) and index.strip():
+                                        answer = (card, index.strip())
+                                    elif multi_select and isinstance(index, list):
+                                        picked = [options[int(i)] for i in dict.fromkeys(index)
+                                                  if isinstance(i, str) and i in valid_indices]
+                                        if picked:
+                                            answer = (card, picked)
+                                    elif isinstance(index, str) and index in valid_indices:
+                                        answer = (card, options[int(index)])
                         if answer is not None:
                             if answer[0] == card:
                                 outcome = server.answer_task_input(task_id, question, options, answer[1], cancelled=cancelled)
@@ -1627,6 +2574,9 @@ class Agent:
                 return
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
+            if CHAT_TOOL_LOOP and local_tools is not None:
+                result, binding, task_id = self.run_tool_loop(
+                    session, task_id, result, binding, cancelled, tools_cwd, tool)
             with server.journal(wait_seconds=8) as db:
                 self.deliver_reply(db, server.read_task(db, task_id), result,
                                    lambda text: self.text(session, "assistant", text))
@@ -1656,6 +2606,10 @@ class Agent:
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
             self.error(request_id, str(error))
         finally:
+            if watch_stream is not None:
+                watch_stream.close()
+            if registered_watch_conv_id:
+                server.daemon_watch_unregister(registered_watch_conv_id)
             if task_id is not None and cancelled.is_set() and not stop_waited:
                 self.wait_for_stop(task_id)
             if task_id is not None and submitted:
@@ -2087,8 +3041,8 @@ def stop_watch_daemon_if_empty():
 
 
 def watch(action, session):
-    if remote_mode():
-        raise ValueError("Automatic T3 sync is unavailable in remote mode. Use /sync in the ACP session.")
+    if remote_mode() and not os.environ.get("GEMINI_BRIDGE_REMOTE_URL", "").strip():
+        raise ValueError("Automatic T3 sync in remote mode requires GEMINI_BRIDGE_REMOTE_URL, or use /sync in the ACP session.")
     if not BINDING_ID.fullmatch(session):
         raise ValueError("Use the binding ID printed by --bind.")
     if action == "--unwatch":
@@ -2107,10 +3061,10 @@ def watch(action, session):
 def t3_status(session):
     if not BINDING_ID.fullmatch(session):
         raise ValueError("Use the binding ID printed by --bind.")
-    if remote_mode():
-        return {"binding_id": session, "t3_status": "remote", "running": False, "auto_sync": False}
-    thread = THREAD_PREFIX + session
     database = t3_userdata() / "statev2.sqlite"
+    if remote_mode() and not database.is_file():
+        return {"binding_id": session, "t3_status": "remote", "running": False, "auto_sync": False}
+    thread = resolve_t3_thread_id(session)
     if database.is_file():
         try:
             with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
@@ -2146,11 +3100,13 @@ def t3_status(session):
 
 
 def watch_once(session):
+    if not remote_mode() and _bridge_locks_busy():
+        return "busy_yield"
     with (server.SUPPORT / (session + ".sync.lock")).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return "busy"
+            return "busy_yield"
         return sync_if_changed(session)
 
 
@@ -2182,10 +3138,32 @@ def run_t3_cli(*args, timeout=12):
 
 
 def sync_if_changed(session):
-    if remote_mode():
-        raise ValueError("Automatic T3 sync is unavailable in remote mode. Use /sync in the ACP session.")
-    if t3_status(session)["running"]:
+    status_info = t3_status(session)
+    if status_info["running"]:
         return "busy"
+    thread = resolve_t3_thread_id(session) or (THREAD_PREFIX + session)
+    if remote_mode():
+        import urllib.error
+        try:
+            remote_info = _remote_api_get(f"/v1/sessions/{session}")
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return "idle"
+            raise
+        if remote_info is None:
+            raise ValueError("Automatic T3 sync in remote mode requires GEMINI_BRIDGE_REMOTE_URL, or use /sync in the ACP session.")
+        latest = remote_info.get("latest_task") or {}
+        if latest.get("status") == "completed" and not latest.get("acp_delivered"):
+            if not t3_status(session)["running"]:
+                run_t3_cli("thread", "send", thread, f"/sync {latest['task_id']}")
+                return "detached_dispatched"
+        if latest.get("status") in TRACKING_STATES:
+            return "detached_waiting"
+        if remote_info.get("unsynced_count", 0) > 0 and remote_info.get("last_role") == "assistant":
+            if not t3_status(session)["running"]:
+                run_t3_cli("thread", "send", thread, "/sync")
+                return "changed"
+        return "idle"
     with server.read_journal() as db:
         pending_reply = detached_task(db, session) if db is not None else None
         latest = latest_acp_task(db, session)
@@ -2193,9 +3171,15 @@ def sync_if_changed(session):
             return "idle"
     if pending_reply:
         task_id = pending_reply["task_id"]
-        observed = server.get_result(task_id)
+        if server.daemon_socket_path().exists():
+            ping = server.daemon_ping(timeout=1.0)
+            if isinstance(ping, dict) and (
+                (ping.get("queued") or 0) >= 3 or (ping.get("ax_backoff_s") or 0) > 0
+            ):
+                return "detached_waiting"
+        observed = server.get_result(task_id, use_watch_snapshot=True)
         if observed["status"] == "completed" and not t3_status(session)["running"]:
-            run_t3_cli("thread", "send", THREAD_PREFIX + session, f"/sync {task_id}")
+            run_t3_cli("thread", "send", thread, f"/sync {task_id}")
             return "detached_dispatched"
         if observed["status"] in server.TERMINAL | {"timed_out"}:
             with server.journal(wait_seconds=4) as db:
@@ -2205,6 +3189,12 @@ def sync_if_changed(session):
                     server.save(db, task)
         else:
             return "detached_waiting"
+    if server.daemon_socket_path().exists():
+        ping = server.daemon_ping(timeout=1.0)
+        if isinstance(ping, dict) and (
+            (ping.get("queued") or 0) >= 3 or (ping.get("ax_backoff_s") or 0) > 0
+        ):
+            return "busy"
     item = server.read_conversation(session, follow_sidebar=True, budget=server.BOUND_READ_SECONDS, wait_seconds=4)
     with server.journal(wait_seconds=4) as db:
         stored = server.binding(db, session)
@@ -2220,7 +3210,7 @@ def sync_if_changed(session):
         if not changed and item["status"] in {"accessibility_required", "helper_timeout", "helper_launch_failed"}:
             raise RuntimeError(item.get("detail") or item["status"])
     if changed:
-        run_t3_cli("thread", "send", THREAD_PREFIX + session, "/sync")
+        run_t3_cli("thread", "send", thread, "/sync")
         return "changed"
     return "idle"
 
@@ -2264,6 +3254,7 @@ def run_watch_daemon():
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
         previous_errors = {}
+        error_streaks = {}
         try:
             log_auto_sync(f"Watch daemon started pid={os.getpid()}")
             while not stop_event.is_set():
@@ -2289,15 +3280,19 @@ def run_watch_daemon():
                             if not status["running"] and pending_reply is None:
                                 remove_watch(binding)
                                 previous_errors.pop(binding, None)
+                                error_streaks.pop(binding, None)
                                 continue
-                            watch_once(binding)
-                            next_at = time.time() + 3.0
+                            outcome = watch_once(binding)
+                            next_at = time.time() + (5.0 if outcome == "busy_yield" else 3.0)
                             update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
                             earliest_next = min(earliest_next, next_at)
                         else:
                             outcome = watch_once(binding)
                             now_after = time.time()
-                            if outcome == "changed":
+                            if outcome == "busy_yield":
+                                next_at = now_after + 5.0
+                                update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
+                            elif outcome == "changed":
                                 next_at = now_after + 8.0
                                 update_watch_schedule(
                                     binding, checked_at=now_after, changed_at=now_after, next_check_at=next_at
@@ -2309,11 +3304,13 @@ def run_watch_daemon():
                                 update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
                             earliest_next = min(earliest_next, next_at)
                         previous_errors.pop(binding, None)
+                        error_streaks.pop(binding, None)
                     except ValueError as error:
                         detail = str(error)
                         if mode == "detached" and "Import this binding" in detail:
                             remove_watch(binding)
                             previous_errors.pop(binding, None)
+                            error_streaks.pop(binding, None)
                             continue
                         if previous_errors.get(binding) != detail:
                             log_auto_sync(f"{binding}: {detail}")
@@ -2324,10 +3321,18 @@ def run_watch_daemon():
                         earliest_next = min(earliest_next, next_at)
                     except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
                         detail = str(error)
+                        streak = error_streaks.get(binding, 0) + 1
+                        error_streaks[binding] = streak
                         if previous_errors.get(binding) != detail:
                             log_auto_sync(f"{binding}: {detail}")
                             previous_errors[binding] = detail
-                        next_at = time.time() + 15.0
+                        if "Accessibility" in detail or "accessibility_required" in detail:
+                            backoff = min(300.0, 60.0 * streak)
+                        elif "bridge is busy" in detail.lower():
+                            backoff = min(60.0, 10.0 * streak)
+                        else:
+                            backoff = min(120.0, 15.0 * streak)
+                        next_at = time.time() + backoff
                         with contextlib.suppress(OSError, RuntimeError, sqlite3.Error):
                             update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
                         earliest_next = min(earliest_next, next_at)

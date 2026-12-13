@@ -244,8 +244,9 @@ def check_gemini_process(ps_output=None):
             continue
         pid_s, cpu_s, rss_s, etime_s, command = parts
         cmd = command.strip()
-        is_native = cmd.endswith("/Gemini.app/Contents/MacOS/Gemini")
-        is_maclator = ("maclator" in cmd and "/Gemini.app/Contents/MacOS/Gemini" in cmd)
+        is_gemini_bin = ("/Gemini.app" in cmd and cmd.endswith("/Contents/MacOS/Gemini"))
+        is_native = is_gemini_bin and "maclator" not in cmd
+        is_maclator = is_gemini_bin and "maclator" in cmd
         if not (is_native or is_maclator):
             continue
         if any(skip in cmd for skip in ("crashpad_handler", "GeminiAppLauncher", "pgrep", "grep")):

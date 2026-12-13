@@ -10,13 +10,20 @@ struct ConfirmationRules {
         ", keyboard shortcut is Command Return",
     ]
     private static let defaultAllow = "允许" + allowShortcut
-    private static let alwaysAllowLabels = ["Always allow", "Always Allow", "始终允许", "一律允許"]
+    private static let allowLabels = ["允许", "允許", "Allow"]
+    private static let proceedLabels = ["继续", "繼續", "Continue"]
+    private static let alwaysAllowLabels = [
+        "Always allow", "Always Allow", "Allow always", "Allow Always",
+        "Always allow this tool", "Allow always for this tool",
+        "始终允许", "一律允許", "始终允许此工具", "一律允許此工具",
+    ]
+    private static let allowForChatLabels = ["Allow for this chat", "Allow in this chat", "允许在此对话中使用", "允許在此對話中使用"]
     private static let allowOnceLabels = ["Allow once", "Allow Once", "允许一次", "允許一次"]
 
     var allow = Self.defaultAllow
     var proceed = "继续，键盘快捷键为 Command Return"
     var attention = "需要注意"
-    var retrySeconds: TimeInterval = 5
+    var retrySeconds: TimeInterval = 1.5
     var switchSeconds: TimeInterval = 2.5
     var postSwitchConfirmSeconds: TimeInterval = 1.2
     var heartbeatTicks = 25
@@ -61,13 +68,18 @@ struct ConfirmationRules {
         }
     }
 
-    private static func matchesLabeledButton(name: String, identifier: String, labels: [String]) -> Bool {
+    private static func matchesLabeledButton(name: String, identifier: String, labels: [String],
+                                             requireShortcut: Bool = false) -> Bool {
         let lowerID = identifier.lowercased()
         let lowerName = name.lowercased()
+        let idAllowed = lowerID.isEmpty ||
+            lowerID.contains("allow") ||
+            lowerID.contains("always") ||
+            labels.contains { lowerID == "tab_stop_" + $0.lowercased() }
+        guard idAllowed else { return false }
         for label in labels {
             let lowerLabel = label.lowercased()
-            guard lowerID == "tab_stop_" + lowerLabel else { continue }
-            if lowerName == lowerLabel { return true }
+            if !requireShortcut, lowerName == lowerLabel { return true }
             if allowShortcuts.contains(where: { lowerName == lowerLabel + $0.lowercased() }) {
                 return true
             }
@@ -77,7 +89,8 @@ struct ConfirmationRules {
 
     static func actionPriority(_ action: String) -> Int {
         switch action {
-        case "始终允许": return 3
+        case "始终允许": return 4
+        case "允许在此对话中使用": return 3
         case "允许", "继续", "重试": return 2
         case "允许一次": return 1
         default: return 0
@@ -87,6 +100,7 @@ struct ConfirmationRules {
     func action(title: String, description: String, identifier: String, enabled: Bool?) -> String? {
         guard enabled != false else { return nil }
         let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
         let denied = ["拒绝", "拒絕", "不允许", "不允許", "取消", "删除", "安装", "Don't Allow", "Don’t Allow",
                       "Deny", "Cancel", "Delete", "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
         let isDenied = denied.contains { name.localizedCaseInsensitiveContains($0) }
@@ -94,18 +108,31 @@ struct ConfirmationRules {
            Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.alwaysAllowLabels) {
             return "始终允许"
         }
-        let englishAllow = allow == Self.defaultAllow && enabled == true &&
-            identifier == "tab_stop_Allow" && name == "Allow" + Self.allowShortcut
-        if (name.contains(allow) || englishAllow), !isDenied {
+        if allow == Self.defaultAllow, enabled == true, !isDenied,
+           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowForChatLabels) {
+            return "允许在此对话中使用"
+        }
+        let standardAllow = allow == Self.defaultAllow && enabled == true &&
+            Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowLabels, requireShortcut: true)
+        if (name.contains(allow) || standardAllow), !isDenied {
             return "允许"
         }
         if allow == Self.defaultAllow, enabled == true, !isDenied,
            Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowOnceLabels) {
             return "允许一次"
         }
-        let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard enabled == true, identifier == "tab_stop_继续", detail == proceed,
-              !denied.contains(where: { detail.localizedCaseInsensitiveContains($0) }) else { return nil }
+        let proceedDenied = denied.contains { detail.localizedCaseInsensitiveContains($0) } || isDenied
+        guard enabled == true, !proceedDenied else { return nil }
+        if proceed == "继续" + Self.allowShortcut {
+            if Self.matchesLabeledButton(name: detail.isEmpty ? name : detail, identifier: identifier,
+                                         labels: Self.proceedLabels, requireShortcut: true) ||
+               (!name.isEmpty && Self.matchesLabeledButton(name: name, identifier: identifier,
+                                                           labels: Self.proceedLabels, requireShortcut: true)) {
+                return "继续"
+            }
+            return nil
+        }
+        guard identifier == "tab_stop_继续", detail == proceed || name == proceed else { return nil }
         return "继续"
     }
 
@@ -121,14 +148,35 @@ struct ConfirmationRules {
         return suffix.dropFirst().trimmingCharacters(in: .whitespaces) == attention
     }
 
+    func needsAttentionOrFailed(_ description: String) -> Bool {
+        if needsAttention(description) { return true }
+        return SidebarTaskStatus(description: description) == .failed
+    }
+
+    private static let retryLabels = ["重试", "重試", "Retry", "Try again"]
+    private static let directRetryIDs = [
+        "thinking_block_resilience_retry_button",
+        "chat.interruptedTurnRetryButton",
+        "RESQUE_TURN_ACTION_RETRY",
+        "tab_stop_重试",
+        "tab_stop_重試",
+        "tab_stop_Retry",
+        "tab_stop_Try again",
+    ]
+
     func isNativeRetry(identifier: String, title: String, description: String,
                        inFailedTurn: Bool, enabled: Bool?) -> Bool {
-        guard enabled == true else { return false }
-        if ["thinking_block_resilience_retry_button", "chat.interruptedTurnRetryButton",
-            "RESQUE_TURN_ACTION_RETRY"].contains(identifier) { return true }
-        let knownCardIDs = ["", Self.failedTurnID, "tab_stop_重试", "tab_stop_Try again"]
-        return inFailedTurn && knownCardIDs.contains(identifier) && [title, description].contains {
-            ["重试", "Retry", "Try again"].contains($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard enabled != false else { return false }
+        if Self.directRetryIDs.contains(identifier) { return true }
+        let allowedInFailedTurn = inFailedTurn &&
+            (identifier.isEmpty || identifier == Self.failedTurnID || identifier.hasPrefix("tab_stop_"))
+        guard allowedInFailedTurn || identifier == Self.failedTurnID else { return false }
+        return [title, description].contains { raw in
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.retryLabels.contains(text) { return true }
+            return Self.retryLabels.contains { label in
+                Self.allowShortcuts.contains { text == label + $0 }
+            }
         }
     }
 }
@@ -146,8 +194,67 @@ struct SidebarSnapshot {
     let selectedID: String?
     let updatedAt: TimeInterval
     let windowFound: Bool
+    let isFullScan: Bool
+    let isTransientSkip: Bool
+
+    init(entries: [String: SidebarEntry], selectedID: String?, updatedAt: TimeInterval,
+         windowFound: Bool, isFullScan: Bool = true, isTransientSkip: Bool = false) {
+        self.entries = entries
+        self.selectedID = selectedID
+        self.updatedAt = updatedAt
+        self.windowFound = windowFound
+        self.isFullScan = isFullScan
+        self.isTransientSkip = isTransientSkip
+    }
 
     static let empty = SidebarSnapshot(entries: [:], selectedID: nil, updatedAt: 0, windowFound: false)
+    static let transientSkip = SidebarSnapshot(entries: [:], selectedID: nil, updatedAt: 0,
+                                               windowFound: false, isFullScan: false, isTransientSkip: true)
+
+    func merged(over previous: SidebarSnapshot) -> SidebarSnapshot {
+        guard windowFound else { return isTransientSkip ? previous : .empty }
+        if isFullScan { return self }
+        var mergedEntries = previous.entries
+        if let newSelected = selectedID {
+            for (key, old) in mergedEntries where old.selected && key != newSelected {
+                mergedEntries[key] = SidebarEntry(
+                    id: old.id, status: old.status, selected: false,
+                    title: old.title, description: old.description
+                )
+            }
+        }
+        for (key, entry) in entries {
+            mergedEntries[key] = entry
+        }
+        return SidebarSnapshot(
+            entries: mergedEntries,
+            selectedID: selectedID ?? previous.selectedID,
+            updatedAt: updatedAt,
+            windowFound: true,
+            isFullScan: false,
+            isTransientSkip: false
+        )
+    }
+
+    func invalidating(conversationID: String) -> SidebarSnapshot {
+        guard windowFound else { return self }
+        var updated: [String: SidebarEntry] = [:]
+        updated.reserveCapacity(entries.count)
+        for (key, entry) in entries where key != conversationID {
+            updated[key] = entry.selected
+                ? SidebarEntry(id: entry.id, status: entry.status, selected: false,
+                               title: entry.title, description: entry.description)
+                : entry
+        }
+        return SidebarSnapshot(
+            entries: updated,
+            selectedID: selectedID == conversationID ? nil : selectedID,
+            updatedAt: updatedAt,
+            windowFound: true,
+            isFullScan: false,
+            isTransientSkip: false
+        )
+    }
 }
 
 func maySwitchForConfirmation(tracked: Bool, trackedOnly: Bool, misses: Int,
@@ -202,6 +309,11 @@ func shouldPinWindowToVirtualDisplay(geminiActive: Bool, onVirtualDisplay: Bool,
 struct AXUnresponsiveBackoff {
     private(set) var consecutiveTimeouts = 0
     private(set) var backoffUntil: TimeInterval = 0
+    let delays: [TimeInterval]
+
+    init(delays: [TimeInterval] = [0.5, 1.0, 2.0, 4.0, 6.0]) {
+        self.delays = delays
+    }
 
     var isActive: Bool { consecutiveTimeouts > 0 }
 
@@ -212,7 +324,7 @@ struct AXUnresponsiveBackoff {
     @discardableResult
     mutating func recordTimeout(at now: TimeInterval) -> TimeInterval {
         consecutiveTimeouts = min(5, consecutiveTimeouts + 1)
-        let delay = min(20.0, Double(1 << consecutiveTimeouts))
+        let delay = delays[min(delays.count - 1, max(0, consecutiveTimeouts - 1))]
         backoffUntil = max(backoffUntil, now + delay)
         return delay
     }
@@ -344,18 +456,22 @@ final class AutomaticConfirmation {
     private var cachedHasPins = false
     private var lastFallbackScan: [AXUIElement: TimeInterval] = [:]
     private var rowOffsets: [AXUIElement: Int] = [:]
+    private var cachedSidebars: [AXUIElement: AXUIElement] = [:]
+    private var cachedMessageContainers: [AXUIElement: AXUIElement] = [:]
     private var lastPress: [String: TimeInterval] = [:]
     private var lastVisit: [String: TimeInterval] = [:]
     private var emptyVisitCount: [String: Int] = [:]
     private var lastConfirmationSession: String?
     private var lastPinPrune: TimeInterval = 0
-    private var pendingSwitch: (window: AXUIElement, id: String, started: TimeInterval, deadline: TimeInterval)?
+    private var pendingSwitch: (window: AXUIElement, id: String, expectedTitle: String, started: TimeInterval, deadline: TimeInterval)?
     private var lastDisplayPinCheck: TimeInterval = 0
     private var lastActiveYieldCheck: TimeInterval = 0
     private var userYieldUntil: TimeInterval = 0
     private var lastIdleParkAt: TimeInterval = 0
     private let axBackoffLock = NSLock()
-    private var axBackoff = AXUnresponsiveBackoff()
+    private var axBackoff = AXUnresponsiveBackoff(
+        delays: usesNativeLauncher ? [1.5, 2.5, 4.0, 6.0, 8.0] : [0.5, 1.0, 2.0, 4.0, 6.0]
+    )
 
     var axBackoffRemaining: TimeInterval {
         axBackoffLock.lock()
@@ -375,7 +491,7 @@ final class AutomaticConfirmation {
         let delay = axBackoff.recordTimeout(at: now)
         let count = axBackoff.consecutiveTimeouts
         axBackoffLock.unlock()
-        log("Allow ax_backoff reason=\(reason) consecutive=\(count) delay_s=\(Int(delay))")
+        log("Allow ax_backoff reason=\(reason) consecutive=\(count) delay_ms=\(Int(delay * 1000))")
     }
 
     private func recordAXHealthy() {
@@ -478,6 +594,8 @@ final class AutomaticConfirmation {
     func resetState(priority: Int32) {
         lastFallbackScan.removeAll()
         rowOffsets.removeAll()
+        cachedSidebars.removeAll()
+        cachedMessageContainers.removeAll()
         lastConfirmationSession = nil
         pendingSwitch = nil
         lastPinsCheck = 0
@@ -493,13 +611,13 @@ final class AutomaticConfirmation {
         let now = ProcessInfo.processInfo.systemUptime
         let flagged = entries.values.filter {
             $0.selected ? ($0.status == .attention || $0.status == .failed) :
-                [$0.description, $0.title].contains(where: rules.needsAttention)
+                [$0.description, $0.title].contains(where: rules.needsAttentionOrFailed)
         }
         guard !flagged.isEmpty else { return false }
         let tracked = usesNativeLauncher ? trackedSessions() : []
         return flagged.contains { entry in
             if entry.selected {
-                return now - (lastVisit[entry.id] ?? -.infinity) >= 1.5
+                return now - (lastVisit[entry.id] ?? -.infinity) >= 0.5
             }
             return maySwitchForConfirmation(tracked: tracked.contains(entry.id), trackedOnly: usesNativeLauncher,
                                             misses: emptyVisitCount[entry.id] ?? 0,
@@ -544,10 +662,19 @@ final class AutomaticConfirmation {
     }
 
     private func sidebar(in window: AXUIElement) -> AXUIElement? {
-        let until = ProcessInfo.processInfo.systemUptime + 0.35
-        return findSidebar(in: window, depthLimit: 8) {
+        if let cached = cachedSidebars[window], label(cached, "AXRole") == "AXOutline" {
+            return cached
+        }
+        let until = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 0.80 : 0.45)
+        let found = findSidebar(in: window, depthLimit: 8) {
             !self.interrupted() && ProcessInfo.processInfo.systemUptime < until
         }
+        if let found {
+            cachedSidebars[window] = found
+        } else {
+            cachedSidebars.removeValue(forKey: window)
+        }
+        return found
     }
 
     private func task(in row: AXUIElement, depth: Int = 0) -> Button? {
@@ -567,6 +694,16 @@ final class AutomaticConfirmation {
     }
 
     private func recentMessageRows(in window: AXUIElement, until: TimeInterval) -> (rows: [AXUIElement], hasSheet: Bool) {
+        if let cached = cachedMessageContainers[window] {
+            if let children = attr(cached, "AXChildren") as? [AXUIElement], !children.isEmpty {
+                let rows = extractRecentRows(from: children, limit: 6) { label($0, "AXRole") }
+                if !rows.isEmpty {
+                    let hasSheet = windowHasSheet(window, until: min(until, ProcessInfo.processInfo.systemUptime + 0.12))
+                    return (rows, hasSheet)
+                }
+            }
+            cachedMessageContainers.removeValue(forKey: window)
+        }
         var level = [(window, false)]
         var hasSheet = false
         for _ in 0..<10 {
@@ -582,6 +719,7 @@ final class AutomaticConfirmation {
                 if inScroll, ["AXGroup", "AXTable", "AXList"].contains(role) {
                     let rows = extractRecentRows(from: children, limit: 6) { label($0, "AXRole") }
                     if !rows.isEmpty {
+                        cachedMessageContainers[window] = item
                         return (rows, hasSheet)
                     }
                 }
@@ -598,13 +736,14 @@ final class AutomaticConfirmation {
         for child in children {
             guard !interrupted(), ProcessInfo.processInfo.systemUptime < until else { return true }
             guard let role = attr(child, "AXRole") as? String else { return true }
-            if ["AXSheet", "AXDialog", "AXPopover"].contains(role) { return true }
+            if ["AXSheet", "AXDialog"].contains(role) { return true }
         }
         return false
     }
 
     private func scanConfirmation(in window: AXUIElement, outline: AXUIElement, session: String,
-                                  status: SidebarTaskStatus, force: Bool) -> Bool {
+                                  status: SidebarTaskStatus, force: Bool, expectedTitle: String = "",
+                                  allowBoundedFallback: Bool = true) -> Bool {
         let uptime = ProcessInfo.processInfo.systemUptime
         guard force || shouldScanSelectedWindow(
             status: status, hasSheet: false,
@@ -613,46 +752,72 @@ final class AutomaticConfirmation {
             return false
         }
         lastFallbackScan[window] = uptime
-        let found = recentMessageRows(in: window, until: uptime + 0.50)
+        let rowBudget: TimeInterval = usesNativeLauncher ? 0.60 : 0.35
+        let recentBudget: TimeInterval = usesNativeLauncher ? 0.80 : 0.45
+        let boundedBudget: TimeInterval = usesNativeLauncher ? 0.70 : 0.35
+        let found = recentMessageRows(in: window, until: uptime + rowBudget)
         guard !found.hasSheet else { return false }
         if !found.rows.isEmpty {
             var recent = Scan(session: session, pending: found.rows.map { ($0, false) })
-            if pressConfirmation(in: &recent, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.60,
-                                 recentOnly: true) { return true }
+            if pressConfirmation(in: &recent, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + recentBudget,
+                                 recentOnly: true, expectedTitle: expectedTitle, checkSheet: false) { return true }
         }
-        if force || status == .attention || status == .failed {
+        if allowBoundedFallback && (force || status == .attention || status == .failed) {
             var bounded = Scan(session: session, pending: [(window, false)])
-            if pressConfirmation(in: &bounded, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.45,
-                                 recentOnly: false) { return true }
+            if pressConfirmation(in: &bounded, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + boundedBudget,
+                                 recentOnly: false, expectedTitle: expectedTitle, checkSheet: false) { return true }
             if !interrupted() { lastVisit[session] = ProcessInfo.processInfo.systemUptime }
         }
         return false
     }
 
-    private func waitAndPressConfirmation(in window: AXUIElement, outline: AXUIElement, session: String) -> Bool {
-        let deadline = ProcessInfo.processInfo.systemUptime + rules.postSwitchConfirmSeconds
-        while !interrupted() {
-            if scanConfirmation(in: window, outline: outline, session: session, status: .attention, force: true) {
-                return true
-            }
-            guard ProcessInfo.processInfo.systemUptime < deadline, selectedButton(in: outline)?.id == session else {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.08)
+    private func windowMatchesTarget(_ window: AXUIElement, outline: AXUIElement, session: String,
+                                     expectedTitle: String) -> Bool {
+        if !expectedTitle.isEmpty, normalizedWindowTitle(label(window)) == expectedTitle {
+            return true
+        }
+        if let selected = selectedButton(in: outline), selected.id == session,
+           windowMatchesSelection(window, selected) {
+            return true
         }
         return false
     }
 
-    private func performConfirmationPress(button: Button, action: String, session: String,
-                                          window: AXUIElement, outline: AXUIElement) -> Bool {
+    private func waitAndPressConfirmation(in window: AXUIElement, outline: AXUIElement, session: String,
+                                          expectedTitle: String = "") -> Bool {
+        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = started + rules.postSwitchConfirmSeconds
+        let fastOnlyUntil = started + min(0.55, rules.postSwitchConfirmSeconds * 0.5)
+        var attempt = 0
+        while !interrupted() {
+            let now = ProcessInfo.processInfo.systemUptime
+            let allowFullFallback = now >= fastOnlyUntil || attempt >= 5
+            if scanConfirmation(in: window, outline: outline, session: session, status: .attention, force: true,
+                                expectedTitle: expectedTitle, allowBoundedFallback: allowFullFallback) {
+                return true
+            }
+            attempt += 1
+            guard ProcessInfo.processInfo.systemUptime < deadline,
+                  windowMatchesTarget(window, outline: outline, session: session, expectedTitle: expectedTitle) else {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.04)
+        }
+        return false
+    }
+
+    private func performConfirmationPress(element: AXUIElement, action: String, session: String,
+                                          window: AXUIElement, outline: AXUIElement,
+                                          expectedTitle: String = "", checkSheet: Bool = true) -> Bool {
         let key = "\(session)|\(action)"
         let now = ProcessInfo.processInfo.systemUptime
-        guard !windowHasSheet(window, until: now + 0.5),
-              let selected = selectedButton(in: outline), selected.id == session,
-              windowMatchesSelection(window, selected), !interrupted() else { return false }
+        if checkSheet && windowHasSheet(window, until: now + 0.25) { return false }
+        guard windowMatchesTarget(window, outline: outline, session: session, expectedTitle: expectedTitle),
+              !interrupted() else { return false }
         lastPress[key] = now
         lastConfirmationSession = session
-        let outcome = AXUIElementPerformAction(button.element, "AXPress" as CFString)
+        AXUIElementSetMessagingTimeout(element, usesNativeLauncher ? 4.0 : 2.5)
+        let outcome = AXUIElementPerformAction(element, "AXPress" as CFString)
         lastVisit[session] = ProcessInfo.processInfo.systemUptime
         if outcome == .success { emptyVisitCount.removeValue(forKey: session) }
         if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_confirm=-25204") }
@@ -663,42 +828,110 @@ final class AutomaticConfirmation {
     }
 
     private func pressConfirmation(in scan: inout Scan, window: AXUIElement, outline: AXUIElement, until: TimeInterval,
-                                   recentOnly: Bool) -> Bool {
-        var bestCandidate: (button: Button, action: String, priority: Int)?
-        while !interrupted(), ProcessInfo.processInfo.systemUptime < until,
+                                   recentOnly: Bool, expectedTitle: String = "", checkSheet: Bool = true) -> Bool {
+        let skipRoles: Set<String> = [
+            "AXOutline", "AXColumn", "AXMenu", "AXPopover", "AXSheet", "AXDialog",
+            "AXToolbar", "AXMenuBar", "AXStaticText", "AXImage", "AXTextArea",
+            "AXScrollBar", "AXSplitter", "AXHeading", "AXLink", "AXWebArea"
+        ]
+        let attrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXEnabled", "AXChildren"] as CFArray
+        var bestCandidate: (element: AXUIElement, action: String, priority: Int)?
+        var scanUntil = until
+        while !interrupted(), ProcessInfo.processInfo.systemUptime < scanUntil,
               let (item, parentFailedTurn) = scan.pending.popLast() {
             var result: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXIdentifier", "AXChildren"] as CFArray, [], &result) == .success,
-                  let fields = result as? [Any], fields.count == 3, let role = fields[0] as? String else { continue }
-            guard !["AXOutline", "AXColumn", "AXMenu", "AXPopover", "AXSheet", "AXDialog", "AXToolbar", "AXMenuBar"].contains(role) else { continue }
-            let inFailedTurn = parentFailedTurn || fields[1] as? String == ConfirmationRules.failedTurnID
-            if role == "AXButton", let button = Button(item) {
-                let retry = rules.isNativeRetry(identifier: button.id, title: button.title, description: button.description,
-                                                inFailedTurn: inFailedTurn, enabled: button.enabled)
-                if let action = retry ? "重试" : rules.action(title: button.title, description: button.description,
-                                                             identifier: button.id, enabled: button.enabled) {
+            guard AXUIElementCopyMultipleAttributeValues(item, attrs, [], &result) == .success,
+                  let fields = result as? [Any], fields.count == 6, let role = fields[0] as? String else { continue }
+            guard !skipRoles.contains(role) else { continue }
+            let identifier = fields[1] as? String ?? ""
+            let inFailedTurn = parentFailedTurn || identifier == ConfirmationRules.failedTurnID
+            if role == "AXButton" {
+                let title = fields[2] as? String ?? ""
+                let description = fields[3] as? String ?? ""
+                let enabled = fields[4] as? Bool
+                let retry = rules.isNativeRetry(identifier: identifier, title: title, description: description,
+                                                inFailedTurn: inFailedTurn, enabled: enabled)
+                if let action = retry ? "重试" : rules.action(title: title, description: description,
+                                                             identifier: identifier, enabled: enabled) {
                     let key = "\(scan.session)|\(action)"
                     let now = ProcessInfo.processInfo.systemUptime
-                    if now - (lastPress[key] ?? -.infinity) < (retry ? 5 : 1) { continue }
+                    if now - (lastPress[key] ?? -.infinity) < (retry ? 5 : 0.6) { continue }
                     if retry && trackedSessions(recoveryOnly: true).contains(scan.session) { continue }
                     let priority = ConfirmationRules.actionPriority(action)
-                    if priority >= 3 {
-                        return performConfirmationPress(button: button, action: action, session: scan.session,
-                                                        window: window, outline: outline)
+                    if priority == 4 || priority == 2 {
+                        return performConfirmationPress(element: item, action: action, session: scan.session,
+                                                        window: window, outline: outline,
+                                                        expectedTitle: expectedTitle, checkSheet: checkSheet)
+                    }
+                    // For "允许一次" (1) or "允许在此对话中使用" (3), immediately inspect the
+                    // confirmation card (up to grandparent, depth <= 3) so nested SwiftUI AXGroup
+                    // wrappers never hide "始终允许" (4) behind "允许一次" (1).
+                    var cardRoots: [AXUIElement] = []
+                    if let parent = asAXElement(attr(item, "AXParent")) {
+                        cardRoots.append(parent)
+                        if let grandparent = asAXElement(attr(parent, "AXParent")) {
+                            cardRoots.append(grandparent)
+                        }
+                    }
+                    if let searchRoot = cardRoots.last {
+                        var bfs: [(AXUIElement, Int)] = [(searchRoot, 0)]
+                        var bfsIdx = 0
+                        var visitedCard = 0
+                        while bfsIdx < bfs.count && visitedCard < 28 && !interrupted() {
+                            let (node, depth) = bfs[bfsIdx]
+                            bfsIdx += 1
+                            visitedCard += 1
+                            if CFEqual(node, item) { continue }
+                            var sibRaw: CFArray?
+                            guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &sibRaw) == .success,
+                                  let sibFields = sibRaw as? [Any], sibFields.count == 6,
+                                  let sibRole = sibFields[0] as? String else { continue }
+                            if sibRole == "AXButton" {
+                                let sibID = sibFields[1] as? String ?? ""
+                                let sibTitle = sibFields[2] as? String ?? ""
+                                let sibDesc = sibFields[3] as? String ?? ""
+                                let sibEnabled = sibFields[4] as? Bool
+                                if let sibAction = rules.action(title: sibTitle, description: sibDesc,
+                                                                identifier: sibID, enabled: sibEnabled) {
+                                    let sibKey = "\(scan.session)|\(sibAction)"
+                                    if now - (lastPress[sibKey] ?? -.infinity) < 0.6 { continue }
+                                    let sibPriority = ConfirmationRules.actionPriority(sibAction)
+                                    if sibPriority >= 4 {
+                                        return performConfirmationPress(element: node, action: sibAction, session: scan.session,
+                                                                        window: window, outline: outline,
+                                                                        expectedTitle: expectedTitle, checkSheet: checkSheet)
+                                    }
+                                    if bestCandidate == nil || sibPriority > bestCandidate!.priority {
+                                        bestCandidate = (node, sibAction, sibPriority)
+                                    }
+                                }
+                            } else if depth < 3, !skipRoles.contains(sibRole),
+                                      let sibChildren = sibFields[5] as? [AXUIElement], !sibChildren.isEmpty {
+                                for child in sibChildren.prefix(12) {
+                                    bfs.append((child, depth + 1))
+                                }
+                            }
+                        }
                     }
                     if bestCandidate == nil || priority > bestCandidate!.priority {
-                        bestCandidate = (button, action, priority)
+                        bestCandidate = (item, action, priority)
+                        let grace: TimeInterval = priority == 1
+                            ? (usesNativeLauncher ? 0.90 : 0.35)
+                            : (usesNativeLauncher ? 0.45 : 0.20)
+                        scanUntil = min(scanUntil, now + grace)
                     }
                 }
+                continue
             }
-            if let children = fields[2] as? [AXUIElement] {
+            if let children = fields[5] as? [AXUIElement], !children.isEmpty {
                 let ordered = recentOnly ? Array(children.suffix(24)) : Array(children.suffix(400))
                 scan.pending.append(contentsOf: ordered.map { ($0, inFailedTurn) })
             }
         }
         if let candidate = bestCandidate {
-            return performConfirmationPress(button: candidate.button, action: candidate.action, session: scan.session,
-                                            window: window, outline: outline)
+            return performConfirmationPress(element: candidate.element, action: candidate.action, session: scan.session,
+                                            window: window, outline: outline,
+                                            expectedTitle: expectedTitle, checkSheet: checkSheet)
         }
         return false
     }
@@ -738,18 +971,20 @@ final class AutomaticConfirmation {
         return false
     }
 
-    private func inspectSidebar(in outline: AXUIElement, window: AXUIElement) -> (flagged: [Button], entries: [String: SidebarEntry], buttons: [String: Button]) {
+    private func inspectSidebar(in outline: AXUIElement, window: AXUIElement) -> (flagged: [Button], entries: [String: SidebarEntry], buttons: [String: Button], completedAll: Bool) {
         let rows = (attr(outline, "AXVisibleRows") ?? attr(outline, "AXRows")) as? [AXUIElement] ?? []
-        guard !rows.isEmpty else { return ([], [:], [:]) }
+        guard !rows.isEmpty else { return ([], [:], [:], false) }
         var offset = rowOffsets[window, default: 0] % rows.count
-        let until = ProcessInfo.processInfo.systemUptime + 0.20
+        let until = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 1.20 : 0.40)
         var candidates: [Button] = []
         var entries: [String: SidebarEntry] = [:]
         var buttons: [String: Button] = [:]
+        var inspectedCount = 0
         for _ in rows.indices {
             guard !interrupted(), ProcessInfo.processInfo.systemUptime < until else { break }
             let row = rows[offset]
             offset = (offset + 1) % rows.count
+            inspectedCount += 1
             if let button = task(in: row) {
                 let status = SidebarTaskStatus(description: button.description)
                 entries[button.id] = SidebarEntry(
@@ -758,13 +993,13 @@ final class AutomaticConfirmation {
                 )
                 buttons[button.id] = button
                 if button.selected != true, button.enabled != false,
-                   [button.description, button.title].contains(where: rules.needsAttention) {
+                   [button.description, button.title].contains(where: rules.needsAttentionOrFailed) {
                     candidates.append(button)
                 }
             }
         }
         rowOffsets[window] = offset
-        return (candidates, entries, buttons)
+        return (candidates, entries, buttons, inspectedCount == rows.count)
     }
 
     private func windowMatchesSelection(_ window: AXUIElement, _ selected: Button) -> Bool {
@@ -774,8 +1009,8 @@ final class AutomaticConfirmation {
         return !title.isEmpty && title == name
     }
 
-    private func switchToFlagged(in outline: AXUIElement, window: AXUIElement, session: String?,
-                                 candidates: [Button]) -> Bool {
+    private func switchToFlagged(in outline: AXUIElement, window: AXUIElement,
+                                 candidates: [Button], geminiActive: Bool) -> Bool {
         guard pendingSwitch == nil, !candidates.isEmpty else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         let tracked = trackedSessions()
@@ -794,52 +1029,132 @@ final class AutomaticConfirmation {
             let secondVisit = lastVisit[second.id] ?? -.infinity
             if firstVisit == secondVisit { return tracked.contains(first.id) && !tracked.contains(second.id) }
             return firstVisit < secondVisit
-        }), !hasUnsentDraftOrDialog(window), selectedButton(in: outline)?.id == session, !interrupted(),
-        let verified = Button(candidate.element), verified.id == candidate.id, verified.enabled != false,
-        verified.selected != true, [verified.description, verified.title].contains(where: rules.needsAttention) else {
+        }), !interrupted() else {
             return false
         }
+        if geminiActive {
+            guard !hasUnsentDraftOrDialog(window) else { return false }
+        } else {
+            guard !windowHasSheet(window, until: ProcessInfo.processInfo.systemUptime + 0.15) else { return false }
+        }
+        guard let verified = Button(candidate.element), verified.id == candidate.id, verified.enabled != false,
+              verified.selected != true, [verified.description, verified.title].contains(where: rules.needsAttentionOrFailed) else {
+            return false
+        }
+        let expectedTitle = normalizedSidebarTitle(verified.description.isEmpty ? verified.title : verified.description)
         let started = ProcessInfo.processInfo.systemUptime
         let outcome = AXUIElementPerformAction(candidate.element, "AXPress" as CFString)
         let afterPress = ProcessInfo.processInfo.systemUptime
-        lastVisit[candidate.id] = afterPress
-        emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
-        pendingSwitch = (window, candidate.id, started, afterPress + rules.switchSeconds)
+        let switchProtection = usesNativeLauncher ? max(rules.switchSeconds, 8.0) : rules.switchSeconds
+        pendingSwitch = (window, candidate.id, expectedTitle, started, afterPress + switchProtection)
         log("Allow switch \(candidate.id) AXPress=\(outcome.rawValue)")
         if outcome == .cannotComplete {
             pendingSwitch = nil
+            lastVisit[candidate.id] = afterPress
             recordAXTimeout(reason: "AXPress_switch=-25204")
             return true
         }
         // SwiftUI sidebar conversation buttons routinely return .attributeUnsupported (-25205)
         // from AXPress even when the selection actually succeeds; fall through to confirmSwitch.
-        let fastDeadline = afterPress + min(usesNativeLauncher ? 2.0 : 1.0, rules.switchSeconds)
+        Thread.sleep(forTimeInterval: usesNativeLauncher ? 0.18 : 0.03)
+        let fastDeadline = afterPress + min(usesNativeLauncher ? 2.5 : 1.8, switchProtection)
+        let pollStep: TimeInterval = usesNativeLauncher ? 0.12 : 0.025
+        let fallbackPollIndex = usesNativeLauncher ? 10 : 3
+        var pollIndex = 0
+        var confirmed = false
+        var retriedFallback = false
         while !interrupted(), ProcessInfo.processInfo.systemUptime < fastDeadline {
-            if confirmSwitch(session: selectedButton(in: outline)?.id) {
-                _ = waitAndPressConfirmation(in: window, outline: outline, session: candidate.id)
+            let currentSession: String? = (expectedTitle.isEmpty || pollIndex % 4 == 3)
+                ? selectedButton(in: outline)?.id : nil
+            if confirmSwitch(session: currentSession, window: window) {
+                confirmed = true
+                let pressed = waitAndPressConfirmation(in: window, outline: outline, session: candidate.id,
+                                                       expectedTitle: expectedTitle)
+                if !pressed && !interrupted() {
+                    emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
+                }
                 break
             }
-            Thread.sleep(forTimeInterval: usesNativeLauncher ? 0.025 : 0.06)
+            if !retriedFallback && pollIndex == fallbackPollIndex &&
+                (outcome == .attributeUnsupported || outcome == .actionUnsupported) &&
+                selectedButton(in: outline)?.id != candidate.id {
+                retriedFallback = true
+                _ = AXUIElementPerformAction(candidate.element, "AXScrollToVisible" as CFString)
+                _ = AXUIElementSetAttributeValue(candidate.element, "AXSelected" as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(candidate.element, "AXPress" as CFString)
+            }
+            pollIndex += 1
+            Thread.sleep(forTimeInterval: pollStep)
+        }
+        if !confirmed && !interrupted() {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now >= afterPress + switchProtection {
+                pendingSwitch = nil
+                lastVisit[candidate.id] = now
+                emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
+            }
         }
         return true
     }
 
-    private func confirmSwitch(session: String?) -> Bool {
-        guard let pending = pendingSwitch, session == pending.id else { return false }
+    private func confirmSwitch(session: String?, window: AXUIElement) -> Bool {
+        guard let pending = pendingSwitch else { return false }
+        let matchedByTitle = !pending.expectedTitle.isEmpty &&
+            normalizedWindowTitle(label(window)) == pending.expectedTitle
+        let matchedBySelection = !matchedByTitle && session == pending.id
+        guard matchedByTitle || matchedBySelection else { return false }
         let milliseconds = Int((ProcessInfo.processInfo.systemUptime - pending.started) * 1000)
-        log("Allow selected \(pending.id) switch_ms=\(milliseconds)")
+        log("Allow selected \(pending.id) switch_ms=\(milliseconds)\(matchedByTitle ? " via=title" : "")")
         pendingSwitch = nil
         return true
     }
 
+    /// Lightweight same-window confirmation check piggybacked after an in-window query,
+    /// avoiding a separate AXWindows + sidebar switch cycle when the window is already focused.
     @discardableResult
-    func scanCycle(priority: Int32) -> SidebarSnapshot {
+    func piggybackCheckActiveWindow(expectedConvID: String) -> Bool {
+        guard !paused, !interrupted(), axBackoffRemaining <= 0 else { return false }
+        let lock = open(support.appendingPathComponent("helper.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW,
+                        S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
+        guard lock >= 0 else { return false }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return false }
+        defer { flock(lock, LOCK_UN) }
+        guard !interrupted() else { return false }
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else { return false }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 1.0 : 0.6)
+        var rawFocused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, "AXFocusedWindow" as CFString, &rawFocused) == .success,
+              let window = rawFocused, CFGetTypeID(window) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let axWindow = window as! AXUIElement
+        guard let outline = sidebar(in: axWindow) else { return false }
+        guard let selected = selectedButton(in: outline), !selected.id.isEmpty else { return false }
+        let selCanon = canonicalConversationID(selected.id) ?? selected.id
+        let expCanon = canonicalConversationID(expectedConvID) ?? expectedConvID
+        guard selCanon == expCanon else { return false }
+        let until = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 0.9 : 0.5)
+        let recent = recentMessageRows(in: axWindow, until: until)
+        guard !recent.rows.isEmpty else { return false }
+        var scan = Scan(session: selected.id, pending: recent.rows.reversed().map { ($0, false) })
+        return pressConfirmation(in: &scan, window: axWindow, outline: outline, until: until,
+                                 recentOnly: true, expectedTitle: "", checkSheet: recent.hasSheet)
+    }
+
+    @discardableResult
+    func scanCycle(priority: Int32, suppressIdlePark: Bool = false) -> SidebarSnapshot {
         if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
             pendingSwitch = nil
         }
         lastDiskInterruptCheck = 0
         pruneExpiredPinsIfNeeded()
-        guard !interrupted(), let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
+        guard !interrupted() else {
+            flock(priority, LOCK_UN)
+            return .transientSkip
+        }
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
             flock(priority, LOCK_UN)
             return .empty
         }
@@ -847,13 +1162,13 @@ final class AutomaticConfirmation {
                         S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard lock >= 0 else {
             flock(priority, LOCK_UN)
-            return .empty
+            return .transientSkip
         }
         defer { close(lock) }
-        guard flock(priority, LOCK_EX | LOCK_NB) == 0 else { return .empty }
+        guard flock(priority, LOCK_EX | LOCK_NB) == 0 else { return .transientSkip }
         guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
             flock(priority, LOCK_UN)
-            return .empty
+            return .transientSkip
         }
         defer {
             if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
@@ -861,38 +1176,81 @@ final class AutomaticConfirmation {
             }
             if pendingSwitch == nil || interrupted() { flock(priority, LOCK_UN) }
         }
-        guard !interrupted() else { return .empty }
+        guard !interrupted() else { return .transientSkip }
         let scanStarted = ProcessInfo.processInfo.systemUptime
         let timeoutsBefore = axConsecutiveTimeouts
+        // Fast path during pendingSwitch: probe pending.window directly instead of AXWindows on root,
+        // avoiding cascading exponential ax_backoff while SwiftUI finishes rendering the switched session.
+        if let pending = pendingSwitch {
+            AXUIElementSetMessagingTimeout(pending.window, usesNativeLauncher ? 2.5 : 0.8)
+            if confirmSwitch(session: nil, window: pending.window) {
+                recordAXHealthy()
+                if let outline = sidebar(in: pending.window) {
+                    let pressed = waitAndPressConfirmation(in: pending.window, outline: outline,
+                                                           session: pending.id, expectedTitle: pending.expectedTitle)
+                    if !pressed && !interrupted() {
+                        emptyVisitCount[pending.id] = min(6, (emptyVisitCount[pending.id] ?? 0) + 1)
+                    }
+                }
+                return .transientSkip
+            }
+            if ProcessInfo.processInfo.systemUptime < pending.deadline {
+                return .transientSkip
+            }
+            lastVisit[pending.id] = ProcessInfo.processInfo.systemUptime
+            emptyVisitCount[pending.id] = min(6, (emptyVisitCount[pending.id] ?? 0) + 1)
+            pendingSwitch = nil
+        }
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.8)
+        AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 3.5 : 1.0)
         var rawWindows: CFTypeRef?
         let windowsErr = AXUIElementCopyAttributeValue(root, "AXWindows" as CFString, &rawWindows)
         if windowsErr == .cannotComplete {
-            pendingSwitch = nil
+            if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
+                pendingSwitch = nil
+            }
             recordAXTimeout(reason: "AXWindows=-25204")
+            return .transientSkip
+        }
+        guard windowsErr == .success, let windows = rawWindows as? [AXUIElement] else {
+            pendingSwitch = nil
+            return .transientSkip
+        }
+        if windows.isEmpty {
+            pendingSwitch = nil
             return .empty
         }
-        guard windowsErr == .success, let windows = rawWindows as? [AXUIElement],
-              !windows.contains(where: { label($0, "AXIdentifier") == "open-panel" }) else {
+        guard !windows.contains(where: { label($0, "AXIdentifier") == "open-panel" }) else {
             pendingSwitch = nil
-            return .empty
+            return .transientSkip
         }
         lastFallbackScan = lastFallbackScan.filter { windows.contains($0.key) }
         rowOffsets = rowOffsets.filter { windows.contains($0.key) }
+        cachedSidebars = cachedSidebars.filter { windows.contains($0.key) }
+        cachedMessageContainers = cachedMessageContainers.filter { windows.contains($0.key) }
         if let pending = pendingSwitch, !windows.contains(pending.window) { pendingSwitch = nil }
         var combinedEntries: [String: SidebarEntry] = [:]
         var activeSelectedID: String?
         var sawSidebar = false
+        var allWindowsFullyInspected = true
         for window in windows {
-            guard !interrupted() else { break }
+            guard !interrupted() else {
+                allWindowsFullyInspected = false
+                break
+            }
             if !rules.virtualDisplayName.isEmpty {
                 updateVirtualDisplayPin(for: window, geminiActive: app.isActive)
             }
-            guard let outline = sidebar(in: window) else { continue }
+            guard let outline = sidebar(in: window) else {
+                allWindowsFullyInspected = false
+                continue
+            }
             sawSidebar = true
             let selected = selectedButton(in: outline)
             let session = selected?.id
+            let selectedTitle = selected.map {
+                normalizedSidebarTitle($0.description.isEmpty ? $0.title : $0.description)
+            } ?? ""
             if activeSelectedID == nil { activeSelectedID = session }
             var selectedStatus = selected.map { SidebarTaskStatus(description: $0.description) } ?? .unlabelled
             if let selected {
@@ -902,36 +1260,57 @@ final class AutomaticConfirmation {
                 )
             }
             if let pending = pendingSwitch {
-                guard window == pending.window else { continue }
+                guard window == pending.window else {
+                    allWindowsFullyInspected = false
+                    continue
+                }
                 let now = ProcessInfo.processInfo.systemUptime
-                if confirmSwitch(session: session) {
-                    _ = waitAndPressConfirmation(in: window, outline: outline, session: pending.id)
+                if confirmSwitch(session: session, window: window) {
+                    let pressed = waitAndPressConfirmation(in: window, outline: outline, session: pending.id,
+                                                           expectedTitle: pending.expectedTitle)
+                    if !pressed && !interrupted() {
+                        emptyVisitCount[pending.id] = min(6, (emptyVisitCount[pending.id] ?? 0) + 1)
+                    }
+                    allWindowsFullyInspected = false
                     break
                 }
-                guard now >= pending.deadline else { continue }
+                guard now >= pending.deadline else {
+                    allWindowsFullyInspected = false
+                    continue
+                }
                 pendingSwitch = nil
             }
+            let rotate = session != nil && session == lastConfirmationSession
+            if !rotate, let session, (selectedStatus == .attention || selectedStatus == .failed) {
+                if scanConfirmation(in: window, outline: outline, session: session,
+                                    status: selectedStatus, force: false, expectedTitle: selectedTitle) {
+                    allWindowsFullyInspected = false
+                    break
+                }
+            }
             let inspected = inspectSidebar(in: outline, window: window)
+            if !inspected.completedAll {
+                allWindowsFullyInspected = false
+            }
             for (key, value) in inspected.entries where combinedEntries[key] == nil {
                 combinedEntries[key] = value
             }
             if let session, let entry = combinedEntries[session] {
                 selectedStatus = entry.status
             }
-            let rotate = session != nil && session == lastConfirmationSession
-            if rotate && switchToFlagged(in: outline, window: window, session: session, candidates: inspected.flagged) {
+            if rotate && switchToFlagged(in: outline, window: window, candidates: inspected.flagged, geminiActive: app.isActive) {
                 break
             }
-            if let session {
+            if let session, (rotate || (selectedStatus != .attention && selectedStatus != .failed)) {
                 if scanConfirmation(in: window, outline: outline, session: session,
-                                    status: selectedStatus, force: false) {
+                                    status: selectedStatus, force: false, expectedTitle: selectedTitle) {
                     break
                 }
             }
-            if !rotate && switchToFlagged(in: outline, window: window, session: session, candidates: inspected.flagged) {
+            if !rotate && switchToFlagged(in: outline, window: window, candidates: inspected.flagged, geminiActive: app.isActive) {
                 break
             }
-            if rules.idleParkEnabled, !app.isActive, pendingSwitch == nil, inspected.flagged.isEmpty,
+            if rules.idleParkEnabled, !suppressIdlePark, !app.isActive, pendingSwitch == nil, inspected.flagged.isEmpty,
                selectedStatus == .running {
                 let now = ProcessInfo.processInfo.systemUptime
                 let elapsed = lastIdleParkAt == 0 ? rules.idleParkCooldownSeconds : (now - lastIdleParkAt)
@@ -961,13 +1340,15 @@ final class AutomaticConfirmation {
             if !interrupted(), !windows.isEmpty, ProcessInfo.processInfo.systemUptime - scanStarted >= 1.2 {
                 recordAXTimeout(reason: "sidebar_timeout")
             }
-            return .empty
+            return .transientSkip
         }
         if axConsecutiveTimeouts == timeoutsBefore {
             recordAXHealthy()
         }
+        let isFull = allWindowsFullyInspected && !combinedEntries.isEmpty
         return SidebarSnapshot(entries: combinedEntries, selectedID: activeSelectedID,
-                               updatedAt: Date().timeIntervalSince1970, windowFound: true)
+                               updatedAt: Date().timeIntervalSince1970, windowFound: true,
+                               isFullScan: isFull)
     }
 
     private func targetVirtualDisplayFrame() -> CGRect? {
