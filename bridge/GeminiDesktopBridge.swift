@@ -866,22 +866,29 @@ final class Gemini {
             NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first
         }
         root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, usesNativeLauncher && needsForeground ? 8.0 : 1.3)
-        if usesNativeLauncher && request.action == "query", let launched = app.launchDate,
-           Date().timeIntervalSince(launched) < 45 {
+        let isSubmit = request.action == "submit"
+        AXUIElementSetMessagingTimeout(root, usesNativeLauncher && (needsForeground || isSubmit) ? 8.0 : 1.3)
+        let startupRemaining: TimeInterval = (usesNativeLauncher ? app.launchDate.map { max(0, 50 - Date().timeIntervalSince($0)) } : nil) ?? 0
+        if usesNativeLauncher && request.action == "query", startupRemaining > 5 {
             throw BridgeError("app_starting", "Gemini is starting. Bridge will check the original task again.")
         }
         if needsForeground { try activateGemini() }
+        let initialWindowWait: TimeInterval = isSubmit
+            ? max(needsForeground ? 30 : 12, startupRemaining)
+            : (needsForeground ? 30 : 4)
         do {
             do {
-                _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: needsForeground ? 30 : 4) {
+                _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: initialWindowWait) {
                     self.window()
                 }
             } catch let error as BridgeError where error.code == "window_unavailable" {
                 if request.action == "query" || request.action == "snapshot" || request.action == "select" { throw error }
-                // Launch Services can return an already-running app with all windows closed.
-                try openGemini(inBackground: !needsForeground)
-                _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: 5) { self.window() }
+                // Launch Services or a native launcher can have the app running with no visible window.
+                // On recovery, explicitly bring the window up rather than running a no-op --background open.
+                try openGemini(inBackground: false)
+                try? activateGemini()
+                let recoveryWait = max(15, startupRemaining)
+                _ = try waitFor("window_unavailable", "Gemini has no accessible window. Unlock the Mac and check Gemini.", seconds: recoveryWait) { self.window() }
             }
         } catch {
             restoreFocusIfNeeded()
@@ -1064,8 +1071,13 @@ final class Gemini {
     }
 
     private func window() -> AXUIElement? {
-        guard let fields = batchAttrs(root, ["AXFocusedWindow", "AXWindows"]) else { return nil }
-        return asAXElement(fields[0] as AnyObject) ?? (fields[1] as? [AXUIElement])?.first
+        if let fields = batchAttrs(root, ["AXFocusedWindow", "AXWindows"]),
+           let win = asAXElement(fields[0] as AnyObject) ?? (fields[1] as? [AXUIElement])?.first {
+            return win
+        }
+        return asAXElement(attr(root, "AXFocusedWindow"))
+            ?? asAXElement(attr(root, "AXMainWindow"))
+            ?? (attr(root, "AXWindows") as? [AXUIElement])?.first
     }
 
     private var cachedMainWindow: AXUIElement?
