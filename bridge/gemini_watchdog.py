@@ -202,8 +202,15 @@ def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, id
     }
 
 
-def restart_gemini(pid, app_path=GEMINI_APP_PATH):
-    """Gracefully terminate Gemini.app and relaunch it in the background (-g)."""
+def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
+    """Gracefully terminate Gemini.app and relaunch it (native or maclator LaunchAgent)."""
+    native_plist = Path.home() / "Library/LaunchAgents/local.gemini.native.plist"
+    if launcher == "maclator" or (native_plist.is_file() and not Path(app_path).exists()):
+        subprocess.run(
+            ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/local.gemini.native"],
+            check=False, timeout=15,
+        )
+        return
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -250,9 +257,10 @@ def run_once(*, dry_run=False, verbose=False):
         save_state(decision["state"])
         if decision["action"] == "restart":
             log_line(
-                f"RESTART pid={proc.get('pid')} reason={decision['reason']} {decision.get('detail', '')}"
+                f"RESTART pid={proc.get('pid')} launcher={proc.get('launcher', 'native')} "
+                f"reason={decision['reason']} {decision.get('detail', '')}"
             )
-            restart_gemini(int(proc["pid"]))
+            restart_gemini(int(proc["pid"]), launcher=proc.get("launcher", "native"))
             log_line(f"RELAUNCHED reason={decision['reason']}")
         elif verbose or decision["action"] == "defer" or decision["state"].get("consecutive_freeze", 0) > 0:
             log_line(

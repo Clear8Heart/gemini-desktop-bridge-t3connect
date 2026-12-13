@@ -638,6 +638,43 @@ final class BridgeDaemon {
             result["ax_consecutive_timeouts"] = allow.axConsecutiveTimeouts
             return sendJSON(result, to: fd)
         }
+        if request.action == "sidebar-status" {
+            pending = frame.remainder
+            let now = Date().timeIntervalSince1970
+            condition.lock()
+            let snap = latestSidebar
+            let version = sidebarVersion
+            let busy = inFlightUI
+            let queued = highPriorityQueue.count + normalQueue.count
+            condition.unlock()
+            let entries: [[String: Any]] = snap.entries.values
+                .sorted { ($0.selected ? 0 : 1, $0.id) < ($1.selected ? 0 : 1, $1.id) }
+                .map { entry in
+                    [
+                        "id": entry.id,
+                        "status": "\(entry.status)",
+                        "selected": entry.selected,
+                        "title": entry.title,
+                        "description": entry.description,
+                    ]
+                }
+            var result: [String: Any] = [
+                "status": "ready",
+                "window_found": snap.windowFound,
+                "updated_at": snap.updatedAt,
+                "age_s": snap.updatedAt > 0 ? ((now - snap.updatedAt) * 10).rounded() / 10 : -1,
+                "version": version,
+                "ui_busy": busy,
+                "queued": queued,
+                "ax_backoff_s": (allow.axBackoffRemaining * 10).rounded() / 10,
+                "ax_consecutive_timeouts": allow.axConsecutiveTimeouts,
+                "entries": entries,
+            ]
+            if let selectedID = snap.selectedID {
+                result["selected_id"] = selectedID
+            }
+            return sendJSON(result, to: fd)
+        }
         guard AXIsProcessTrusted() else {
             _ = sendJSON([
                 "status": "accessibility_required",

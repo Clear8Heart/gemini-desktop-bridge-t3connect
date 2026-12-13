@@ -225,11 +225,11 @@ def parse_etime_hours(etime):
 
 
 def check_gemini_process(ps_output=None):
-    """Inspect running Gemini.app process for CPU/memory/uptime overload signals."""
+    """Inspect running Gemini.app process (native or maclator) for CPU/memory/uptime overload signals."""
     if ps_output is None:
         try:
             proc = subprocess.run(
-                ["ps", "-axo", "pid=,pcpu=,rss=,etime=,comm="],
+                ["ps", "-axo", "pid=,pcpu=,rss=,etime=,command="],
                 check=True, capture_output=True, text=True, timeout=5,
             )
             ps_output = proc.stdout
@@ -242,8 +242,13 @@ def check_gemini_process(ps_output=None):
         parts = line.split(None, 4)
         if len(parts) < 5:
             continue
-        pid_s, cpu_s, rss_s, etime_s, comm = parts
-        if not comm.endswith("/Gemini.app/Contents/MacOS/Gemini"):
+        pid_s, cpu_s, rss_s, etime_s, command = parts
+        cmd = command.strip()
+        is_native = cmd.endswith("/Gemini.app/Contents/MacOS/Gemini")
+        is_maclator = ("maclator" in cmd and "/Gemini.app/Contents/MacOS/Gemini" in cmd)
+        if not (is_native or is_maclator):
+            continue
+        if any(skip in cmd for skip in ("crashpad_handler", "GeminiAppLauncher", "pgrep", "grep")):
             continue
         try:
             pid = int(pid_s)
@@ -263,6 +268,7 @@ def check_gemini_process(ps_output=None):
         return {
             "running": True,
             "pid": pid,
+            "launcher": "maclator" if is_maclator else "native",
             "cpu_percent": cpu_percent,
             "rss_mb": rss_mb,
             "uptime_hours": uptime_hours,
@@ -319,10 +325,21 @@ def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
 def main(argv=None):
     p = argparse.ArgumentParser(description="Gemini Desktop Bridge health & AX contract doctor")
     p.add_argument("--probe-ui", action="store_true", help="Run live AX UI contract probes against Gemini.app")
+    p.add_argument("--sidebar", action="store_true", help="Print zero-AX cached sidebar session statuses from daemon")
     p.add_argument("--remote", default=None, help="SSH host to compare deployed bridge file hashes against")
     p.add_argument("--json", action="store_true", help="Print JSON output")
     p.add_argument("--benchmark", type=int, metavar="N", help="Only measure daemon ping and Gemini readiness, 1–100 samples")
     args = p.parse_args(argv)
+    if args.sidebar:
+        snap = server.invoke_daemon("sidebar-status", 3) or {"status": "daemon_unavailable"}
+        if args.json:
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+        else:
+            print(f"Sidebar Cache: status={snap.get('status')} window_found={snap.get('window_found')} age={snap.get('age_s')}s ax_timeouts={snap.get('ax_consecutive_timeouts')} entries={len(snap.get('entries') or [])}")
+            for item in snap.get("entries") or []:
+                mark = "*" if item.get("selected") else " "
+                print(f"  {mark} [{item.get('status')}] {item.get('id')}  {item.get('description') or item.get('title')}")
+        return 0 if snap.get("status") == "ready" else 1
     if args.benchmark is not None:
         if args.probe_ui or args.remote or not 1 <= args.benchmark <= 100:
             p.error("--benchmark requires 1–100 samples and runs separately from --probe-ui and --remote")

@@ -4157,6 +4157,15 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertFalse(missing["running"])
         self.assertFalse(missing["overloaded"])
 
+        maclator = doctor.check_gemini_process(
+            "32650 100.0 1647488 41:12 /Users/layuncheng/bin/maclator --sysroot /Users/layuncheng/maclator-sysroot/24G90__Mac14,2 --gpu /Users/layuncheng/maclator-test/Gemini.app/Contents/MacOS/Gemini\n"
+        )
+        self.assertTrue(maclator["running"])
+        self.assertTrue(maclator["overloaded"])
+        self.assertEqual(maclator["launcher"], "maclator")
+        self.assertEqual(maclator["pid"], 32650)
+        self.assertEqual(maclator["warnings"], ["high_cpu", "high_memory"])
+
     def test_gemini_watchdog_policy(self):
         import gemini_watchdog as wd
 
