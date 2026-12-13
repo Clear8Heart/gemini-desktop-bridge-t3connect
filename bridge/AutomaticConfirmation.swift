@@ -4,7 +4,14 @@ import ApplicationServices
 struct ConfirmationRules {
     static let failedTurnID = "chat.failedTurnErrorView"
     private static let allowShortcut = "，键盘快捷键为 Command Return"
+    private static let allowShortcuts = [
+        allowShortcut,
+        ", keyboard shortcut Command Return",
+        ", keyboard shortcut is Command Return",
+    ]
     private static let defaultAllow = "允许" + allowShortcut
+    private static let alwaysAllowLabels = ["Always allow", "Always Allow", "始终允许", "一律允許"]
+    private static let allowOnceLabels = ["Allow once", "Allow Once", "允许一次", "允許一次"]
 
     var allow = Self.defaultAllow
     var proceed = "继续，键盘快捷键为 Command Return"
@@ -54,15 +61,47 @@ struct ConfirmationRules {
         }
     }
 
+    private static func matchesLabeledButton(name: String, identifier: String, labels: [String]) -> Bool {
+        let lowerID = identifier.lowercased()
+        let lowerName = name.lowercased()
+        for label in labels {
+            let lowerLabel = label.lowercased()
+            guard lowerID == "tab_stop_" + lowerLabel else { continue }
+            if lowerName == lowerLabel { return true }
+            if allowShortcuts.contains(where: { lowerName == lowerLabel + $0.lowercased() }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func actionPriority(_ action: String) -> Int {
+        switch action {
+        case "始终允许": return 3
+        case "允许", "继续", "重试": return 2
+        case "允许一次": return 1
+        default: return 0
+        }
+    }
+
     func action(title: String, description: String, identifier: String, enabled: Bool?) -> String? {
         guard enabled != false else { return nil }
         let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
-        let denied = ["拒绝", "不允许", "取消", "删除", "安装", "Don't Allow", "Deny", "Cancel", "Delete",
-                      "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
+        let denied = ["拒绝", "拒絕", "不允许", "不允許", "取消", "删除", "安装", "Don't Allow", "Don’t Allow",
+                      "Deny", "Cancel", "Delete", "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
+        let isDenied = denied.contains { name.localizedCaseInsensitiveContains($0) }
+        if allow == Self.defaultAllow, enabled == true, !isDenied,
+           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.alwaysAllowLabels) {
+            return "始终允许"
+        }
         let englishAllow = allow == Self.defaultAllow && enabled == true &&
             identifier == "tab_stop_Allow" && name == "Allow" + Self.allowShortcut
-        if (name.contains(allow) || englishAllow), !denied.contains(where: { name.localizedCaseInsensitiveContains($0) }) {
+        if (name.contains(allow) || englishAllow), !isDenied {
             return "允许"
+        }
+        if allow == Self.defaultAllow, enabled == true, !isDenied,
+           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowOnceLabels) {
+            return "允许一次"
         }
         let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
         guard enabled == true, identifier == "tab_stop_继续", detail == proceed,
@@ -116,6 +155,18 @@ func maySwitchForConfirmation(tracked: Bool, trackedOnly: Bool, misses: Int,
     guard !trackedOnly || tracked else { return false }
     let delay = min(300, retry * Double(1 << min(max(0, misses), 6)))
     return elapsed >= max(retry, delay)
+}
+
+func selectPreferredConfirmationAction(_ actions: [String]) -> String? {
+    var best: (action: String, priority: Int)?
+    for action in actions {
+        let priority = ConfirmationRules.actionPriority(action)
+        guard priority > 0 else { continue }
+        if best == nil || priority > best!.priority {
+            best = (action, priority)
+        }
+    }
+    return best?.action
 }
 
 func shouldScanSelectedWindow(status: SidebarTaskStatus, hasSheet: Bool,
@@ -592,8 +643,28 @@ final class AutomaticConfirmation {
         return false
     }
 
+    private func performConfirmationPress(button: Button, action: String, session: String,
+                                          window: AXUIElement, outline: AXUIElement) -> Bool {
+        let key = "\(session)|\(action)"
+        let now = ProcessInfo.processInfo.systemUptime
+        guard !windowHasSheet(window, until: now + 0.5),
+              let selected = selectedButton(in: outline), selected.id == session,
+              windowMatchesSelection(window, selected), !interrupted() else { return false }
+        lastPress[key] = now
+        lastConfirmationSession = session
+        let outcome = AXUIElementPerformAction(button.element, "AXPress" as CFString)
+        lastVisit[session] = ProcessInfo.processInfo.systemUptime
+        if outcome == .success { emptyVisitCount.removeValue(forKey: session) }
+        if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_confirm=-25204") }
+        actionCount &+= 1
+        let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
+        log("Allow \(action) \(session) AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
+        return true
+    }
+
     private func pressConfirmation(in scan: inout Scan, window: AXUIElement, outline: AXUIElement, until: TimeInterval,
                                    recentOnly: Bool) -> Bool {
+        var bestCandidate: (button: Button, action: String, priority: Int)?
         while !interrupted(), ProcessInfo.processInfo.systemUptime < until,
               let (item, parentFailedTurn) = scan.pending.popLast() {
             var result: CFArray?
@@ -610,25 +681,24 @@ final class AutomaticConfirmation {
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - (lastPress[key] ?? -.infinity) < (retry ? 5 : 1) { continue }
                     if retry && trackedSessions(recoveryOnly: true).contains(scan.session) { continue }
-                    guard !windowHasSheet(window, until: now + 0.5),
-                          let selected = selectedButton(in: outline), selected.id == scan.session,
-                          windowMatchesSelection(window, selected), !interrupted() else { return false }
-                    lastPress[key] = now
-                    lastConfirmationSession = scan.session
-                    let outcome = AXUIElementPerformAction(button.element, "AXPress" as CFString)
-                    lastVisit[scan.session] = ProcessInfo.processInfo.systemUptime
-                    if outcome == .success { emptyVisitCount.removeValue(forKey: scan.session) }
-                    if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_confirm=-25204") }
-                    actionCount &+= 1
-                    let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
-                    log("Allow \(action) \(scan.session) AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
-                    return true
+                    let priority = ConfirmationRules.actionPriority(action)
+                    if priority >= 3 {
+                        return performConfirmationPress(button: button, action: action, session: scan.session,
+                                                        window: window, outline: outline)
+                    }
+                    if bestCandidate == nil || priority > bestCandidate!.priority {
+                        bestCandidate = (button, action, priority)
+                    }
                 }
             }
             if let children = fields[2] as? [AXUIElement] {
                 let ordered = recentOnly ? Array(children.suffix(24)) : Array(children.suffix(400))
                 scan.pending.append(contentsOf: ordered.map { ($0, inFailedTurn) })
             }
+        }
+        if let candidate = bestCandidate {
+            return performConfirmationPress(button: candidate.button, action: candidate.action, session: scan.session,
+                                            window: window, outline: outline)
         }
         return false
     }
