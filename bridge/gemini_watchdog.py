@@ -33,7 +33,29 @@ DEFAULT_POLICY = {
     "frontmost_idle_s": 180.0,
     "freeze_ax_timeouts": 3,
     "freeze_consecutive_ticks": 2,
+    "target_nice": 10,
 }
+
+
+def ensure_nice(pid, target_nice=10):
+    """Raise process nice value to target_nice (e.g. +10) so CPU spikes do not starve interactive apps."""
+    try:
+        out = subprocess.run(
+            ["/bin/ps", "-o", "ni=", "-p", str(pid)],
+            check=True, capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        if not out:
+            return False
+        current = int(out)
+        if current >= target_nice:
+            return False
+        subprocess.run(
+            ["/usr/bin/renice", str(target_nice), "-p", str(pid)],
+            check=True, capture_output=True, text=True, timeout=3,
+        )
+        return True
+    except Exception:
+        return False
 
 
 def state_path():
@@ -254,6 +276,9 @@ def run_once(*, dry_run=False, verbose=False):
         "ax_consecutive_timeouts": daemon_ping.get("ax_consecutive_timeouts"),
     }
     if not dry_run:
+        if proc.get("running") and proc.get("pid") and decision["action"] != "restart":
+            if ensure_nice(int(proc["pid"]), target_nice=int(DEFAULT_POLICY["target_nice"])):
+                log_line(f"RENICE pid={proc['pid']} nice=+{DEFAULT_POLICY['target_nice']}")
         save_state(decision["state"])
         if decision["action"] == "restart":
             log_line(

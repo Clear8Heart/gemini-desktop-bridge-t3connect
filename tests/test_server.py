@@ -2565,6 +2565,15 @@ precondition(backoff.recordTimeout(at: 130) == 20.0)
 precondition(backoff.recordTimeout(at: 150) == 20.0)
 backoff.recordHealthy()
 precondition(!backoff.isActive && backoff.remaining(at: 151) == 0)
+let parkEntries: [String: SidebarEntry] = [
+    "sidebar.conversation.c_run": SidebarEntry(id: "sidebar.conversation.c_run", status: .running, selected: true, title: "Run", description: "“Run”，进行中"),
+    "sidebar.conversation.c_ready": SidebarEntry(id: "sidebar.conversation.c_ready", status: .ready, selected: false, title: "Ready", description: "“Ready”，准备就绪"),
+    "sidebar.conversation.c_idle": SidebarEntry(id: "sidebar.conversation.c_idle", status: .unlabelled, selected: false, title: "Idle", description: "Idle"),
+]
+precondition(selectIdleParkCandidate(entries: parkEntries, tracked: ["sidebar.conversation.c_run"], preferredID: "", selectedStatus: .running, geminiActive: true, hasPendingSwitch: false, hasFlagged: false, elapsedSincePark: 60, cooldown: 30) == nil)
+precondition(selectIdleParkCandidate(entries: parkEntries, tracked: ["sidebar.conversation.c_run"], preferredID: "", selectedStatus: .running, geminiActive: false, hasPendingSwitch: false, hasFlagged: false, elapsedSincePark: 10, cooldown: 30) == nil)
+precondition(selectIdleParkCandidate(entries: parkEntries, tracked: ["sidebar.conversation.c_run"], preferredID: "", selectedStatus: .running, geminiActive: false, hasPendingSwitch: false, hasFlagged: false, elapsedSincePark: 60, cooldown: 30) == "sidebar.conversation.c_idle")
+precondition(selectIdleParkCandidate(entries: parkEntries, tracked: ["sidebar.conversation.c_run"], preferredID: "c_ready", selectedStatus: .running, geminiActive: false, hasPendingSwitch: false, hasFlagged: false, elapsedSincePark: 60, cooldown: 30) == "sidebar.conversation.c_ready")
 let frame = daemon.testReadLine(from: sockets[1])!
 precondition(String(data: frame.line, encoding: .utf8) == "{\"action\":\"submit\",\"deadline\":9999999999}")
 precondition(String(data: frame.remainder, encoding: .utf8) == "{\"cancel\":true}\n")

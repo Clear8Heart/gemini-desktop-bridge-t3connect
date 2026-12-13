@@ -17,6 +17,9 @@ struct ConfirmationRules {
     var virtualDisplayWidth: CGFloat = 1440
     var virtualDisplayHeight: CGFloat = 900
     var virtualDisplayYieldSeconds: TimeInterval = 180
+    var idleParkEnabled = false
+    var idleParkCooldownSeconds: TimeInterval = 30
+    var idleParkConversationID = ""
 
     init(configuration: String = "") {
         for line in configuration.split(whereSeparator: \.isNewline) {
@@ -40,6 +43,12 @@ struct ConfirmationRules {
                 if let value = Int(parts[1]), value >= 600 { virtualDisplayHeight = CGFloat(value) }
             case "VIRTUAL_DISPLAY_YIELD_SEC":
                 if let value = Int(parts[1]), value >= 0 { virtualDisplayYieldSeconds = TimeInterval(value) }
+            case "IDLE_PARK_ENABLED":
+                idleParkEnabled = ["1", "true", "yes", "on"].contains(parts[1].lowercased())
+            case "IDLE_PARK_COOLDOWN_SEC":
+                if let value = Int(parts[1]), value >= 5 { idleParkCooldownSeconds = TimeInterval(value) }
+            case "IDLE_PARK_CONVERSATION_ID":
+                idleParkConversationID = parts[1]
             default: break
             }
         }
@@ -163,6 +172,32 @@ struct AXUnresponsiveBackoff {
     }
 }
 
+func selectIdleParkCandidate(entries: [String: SidebarEntry], tracked: Set<String>,
+                             preferredID: String, selectedStatus: SidebarTaskStatus,
+                             geminiActive: Bool, hasPendingSwitch: Bool,
+                             hasFlagged: Bool, elapsedSincePark: TimeInterval,
+                             cooldown: TimeInterval) -> String? {
+    guard !geminiActive, !hasPendingSwitch, !hasFlagged,
+          selectedStatus == .running, elapsedSincePark >= cooldown else { return nil }
+    if let preferred = canonicalConversationID(preferredID),
+       let entry = entries[preferred], !entry.selected,
+       entry.status == .unlabelled || entry.status == .ready {
+        return entry.id
+    }
+    let idle = entries.values
+        .filter { !$0.selected && ($0.status == .unlabelled || $0.status == .ready) }
+        .sorted { first, second in
+            let firstUntracked = !tracked.contains(first.id)
+            let secondUntracked = !tracked.contains(second.id)
+            if firstUntracked != secondUntracked { return firstUntracked }
+            let firstUnlabelled = first.status == .unlabelled
+            let secondUnlabelled = second.status == .unlabelled
+            if firstUnlabelled != secondUnlabelled { return firstUnlabelled }
+            return first.id < second.id
+        }
+    return idle.first?.id
+}
+
 func extractRecentRows<Element>(from children: [Element], limit: Int = 6,
                                 roleOf: (Element) -> String) -> [Element] {
     guard !children.isEmpty, limit > 0 else { return [] }
@@ -267,6 +302,7 @@ final class AutomaticConfirmation {
     private var lastDisplayPinCheck: TimeInterval = 0
     private var lastActiveYieldCheck: TimeInterval = 0
     private var userYieldUntil: TimeInterval = 0
+    private var lastIdleParkAt: TimeInterval = 0
     private let axBackoffLock = NSLock()
     private var axBackoff = AXUnresponsiveBackoff()
 
@@ -629,13 +665,14 @@ final class AutomaticConfirmation {
         return false
     }
 
-    private func inspectSidebar(in outline: AXUIElement, window: AXUIElement) -> (flagged: [Button], entries: [String: SidebarEntry]) {
+    private func inspectSidebar(in outline: AXUIElement, window: AXUIElement) -> (flagged: [Button], entries: [String: SidebarEntry], buttons: [String: Button]) {
         let rows = (attr(outline, "AXVisibleRows") ?? attr(outline, "AXRows")) as? [AXUIElement] ?? []
-        guard !rows.isEmpty else { return ([], [:]) }
+        guard !rows.isEmpty else { return ([], [:], [:]) }
         var offset = rowOffsets[window, default: 0] % rows.count
         let until = ProcessInfo.processInfo.systemUptime + 0.20
         var candidates: [Button] = []
         var entries: [String: SidebarEntry] = [:]
+        var buttons: [String: Button] = [:]
         for _ in rows.indices {
             guard !interrupted(), ProcessInfo.processInfo.systemUptime < until else { break }
             let row = rows[offset]
@@ -646,6 +683,7 @@ final class AutomaticConfirmation {
                     id: button.id, status: status, selected: button.selected == true,
                     title: button.title, description: button.description
                 )
+                buttons[button.id] = button
                 if button.selected != true, button.enabled != false,
                    [button.description, button.title].contains(where: rules.needsAttention) {
                     candidates.append(button)
@@ -653,7 +691,7 @@ final class AutomaticConfirmation {
             }
         }
         rowOffsets[window] = offset
-        return (candidates, entries)
+        return (candidates, entries, buttons)
     }
 
     private func windowMatchesSelection(_ window: AXUIElement, _ selected: Button) -> Bool {
@@ -816,6 +854,31 @@ final class AutomaticConfirmation {
             }
             if !rotate && switchToFlagged(in: outline, window: window, session: session, candidates: inspected.flagged) {
                 break
+            }
+            if rules.idleParkEnabled, !app.isActive, pendingSwitch == nil, inspected.flagged.isEmpty,
+               selectedStatus == .running {
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsed = lastIdleParkAt == 0 ? rules.idleParkCooldownSeconds : (now - lastIdleParkAt)
+                if let targetID = selectIdleParkCandidate(
+                    entries: combinedEntries,
+                    tracked: trackedSessions(),
+                    preferredID: rules.idleParkConversationID,
+                    selectedStatus: selectedStatus,
+                    geminiActive: app.isActive,
+                    hasPendingSwitch: pendingSwitch != nil,
+                    hasFlagged: !inspected.flagged.isEmpty,
+                    elapsedSincePark: elapsed,
+                    cooldown: rules.idleParkCooldownSeconds
+                ), let targetButton = inspected.buttons[targetID], targetButton.enabled != false,
+                !hasUnsentDraftOrDialog(window), !interrupted() {
+                    let outcome = AXUIElementPerformAction(targetButton.element, "AXPress" as CFString)
+                    lastIdleParkAt = ProcessInfo.processInfo.systemUptime
+                    log("Allow idle_park from=\(session ?? "none") to=\(targetID) AXPress=\(outcome.rawValue)")
+                    if outcome == .cannotComplete {
+                        recordAXTimeout(reason: "AXPress_park=-25204")
+                    }
+                    break
+                }
             }
         }
         guard sawSidebar, !interrupted() else {
