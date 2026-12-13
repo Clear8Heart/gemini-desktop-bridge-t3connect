@@ -2266,7 +2266,14 @@ server.run_helper(folder, Path(sys.argv[3]))
 
     def test_swift_accessibility_parsers(self):
         project = Path(__file__).resolve().parents[1]
-        source = (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
+        core_files = (
+            "bridge/AXCore.swift",
+            "bridge/GeminiDesktopBridge.swift",
+            "bridge/SidebarNavigator.swift",
+            "bridge/ComposerActions.swift",
+            "bridge/ReplyExtractor.swift",
+        )
+        source = "\n".join((project / name).read_text(encoding="utf-8") for name in core_files)
         allow = (project / "bridge/AutomaticConfirmation.swift").read_text(encoding="utf-8")
         for name in ("quota", "sidebar", "markdown", "allow", "attachments"):
             with self.subTest(parser=name):
@@ -2487,6 +2494,10 @@ server.run_helper(folder, Path(sys.argv[3]))
             [
                 "/usr/bin/swiftc", "-typecheck", "-warnings-as-errors",
                 str(main_swift),
+                str(project / "bridge/AXCore.swift"),
+                str(project / "bridge/SidebarNavigator.swift"),
+                str(project / "bridge/ComposerActions.swift"),
+                str(project / "bridge/ReplyExtractor.swift"),
                 str(project / "bridge/AutomaticConfirmation.swift"),
                 str(project / "bridge/BridgeDaemon.swift"),
             ],
@@ -2495,13 +2506,16 @@ server.run_helper(folder, Path(sys.argv[3]))
 
     def test_swift_daemon_preserves_buffered_cancel_and_keyboard_fallback(self):
         project = Path(__file__).resolve().parents[1]
-        source = (
-            (project / "bridge/GeminiDesktopBridge.swift").read_text(encoding="utf-8")
-            + "\n"
-            + (project / "bridge/AutomaticConfirmation.swift").read_text(encoding="utf-8")
-            + "\n"
-            + (project / "bridge/BridgeDaemon.swift").read_text(encoding="utf-8")
+        swift_files = (
+            "bridge/AXCore.swift",
+            "bridge/GeminiDesktopBridge.swift",
+            "bridge/SidebarNavigator.swift",
+            "bridge/ComposerActions.swift",
+            "bridge/ReplyExtractor.swift",
+            "bridge/AutomaticConfirmation.swift",
+            "bridge/BridgeDaemon.swift",
         )
+        source = "\n".join((project / name).read_text(encoding="utf-8") for name in swift_files)
         harness = r'''
 extension BridgeDaemon {
     func testReadLine(from fd: Int32) -> (line: Data, remainder: Data)? {

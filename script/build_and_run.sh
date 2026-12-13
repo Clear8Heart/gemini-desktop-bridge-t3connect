@@ -83,6 +83,8 @@ icon="$project/assets/GeminiDesktopBridge.png"
 fingerprint="$(
   {
     /usr/bin/shasum -a 256 "$project/bridge/GeminiDesktopBridge.swift" \
+      "$project/bridge/AXCore.swift" "$project/bridge/SidebarNavigator.swift" \
+      "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
       "$project/bridge/AutomaticConfirmation.swift" "$project/bridge/BridgeDaemon.swift" \
       "$project/bridge/Info.plist" "$icon" | /usr/bin/awk '{print $1}'
     printf 'codesign:%s\n' "$codesign_identity"
@@ -114,6 +116,8 @@ if [[ ! -x "$app/Contents/MacOS/GeminiDesktopBridge" ]] ||
   cp "$project/bridge/Info.plist" "$staged/Contents/Info.plist"
   cp "$project/bridge/GeminiDesktopBridge.swift" "$build/main.swift"
   /usr/bin/swiftc -O -warnings-as-errors "$build/main.swift" \
+    "$project/bridge/AXCore.swift" "$project/bridge/SidebarNavigator.swift" \
+    "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
     "$project/bridge/AutomaticConfirmation.swift" "$project/bridge/BridgeDaemon.swift" \
     -o "$staged/Contents/MacOS/GeminiDesktopBridge"
   /usr/bin/codesign --force --sign "$codesign_identity" "$staged"

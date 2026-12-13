@@ -1,0 +1,1137 @@
+import AppKit
+import Carbon
+import ApplicationServices
+import CryptoKit
+
+extension Gemini {
+    func readableReply(_ content: [AXUIElement], copy: AXUIElement) -> ReadableReply? {
+        let body = request.mode == "task"
+            ? ReplyBody.taskNodes(content, copy: copy, children: { attr($0, "AXChildren") as? [AXUIElement] ?? [] },
+                                  matches: { CFEqual($0, $1) })
+            : content
+        var roles: [String] = []
+        var identifiers: [String] = []
+        var mediaURLs: [String] = []
+        let fragments = body.compactMap { element -> (text: String, markdown: String)? in
+            let role: String
+            let identifier: String
+            let title: String
+            let description: String
+            let val: String
+            let placeholder: String
+            let children: [AXUIElement]
+            if let values = batchAttrs(element, [
+                "AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue", "AXChildren"
+            ]) {
+                role = values[0] as? String ?? ""
+                identifier = values[1] as? String ?? ""
+                title = values[2] as? String ?? ""
+                description = values[3] as? String ?? ""
+                val = values[4] as? String ?? ""
+                placeholder = values[5] as? String ?? ""
+                children = values[6] as? [AXUIElement] ?? []
+            } else {
+                role = label(element, "AXRole")
+                guard !role.isEmpty else { return nil }
+                identifier = label(element, "AXIdentifier")
+                title = label(element, "AXTitle")
+                description = label(element, "AXDescription")
+                val = label(element, "AXValue")
+                placeholder = label(element, "AXPlaceholderValue")
+                children = attr(element, "AXChildren") as? [AXUIElement] ?? []
+            }
+            roles.append(role)
+            identifiers.append(identifier)
+            if role == "AXImage", let source = MarkdownReply.imageSource(attr(element, "AXURL")) {
+                mediaURLs.append(source)
+            }
+            if role == "AXButton" {
+                if identifier.hasPrefix("copy-button-copy-button") ||
+                    (identifier.hasPrefix("code-widget-") && identifier.contains("-code-widget-")) {
+                    return [description, val, placeholder].first { !$0.isEmpty }.map { ($0, $0) }
+                }
+            }
+            guard ["AXTextArea", "AXStaticText"].contains(role) else { return nil }
+            for child in children {
+                let childRole = label(child, "AXRole")
+                if !childRole.isEmpty { roles.append(childRole) }
+                if childRole == "AXImage", let source = MarkdownReply.imageSource(attr(child, "AXURL")) {
+                    mediaURLs.append(source)
+                }
+            }
+            guard let text = [val, description, title].first(where: { !$0.isEmpty }) else {
+                return nil
+            }
+            if role == "AXStaticText" && isGeminiTransientStatusText(text) {
+                return nil
+            }
+            let markdown = role == "AXStaticText" && !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? description : text
+            return (text, markdown)
+        }
+        let rawText = fragments.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let markdown = MarkdownReply.cleanAX(fragments.map(\.markdown).joined(separator: "\n"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawText.isEmpty || !mediaURLs.isEmpty else { return nil }
+        let needsCopy = roles.contains("AXImage") ||
+            ReplyBody.needsClipboardMarkdown(roles: roles, identifiers: identifiers, rawText: rawText)
+        return ReadableReply(text: rawText, markdown: markdown, needsCopy: needsCopy, mediaURLs: mediaURLs)
+    }
+
+    func copiedReply(_ copy: AXUIElement, matching text: String?) -> (text: String, markdown: String?, mediaURLs: [String])? {
+        guard request.deadline - Date().timeIntervalSince1970 >= 5 else { return nil }
+        func signature(_ text: String) -> String {
+            String(String.UnicodeScalarView(text.unicodeScalars.lazy.filter { CharacterSet.alphanumerics.contains($0) }.prefix(32)))
+        }
+        let expected = text.map(signature)
+        let board = NSPasteboard.general
+        let prior = board.changeCount
+        let original = preserveClipboard()
+        guard board.changeCount == prior,
+              (try? press(copy, verifyEffect: expected != nil)) != nil,
+              let change: Int = try? waitFor("clipboard_unavailable", "Gemini did not copy the response.", seconds: 4, {
+                  board.changeCount != prior ? board.changeCount : nil
+              }) else { return nil }
+        defer { restoreClipboard(original, change: change) }
+        let plain = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard expected.map({ signature(plain) == $0 }) != false,
+              board.changeCount == change else { return nil }
+        let html = board.string(forType: .html).flatMap(MarkdownReply.fromHTML).flatMap { formatted in
+            if let expected, signature(formatted.markdown ?? "") != expected {
+                return nil as (markdown: String?, mediaURLs: [String])?
+            }
+            return formatted
+        }
+        guard board.changeCount == change, expected.flatMap({ $0.isEmpty ? nil : $0 }) != nil || html != nil,
+              !plain.isEmpty || !(html?.mediaURLs ?? []).isEmpty else { return nil }
+        return (plain, html?.markdown, html?.mediaURLs ?? [])
+    }
+
+
+    var launchTime: TimeInterval? { app.launchDate?.timeIntervalSince1970 }
+
+    func verifyNativeRecovery() throws {
+        let result = try boundObservation(promptText: "", priorMatches: nil, canRevealReply: false)
+        guard let expected = request.recoveryAfter, result?["recovery_tail"] as? String == expected else {
+            throw BridgeError("recovery_tail_changed", "Gemini no longer shows the verified failed turn at the end of the task.")
+        }
+    }
+
+    func verifyRecoveryTail(in items: [AXUIElement], prompt: String, until deadline: TimeInterval) throws {
+        let changed = BridgeError("recovery_tail_changed", "Gemini no longer ends at the previous turn. The T3 turn was not resent.")
+        for row in items.reversed() {
+            guard Date().timeIntervalSince1970 < deadline else { throw changed }
+            guard label(row, "AXRole") == "AXRow",
+                  let heading = taskPromptHeading(in: row, until: deadline) else { continue }
+            let samePreviousTurn = request.previousPromptID.map { label(heading, "AXIdentifier") == $0 }
+                ?? request.previousPromptText.map { previous in labels(heading).contains { normalizedPrompt($0) == previous } }
+                ?? false
+            guard samePreviousTurn, !matchesBoundPrompt(heading, prompt: prompt),
+                  Date().timeIntervalSince1970 < deadline else { throw changed }
+            return
+        }
+        throw changed
+    }
+
+    func submissionAnchor(prompt: String, in items: [AXUIElement], until deadline: TimeInterval) throws -> [String: Any] {
+        var matches = 0
+        var firstHeading = true
+        for item in items.reversed() {
+            guard Date().timeIntervalSince1970 < deadline else {
+                throw BridgeError("submission_baseline_unavailable", "Gemini did not expose the previous turn before sending.")
+            }
+            guard label(item, "AXRole") == "AXRow",
+                  let heading = taskPromptHeading(in: item, until: deadline) else { continue }
+            if labels(heading).contains(where: isNativeQuestionAnswerSummary) { continue }
+            if firstHeading {
+                let id = label(heading, "AXIdentifier")
+                if id.hasPrefix("userMessage."), id.count > "userMessage.".count,
+                   !["userMessage.expandButton", "userMessage.expandButton-userMessage.expandButton"].contains(id) {
+                    return ["previousPromptID": id]
+                }
+                if !matchesBoundPrompt(heading, prompt: prompt),
+                   let text = labels(heading).map(normalizedPrompt).first(where: { !$0.isEmpty }) {
+                    return ["previousPromptText": text]
+                }
+                firstHeading = false
+            }
+            if matchesBoundPrompt(heading, prompt: prompt) { matches += 1 }
+        }
+        guard Date().timeIntervalSince1970 < deadline else {
+            throw BridgeError("submission_baseline_unavailable", "Gemini did not expose the previous turn before sending.")
+        }
+        return ["priorMatches": matches]
+    }
+
+    func turnFailure(in content: [AXUIElement], replyText: String?, title: String) -> [String: Any]? {
+        let placeholder = replyText.flatMap { isGeminiFailurePlaceholder($0) ? $0 : nil }
+        guard replyText == nil || placeholder != nil else { return nil }
+        let rules = ConfirmationRules()
+        let card = content.first { label($0, "AXIdentifier") == ConfirmationRules.failedTurnID }
+        func hasRetry(in items: [AXUIElement], inFailedTurn: Bool) -> Bool {
+            items.contains { item in
+                guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline,
+                      label(item, "AXRole") == "AXButton" else { return false }
+                let id = label(item, "AXIdentifier")
+                return rules.isNativeRetry(identifier: id, title: inFailedTurn ? label(item) : "",
+                                           description: inFailedTurn ? label(item, "AXDescription") : "",
+                                           inFailedTurn: inFailedTurn, enabled: attr(item, "AXEnabled") as? Bool)
+            }
+        }
+        let canRetry = hasRetry(in: content, inFailedTurn: false) ||
+            hasRetry(in: content.filter { label($0, "AXIdentifier") == ConfirmationRules.failedTurnID },
+                     inFailedTurn: true) ||
+            (card.map { hasRetry(in: nodes($0, deadline: request.deadline, interrupted: shouldYield),
+                                 inFailedTurn: true) } ?? false)
+        guard card != nil || canRetry || placeholder != nil else { return nil }
+        var result: [String: Any] = [
+            "status": canRetry ? "attention_required" : "task_failed",
+            "window_title": title, "code": "gemini_turn_error",
+            "detail": canRetry ? (placeholder ?? "Gemini displayed a native turn error.") :
+                "Gemini reported an error and did not expose a native retry button for this turn."
+        ]
+        if canRetry { result["phase"] = "native_retry" }
+        return result
+    }
+
+    func stoppedResponseFooter(in content: [AXUIElement]) -> AXUIElement? {
+        content.last { element in
+            label(element, "AXRole") == "AXStaticText" &&
+                labels(element).contains(where: isGeminiStoppedResponseMarker)
+        }
+    }
+
+    func isRowWaitingForInput(in content: [AXUIElement]) -> Bool {
+        let rules = ConfirmationRules()
+        let confirmIDs: Set<String> = [
+            "tab_stop_允许", "tab_stop_取消", "tab_stop_继续", "tab_stop_提交",
+            "tab_stop_始终允许", "tab_stop_允许一次", "tab_stop_一律允許", "tab_stop_允許一次",
+            "tab_stop_Allow", "tab_stop_Always allow", "tab_stop_Always Allow",
+            "tab_stop_Allow once", "tab_stop_Allow Once",
+            "tab_stop_Cancel", "tab_stop_Deny", "tab_stop_Continue", "tab_stop_Submit",
+        ]
+        for element in content {
+            let role: String
+            let id: String
+            let title: String
+            let desc: String
+            let valText: String?
+            let enabled: Bool?
+            if let values = batchAttrs(element, ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXEnabled"]) {
+                role = values[0] as? String ?? ""
+                id = values[1] as? String ?? ""
+                title = values[2] as? String ?? ""
+                desc = values[3] as? String ?? ""
+                valText = values[4] as? String
+                enabled = values[5] as? Bool
+            } else {
+                role = label(element, "AXRole")
+                guard !role.isEmpty else { continue }
+                id = label(element, "AXIdentifier")
+                title = label(element, "AXTitle")
+                desc = label(element, "AXDescription")
+                valText = attr(element, "AXValue") as? String
+                enabled = attr(element, "AXEnabled") as? Bool
+            }
+            if role == "AXStaticText" {
+                let texts = [title, desc, valText ?? ""].filter { !$0.isEmpty }
+                if texts.contains(where: isGeminiWaitingForInputStatus) { return true }
+            } else if role == "AXButton" {
+                guard enabled != false else { continue }
+                if confirmIDs.contains(id) { return true }
+                if rules.action(title: title, description: desc, identifier: id, enabled: enabled) != nil {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func isRowThinking(in content: [AXUIElement]) -> Bool {
+        content.contains { element in
+            let role = label(element, "AXRole")
+            guard role == "AXHeading" || role == "AXStaticText" else { return false }
+            return labels(element).contains(where: isGeminiThinkingStatus)
+        }
+    }
+
+    func recordReplyMedia(_ urls: [String], conversationID: String?, in main: AXUIElement,
+                                  result: inout [String: Any]) {
+        guard !urls.isEmpty, let id = conversationID, id.hasPrefix("sidebar.conversation."),
+              let marker = request.marker, !shouldYield(), let current = mainWindow(),
+              CFEqual(current, main), isSelected(id, in: current, until: request.deadline),
+              !shouldYield() else { return }
+        let source: [String: Any] = ["conversation_id": id, "task_marker": marker, "urls": urls]
+        result["reply_media_source"] = source
+    }
+
+    func completedReply(_ copy: AXUIElement, readable reply: ReadableReply?,
+                                conversationID: String?, in main: AXUIElement, done: Bool,
+                                promptVerified: Bool = true) -> [String: Any]? {
+        let canPressCopy = isMatchingButton(copy, ["copy-button"])
+        let shouldCopy = reply == nil || reply!.needsCopy
+        let copied: (text: String, markdown: String?, mediaURLs: [String])?
+        if canPressCopy && shouldCopy && (reply != nil || (done && label(copy, "AXIdentifier") == "copy-button")),
+           let id = conversationID, isSelected(id, in: main) {
+            copied = copiedReply(copy, matching: reply?.text)
+        } else {
+            copied = nil
+        }
+        guard let rawText = reply?.text ?? copied?.text else { return nil }
+        let text = MarkdownReply.cleanAX(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let mediaURLs = promptVerified ? (copied?.mediaURLs ?? []) + (reply?.mediaURLs ?? []) : []
+        guard !text.isEmpty || !mediaURLs.isEmpty else { return nil }
+        if isGeminiFailurePlaceholder(text) {
+            return turnFailure(in: [], replyText: text, title: label(main))
+        }
+        var completed: [String: Any] = ["status": "completed", "reply": text, "window_title": label(main)]
+        if let markdown = copied?.markdown ?? reply?.markdown, !markdown.isEmpty, markdown != text {
+            completed["reply_markdown"] = markdown
+        }
+        recordReplyMedia(mediaURLs, conversationID: conversationID, in: main, result: &completed)
+        return completed
+    }
+
+    func replyAfterAttachment(baseline: String, rows: [AXUIElement], in main: AXUIElement,
+                                      until deadline: TimeInterval) throws -> [String: Any]? {
+        var candidate: (AXUIElement, ReadableReply)?
+        for row in rows.reversed() {
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < deadline else { return nil }
+            let content = nodes(row, deadline: deadline, interrupted: shouldYield)
+            try yieldToSubmission()
+            guard let copy = button(content, ["copy-button"]), let reply = readableReply(content, copy: copy),
+                  !isGeminiFailurePlaceholder(reply.text) else {
+                if taskPromptHeading(in: row, until: deadline) != nil { return nil }
+                continue
+            }
+            if replyFingerprint(reply.text) == baseline {
+                return candidate.flatMap {
+                    completedReply($0.0, readable: $0.1, conversationID: request.nativeConversationID,
+                                   in: main, done: true, promptVerified: false)
+                }
+            }
+            guard candidate == nil else { return nil }
+            candidate = (copy, reply)
+        }
+        return nil
+    }
+
+    func recoveryGenerating(rows: ArraySlice<AXUIElement>, title: String, until deadline: TimeInterval) throws -> [String: Any] {
+        var result: [String: Any] = ["status": "running", "phase": "recovery_waiting", "window_title": title]
+        for row in rows {
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < deadline else { break }
+            if let heading = taskPromptHeading(in: row, until: deadline) {
+                if labels(heading).contains(where: isNativeQuestionAnswerSummary) { continue }
+                break
+            }
+            let content = nodes(row, deadline: deadline, interrupted: shouldYield)
+            guard !content.contains(where: { label($0, "AXIdentifier") == ConfirmationRules.failedTurnID }) else { continue }
+            for element in content where label(element, "AXRole") == "AXStaticText" {
+                guard label(element, "AXIdentifier").isEmpty else { continue }
+                let text = normalizedPrompt(MarkdownReply.cleanAX(label(element, "AXValue")))
+                guard text.count >= 12, !isGeminiFailurePlaceholder(text), !isGeminiTransientStatusText(text) else { continue }
+                let sample: [String: Any] = ["prefix": replyFingerprint(String(text.prefix(12))), "chars": text.count]
+                result["stream_sample"] = sample
+            }
+        }
+        return result
+    }
+
+    func revealLatestReply(near prompt: AXUIElement, in window: AXUIElement) throws -> Bool {
+        guard let id = request.nativeConversationID, isSelected(id, in: window) else { return false }
+        var element = prompt
+        for _ in 0..<10 {
+            try yieldToSubmission()
+            if label(element, "AXRole") == "AXScrollArea",
+               let scroll = asAXElement(attr(element, "AXVerticalScrollBar")),
+               let value = attr(scroll, "AXValue") as? Double {
+                let end = attr(scroll, "AXMaxValue") as? Double ?? 1
+                guard value < end, isSelected(id, in: window) else { return false }
+                try yieldToSubmission()
+                return AXUIElementSetAttributeValue(scroll, "AXValue" as CFString, NSNumber(value: end)) == .success
+            }
+            guard let parent = asAXElement(attr(element, "AXParent")) else { return false }
+            element = parent
+        }
+        return false
+    }
+
+    func boundObservation(promptText: String, priorMatches: Int?, canRevealReply: Bool = true,
+                                  marker: String? = nil, sidebarStatus: SidebarTaskStatus = .unlabelled) throws -> [String: Any]? {
+        guard let main = mainWindow() else { return nil }
+        let deadline = request.deadline - 1.5
+        if let id = request.nativeConversationID, !isSelected(id, in: main, until: deadline) { return nil }
+        let waiting = ["status": "result_unavailable", "detail": "Gemini did not finish exposing this turn before the read deadline."]
+        var rows: [AXUIElement] = []
+        var controls: [AXUIElement] = []
+        var toolbarRoot: AXUIElement?
+        var hasSheet = false
+        for (item, role) in nodesWithRoles(main, skipRows: true, deadline: deadline, interrupted: shouldYield) {
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < deadline else { return waiting }
+            switch role {
+            case "AXRow": rows.append(item)
+            case "AXToolbar": if toolbarRoot == nil { toolbarRoot = item }
+            case "AXSheet": hasSheet = true
+            case "AXButton", "AXMenuItem", "AXRadioButton", "": controls.append(item)
+            default: break
+            }
+        }
+        typealias Heading = (identifier: String, texts: [String])
+        var cachedHeadings: [Int: Heading?] = [:]
+        func headingForRow(_ index: Int) -> Heading? {
+            if let hit = cachedHeadings[index] { return hit }
+            guard let element = taskPromptHeading(in: rows[index], until: deadline) else {
+                cachedHeadings.updateValue(nil, forKey: index)
+                return nil
+            }
+            let keys = ["AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXPlaceholderValue"]
+            let fields = batchAttrs(element, keys)
+            let identifier = fields.map { $0[0] as? String ?? "" } ?? label(element, "AXIdentifier")
+            guard !identifier.hasPrefix("sidebar.") else { return nil }
+            let texts = fields.map { $0.dropFirst().compactMap { $0 as? String } } ?? labels(element)
+            let heading = (identifier, texts)
+            cachedHeadings[index] = heading
+            return heading
+        }
+        var matches = 0
+        var promptIndex: Int?
+        var latestPromptIndex: Int?
+        let anchored = marker == nil && (request.previousPromptID != nil || request.previousPromptText != nil)
+        var sawAnchor = !anchored
+        var recovering = request.recoveryMarker != nil
+        var unanchoredMatcher = UnanchoredPromptMatcher(
+            priorMatches: priorMatches ?? 0,
+            recoverUniquePrompt: request.recoverUniquePrompt == true,
+            requireTrailing: request.requireTrailingPrompt == true || request.verifyDelivery == true
+        )
+        if !recovering, request.action == "query", request.mode == "task", let taskMarker = request.marker {
+            let recoveryPrefix = String(taskMarker.dropLast()) + " recovery "
+            for index in rows.indices.reversed() {
+                try yieldToSubmission()
+                guard Date().timeIntervalSince1970 < deadline else { return waiting }
+                guard let heading = headingForRow(index),
+                      !heading.texts.contains(where: isNativeQuestionAnswerSummary) else { continue }
+                if heading.texts.contains(where: { $0.hasPrefix(recoveryPrefix) }) {
+                    promptIndex = index
+                    recovering = true
+                    sawAnchor = true
+                }
+                break
+            }
+        }
+        let fromTail = anchored || marker != nil || request.recoveryAfter != nil
+        let indices = promptIndex != nil ? [] : (fromTail ? Array(rows.indices.reversed()) : Array(rows.indices))
+        for index in indices {
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < deadline else { return waiting }
+            guard let heading = headingForRow(index) else { continue }
+            if let expected = request.recoveryAfter {
+                if heading.texts.contains(where: isNativeQuestionAnswerSummary) { continue }
+                guard heading.texts.contains(where: { !$0.isEmpty && replyFingerprint($0) == expected }) else { return nil }
+                promptIndex = index
+                break
+            }
+            if let marker {
+                if heading.texts.contains(where: { $0.hasPrefix(marker) }) {
+                    promptIndex = index
+                    break
+                }
+                continue
+            }
+            if anchored {
+                let matchesID = request.previousPromptID.map { heading.identifier == $0 } ?? false
+                let matchesText = request.previousPromptText.map { text in
+                    heading.texts.contains { normalizedPrompt($0) == text }
+                } ?? false
+                if matchesID || matchesText {
+                    sawAnchor = true
+                    break
+                }
+            }
+            if heading.texts.contains(where: isNativeQuestionAnswerSummary) { continue }
+            let matchesPrompt = heading.texts.contains { matchesBoundPromptText($0, prompt: promptText) }
+            if anchored {
+                if latestPromptIndex == nil { latestPromptIndex = index }
+                if matchesPrompt {
+                    promptIndex = index
+                    matches += 1
+                }
+                continue
+            }
+            guard unanchoredMatcher.observe(index: index, matchesPrompt: matchesPrompt) else {
+                return nil
+            }
+            promptIndex = unanchoredMatcher.promptIndex
+            matches = unanchoredMatcher.matches
+        }
+        try yieldToSubmission()
+        guard Date().timeIntervalSince1970 < deadline else { return waiting }
+        let title = label(main)
+        let recoverable = request.recoverUniquePrompt == true && matches == 1 && promptIndex == latestPromptIndex
+        if request.verifyDelivery == true && !recovering && marker == nil {
+            if anchored {
+                guard matches == 1, promptIndex == latestPromptIndex else { return nil }
+            } else {
+                guard let priorMatches, matches > priorMatches, matches - priorMatches == 1 else { return nil }
+            }
+            guard sawAnchor || recoverable, promptIndex != nil else { return nil }
+            if sidebarStatus == .running && !hasSheet {
+                return ["status": "running", "phase": "generating", "window_title": title]
+            }
+        }
+        let toolbar = toolbarRoot.map { nodes($0, deadline: deadline, interrupted: shouldYield) } ?? []
+        let toolbarDone = button(toolbar, ["已完成", "Completed", "Done"]) != nil
+        guard sawAnchor || recoverable, let promptIndex else {
+            if let baseline = request.previousReplyHash,
+               button(toolbar, ["失败", "任务失败", "Failed", "Canceled", "Cancelled", "已取消"]) == nil,
+               button(controls, ["stop_button"]) == nil,
+               !hasSheet {
+                return try replyAfterAttachment(baseline: baseline, rows: rows, in: main, until: deadline)
+            }
+            return nil
+        }
+        let failed = button(toolbar, ["失败", "任务失败", "Failed", "Canceled", "Cancelled", "已取消"])
+        func recoverableFailure(_ failure: [String: Any]) throws -> [String: Any] {
+            guard request.mode == "task", request.conversationID != nil else { return failure }
+            for index in rows.indices.dropFirst(promptIndex).reversed() {
+                try yieldToSubmission()
+                guard Date().timeIntervalSince1970 < deadline else { return waiting }
+                guard let heading = headingForRow(index),
+                      let text = heading.texts.first(where: { !$0.isEmpty }),
+                      !isNativeQuestionAnswerSummary(text) else { continue }
+                guard index == promptIndex else { return failure }
+                var result = failure
+                result["recovery_tail"] = replyFingerprint(text)
+                return result
+            }
+            return failure
+        }
+        if hasSheet {
+            return ["status": "attention_required", "window_title": title]
+        }
+        if button(controls, ["stop_button"]) != nil {
+            if recovering {
+                return try recoveryGenerating(rows: rows.dropFirst(promptIndex + 1), title: title, until: deadline)
+            }
+            return ["status": "running", "window_title": title]
+        }
+        let promptContent = nodes(rows[promptIndex], deadline: deadline, interrupted: shouldYield)
+        let promptError = turnFailure(in: promptContent, replyText: nil, title: title)
+        try yieldToSubmission()
+        guard Date().timeIntervalSince1970 < deadline else { return waiting }
+        if let promptError, promptError["phase"] as? String == "native_retry" { return try recoverableFailure(promptError) }
+        var hasInitialError = promptError != nil
+        var signals: [TurnRowSignal] = []
+        var rowMeta: [(footer: AXUIElement?, reply: ReadableReply?, failure: [String: Any]?)] = []
+        var continuation: (index: Int, prompt: String)?
+        for index in rows.indices.dropFirst(promptIndex + 1) {
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < deadline else { return waiting }
+            if let heading = headingForRow(index) {
+                if heading.texts.contains(where: isNativeQuestionAnswerSummary) {
+                    hasInitialError = false
+                    signals.removeAll()
+                    rowMeta.removeAll()
+                    continue
+                }
+                let soFar = TurnStateClassifier.classify(
+                    rows: signals, sidebarStatus: sidebarStatus, toolbarDone: toolbarDone,
+                    allowScrollReveal: request.allowScrollReveal == true, hasInitialError: hasInitialError
+                )
+                if soFar.done, soFar.artifactOnly, let cue = heading.texts.map(normalizedPrompt).first(where: { !$0.isEmpty }),
+                   ["继续", "Continue"].contains(cue) {
+                    continuation = (index, cue)
+                }
+                break
+            }
+            let content = nodes(rows[index], deadline: deadline, interrupted: shouldYield)
+            try yieldToSubmission()
+            if isRowWaitingForInput(in: content) {
+                let failure = turnFailure(in: content, replyText: nil, title: title)
+                try yieldToSubmission()
+                guard Date().timeIntervalSince1970 < deadline else { return waiting }
+                signals.append(TurnRowSignal(
+                    hasFailure: failure != nil, isWaitingForInput: failure == nil, isThinking: false,
+                    hasCopyButton: false, hasExplicitStoppedMarker: false, hasReadableReply: false, hasArtifactPreview: false
+                ))
+                rowMeta.append((footer: nil, reply: nil, failure: failure))
+                continue
+            }
+            let copy = content.last { isMatchingButton($0, ["copy-button"]) }
+            let stopped = copy == nil ? stoppedResponseFooter(in: content) : nil
+            let replyFooter = copy ?? stopped
+            let reply = replyFooter.flatMap { readableReply(content, copy: $0) }
+            let failure = turnFailure(in: content, replyText: reply?.text, title: title)
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < deadline else { return waiting }
+            let thinking = copy == nil && stopped == nil && failure == nil ? isRowThinking(in: content) : false
+            let artifact = copy != nil && reply == nil ? (button(content, ["复制你的本地文件预览图"]) != nil) : false
+            signals.append(TurnRowSignal(
+                hasFailure: failure != nil, isWaitingForInput: false, isThinking: thinking,
+                hasCopyButton: copy != nil, hasExplicitStoppedMarker: stopped != nil,
+                hasReadableReply: reply != nil, hasArtifactPreview: artifact
+            ))
+            rowMeta.append((footer: replyFooter, reply: reply, failure: failure))
+        }
+        let classified = TurnStateClassifier.classify(
+            rows: signals, sidebarStatus: sidebarStatus, toolbarDone: toolbarDone,
+            allowScrollReveal: request.allowScrollReveal == true, hasInitialError: hasInitialError
+        )
+        let done = classified.done
+        switch classified.outcome {
+        case .failure:
+            if let failure = rowMeta.reversed().compactMap(\.failure).first ?? (hasInitialError ? promptError : nil) {
+                return try recoverableFailure(failure)
+            }
+        case .stoppedEmpty:
+            return [
+                "status": "task_failed",
+                "window_title": title,
+                "code": "gemini_turn_stopped",
+                "detail": "Gemini stopped responding before producing a reply."
+            ]
+        case .completed(let rowIndex, _):
+            if request.recoveryAfter != nil { return nil }
+            if let failed {
+                return ["status": "task_failed", "window_title": title,
+                        "detail": labels(failed).filter { !$0.isEmpty }.joined(separator: " ")]
+            }
+            let meta = rowMeta[rowIndex]
+            if let footer = meta.footer,
+               let result = completedReply(footer, readable: meta.reply,
+                                           conversationID: request.nativeConversationID, in: main, done: done) {
+                return result
+            }
+        case .waitingForInput:
+            if request.recoveryAfter != nil { return nil }
+            if let failed {
+                return ["status": "task_failed", "window_title": title,
+                        "detail": labels(failed).filter { !$0.isEmpty }.joined(separator: " ")]
+            }
+            return ["status": "running", "phase": "waiting_for_input", "window_title": title]
+        case .thinking:
+            if request.recoveryAfter != nil { return nil }
+            if let failed {
+                return ["status": "task_failed", "window_title": title,
+                        "detail": labels(failed).filter { !$0.isEmpty }.joined(separator: " ")]
+            }
+            return ["status": "running", "phase": "generating", "window_title": title]
+        case .sidebarAttention:
+            if request.recoveryAfter != nil { return nil }
+            if let failed {
+                return ["status": "task_failed", "window_title": title,
+                        "detail": labels(failed).filter { !$0.isEmpty }.joined(separator: " ")]
+            }
+            return ["status": "attention_required", "phase": "sidebar_attention", "window_title": title]
+        case .idle:
+            if request.recoveryAfter != nil { return nil }
+            if let failed {
+                return ["status": "task_failed", "window_title": title,
+                        "detail": labels(failed).filter { !$0.isEmpty }.joined(separator: " ")]
+            }
+        }
+        if let continuation {
+            for row in rows.dropFirst(continuation.index + 1) {
+                try yieldToSubmission()
+                guard Date().timeIntervalSince1970 < deadline else { return waiting }
+                if taskPromptHeading(in: row, until: deadline) != nil { break }
+                let content = nodes(row, deadline: deadline, interrupted: shouldYield)
+                guard !isRowWaitingForInput(in: content), !isRowThinking(in: content),
+                      let replyFooter = content.last(where: { isMatchingButton($0, ["copy-button"]) }) ??
+                        stoppedResponseFooter(in: content),
+                      let reply = readableReply(content, copy: replyFooter),
+                      turnFailure(in: content, replyText: reply.text, title: title) == nil,
+                      var result = completedReply(replyFooter, readable: reply, conversationID: request.nativeConversationID,
+                                                  in: main, done: done) else { continue }
+                let markdown = result["reply_markdown"] as? String ?? reply.markdown
+                result["reply_markdown"] = "> 来自 Gemini 原生会话的「\(continuation.prompt)」续接。\n\n" + markdown
+                result["reply_to_native_prompt"] = continuation.prompt
+                return result
+            }
+        }
+        if done || request.allowScrollReveal == true {
+            if canRevealReply, deadline - Date().timeIntervalSince1970 > 5,
+               try revealLatestReply(near: rows[promptIndex], in: main) {
+                sleepBriefly()
+                if let revealed = try boundObservation(promptText: promptText, priorMatches: priorMatches,
+                                                       canRevealReply: false, marker: marker,
+                                                       sidebarStatus: sidebarStatus) {
+                    return revealed
+                }
+            }
+            if done {
+                return ["status": "result_unavailable", "phase": "completed_reply_unavailable",
+                        "detail": "Gemini marked this task completed, but the reply was not readable."]
+            }
+        }
+        return ["status": "running", "phase": "idle_without_reply", "window_title": title]
+    }
+
+    func observation(marker: String) -> [String: Any]? {
+        guard let main = mainWindow() else { return nil }
+        let selected: String?
+        if let id = request.nativeConversationID {
+            guard isSelected(id, in: main, until: request.deadline) else { return nil }
+            selected = id
+        } else {
+            selected = selectedConversation(main).map { label($0, "AXIdentifier") }
+        }
+        let pairs = nodesWithRoles(main, deadline: request.deadline, interrupted: shouldYield)
+        guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline,
+              let promptIndex = pairs.firstIndex(where: { isPrompt($0.0, marker: marker, role: $0.1) }) else { return nil }
+        let items = pairs.map { $0.0 }
+        let toolbar = pairs.first { $0.1 == "AXToolbar" }.map {
+            nodes($0.0, deadline: request.deadline, interrupted: shouldYield)
+        } ?? []
+        let failed = button(toolbar, ["失败", "任务失败", "Failed", "Canceled", "Cancelled", "已取消"])
+        let complete = button(toolbar, ["已完成", "Completed", "Done"])
+        let stop = pairs.first {
+            $0.1 == "AXButton" && !shouldYield() && Date().timeIntervalSince1970 < request.deadline &&
+                isMatchingButton($0.0, ["stop_button"])
+        }
+        let prompt = items[promptIndex]
+        // Older virtualized rows can omit AXParent even when they remain in AXChildren.
+        let promptRow = ancestorRow(prompt) ?? pairs[..<promptIndex].reversed().first { candidate in
+            candidate.1 == "AXRow" && nodesWithRoles(candidate.0, deadline: request.deadline, interrupted: shouldYield)
+                .contains { isPrompt($0.0, marker: marker, role: $0.1) }
+        }?.0
+        let tail = items.dropFirst(promptIndex + 1)
+        let nextPrompt = tail.indices.first { index in
+            guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline else { return true }
+            let (item, role) = pairs[index]
+            return isPrompt(item, marker: "[Gemini Bridge ", role: role) ||
+                (label(item, "AXIdentifier").hasPrefix("userMessage.") &&
+                    !labels(item).contains(where: isNativeQuestionAnswerSummary))
+        }
+        guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline else { return nil }
+        let turnItems = nextPrompt.map { tail[..<$0] } ?? tail
+        let copy = turnItems.last { item in
+            guard isMatchingButton(item, ["copy-button"]), let row = ancestorRow(item) else { return false }
+            return promptRow.map { !CFEqual($0, row) } ?? false
+        }
+        let title = label(main)
+        let turnSlice = Array(turnItems)
+        let rowWaiting = stop == nil && isRowWaitingForInput(in: turnSlice)
+        let stoppedFooter = stop == nil && copy == nil && request.mode == "task" && !rowWaiting
+            ? stoppedResponseFooter(in: turnSlice)
+            : nil
+        let stoppedRowNodes = stoppedFooter.flatMap(ancestorRow).map {
+            nodes($0, deadline: request.deadline, interrupted: shouldYield)
+        }
+        let stoppedWaiting = stoppedRowNodes.map { isRowWaitingForInput(in: $0) } ?? false
+        let stoppedReply = (stoppedWaiting ? nil : stoppedFooter).flatMap { footer in
+            stoppedRowNodes.flatMap { readableReply($0, copy: footer) }
+        }
+        let copyRow = stop == nil && request.mode == "task"
+            ? copy.flatMap(ancestorRow).map { nodes($0, deadline: request.deadline, interrupted: shouldYield) }
+            : nil
+        let taskReply = copy.flatMap { control in copyRow.flatMap { readableReply($0, copy: control) } }
+        let chatReply = request.mode != "task" && stop == nil && failed == nil && !rowWaiting &&
+            (complete != nil || request.mode == "chat" || request.conversationID != nil) ? copy.flatMap(replyText) : nil
+        var result: [String: Any] = ["status": "running", "window_title": title]
+        if stop == nil, let failure = turnFailure(in: copyRow ?? stoppedRowNodes ?? turnSlice,
+                                                  replyText: request.mode == "task" ? (taskReply?.text ?? stoppedReply?.text) : chatReply?.text,
+                                                  title: title) {
+            result = failure
+        } else if failed != nil {
+            result["status"] = "task_failed"
+            result["detail"] = failed.map { labels($0).filter { !$0.isEmpty }.joined(separator: " ") }
+        } else if stop == nil && rowWaiting {
+            result["phase"] = "waiting_for_input"
+        } else if stop == nil && stoppedFooter != nil && !stoppedWaiting && request.mode == "task" {
+            if let reply = stoppedReply {
+                let cleanText = MarkdownReply.cleanAX(reply.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanText.isEmpty {
+                    result["status"] = "completed"
+                    result["reply"] = cleanText
+                    if !reply.markdown.isEmpty, reply.markdown != cleanText { result["reply_markdown"] = reply.markdown }
+                    recordReplyMedia(reply.mediaURLs, conversationID: selected, in: main, result: &result)
+                } else {
+                    result = [
+                        "status": "task_failed",
+                        "window_title": title,
+                        "code": "gemini_turn_stopped",
+                        "detail": "Gemini stopped responding before producing a reply."
+                    ]
+                }
+            } else {
+                result = [
+                    "status": "task_failed",
+                    "window_title": title,
+                    "code": "gemini_turn_stopped",
+                    "detail": "Gemini stopped responding before producing a reply."
+                ]
+            }
+        } else if stop == nil && (complete != nil || ((request.mode == "chat" || request.conversationID != nil) && copy != nil)) {
+            if request.mode == "task", let copy,
+               let completed = completedReply(copy, readable: taskReply, conversationID: selected,
+                                              in: main, done: complete != nil) {
+                result = completed
+            } else if let reply = chatReply {
+                result["status"] = "completed"
+                result["reply"] = reply.text
+                recordReplyMedia(reply.mediaURLs, conversationID: selected, in: main, result: &result)
+            } else {
+                result["status"] = "result_unavailable"
+                result["detail"] = "Gemini marked the task completed but no readable response was exposed. Query again."
+            }
+        } else {
+            result["phase"] = toolbar.compactMap {
+                labels($0).first { ["正在启动", "Starting", "正在运行", "Running"].contains($0) }
+            }.first ?? "generating"
+            if let modal = pairs.first(where: { $0.1 == "AXSheet" })?.0 {
+                result["status"] = "attention_required"
+                result["detail"] = nodesWithRoles(modal, deadline: request.deadline, interrupted: shouldYield)
+                    .filter { $0.1 == "AXStaticText" }.flatMap { labels($0.0) }.filter { !$0.isEmpty }.joined(separator: "\n")
+            }
+        }
+        if request.captureConversation == true {
+            guard let selected, conversationSearchRowID(for: selected) != nil,
+                  let latest = mainWindow(), CFEqual(main, latest), isSelected(selected, in: latest) else { return nil }
+            result["new_conversation_id"] = selected
+        }
+        return result
+    }
+
+    func ancestorRow(_ element: AXUIElement) -> AXUIElement? {
+        var current = element
+        for _ in 0..<12 {
+            if label(current, "AXRole") == "AXRow" { return current }
+            guard let parent = asAXElement(attr(current, "AXParent")) else { break }
+            current = parent
+        }
+        return nil
+    }
+
+    func replyText(_ copy: AXUIElement) -> (text: String, mediaURLs: [String])? {
+        var fragments: [String] = []
+        var roles: [String] = []
+        var identifiers: [String] = []
+        var mediaURLs: [String] = []
+        func collect(_ element: AXUIElement, depth: Int = 0) {
+            guard depth < 28 else { return }
+            let role = label(element, "AXRole")
+            let identifier = label(element, "AXIdentifier")
+            roles.append(role)
+            identifiers.append(identifier)
+            guard !["AXButton", "AXMenuButton", "AXMenu", "AXToolbar"].contains(role) else { return }
+            if role == "AXImage", let source = MarkdownReply.imageSource(attr(element, "AXURL")) {
+                mediaURLs.append(source)
+            }
+            if role == "AXStaticText", let content = labels(element).first(where: {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }) {
+                if !isGeminiTransientStatusText(content) {
+                    fragments.append(content)
+                }
+                return
+            }
+            for child in attr(element, "AXChildren") as? [AXUIElement] ?? [] { collect(child, depth: depth + 1) }
+        }
+        if let row = ancestorRow(copy) { collect(row) }
+        let axText = fragments.isEmpty ? nil : fragments.joined(separator: "\n")
+        let needsCopy = roles.contains("AXImage") ||
+            ReplyBody.needsClipboardMarkdown(roles: roles, identifiers: identifiers, rawText: axText ?? "")
+        let copied = app.isActive && needsCopy ? copiedReply(copy, matching: axText) : nil
+        let text = MarkdownReply.cleanAX(copied?.text ?? axText ?? "")
+        mediaURLs = (copied?.mediaURLs ?? []) + mediaURLs
+        return text.isEmpty && mediaURLs.isEmpty ? nil : (text, mediaURLs)
+    }
+
+    struct TaskInputCard {
+        let submit: AXUIElement
+        let question: String
+        let choices: [(text: String, button: AXUIElement)]
+        var options: [String] { choices.map(\.text) }
+    }
+
+    func taskInputCard(in window: AXUIElement) throws -> TaskInputCard? {
+        let deadline = min(request.deadline, Date().timeIntervalSince1970 + 5)
+        var containers = [window]
+        var index = 0
+        var card: AXUIElement?
+        var submit: AXUIElement?
+        while index < containers.count, Date().timeIntervalSince1970 < deadline {
+            try yieldToSubmission()
+            let element = containers[index]
+            index += 1
+            var raw: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, ["AXRole", "AXIdentifier", "AXChildren"] as CFArray,
+                                                        [], &raw) == .success,
+                  let fields = raw as? [Any], fields.count == 3, let role = fields[0] as? String else { continue }
+            if role == "AXButton", let id = fields[1] as? String, ["tab_stop_提交", "tab_stop_Submit"].contains(id) {
+                card = asAXElement(attr(element, "AXParent"))
+                submit = element
+                break
+            }
+            if ["AXWindow", "AXGroup", "AXSplitGroup", "AXUnknown"].contains(role),
+               let children = fields[2] as? [AXUIElement] {
+                containers.append(contentsOf: children)
+            }
+        }
+        guard let card, let submit else { return nil }
+        var headings: [String] = []
+        var questionTexts: [String] = []
+        var choices: [(text: String, button: AXUIElement)] = []
+        var numbers = Set<Int>()
+        for element in nodes(card, skipRows: true, deadline: deadline, interrupted: shouldYield) {
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < deadline else { return nil }
+            let role = label(element, "AXRole")
+            if role == "AXHeading" {
+                if let heading = labels(element).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: {
+                    !$0.isEmpty
+                }), !headings.contains(heading) {
+                    headings.append(heading)
+                }
+            }
+            if role == "AXStaticText" {
+                for text in labels(element)
+                    .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                    where !text.isEmpty
+                        && !isGeminiTransientStatusText(text)
+                        && text.range(of: #"^\d+,\s+\S"#, options: .regularExpression) == nil
+                        && !questionTexts.contains(text) {
+                    questionTexts.append(text)
+                }
+            }
+            if role == "AXButton",
+               let option = labels(element).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: {
+                $0.range(of: #"^\d+,\s+\S"#, options: .regularExpression) != nil
+            }), let number = option.split(separator: ",", maxSplits: 1).first.flatMap({ Int($0) }) {
+                guard numbers.insert(number).inserted else { return nil }
+                choices.append((option, element))
+            }
+        }
+        try yieldToSubmission()
+        guard choices.count >= 2, numbers == Set(1...choices.count) else { return nil }
+        var question = ""
+        if headings.count == 1, let heading = headings.first {
+            let suffix = ", " + choices.map {
+                $0.text.split(separator: ",", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
+            }.joined(separator: ", ")
+            question = heading.hasSuffix(suffix) ? String(heading.dropLast(suffix.count)) : heading
+        }
+        if question.isEmpty {
+            question = questionTexts.first ?? ""
+        }
+        guard !question.isEmpty else { return nil }
+        return TaskInputCard(submit: submit, question: question, choices: choices)
+    }
+
+    func inputChoiceSelected(_ choice: AXUIElement) -> Bool? {
+        if let selected = attr(choice, "AXSelected") as? Bool { return selected }
+        switch label(choice, "AXValue").lowercased() {
+        case "已选中", "选中", "selected": return true
+        case "未选中", "not selected", "unselected": return false
+        default: return nil
+        }
+    }
+
+    func answerTaskInput() throws -> [String: Any] {
+        let changed = BridgeError("task_input_changed", "The original Gemini question could not be verified.")
+        guard let id = request.nativeConversationID, let question = request.inputQuestion, !question.isEmpty,
+              let options = request.inputOptions, let answer = request.inputChoice, let main = mainWindow() else {
+            throw changed
+        }
+        try selectTaskForTracking(id, in: main)
+        func verifiedCard() throws -> TaskInputCard {
+            guard let selected = selectedConversation(main), label(selected, "AXIdentifier") == id,
+                  SidebarTaskStatus(description: label(selected, "AXDescription")) == .attention,
+                  let card = try taskInputCard(in: main), card.question == question, card.options == options,
+                  isSelected(id, in: main, target: selected) else { throw changed }
+            return card
+        }
+        let card = try verifiedCard()
+        guard let choice = card.choices.first(where: { $0.text == answer }),
+              (attr(choice.button, "AXEnabled") as? Bool) == true else { throw changed }
+        if inputChoiceSelected(choice.button) != true {
+            try press(choice.button) {
+                guard self.isSelected(id, in: main) else { throw changed }
+                try self.yieldToSubmission()
+            }
+        }
+        let needsSubmit: Bool = try waitFor("task_input_not_ready", "Gemini's question did not acknowledge the option.",
+                                            seconds: 5) {
+            guard let current = self.selectedConversation(main),
+                  self.isSelected(id, in: main, target: current) else { return nil }
+            let status = SidebarTaskStatus(description: label(current, "AXDescription"))
+            if status == .running || status.hasResult { return false }
+            return self.inputChoiceSelected(choice.button) == true ? true : nil
+        }
+        if !needsSubmit { return ["status": "input_selected"] }
+        let updated = try verifiedCard()
+        guard let selected = updated.choices.first(where: { $0.text == answer }),
+              (attr(updated.submit, "AXEnabled") as? Bool) == true else { throw changed }
+        guard inputChoiceSelected(selected.button) == true else { throw changed }
+        try press(updated.submit) {
+            guard self.isSelected(id, in: main) else { throw changed }
+            try self.yieldToSubmission()
+        }
+        return ["status": "input_submitted"]
+    }
+
+    func stop() throws -> [String: Any] {
+        guard let id = request.nativeConversationID, !id.isEmpty else {
+            throw BridgeError("conversation_not_selected", "Gemini could not identify the task to stop.")
+        }
+        try activateGemini()
+        var main = try focusMainWindow()
+        try selectTaskForTracking(id, in: main)
+        main = mainWindow() ?? main
+        guard isSelected(id, in: main) else {
+            throw BridgeError("conversation_not_selected", "Gemini switched away from the task before it could be stopped.")
+        }
+
+        let before = pickerElements(in: main)
+        try checkForSheet(before)
+        guard let stop = button(before, ["stop_button"]) else {
+            return ["status": "not_running", "conversation_id": id, "window_title": label(main)]
+        }
+        try press(stop, verifyEffect: true) {
+            guard self.isSelected(id, in: main) else {
+                throw BridgeError("conversation_not_selected", "Gemini switched away from the task before it could be stopped.")
+            }
+        }
+        let _: Bool = try waitFor("stop_not_confirmed", "Gemini did not acknowledge the stop request.", seconds: 5,
+                                  { () -> Bool? in
+            guard let current = self.mainWindow(), self.isSelected(id, in: current) else {
+                return nil
+            }
+            let visible = self.pickerElements(in: current)
+            return button(visible, ["stop_button"]) == nil ? true : nil
+        })
+
+        main = mainWindow() ?? main
+        let status = SidebarTaskStatus(description: selectedConversation(main).map { label($0, "AXDescription") } ?? "")
+        if let observed = try boundObservation(
+            promptText: normalizedPrompt(request.message ?? ""),
+            priorMatches: request.priorMatches,
+            marker: request.marker,
+            sidebarStatus: status
+        ) {
+            return observed
+        }
+        if let marker = request.marker, let observed = observation(marker: marker) {
+            return observed
+        }
+        return ["status": "stopped", "conversation_id": id, "window_title": label(main)]
+    }
+
+    func query() throws -> [String: Any] {
+        try yieldToSubmission()
+        guard let marker = request.marker else { throw BridgeError("invalid_request", "Missing task marker.") }
+        if let conversationID = request.nativeConversationID {
+            var main: AXUIElement
+            if let immediate = mainWindow() {
+                main = immediate
+            } else {
+                main = try waitFor("window_unavailable", "Gemini's main window is not accessible.", seconds: usesNativeLauncher ? 10.0 : 2.5) {
+                    self.cachedMainWindow = nil
+                    return self.mainWindow()
+                }
+            }
+            var visible = sidebarTask(conversationID, in: main, maxRows: request.allowUnlabelledLookup == false ? 16 : nil)
+            try yieldToSubmission()
+            if visible == nil, request.allowUnlabelledLookup != false {
+                do {
+                    try selectTaskForTracking(conversationID, in: main)
+                    main = mainWindow() ?? main
+                    if let selected = selectedConversation(main), label(selected, "AXIdentifier") == conversationID {
+                        visible = selected
+                    }
+                } catch let error as BridgeError where error.code == "conversation_not_found" {
+                    return ["status": error.code, "detail": error.detail]
+                }
+            }
+            try yieldToSubmission()
+            guard let task = visible else {
+                return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
+            }
+            let taskID: String
+            let taskDesc: String
+            if let fields = batchAttrs(task, ["AXIdentifier", "AXDescription"]) {
+                taskID = fields[0] as? String ?? ""
+                taskDesc = fields[1] as? String ?? ""
+            } else {
+                taskID = label(task, "AXIdentifier")
+                taskDesc = label(task, "AXDescription")
+            }
+            guard taskID == conversationID else {
+                return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
+            }
+            let status = SidebarTaskStatus(description: taskDesc)
+            if status == .running, request.recoveryMarker == nil, request.verifyDelivery != true {
+                return ["status": "sidebar_waiting", "phase": "generating"]
+            }
+            var isCurrent = isSelected(conversationID, in: main)
+            if status == .running, !isCurrent, request.allowUnlabelledLookup == false {
+                return ["status": "sidebar_waiting", "phase": "generating"]
+            }
+            if status == .attention && request.verifyDelivery != true {
+                let flagged = ["status": "attention_required", "phase": "sidebar_attention"]
+                if !isCurrent {
+                    guard request.allowUnlabelledLookup != false else { return flagged }
+                    try selectTaskForTracking(conversationID, in: main, knownTarget: task)
+                }
+                let card = try taskInputCard(in: main)
+                guard isSelected(conversationID, in: main) else { return flagged }
+                isCurrent = true
+                if let card {
+                    return ["status": "attention_required", "phase": "user_input_required",
+                            "input_question": card.question, "input_options": card.options]
+                }
+            }
+            if !isCurrent {
+                guard status.hasResult || request.allowUnlabelledLookup != false else {
+                    return ["status": "sidebar_waiting", "phase": "awaiting_sidebar_status"]
+                }
+                let focused = try focusMainWindow()
+                try selectTaskForTracking(conversationID, in: focused, knownTarget: CFEqual(focused, main) ? task : nil)
+                main = focused
+            }
+            if let recoveryMarker = request.recoveryMarker {
+                if var result = try boundObservation(promptText: "", priorMatches: nil, marker: recoveryMarker, sidebarStatus: status),
+                   isSelected(conversationID, in: main) {
+                    if ["running", "attention_required", "completed", "task_failed"].contains(result["status"] as? String ?? "") {
+                        result["turn_observed"] = true
+                    }
+                    return result
+                }
+                return ["status": "running", "phase": "recovery_waiting", "window_title": label(main)]
+            }
+            let result: [String: Any]?
+            if let prompt = request.message,
+               request.priorMatches != nil || request.previousPromptID != nil || request.previousPromptText != nil ||
+                request.previousReplyHash != nil {
+                result = try boundObservation(promptText: normalizedPrompt(prompt), priorMatches: request.priorMatches, sidebarStatus: status)
+            } else if request.mode == "task" {
+                result = try boundObservation(promptText: "", priorMatches: nil, marker: marker, sidebarStatus: status) ?? observation(marker: marker)
+            } else {
+                result = observation(marker: marker)
+            }
+            try yieldToSubmission()
+            if var result, let latest = mainWindow(), CFEqual(main, latest), isSelected(conversationID, in: latest) {
+                if ["running", "attention_required", "completed", "task_failed"].contains(result["status"] as? String ?? "") ||
+                    result["phase"] as? String == "completed_reply_unavailable" {
+                    result["turn_observed"] = true
+                }
+                return result
+            }
+            if status == .attention && request.verifyDelivery != true {
+                return ["status": "attention_required", "phase": "sidebar_attention"]
+            }
+            return ["status": "conversation_not_found", "detail": "Gemini has not exposed the submitted turn in the bound conversation yet."]
+        }
+        if let observation = observation(marker: marker) { return observation }
+        try yieldToSubmission()
+        if try reopenConversation(marker: marker), let observation = observation(marker: marker) {
+            return observation
+        }
+        try yieldToSubmission()
+        return ["status": "conversation_not_found", "detail": "The task is not visible in Gemini. Open its original task conversation and query the same task ID."]
+    }
+}
