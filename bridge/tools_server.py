@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Standard MCP stdio/HTTP server exposing local and multi-host (deemac/winmac/lamac/vps) tools."""
+
+import argparse
+import base64
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+PROTOCOL = "2024-11-05"
+STRING = {"type": "string"}
+INTEGER = {"type": "integer"}
+HOST_PROP = {
+    "type": "string",
+    "description": "Optional target host: omit or 'deemac'/'local' for this Mac, 'winmac' for win-mac, 'lamac' for lamac, or 'vps' for vps (multica-selfhost).",
+}
+
+LOCAL_ALIASES = {"", "local", "localhost", "deemac", "dee-mac", "deemacbook-air-2"}
+REMOTE_SSH_TARGETS = {
+    "winmac": "winmac",
+    "win-mac": "winmac",
+    "lamac": "lamac",
+    "lamacbook-air": "lamac",
+    "vps": "vps",
+    "multica": "vps",
+    "multica-selfhost": "vps",
+}
+
+TOOLS = [
+    {
+        "name": "run_command",
+        "description": "Run a shell command locally (deemac) or on winmac/lamac/vps via optional host parameter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": STRING,
+                "cwd": STRING,
+                "timeout": INTEGER,
+                "host": HOST_PROP,
+            },
+            "required": ["command"],
+        },
+    },
+    {
+        "name": "read_file",
+        "description": "Read a text file locally (deemac) or on winmac/lamac/vps via optional host parameter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": STRING,
+                "offset": INTEGER,
+                "limit": INTEGER,
+                "host": HOST_PROP,
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "write_file",
+        "description": "Write a text file locally (deemac) or on winmac/lamac/vps via optional host parameter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": STRING,
+                "content": STRING,
+                "host": HOST_PROP,
+            },
+            "required": ["path", "content"],
+        },
+    },
+    {
+        "name": "list_directory",
+        "description": "List files and directories locally (deemac) or on winmac/lamac/vps via optional host parameter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": STRING,
+                "host": HOST_PROP,
+            },
+        },
+    },
+    {
+        "name": "search_files",
+        "description": "Search regex pattern in files locally (deemac) or on winmac/lamac/vps via optional host parameter.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": STRING,
+                "path": STRING,
+                "glob": STRING,
+                "host": HOST_PROP,
+            },
+            "required": ["pattern"],
+        },
+    },
+]
+
+ALLOWED_TOOLS = {tool["name"] for tool in TOOLS}
+MAX_HTTP_BODY = 2 * 1024 * 1024
+
+
+def resolve_path(raw):
+    p = Path(os.path.expanduser(raw or "~"))
+    return p if p.is_absolute() else (Path.home() / p)
+
+
+def execute_local_tool(name, args):
+    if name == "run_command":
+        cmd = str(args["command"])
+        cwd = str(resolve_path(args.get("cwd"))) if args.get("cwd") else str(Path.home())
+        timeout = max(1, min(int(args.get("timeout") or 60), 300))
+        proc = subprocess.run(["/bin/bash", "-lc", cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        parts = [f"exit_code: {proc.returncode}"]
+        if proc.stdout:
+            parts.append(proc.stdout.rstrip("\n"))
+        if proc.stderr:
+            parts.append("stderr:\n" + proc.stderr.rstrip("\n"))
+        return "\n".join(parts)
+    if name == "read_file":
+        p = resolve_path(args["path"])
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        offset = max(0, int(args.get("offset") or 0))
+        limit = int(args.get("limit") or 500)
+        return "\n".join(lines[offset:offset + limit])
+    if name == "write_file":
+        p = resolve_path(args["path"])
+        p.parent.mkdir(parents=True, exist_ok=True)
+        content = str(args["content"])
+        p.write_text(content, encoding="utf-8")
+        return f"wrote {len(content)} chars to {p}"
+    if name == "list_directory":
+        p = resolve_path(args.get("path") or "~")
+        items = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        return "\n".join(("[DIR] " if x.is_dir() else "") + x.name for x in items[:500])
+    if name == "search_files":
+        root = resolve_path(args.get("path") or "~")
+        pat = re.compile(str(args["pattern"]))
+        glob_pat = args.get("glob")
+        hits = []
+        for dirpath, _, filenames in os.walk(root):
+            for fn in filenames:
+                if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
+                    continue
+                fp = Path(dirpath) / fn
+                try:
+                    for idx, line in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                        if pat.search(line):
+                            hits.append(f"{fp}:{idx}: {line[:200]}")
+                            if len(hits) >= 200:
+                                break
+                except OSError:
+                    continue
+                if len(hits) >= 200:
+                    break
+            if len(hits) >= 200:
+                break
+        return "\n".join(hits)
+    raise ValueError(f"unsupported tool: {name}")
+
+
+SSH_HELPER = r"""
+import fnmatch, json, os, re, subprocess, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+name = req["name"]
+args = req.get("arguments") or {}
+
+def resolve_path(raw):
+    p = Path(os.path.expanduser(raw or "~"))
+    return p if p.is_absolute() else (Path.home() / p)
+
+if name == "run_command":
+    cmd = str(args["command"])
+    cwd = str(resolve_path(args.get("cwd"))) if args.get("cwd") else str(Path.home())
+    timeout = max(1, min(int(args.get("timeout") or 60), 300))
+    proc = subprocess.run(["/bin/bash", "-lc", cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    parts = [f"exit_code: {proc.returncode}"]
+    if proc.stdout:
+        parts.append(proc.stdout.rstrip("\n"))
+    if proc.stderr:
+        parts.append("stderr:\n" + proc.stderr.rstrip("\n"))
+    print("\n".join(parts))
+elif name == "read_file":
+    p = resolve_path(args["path"])
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    offset = max(0, int(args.get("offset") or 0))
+    limit = int(args.get("limit") or 500)
+    print("\n".join(lines[offset:offset + limit]))
+elif name == "write_file":
+    p = resolve_path(args["path"])
+    p.parent.mkdir(parents=True, exist_ok=True)
+    content = str(args["content"])
+    p.write_text(content, encoding="utf-8")
+    print(f"wrote {len(content)} chars to {p}")
+elif name == "list_directory":
+    p = resolve_path(args.get("path") or "~")
+    items = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+    print("\n".join(("[DIR] " if x.is_dir() else "") + x.name for x in items[:500]))
+elif name == "search_files":
+    root = resolve_path(args.get("path") or "~")
+    pat = re.compile(str(args["pattern"]))
+    glob_pat = args.get("glob")
+    hits = []
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            if glob_pat and not fnmatch.fnmatch(fn, glob_pat):
+                continue
+            fp = Path(dirpath) / fn
+            try:
+                for idx, line in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    if pat.search(line):
+                        hits.append(f"{fp}:{idx}: {line[:200]}")
+                        if len(hits) >= 200:
+                            break
+            except OSError:
+                continue
+            if len(hits) >= 200:
+                break
+        if len(hits) >= 200:
+            break
+    print("\n".join(hits))
+else:
+    raise ValueError(f"unsupported tool: {name}")
+"""
+
+
+def execute_ssh_tool(ssh_target, name, arguments):
+    timeout_s = max(30, int(arguments.get("timeout") or 60) + 15)
+    payload = json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False)
+    helper_b64 = base64.b64encode(SSH_HELPER.encode("utf-8")).decode("ascii")
+    remote_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{helper_b64}\").decode())'"
+    proc = subprocess.run(
+        [
+            "/usr/bin/ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=8",
+            "-o", "LogLevel=ERROR",
+            ssh_target,
+            remote_cmd,
+        ],
+        input=payload,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"ssh exited {proc.returncode}").strip()
+        return {"content": [{"type": "text", "text": f"RemoteError ({ssh_target}): {err}"}], "isError": True}
+    return {"content": [{"type": "text", "text": proc.stdout.rstrip("\n")}], "isError": False}
+
+
+def handle(request):
+    method = request.get("method")
+    params = request.get("params") if isinstance(request.get("params"), dict) else {}
+    if method == "initialize":
+        return {"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "gemini-local-tools", "version": "1.2.0"}}
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = params.get("name")
+        if name not in ALLOWED_TOOLS:
+            return {"content": [{"type": "text", "text": f"ValueError: tool not exposed: {name}"}], "isError": True}
+        arguments = dict(params.get("arguments") or {}) if isinstance(params.get("arguments"), dict) else {}
+        target_host = str(arguments.pop("host", "") or "").strip().lower()
+        if target_host not in LOCAL_ALIASES:
+            if target_host in REMOTE_SSH_TARGETS:
+                try:
+                    return execute_ssh_tool(REMOTE_SSH_TARGETS[target_host], name, arguments)
+                except Exception as error:
+                    return {"content": [{"type": "text", "text": f"RemoteError ({target_host}): {type(error).__name__}: {error}"}], "isError": True}
+            known = ", ".join(["deemac (local)", "winmac", "lamac", "vps"])
+            return {"content": [{"type": "text", "text": f"ValueError: unknown host '{target_host}' (valid: {known})"}], "isError": True}
+        try:
+            output = execute_local_tool(name, arguments)
+        except Exception as error:
+            return {"content": [{"type": "text", "text": f"{type(error).__name__}: {error}"}], "isError": True}
+        return {"content": [{"type": "text", "text": output}], "isError": False}
+    raise ValueError(f"Unsupported MCP method: {method}")
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(request, dict) or "id" not in request:
+            continue
+        try:
+            result = handle(request)
+            payload = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        except Exception as error:
+            payload = {"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": str(error)}}
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def serve_http(host, port):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path.rstrip("/") != "/mcp":
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 0 or length > MAX_HTTP_BODY:
+                    self.send_error(413 if length > MAX_HTTP_BODY else 400)
+                    return
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, OSError):
+                self.send_error(400)
+                return
+            batch = isinstance(payload, list)
+            responses = []
+            for request in payload if batch else [payload]:
+                if not isinstance(request, dict) or "id" not in request:
+                    continue
+                try:
+                    responses.append({"jsonrpc": "2.0", "id": request["id"], "result": handle(request)})
+                except Exception as error:
+                    responses.append({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": str(error)}})
+            body = json.dumps(responses if batch else (responses[0] if responses else {}), ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.send_response(405)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"gemini-local-tools listening on http://{host}:{port}/mcp", file=sys.stderr, flush=True)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--http", action="store_true", help="Serve streamable HTTP instead of stdio")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=9333)
+    options = parser.parse_args()
+    if options.http:
+        sys.exit(serve_http(options.host, options.port))
+    sys.exit(main())
