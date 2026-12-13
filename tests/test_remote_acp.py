@@ -348,6 +348,9 @@ class RemoteACPTest(unittest.TestCase):
         child1 = FakeProc([
             {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
             {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": session_id}},
+            {"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session_id, "update": {"sessionUpdate": "tool_call", "toolCallId": "acp-current"},
+            }},
         ], exit_code=255)
         # Child 2 receives replayed initialize, session/load, and /sync reattach with original id=3
         child2 = FakeProc([
@@ -387,9 +390,24 @@ class RemoteACPTest(unittest.TestCase):
         methods = [m["method"] for m in replayed]
         self.assertEqual(methods, ["initialize", "session/load", "session/prompt"])
         self.assertEqual(replayed[2]["id"], 3)
-        self.assertEqual(replayed[2]["params"]["prompt"], [{"type": "text", "text": "/sync"}])
+        self.assertEqual(replayed[2]["params"]["prompt"], [{"type": "text", "text": "/sync acp-current"}])
         delivered = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(delivered[-1], {"jsonrpc": "2.0", "id": 3, "result": {"stopReason": "end_turn"}})
+
+    def test_reconnect_without_task_id_cannot_pick_up_old_history(self):
+        tunnel = remote_acp.RemoteTunnel(remote_acp.parser().parse_args([]))
+        session = "gemini-" + "a" * 24
+        child = mock.Mock(stdin=io.BytesIO())
+        tunnel._prepare_request({"id": 4, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{"type": "text", "text": "New question"}]}})
+        with mock.patch.object(sys, "stdout", io.BytesIO()) as output:
+            tunnel._reattach(child)
+            self.assertIn("unknown", json.loads(output.getvalue())["error"]["message"])
+        self.assertEqual(child.stdin.getvalue(), b"")
+        tunnel._prepare_request({"id": 5, "method": "session/prompt", "params": {
+            "sessionId": session, "prompt": [{"type": "text", "text": "/sync acp-specific"}]}})
+        tunnel._reattach(child)
+        self.assertEqual(json.loads(child.stdin.getvalue())["params"]["prompt"][0]["text"], "/sync acp-specific")
 
     def test_reconnect_scopes_load_and_sync_to_the_actual_inflight_turn(self):
         with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "new-thread"}):

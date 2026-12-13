@@ -1,8 +1,8 @@
-# Keep Current Gemini Folder by Default on Continuing Bridge Turns
+# Remove Gemini Connected Folder Coupling from Bridge Turns
 
-Automatically applying `default_shared_folder()` whenever `directory` and `shared_folder` were omitted forced every continuation **Bridge Turn** back to the global default folder, silently changing project context on bound **Native Tasks** and adding ~2 seconds of menu switching per turn. We now apply `default_shared_folder()` only when creating a brand-new **Native Task**, defaulting continuing turns (`binding_id` or `continue_from_task_id`) to Gemini's current folder (`"current"`) while persisting explicit per-conversation folder selections.
+Automatically applying `default_shared_folder()` whenever `directory` and `shared_folder` were omitted forced Bridge turns through Gemini's Connected Folder picker. That introduced UI races, picker errors, and project-context drift. Bridge turns now use the Terminal Bridge for host file and directory access. New tasks omit both `directory` and `shared_folder`. The old fields remain readable for historical callers and explicit legacy requests.
 
 ## Considered Options
 
-- **Apply `default_shared_folder()` on all turns**: Prevents drift from a global default, but breaks project isolation on imported **Native Tasks** and wastes ~2 seconds verifying menus on every continuation turn.
-- **Default continuations to `"current"` and persist explicit overrides (chosen)**: Preserves each **Native Task**'s established folder, removes redundant menu round-trips, and still allows per-conversation overrides in ACP configuration.
+- **Apply `default_shared_folder()` on new turns**: Keeps the old picker workflow, but still makes every new task depend on Gemini UI state.
+- **Use the Terminal Bridge for file access (chosen)**: Removes Connected Folder picker calls from normal ACP turns, keeps text and directory operations available through MCP, and leaves explicit legacy fields available for migration.

@@ -89,7 +89,45 @@ final class ClientRequest {
 }
 
 final class BridgeDaemon {
+    struct ConfirmationSchedule {
+        private var stalledScans = 0
+        private(set) var reservesWindow = false
+
+        mutating func scanned(actionable: Bool, madeProgress: Bool) {
+            stalledScans = actionable && !madeProgress ? min(2, stalledScans + 1) : 0
+            reservesWindow = actionable && stalledScans < 2
+        }
+    }
+
+    struct QueryIdentity: Equatable {
+        let marker: String
+        let recoveryMarker: String?
+        let allowUnlabelledLookup: Bool?
+        let allowScrollReveal: Bool?
+        let previousPromptID: String?
+        let previousPromptText: String?
+        let previousReplyHash: String?
+        let recoverUniquePrompt: Bool?
+        let requireTrailingPrompt: Bool?
+        let priorMatches: Int?
+
+        init?(_ request: Request) {
+            guard let marker = request.marker, !marker.isEmpty, request.action == "query" else { return nil }
+            self.marker = marker
+            recoveryMarker = request.recoveryMarker
+            allowUnlabelledLookup = request.allowUnlabelledLookup
+            allowScrollReveal = request.allowScrollReveal
+            previousPromptID = request.previousPromptID
+            previousPromptText = request.previousPromptText
+            previousReplyHash = request.previousReplyHash
+            recoverUniquePrompt = request.recoverUniquePrompt
+            requireTrailingPrompt = request.requireTrailingPrompt
+            priorMatches = request.priorMatches
+        }
+    }
+
     private struct QueryCooldownEntry {
+        let identity: QueryIdentity
         let finishedAt: TimeInterval
         let sidebarFingerprint: String
         let allowActionVersion: UInt64
@@ -115,6 +153,7 @@ final class BridgeDaemon {
     private var latestSidebar: SidebarSnapshot = .empty
     private var sidebarVersion: UInt64 = 0
     private var recentNonTerminalQueries: [String: QueryCooldownEntry] = [:]
+    private var lastUnboundMiss: (marker: String, selection: String?, delay: TimeInterval, until: TimeInterval)?
     private var allowActionVersion: UInt64 = 0
     private var lastScrollRevealAt: [String: TimeInterval] = [:]
     private var lastActivityTime: TimeInterval = 0
@@ -519,12 +558,12 @@ final class BridgeDaemon {
     }
 
     private func cachedSidebarQueryResponse(_ request: Request) -> [String: Any]? {
-        guard request.action == "query", let convID = request.conversationID else { return nil }
+        guard request.action == "query", let convID = request.conversationID, request.marker?.isEmpty == false else { return nil }
         let age = Date().timeIntervalSince1970 - latestSidebar.updatedAt
         guard latestSidebar.windowFound, age < 3.5, let entry = sidebarEntry(for: convID) else {
             return nil
         }
-        let allowUnlabelled = request.allowUnlabelledLookup == true
+        let allowUnlabelled = request.allowUnlabelledLookup != false
         if entry.status == .running && (request.recoveryMarker == nil || (!entry.selected && !allowUnlabelled)) {
             return ["status": "sidebar_waiting", "phase": "generating"]
         }
@@ -532,6 +571,27 @@ final class BridgeDaemon {
             return ["status": "sidebar_waiting", "phase": "awaiting_sidebar_status"]
         }
         return nil
+    }
+
+    private func unboundMarker(_ request: Request) -> String? {
+        guard request.action == "query", request.nativeConversationID == nil, request.captureConversation == true,
+              request.windowTitle?.isEmpty != false, let marker = request.marker, !marker.isEmpty else { return nil }
+        return marker
+    }
+
+    private func shouldDeferUnboundLookup(_ request: Request, now: TimeInterval) -> Bool {
+        guard let miss = lastUnboundMiss, now < miss.until, miss.marker == unboundMarker(request) else { return false }
+        if let selected = latestSidebar.selectedID, selected != miss.selection { return false }
+        return true
+    }
+
+    private func recordUnboundMiss(marker: String, now: TimeInterval) {
+        let selection = latestSidebar.selectedID
+        var delay: TimeInterval = 5
+        if let last = lastUnboundMiss, last.marker == marker, last.selection == selection, now - last.until < 60 {
+            delay = min(25, last.delay * 2)
+        }
+        lastUnboundMiss = (marker, selection, delay, now + delay)
     }
 
     private func handleClient(_ fd: Int32) {
@@ -566,6 +626,10 @@ final class BridgeDaemon {
             result["allow"] = state
             result["daemon"] = true
             result["pid"] = getpid()
+            condition.lock()
+            result["ui_busy"] = inFlightUI
+            result["queued"] = highPriorityQueue.count + normalQueue.count
+            condition.unlock()
             return sendJSON(result, to: fd)
         }
         guard AXIsProcessTrusted() else {
@@ -589,6 +653,7 @@ final class BridgeDaemon {
         let job = ClientRequest(fd: fd, request: request, initialBuffer: frame.remainder)
         if request.action == "query", let rawConvID = request.conversationID {
             let convID = canonicalKey(rawConvID)
+            let identity = QueryIdentity(request)
             let longPollSecs = TimeInterval(min(max(request.longPollMs ?? 0, 0), 5000)) / 1000.0
             let pollUntil = min(request.deadline - 0.5, Date().timeIntervalSince1970 + longPollSecs)
             condition.lock()
@@ -640,6 +705,7 @@ final class BridgeDaemon {
                 let cooldownSecs: TimeInterval = 2.0
                 if longPollSecs > 0,
                    let recent = recentNonTerminalQueries[convID],
+                   recent.identity == identity,
                    now - recent.finishedAt < cooldownSecs,
                    recent.sidebarFingerprint == sidebarFingerprint(for: convID),
                    recent.allowActionVersion == allowActionVersion {
@@ -672,6 +738,10 @@ final class BridgeDaemon {
             ], to: fd)
             return false
         }
+        if shouldDeferUnboundLookup(request, now: ProcessInfo.processInfo.systemUptime) {
+            condition.unlock()
+            return sendJSON(["status": "sidebar_waiting", "phase": "sidebar_not_visible"], to: fd)
+        }
         lastActivityTime = Date().timeIntervalSince1970
         if isHigh {
             if isSubmit { pendingSubmits += 1 }
@@ -696,7 +766,7 @@ final class BridgeDaemon {
         var previousState = ""
         var ticks = 0
         var lastAllowScanAt: TimeInterval = 0
-        var actionable = false
+        var confirmations = ConfirmationSchedule()
         var hasPins = false
         while true {
             condition.lock()
@@ -708,8 +778,7 @@ final class BridgeDaemon {
             var isHigh = false
             var isSubmit = false
             let axTriggered = axEventPending
-            axEventPending = false
-            let urgentAllow = allow.hasPendingSwitch || actionable
+            let urgentAllow = allow.hasPendingSwitch || confirmations.reservesWindow
             let sinceAllow = ProcessInfo.processInfo.systemUptime - lastAllowScanAt
             let normalInterval: TimeInterval = usesNativeLauncher ? (hasPins ? 1.5 : 5) : 0.60
             let allowInterval: TimeInterval = axTriggered ? 0.15 : (urgentAllow ? 0.25 : normalInterval)
@@ -720,10 +789,9 @@ final class BridgeDaemon {
                 isSubmit = nextJob?.request.action == "submit"
                 inFlightStop = nextJob?.request.action == "stop"
                 inFlightHighPriority = true
-            } else if !normalQueue.isEmpty && !draining && !allowPreemptsNormal {
+            } else if !normalQueue.isEmpty && !draining && !urgentAllow && !allowPreemptsNormal {
                 nextJob = normalQueue.removeFirst()
             } else if !allowPreemptsNormal && !draining {
-                axEventPending = axTriggered
                 condition.wait(until: Date(timeIntervalSinceNow: allowInterval - sinceAllow))
                 condition.unlock()
                 continue
@@ -731,12 +799,26 @@ final class BridgeDaemon {
             if nextJob != nil {
                 inFlightUI = true
                 lastActivityTime = Date().timeIntervalSince1970
+            } else {
+                axEventPending = false
             }
             condition.unlock()
 
             if let job = nextJob {
-                let result = runQueuedJob(job, allowDeadline: lastAllowScanAt + (urgentAllow ? 1.5 : 6),
-                                          mayYieldToAllow: urgentAllow || hasPins)
+                let unbound = unboundMarker(job.request)
+                let allowDeadline: TimeInterval?
+                if job.request.action == "query" {
+                    if hasPins && unbound != nil {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + 12
+                    } else if hasPins || urgentAllow {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 4.0 : 2.0)
+                    } else {
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 8.0 : 4.0)
+                    }
+                } else {
+                    allowDeadline = nil
+                }
+                let result = runQueuedJob(job, allowDeadline: allowDeadline)
                 condition.lock()
                 if isSubmit { pendingSubmits = max(0, pendingSubmits - 1) }
                 if job.request.action == "stop" { pendingStops = max(0, pendingStops - 1) }
@@ -744,13 +826,23 @@ final class BridgeDaemon {
                 if isHigh { inFlightHighPriority = false }
                 inFlightUI = false
                 lastActivityTime = Date().timeIntervalSince1970
+                if let marker = unbound, ["conversation_not_found", "window_unavailable", "submission_pending", "ui_deadline"]
+                    .contains(result["status"] as? String ?? "") {
+                    recordUnboundMiss(marker: marker, now: ProcessInfo.processInfo.systemUptime)
+                } else if unbound != nil || isHigh {
+                    lastUnboundMiss = nil
+                }
                 if let rawConvID = job.request.conversationID {
                     let convID = canonicalKey(rawConvID)
                     if job.request.action == "query" {
                         let status = result["status"] as? String ?? ""
-                        if ["running", "attention_required", "result_unavailable", "conversation_not_found"].contains(status) {
+                        if let identity = QueryIdentity(job.request),
+                           ["running", "attention_required", "result_unavailable", "conversation_not_found"].contains(status) {
+                            let now = Date().timeIntervalSince1970
+                            recentNonTerminalQueries = recentNonTerminalQueries.filter { now - $0.value.finishedAt < 2 }
                             recentNonTerminalQueries[convID] = QueryCooldownEntry(
-                                finishedAt: Date().timeIntervalSince1970,
+                                identity: identity,
+                                finishedAt: now,
                                 sidebarFingerprint: sidebarFingerprint(for: convID),
                                 allowActionVersion: allowActionVersion,
                                 payload: result
@@ -759,11 +851,12 @@ final class BridgeDaemon {
                             recentNonTerminalQueries.removeValue(forKey: convID)
                             lastScrollRevealAt.removeValue(forKey: convID)
                         }
-                    } else if ["submit", "answer-input"].contains(job.request.action) {
+                    } else if ["submit", "answer-input", "stop"].contains(job.request.action) {
                         recentNonTerminalQueries.removeValue(forKey: convID)
-                        if job.request.action == "submit" {
+                        if job.request.action != "answer-input" {
                             lastScrollRevealAt.removeValue(forKey: convID)
                         }
+                        latestSidebar = .empty
                     }
                 }
                 condition.broadcast()
@@ -784,9 +877,11 @@ final class BridgeDaemon {
                 previousState = state
             }
             if state == "running" {
+                let previousActions = allow.actionCount
                 let snap = autoreleasepool { allow.scanCycle(priority: priorityLock) }
                 lastAllowScanAt = ProcessInfo.processInfo.systemUptime
-                actionable = allow.hasActionableAttention(in: snap.entries)
+                confirmations.scanned(actionable: allow.hasActionableAttention(in: snap.entries),
+                                      madeProgress: allow.actionCount != previousActions)
                 ticks += 1
                 if ticks % allow.rules.heartbeatTicks == 0 { allow.log("Allow heartbeat") }
                 let allowActions = allow.actionCount
@@ -812,7 +907,7 @@ final class BridgeDaemon {
                 condition.unlock()
             } else {
                 allow.resetState(priority: priorityLock)
-                actionable = false
+                confirmations.scanned(actionable: false, madeProgress: false)
                 lastAllowScanAt = ProcessInfo.processInfo.systemUptime
             }
 
@@ -825,7 +920,7 @@ final class BridgeDaemon {
             let sleepSecs: TimeInterval
             if state != "running" {
                 sleepSecs = 2.0
-            } else if pendingSwitch || actionable {
+            } else if pendingSwitch || confirmations.reservesWindow {
                 sleepSecs = 0.25
             } else if activeRecent {
                 sleepSecs = usesNativeLauncher ? 1.5 : 0.60
@@ -839,7 +934,7 @@ final class BridgeDaemon {
         }
     }
 
-    private func runQueuedJob(_ job: ClientRequest, allowDeadline: TimeInterval, mayYieldToAllow: Bool) -> [String: Any] {
+    private func runQueuedJob(_ job: ClientRequest, allowDeadline: TimeInterval?) -> [String: Any] {
         let readOnlyAction = ["query", "snapshot", "select", "models", "quota", "discover", "shared-folders"].contains(job.request.action)
         let folder: URL
         if readOnlyAction {
@@ -917,7 +1012,7 @@ final class BridgeDaemon {
                 if isHigh { return self?.hasPendingStops() == true }
                 if self?.hasPendingHighPriority() == true { return true }
                 let now = ProcessInfo.processInfo.systemUptime
-                if mayYieldToAllow && job.request.action == "query" && now >= allowDeadline { return true }
+                if let allowDeadline, job.request.action == "query", now >= allowDeadline { return true }
                 if now - lastExternalCheck >= 0.05 {
                     lastExternalCheck = now
                     cachedExternalSubmit = submissionPending(in: support)

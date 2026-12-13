@@ -343,7 +343,10 @@ final class AutomaticConfirmation {
     func hasActionableAttention(in entries: [String: SidebarEntry]) -> Bool {
         if hasPendingSwitch { return true }
         let now = ProcessInfo.processInfo.systemUptime
-        let flagged = entries.values.filter { $0.status == .attention || $0.status == .failed }
+        let flagged = entries.values.filter {
+            $0.selected ? ($0.status == .attention || $0.status == .failed) :
+                [$0.description, $0.title].contains(where: rules.needsAttention)
+        }
         guard !flagged.isEmpty else { return false }
         let tracked = usesNativeLauncher ? trackedSessions() : []
         return flagged.contains { entry in
@@ -473,6 +476,7 @@ final class AutomaticConfirmation {
             var bounded = Scan(session: session, pending: [(window, false)])
             if pressConfirmation(in: &bounded, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + 0.45,
                                  recentOnly: false) { return true }
+            if !interrupted() { lastVisit[session] = ProcessInfo.processInfo.systemUptime }
         }
         return false
     }
@@ -629,13 +633,13 @@ final class AutomaticConfirmation {
         emptyVisitCount[candidate.id] = min(6, (emptyVisitCount[candidate.id] ?? 0) + 1)
         pendingSwitch = (window, candidate.id, started, afterPress + rules.switchSeconds)
         log("Allow switch \(candidate.id) AXPress=\(outcome.rawValue)")
-        let fastDeadline = afterPress + min(1.0, rules.switchSeconds)
+        let fastDeadline = afterPress + min(usesNativeLauncher ? 2.0 : 1.0, rules.switchSeconds)
         while !interrupted(), ProcessInfo.processInfo.systemUptime < fastDeadline {
             if confirmSwitch(session: selectedButton(in: outline)?.id) {
                 _ = waitAndPressConfirmation(in: window, outline: outline, session: candidate.id)
                 break
             }
-            Thread.sleep(forTimeInterval: 0.06)
+            Thread.sleep(forTimeInterval: usesNativeLauncher ? 0.025 : 0.06)
         }
         return true
     }
@@ -650,6 +654,9 @@ final class AutomaticConfirmation {
 
     @discardableResult
     func scanCycle(priority: Int32) -> SidebarSnapshot {
+        if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
+            pendingSwitch = nil
+        }
         lastDiskInterruptCheck = 0
         pruneExpiredPinsIfNeeded()
         guard !interrupted(), let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {

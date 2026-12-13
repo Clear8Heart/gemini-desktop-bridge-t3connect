@@ -12,10 +12,10 @@ fi
 mkdir -p "$support/backups"
 stage="$(mktemp -d "$target/.install.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-files=(state_machine.py server.py acp.py remote_acp.py doctor.py)
+files=(state_machine.py server.py acp.py remote_acp.py doctor.py api_server.py)
 for file in "${files[@]}"; do
   case "$file" in
-    acp.py|remote_acp.py|doctor.py) mode=700 ;;
+    acp.py|remote_acp.py|doctor.py|api_server.py) mode=700 ;;
     *) mode=600 ;;
   esac
   /usr/bin/install -m "$mode" "$source_dir/$file" "$stage/$file"
@@ -28,6 +28,7 @@ verify_bridge() {
     /usr/bin/python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["result"]["agentInfo"]["name"] != "gemini-desktop-bridge")'
   "$directory/remote_acp.py" --help >/dev/null
   "$directory/doctor.py" --help >/dev/null
+  "$directory/api_server.py" --help >/dev/null
 }
 
 export PYTHONDONTWRITEBYTECODE=1
@@ -39,6 +40,9 @@ for file in "${files[@]}"; do
   fi
   mv -f "$stage/$file" "$target/$file"
   if [[ "$target" != "$support" && "$(readlink "$support/$file" || true)" != "$target/$file" ]]; then
+    if [[ -L "$support/$file" ]]; then
+      readlink "$support/$file" > "$backup/support-$file.link"
+    fi
     if [[ -f "$support/$file" ]]; then
       cp -pL "$support/$file" "$backup/support-$file"
     fi

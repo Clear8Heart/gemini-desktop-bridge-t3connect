@@ -178,7 +178,7 @@ PY
         launchctl bootstrap "$domain" "$allow_plist"
       fi
     elif [[ -n "$build" ]]; then
-      launchctl kickstart -k "$domain/$allow_label"
+      launchctl kill SIGTERM "$domain/$allow_label" 2>/dev/null || launchctl kickstart "$domain/$allow_label"
     fi
   else
     launchctl bootstrap "$domain" "$allow_plist"

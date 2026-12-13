@@ -27,6 +27,12 @@ precondition(isConversationSearchCandidate("gemini_search_row_another", expected
                                            title: "Gemini 原生任务测试", labels: ["Gemini 原生任务测试，12 月 3 日"]))
 precondition(!isConversationSearchCandidate("unrelated_button", expectedID: "gemini_search_row_native",
                                             title: "Gemini 原生任务测试", labels: ["Gemini 原生任务测试"]))
+precondition(canDismissBridgeSearch(newWindow: true, currentText: "", ownedText: "", userInteracted: false))
+precondition(canDismissBridgeSearch(newWindow: true, currentText: "Demo", ownedText: "Demo", userInteracted: false))
+precondition(!canDismissBridgeSearch(newWindow: false, currentText: "", ownedText: "", userInteracted: false))
+precondition(!canDismissBridgeSearch(newWindow: true, currentText: nil, ownedText: "", userInteracted: false))
+precondition(!canDismissBridgeSearch(newWindow: true, currentText: "edited", ownedText: "Demo", userInteracted: false))
+precondition(!canDismissBridgeSearch(newWindow: true, currentText: "", ownedText: "", userInteracted: true))
 
 precondition(isNativeQuestionAnswerSummary("回答了 1 个问题\n\n输出示例要哪种形式？\n只保留字段说明"))
 precondition(isNativeQuestionAnswerSummary("Answered 2 questions\n\nWhich format?\nXML\nInclude examples?\nNo"))

@@ -305,6 +305,128 @@ class ServerTest(unittest.TestCase):
             task = json.loads(db.execute("SELECT item FROM task WHERE id='acp-original'").fetchone()[0])
             self.assertTrue(task["acp_delivered"])
 
+    def test_sync_reports_failed_picker_without_delivering_stale_history(self):
+        with server.journal() as db:
+            server.save(db, {"task_id": "acp-old", "binding_id": "bound", "status": "completed", "reply": "OK"})
+            server.save(db, {"task_id": "acp-picker", "binding_id": "bound", "status": "not_submitted",
+                             "code": "gemini_dialog", "detail": "Finish or cancel the open picker in Gemini."})
+            self.assertIsNone(acp.detached_task(db, "bound"))
+        frames = []
+        with mock.patch.object(server, "invoke") as invoke, mock.patch.object(server, "call") as call:
+            acp.Agent(frames.append).prompt(1, "bound", [{"type": "text", "text": "/sync"}], threading.Event())
+            invoke.assert_not_called()
+            call.assert_not_called()
+        text = frames[0]["params"]["update"]["content"]["text"]
+        self.assertIn("did not receive acp-picker", text)
+        self.assertNotIn("OK", text)
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+        with server.read_journal() as db:
+            self.assertFalse(server.read_task(db, "acp-old").get("acp_delivered"))
+            self.assertEqual(server.read_task(db, "acp-picker")["status"], "not_submitted")
+        with server.journal() as db:
+            failed = server.read_task(db, "acp-picker")
+            failed["acp_failure_reported"] = 1
+            server.save(db, failed)
+        frames.clear()
+        with mock.patch.object(server, "invoke") as invoke, mock.patch.object(server, "call") as call:
+            acp.Agent(frames.append).prompt(2, "bound", [{"type": "text", "text": "/sync"}], threading.Event())
+            invoke.assert_not_called()
+            call.assert_not_called()
+        self.assertIn("did not receive acp-picker", frames[0]["params"]["update"]["content"]["text"])
+        self.assertNotIn("OK", frames[0]["params"]["update"]["content"]["text"])
+        with mock.patch.object(server, "invoke") as invoke:
+            self.assertIn("did not receive acp-picker", acp.Agent().sync_task("bound", "acp-picker", threading.Event()))
+            with self.assertRaisesRegex(ValueError, "does not belong"):
+                acp.Agent().sync_task("other", "acp-picker", threading.Event())
+            invoke.assert_not_called()
+
+    def test_sync_never_replays_cached_delta_from_unverified_window(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.example",
+                "title": "Task", "unreadable_rows": 0, "messages": [{"role": "assistant", "text": "stale"}],
+            })["binding_id"]
+            stored = server.binding(db, session)
+            stored["sync_cursor"] = []
+            server.save_conversation(db, stored)
+        with mock.patch.object(server, "invoke", return_value={"status": "not_selected"}):
+            self.assertNotIn("stale", acp.Agent().sync(session))
+        with server.read_journal() as db:
+            self.assertEqual(server.binding(db, session)["sync_cursor"], [])
+        with server.journal() as db:
+            server.save(db, {"task_id": "acp-active", "binding_id": session, "status": "running",
+                             "acp_owner_pid": os.getpid()})
+        with mock.patch.object(server, "invoke") as invoke:
+            self.assertIn("still processing acp-active", acp.Agent().sync(session))
+            invoke.assert_not_called()
+
+    def test_t3_reconnect_replays_verified_binding_without_window_scan(self):
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "reconnecting"}):
+            pending = acp.t3_session_id()
+            with server.journal() as db:
+                server.save(db, {"task_id": "acp-first", "acp_session": pending, "status": "completed",
+                                 "new_conversation_id": "sidebar.conversation.reconnect",
+                                 "acp_first_prompt": "Question", "reply": "Answer"})
+            frames = []
+            with mock.patch.object(server, "invoke") as invoke:
+                acp.Agent(frames.append).load(pending, True)
+                invoke.assert_not_called()
+            self.assertEqual([frame["params"]["update"]["content"]["text"] for frame in frames[:-1]],
+                             ["Question", "Answer"])
+
+    def test_sync_rescues_completed_live_owner_only_after_grace_and_claim_expiry(self):
+        with server.journal() as db, mock.patch.object(time, "time", return_value=1000):
+            task = {"task_id": "acp-stuck", "binding_id": "bound", "status": "completed",
+                    "reply": "Recovered", "acp_owner_pid": os.getpid(), "last_liveness_at": 999}
+            server.save(db, task)
+            self.assertIsNone(acp.detached_task(db, "bound"))
+            task.update(last_liveness_at=900, delivery_claimed_at=995, acp_track_detached=True)
+            server.save(db, task)
+            self.assertIsNone(acp.detached_task(db, "bound"))
+            self.assertIn("being delivered", acp.Agent.deliver_reply(db, task, task, None))
+            task.update(delivery_claimed_at=910, acp_track_detached=False)
+            server.save(db, task)
+            self.assertEqual(acp.detached_task(db, "bound", completed_only=True)["task_id"], "acp-stuck")
+        with mock.patch.object(server, "invoke") as invoke:
+            self.assertEqual(acp.Agent().sync("bound"), "Recovered")
+            invoke.assert_not_called()
+        with server.read_journal() as db:
+            self.assertIsNone(acp.detached_task(db, "bound"))
+            self.assertNotIn("delivery_claimed_at", server.read_task(db, "acp-stuck"))
+
+    def test_bridge_prompt_preserves_full_size_request_and_rejects_blank_input(self):
+        staging = self.support / "acp-attachments" / "acp-full"
+        request = "字" * server.MAX_MESSAGE_CHARS
+        prompt = acp.bridge_prompt(request, [], [], [], None, staging)
+        self.assertLessEqual(len(prompt), server.MAX_MESSAGE_CHARS)
+        self.assertEqual((staging / "t3-request.txt").read_text(), request)
+        self.assertIn("terminal.read_file", prompt)
+        with self.assertRaises(ValueError):
+            acp.bridge_prompt("  ", [], [], [], None, staging)
+        with self.assertRaises(ValueError):
+            acp.bridge_prompt("see files", ["file"] * 11, [], [], None, staging)
+
+    def test_remote_image_only_prompt_is_readable_until_completion(self):
+        frames = []
+        def submit(*args, **request):
+            self.assertNotIn("sharedFolder", request)
+            path, = (self.support / "acp-attachments").glob("*/0/screen.png")
+            self.assertEqual(request["files"], [])
+            self.assertEqual(path.read_bytes(), b"\x89PNG")
+            self.assertIn(str(path), request["message"])
+            self.assertIn("T3 client only", request["message"])
+            return {"status": "completed", "reply": "Done", "new_conversation_id": "sidebar.conversation.image"}
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "img", "GEMINI_BRIDGE_REMOTE": "1"}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=submit):
+            agent = acp.Agent(frames.append)
+            session = acp.t3_session_id()
+            agent.working_directories[session] = "/client/project"
+            agent.prompt(1, session, [{"type": "resource", "resource": {"name": "screen.png", "blob": "iVBORw=="}}],
+                         threading.Event())
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+        self.assertEqual(list((self.support / "acp-attachments").iterdir()), [])
+
     def test_native_error_placeholder_is_not_delivered_as_a_reply(self):
         snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.failed",
                     "title": "Task", "unreadable_rows": 0, "messages": []}
@@ -542,13 +664,17 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(result["status"], "running")
                 self.assertEqual(result["task_id"], "acp-stalled")
             helper.assert_called_once()
-            self.assertEqual(helper.call_args.kwargs["message"], "Original request")
-            self.assertEqual(helper.call_args.kwargs["files"], [str(self.file_a)])
+            message = helper.call_args.kwargs["message"]
+            self.assertTrue(message.endswith("Original request"))
+            self.assertIn(str(self.file_a), message)
+            self.assertEqual(helper.call_args.kwargs["files"], [])
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
             self.assertEqual(helper.call_args.kwargs["conversationID"], "sidebar.conversation.original")
             self.assertEqual(helper.call_args.kwargs["previousPromptID"], "userMessage.previous")
             self.assertTrue(helper.call_args.kwargs["recoverStalledTurn"])
         with server.read_journal() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM task").fetchone()[0], 1)
+            self.assertEqual(server.read_task(db, "acp-stalled")["prompt_text"], message)
 
     def test_bound_snapshot_rejects_messages_from_another_native_task(self):
         snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.expected",
@@ -814,7 +940,7 @@ class ServerTest(unittest.TestCase):
             after_reconnect.prompt(4, fresh, [{"type": "text", "text": "Follow up"}], threading.Event())
             self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
         self.assertNotIn("conversationID", helper.call_args_list[0].kwargs)
-        self.assertEqual(helper.call_args_list[0].kwargs["sharedFolder"], str(self.work_dir))
+        self.assertNotIn("sharedFolder", helper.call_args_list[0].kwargs)
         self.assertEqual(helper.call_args_list[1].kwargs["conversationID"], native)
 
     def test_acp_completion_appends_to_existing_binding_history(self):
@@ -938,14 +1064,17 @@ class ServerTest(unittest.TestCase):
             agent.prompt(2, session, parts, threading.Event())
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0]["conversationID"], snapshot["conversation_id"])
-        self.assertEqual(sent[0]["files"], [str(self.file_a.resolve()), str(saved_attachment.resolve())])
+        self.assertEqual(sent[0]["files"], [])
+        for path in (self.file_a, saved_attachment):
+            self.assertIn(str(path.resolve()), sent[0]["message"])
         for text in ("Keep reranking optional.", diff, "Exit code: 0", "Current request:\nContinue", str(self.work_dir)):
             self.assertIn(text, sent[0]["message"])
         self.assertNotIn("Already in Gemini", sent[0]["message"])
         self.assertNotIn("Recover an omitted item", sent[0]["message"])
         self.assertNotIn("Client instructions", sent[0]["message"])
         self.assertNotIn("Host-only context", sent[0]["message"])
-        self.assertEqual(sent[1]["message"], "Continue")
+        self.assertIn("[Bridge file access]", sent[1]["message"])
+        self.assertTrue(sent[1]["message"].endswith("Continue"))
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
     def test_acp_forwards_messages_from_the_t3_thread_chip(self):
@@ -1175,7 +1304,7 @@ class ServerTest(unittest.TestCase):
                                return_value={"status": "completed", "reply": "ready"}) as helper:
             acp.Agent(frames.append).prompt(1, session, parts, threading.Event())
         request = helper.call_args.kwargs
-        self.assertEqual(request["files"], [str(saved.resolve())])
+        self.assertEqual(request["files"], [])
         self.assertIn(f'ZIP attachment "classroom.zip" on this Mac: {saved.resolve()}', request["message"])
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
@@ -1215,7 +1344,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(request["files"], [])
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
-    def test_acp_uploads_a_long_handoff_when_no_shared_path_is_available(self):
+    def test_acp_stages_a_long_handoff_for_terminal_mcp(self):
         session = "bound"
         thread = acp.THREAD_PREFIX + session
         with server.journal() as db:
@@ -1234,8 +1363,9 @@ class ServerTest(unittest.TestCase):
         def helper(*args, **kwargs):
             self.assertEqual(kwargs["message"].splitlines()[-1], "Continue")
             self.assertNotIn(long_history, kwargs["message"])
-            for filename in kwargs["files"]:
-                path = Path(filename)
+            self.assertEqual(kwargs["files"], [])
+            for path in (self.support / "acp-attachments").rglob("*.*"):
+                self.assertIn(str(path), kwargs["message"])
                 files[path.name] = path.read_text()
             return {"status": "completed", "reply": "ready"}
 
@@ -1248,7 +1378,7 @@ class ServerTest(unittest.TestCase):
         self.assertIn(long_history.strip(), files["t3-code-handoff.md"])
         self.assertEqual(list((self.support / "acp-attachments").iterdir()), [])
 
-    def test_acp_uses_paths_for_shared_images_and_the_long_handoff(self):
+    def test_acp_uses_terminal_for_images_and_history_without_a_picker(self):
         session = "bound"
         thread = acp.THREAD_PREFIX + session
         with server.journal() as db:
@@ -1269,8 +1399,11 @@ class ServerTest(unittest.TestCase):
         )
 
         def helper(*_args, **request):
-            self.assertEqual(request["sharedFolder"], str(root))
-            self.assertEqual(request["files"], [str(outside.resolve())])
+            self.assertNotIn("sharedFolder", request)
+            self.assertEqual(request["files"], [])
+            self.assertIsNone(request["directory"])
+            self.assertIn("terminal.read_file", request["message"])
+            self.assertIn(str(outside.resolve()), request["message"])
             self.assertIn(str(image.resolve()), request["message"])
             self.assertNotIn("Read the attached t3-code-handoff.md", request["message"])
             self.assertIn("Inspect both images", request["message"])
@@ -1284,7 +1417,7 @@ class ServerTest(unittest.TestCase):
              mock.patch.object(server, "read_shared_folders", return_value={str(root): "Shared"}), \
              mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=helper):
             agent = acp.Agent(frames.append)
-            agent.folder_selections[session] = next(iter(acp.task_folders()))
+            agent.set_option(session, "shared_folder", next(iter(acp.task_folders())), {})
             agent.prompt(1, session, [
                 {"type": "text", "text": prompt},
                 {"type": "resource_link", "uri": image.as_uri()},
@@ -1374,7 +1507,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(frames[-1].get("result"), {"stopReason": "end_turn"}, frames[-1])
         self.assertEqual(submit.call_count, 2)
         self.assertEqual(submit.call_args.kwargs["conversationID"], native)
-        self.assertEqual(submit.call_args.kwargs["message"], "Follow-up")
+        self.assertTrue(submit.call_args.kwargs["message"].endswith("\nFollow-up"))
         self.assertEqual(query.call_count, 3)
         for call in query.call_args_list:
             self.assertEqual(call.kwargs["conversationID"], native)
@@ -1495,8 +1628,8 @@ class ServerTest(unittest.TestCase):
         agent = acp.Agent()
         chosen = next(key for key, (path, _) in folders.items() if path == second)
         agent.set_option("one", "shared_folder", chosen, {})
-        self.assertEqual(agent.configuration("one", {})[-1]["currentValue"], chosen)
-        self.assertEqual(agent.configuration("two", {})[-1]["currentValue"], "current")
+        self.assertEqual(len(agent.configuration("one", {})), 1)
+        self.assertEqual(len(agent.configuration("two", {})), 1)
         native = {"status": "ready", "conversation_id": "sidebar.conversation.task", "title": "Task",
                   "messages": [], "unreadable_rows": 0}
         with server.journal() as db:
@@ -1504,11 +1637,12 @@ class ServerTest(unittest.TestCase):
         args = {"task_id": "shared", "binding_id": bound["binding_id"], "message": "next", "shared_folder": second}
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
             server.call("gemini_submit_task", args)
-            self.assertEqual(helper.call_args.kwargs["sharedFolder"], second)
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
+            self.assertIn(second, helper.call_args.kwargs["message"])
             with self.assertRaisesRegex(ValueError, "different request"):
                 server.call("gemini_submit_task", {**args, "shared_folder": first})
 
-    def test_configured_default_is_used_for_tasks_and_can_be_overridden(self):
+    def test_configured_default_never_opens_a_folder_picker(self):
         shared = str(self.work_dir)
         with mock.patch.object(server, "invoke", return_value={
             "status": "ready", "folders": [{"name": "project", "path": shared}],
@@ -1516,14 +1650,16 @@ class ServerTest(unittest.TestCase):
             server.call("gemini_list_shared_folders", {})
         self.assertEqual(server.set_default_shared_folder(shared), shared)
         agent = acp.Agent()
-        self.assertEqual(agent.configuration("one", {})[-1]["currentValue"], next(iter(acp.task_folders())))
+        self.assertEqual(len(agent.configuration("one", {})), 1)
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "completed"}) as helper:
             server.call("gemini_submit_task", {"task_id": "default", "message": "next"})
-            self.assertEqual(helper.call_args.kwargs["sharedFolder"], shared)
+            self.assertNotIn("sharedFolder", helper.call_args.kwargs)
             server.call("gemini_submit_task", {"task_id": "current", "message": "next", "shared_folder": "current"})
             self.assertNotIn("sharedFolder", helper.call_args.kwargs)
             server.call("gemini_submit_task", {"task_id": "directory", "message": "next", "directory": shared})
             self.assertNotIn("sharedFolder", helper.call_args.kwargs)
+            self.assertIsNone(helper.call_args.kwargs["directory"])
+            self.assertIn(str(self.work_dir.resolve()), helper.call_args.kwargs["message"])
             server.call("gemini_submit_chat", {"task_id": "chat", "message": "next"})
             self.assertNotIn("sharedFolder", helper.call_args.kwargs)
 
@@ -1826,7 +1962,7 @@ class ServerTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     server.validate(tool, base | bad)
 
-    def test_submit_normalizes_and_forwards_file_attachments(self):
+    def test_chat_files_use_terminal_without_picker_or_duplicate_submission(self):
         link = self.work_dir / "alias.txt"
         link.symlink_to(self.file_a)
         args = {
@@ -1850,7 +1986,34 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(result["status"], "running")
         self.assertEqual(result["files"], [str(self.file_a.resolve()), str(self.file_b.resolve())])
         _, kwargs = mocked.call_args
-        self.assertEqual(kwargs["files"], [str(self.file_a.resolve()), str(self.file_b.resolve())])
+        self.assertEqual(kwargs["files"], [])
+        self.assertIn("terminal.read_file", kwargs["message"])
+        self.assertTrue(kwargs["message"].endswith("inspect both"))
+        for path in result["files"]:
+            self.assertEqual(kwargs["message"].count(path), 1)
+
+    def test_bound_task_files_use_same_bridge_prompt_for_submit_and_query(self):
+        image = self.work_dir / '图 "1".png'
+        image.write_bytes(b"\x89PNG")
+        with server.journal() as db:
+            binding = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.files",
+                "title": "Files", "messages": [], "unreadable_rows": 0,
+            })["binding_id"]
+        args = {"task_id": "bound-files", "binding_id": binding, "message": "inspect",
+                "files": [str(image), str(self.file_b)]}
+        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
+            server.call("gemini_submit_task", args)
+        sent = helper.call_args.kwargs
+        self.assertEqual(sent["files"], [])
+        self.assertIsNone(sent["directory"])
+        self.assertNotIn("sharedFolder", sent)
+        self.assertIn(json.dumps(str(image.resolve()), ensure_ascii=False), sent["message"])
+        with server.read_journal() as db:
+            self.assertEqual(server.recovery_prompt(server.read_task(db, "bound-files")), sent["message"])
+        with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "done"}) as query:
+            server.get_result("bound-files")
+        self.assertEqual(query.call_args.kwargs["message"], sent["message"])
 
     def test_submit_retry_accepts_legacy_fingerprint_without_files(self):
         args = {"task_id": "legacy-chat", "message": "inspect"}
@@ -2157,11 +2320,17 @@ server.run_helper(folder, Path(sys.argv[3]))
                 "message": "follow up",
                 "continue_from_task_id": "task-a",
             })
-        with self.assertRaises(ValueError):
-            server.call("gemini_submit_task", {
+        with mock.patch.object(
+            server,
+            "invoke_with_foreground_recovery",
+            return_value={"status": "completed", "reply": "Done"},
+        ) as fresh:
+            no_dir = server.call("gemini_submit_task", {
                 "task_id": "task-no-dir",
                 "message": "fresh without dir",
             })
+        self.assertEqual(no_dir["status"], "completed")
+        self.assertNotIn("sharedFolder", fresh.call_args.kwargs)
         with self.assertRaises(ValueError):
             server.call("gemini_submit_chat", {
                 "task_id": "self-ref",
@@ -2215,6 +2384,32 @@ extension BridgeDaemon {
     func testRequiresKeyboardEvents(_ request: Request) -> Bool {
         requiresKeyboardEvents(request)
     }
+
+    func testUnboundCooldown() {
+        func lookup(_ extra: String) -> Request {
+            let data = Data("{\"action\":\"query\",\"deadline\":9999999999,\"captureConversation\":true,\(extra)}".utf8)
+            return try! JSONDecoder().decode(Request.self, from: data)
+        }
+        latestSidebar = SidebarSnapshot(entries: [:], selectedID: "previous-selection", updatedAt: 100, windowFound: true)
+        recordUnboundMiss(marker: "first", now: 100)
+        let original = lookup("\"marker\":\"first\"")
+        precondition(shouldDeferUnboundLookup(original, now: 100))
+        precondition(!shouldDeferUnboundLookup(original, now: 105))
+        recordUnboundMiss(marker: "first", now: 106)
+        precondition(shouldDeferUnboundLookup(original, now: 115))
+        precondition(!shouldDeferUnboundLookup(original, now: 116))
+        recordUnboundMiss(marker: "first", now: 117)
+        recordUnboundMiss(marker: "first", now: 138)
+        precondition(shouldDeferUnboundLookup(original, now: 162))
+        precondition(!shouldDeferUnboundLookup(original, now: 163))
+        precondition(!shouldDeferUnboundLookup(lookup("\"marker\":\"second\""), now: 100))
+        precondition(!shouldDeferUnboundLookup(lookup("\"marker\":\"first\",\"conversationID\":\"demo\""), now: 100))
+        precondition(!shouldDeferUnboundLookup(lookup("\"marker\":\"first\",\"windowTitle\":\"Gemini - found\""), now: 100))
+        latestSidebar = SidebarSnapshot(entries: [:], selectedID: "changed", updatedAt: 100, windowFound: true)
+        precondition(!shouldDeferUnboundLookup(original, now: 139))
+        recordUnboundMiss(marker: "first", now: 140)
+        precondition(!shouldDeferUnboundLookup(original, now: 145))
+    }
 }
 
 let requestData = Data("{\"action\":\"submit\",\"deadline\":9999999999}\n{\"cancel\":true}\n".utf8)
@@ -2225,6 +2420,7 @@ requestData.withUnsafeBytes { raw in
     _ = send(sockets[0], raw.baseAddress, requestData.count, 0)
 }
 let daemon = BridgeDaemon(support: URL(fileURLWithPath: NSTemporaryDirectory()))
+daemon.testUnboundCooldown()
 let frame = daemon.testReadLine(from: sockets[1])!
 precondition(String(data: frame.line, encoding: .utf8) == "{\"action\":\"submit\",\"deadline\":9999999999}")
 precondition(String(data: frame.remainder, encoding: .utf8) == "{\"cancel\":true}\n")
@@ -2238,6 +2434,38 @@ let textClient = ClientRequest(
 )
 precondition(!textClient.isCancelled())
 precondition(daemon.testRequiresKeyboardEvents(request))
+let disconnected = ClientRequest(fd: sockets[1], request: request)
+precondition(!disconnected.isCancelled())
+precondition(shutdown(sockets[0], SHUT_WR) == 0)
+precondition(disconnected.isCancelled())
+func queryIdentity(_ extras: String) -> BridgeDaemon.QueryIdentity? {
+    let data = Data("{\"action\":\"query\",\"conversationID\":\"demo\",\"deadline\":9999999999,\(extras)}".utf8)
+    return BridgeDaemon.QueryIdentity(try! JSONDecoder().decode(Request.self, from: data))
+}
+let original = queryIdentity("\"marker\":\"first\"")
+precondition(original != nil)
+precondition(original == queryIdentity("\"marker\":\"first\",\"longPollMs\":250"))
+precondition(original != queryIdentity("\"marker\":\"next\""))
+precondition(original != queryIdentity("\"marker\":\"first\",\"recoveryMarker\":\"retry\""))
+precondition(original != queryIdentity("\"marker\":\"first\",\"allowScrollReveal\":true"))
+precondition(original != queryIdentity("\"marker\":\"first\",\"allowUnlabelledLookup\":false"))
+precondition(original != queryIdentity("\"marker\":\"first\",\"previousReplyHash\":\"different\""))
+precondition(original != queryIdentity("\"marker\":\"first\",\"previousPromptText\":\"earlier\""))
+precondition(original != queryIdentity("\"marker\":\"first\",\"recoverUniquePrompt\":true"))
+precondition(original != queryIdentity("\"marker\":\"first\",\"requireTrailingPrompt\":true"))
+precondition(queryIdentity("\"marker\":\"\"") == nil)
+var schedule = BridgeDaemon.ConfirmationSchedule()
+precondition(!schedule.reservesWindow)
+schedule.scanned(actionable: true, madeProgress: true)
+precondition(schedule.reservesWindow)
+schedule.scanned(actionable: true, madeProgress: false)
+precondition(schedule.reservesWindow)
+schedule.scanned(actionable: true, madeProgress: false)
+precondition(!schedule.reservesWindow)
+schedule.scanned(actionable: true, madeProgress: true)
+precondition(schedule.reservesWindow)
+schedule.scanned(actionable: false, madeProgress: false)
+precondition(!schedule.reservesWindow)
 print("daemon_buffer_cancel_and_keyboard_fallback_ok")
 '''
         subprocess.run(
@@ -2397,21 +2625,24 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         def eof_handler(conn, _):
             conn.recv(65536)
 
-        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
-            stop, t, accepted, srv = run_mock_daemon(eof_handler)
-            try:
-                with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("must not fall back")):
-                    res = server.invoke("submit", 5)
-                self.assertEqual(accepted[0], 1)
-                self.assertEqual(res["status"], "helper_timeout")
-                self.assertTrue(res["may_have_submitted"])
-            finally:
-                stop.set()
-                srv.close()
-                sock_path.unlink(missing_ok=True)
-                t.join(timeout=2)
+        for action in ("submit", "answer-input", "stop"):
+            with self.subTest(action=action), mock.patch.object(server, "daemon_socket_path", return_value=sock_path), \
+                 mock.patch.object(server, "HELPER", helper):
+                stop, t, accepted, srv = run_mock_daemon(eof_handler)
+                try:
+                    with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("must not fall back")):
+                        res = server.invoke(action, 5)
+                    self.assertEqual(accepted[0], 1)
+                    self.assertEqual(res["status"], "helper_timeout")
+                    self.assertIs(res["may_have_submitted"], action == "submit")
+                    self.assertIs(res["retry_safe"], False)
+                finally:
+                    stop.set()
+                    srv.close()
+                    sock_path.unlink(missing_ok=True)
+                    t.join(timeout=2)
 
-    def test_continuation_folder_ownership_and_persistence(self):
+    def test_continuation_ignores_legacy_folder_selections(self):
         folder_a = str(self.work_dir / "folder_a")
         folder_b = str(self.work_dir / "folder_b")
         Path(folder_a).mkdir()
@@ -2423,7 +2654,6 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             server.call("gemini_list_shared_folders", {})
         server.set_default_shared_folder(folder_a)
         folders = acp.task_folders()
-        key_a = next(k for k, (p, _) in folders.items() if p == folder_a)
         key_b = next(k for k, (p, _) in folders.items() if p == folder_b)
 
         with server.journal() as db:
@@ -2432,10 +2662,12 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
                 "title": "Folder Task", "messages": [], "unreadable_rows": 0,
             })["binding_id"]
 
+            stored = server.binding(db, bound)
+            stored["acp_folder"] = key_b
+            server.save_conversation(db, stored)
         agent = acp.Agent()
-        # Unbound defaults to configured default_shared_folder; bound defaults to "current"
-        self.assertEqual(agent.configuration("unbound-session", {})[-1]["currentValue"], key_a)
-        self.assertEqual(agent.configuration(bound, {})[-1]["currentValue"], "current")
+        self.assertEqual(len(agent.configuration("unbound-session", {})), 1)
+        self.assertEqual(len(agent.configuration(bound, {})), 1)
 
         frames = []
         agent.write = frames.append
@@ -2443,19 +2675,8 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             agent.prompt(1, bound, [{"type": "text", "text": "continue here"}], threading.Event())
             self.assertNotIn("sharedFolder", helper.call_args.kwargs)
 
-        # Persist explicit folder choice on bound session and survive restart
-        agent.set_option(bound, "shared_folder", key_b, {})
-        fresh_agent = acp.Agent(frames.append)
-        self.assertEqual(fresh_agent.configuration(bound, {})[-1]["currentValue"], key_b)
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "completed", "reply": "ok2"}) as helper:
-            fresh_agent.prompt(2, bound, [{"type": "text", "text": "switch folder"}], threading.Event())
-            self.assertEqual(helper.call_args.kwargs["sharedFolder"], folder_b)
-
-        fresh_agent.set_option(bound, "shared_folder", "current", {})
-        restarted_agent = acp.Agent(frames.append)
-        self.assertEqual(restarted_agent.configuration(bound, {})[-1]["currentValue"], "current")
-        with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "completed", "reply": "ok3"}) as helper:
-            restarted_agent.prompt(3, bound, [{"type": "text", "text": "keep current"}], threading.Event())
+            agent.prompt(2, bound, [{"type": "text", "text": "continue without folder"}], threading.Event())
             self.assertNotIn("sharedFolder", helper.call_args.kwargs)
 
     def test_turn2_completion_updates_conversation_messages(self):
@@ -2689,6 +2910,22 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertEqual(acp.manual_backoff_seconds(1000), 60)
         self.assertTrue(acp.remove_watch(binding))
         self.assertFalse(acp.is_watched(binding))
+
+    def test_list_returns_before_snapshot_and_throttles_refresh(self):
+        frames = []
+        agent = acp.Agent(frames.append)
+        snapshots = []
+
+        def record_snapshot(*args, **kwargs):
+            snapshots.append(len(frames))
+            return {"status": "not_selected"}
+
+        with mock.patch.object(server, "invoke", side_effect=record_snapshot), \
+             mock.patch.object(threading, "Thread", side_effect=lambda target, daemon: mock.Mock(start=target)), \
+             mock.patch.object(acp.time, "monotonic", side_effect=[5, 6, 35]):
+            for request_id in (1, 2, 3):
+                agent.dispatch({"id": request_id, "method": "session/list", "params": {}})
+        self.assertEqual(snapshots, [1, 3])
 
     def test_async_dispatch_does_not_block_cancel_while_list_slow(self):
         frames = []
@@ -3141,6 +3378,24 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertNotIn("idle_without_reply_reveals", final)
         self.assertFalse((self.support / "conversation-pins" / "idle-1.json").exists())
 
+    def test_unconfirmed_failed_first_turn_allows_only_a_new_request(self):
+        with server.journal() as db:
+            args = {"task_id": "acp-first-lost", "message": "first"}
+            item, _ = server.prepare_submission(db, "task", args, (), "pending")
+            self.assertEqual(server.acp_first_task(db, "pending")["status"], "submission_unknown")
+            item.update(status="task_failed", code="submission_unconfirmed")
+            server.save(db, item)
+            self.assertIsNone(server.prepare_submission(db, "task", args, (), "pending")[1])
+            self.assertIsNone(server.acp_first_task(db, "pending"))
+            self.assertEqual(acp.latest_acp_task(db, "pending", pending=True)["status"], "task_failed")
+        with mock.patch.object(server, "invoke") as invoke:
+            reply = acp.Agent().sync_task(None, "acp-first-lost", threading.Event(), pending="pending")
+            self.assertIn("could not confirm delivery", reply)
+            invoke.assert_not_called()
+        with server.journal() as db:
+            new = {"task_id": "acp-next", "message": "new request"}
+            self.assertEqual(server.prepare_submission(db, "task", new, (), "pending")[1]["message"], "new request")
+
     def test_lost_submit_response_does_not_prove_the_message_was_not_sent(self):
         with mock.patch.object(server, "invoke", return_value={
             "status": "ready", "conversation_id": "sidebar.conversation.subunk", "title": "SubUnk",
@@ -3485,6 +3740,26 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             acp.Agent(frames.append).prompt(1, binding, [{"type": "text", "text": "next"}], threading.Event())
         self.assertEqual(frames[-1].get("result"), {"stopReason": "end_turn"}, frames)
 
+    def test_doctor_separates_expired_inactive_rows_from_live_and_blocking_tasks(self):
+        import doctor
+
+        now = time.time()
+        with server.journal() as db, db:
+            for task_id, active, fields in [
+                ("legacy", 0, {}),
+                ("live-mcp", 1, {"expires_at": now + 90}),
+                ("acp-bound", 0, {"binding_id": "bound"}),
+                ("acp-live", 0, {"acp_owner_pid": os.getpid()}),
+            ]:
+                item = {"status": "running", "submitted_at": now - 600, "expires_at": now - 300, **fields}
+                db.execute("INSERT INTO task VALUES (?, ?, ?)", (task_id, json.dumps(item), active))
+        report = doctor.check_tasks_and_events()
+        self.assertEqual([item["task_id"] for item in report["expired_tasks"]], ["legacy"])
+        self.assertEqual({item["task_id"] for item in report["active_tasks"]}, {"live-mcp", "acp-bound", "acp-live"})
+        self.assertEqual([item["task_id"] for item in report["orphaned_tasks"]], ["acp-bound"])
+        with server.read_journal() as db:
+            self.assertEqual(server.read_task(db, "legacy")["status"], "running")
+
     def test_task_events_records_state_transitions_and_doctor_reports_health(self):
         import doctor
 
@@ -3559,7 +3834,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
                 self.assertEqual([call.args[0] for call in calls.call_args_list].count("gemini_submit_task"), 1)
                 self.assertIsNone(agent.active_task_ids.get(bound))
 
-    def test_acp_prompt_falls_back_on_folder_menu_missing(self):
+    def test_acp_prompt_does_not_retry_a_folder_menu_failure(self):
         frames = []
         agent = acp.Agent(frames.append)
         calls = []
@@ -3571,14 +3846,12 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             return {"status": "completed", "reply": "Fallback succeeded"}
 
         with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "thread-folder-fallback"}, clear=False), \
-             mock.patch.object(server, "default_shared_folder", return_value="/Users/dee"), \
-             mock.patch.object(server, "read_shared_folders", return_value=[]), \
              mock.patch.object(server, "call", side_effect=fake_call):
             session = acp.t3_session_id()
             agent.prompt(1, session, [{"type": "text", "text": "hello"}], threading.Event())
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1]["shared_folder"], "current")
-        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("shared_folder", calls[0])
+        self.assertIn("Gemini did not expose the shared folder menu.", frames[-1]["error"]["message"])
 
     def test_submission_unknown_with_send_pressed_and_focus_contention_does_not_false_fail(self):
         with mock.patch.object(server, "invoke", return_value={
@@ -3682,6 +3955,24 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertEqual(wt_pack, wt_dir.resolve() / ".gemini-handoff" / "acp-wt-1" / "t3-code-handoff.md")
             self.assertIn(".gemini-handoff/", (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
             self.assertFalse((worktree_gitdir / "info" / "exclude").exists())
+
+    def test_benchmark_separates_ipc_from_ui_failures_without_fallback(self):
+        import doctor
+
+        replies = [{"status": "ready"}, {"status": "app_unresponsive"}, {"status": "ready"}, None]
+        with mock.patch.object(server, "invoke_daemon", side_effect=replies) as invoke, \
+             mock.patch.object(doctor.time, "sleep"), \
+             mock.patch.object(doctor.time, "monotonic", side_effect=[0, .001, 1, 1.5, 2, 2.003, 3, 3.005]), \
+             mock.patch.object(server, "invoke", side_effect=AssertionError("No UI helper fallback")):
+            result = doctor.benchmark(2)
+        self.assertEqual(invoke.call_args_list, [mock.call("ping", 3), mock.call("health", 3)] * 2)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["ping"]["ready_p50_ms"], 2)
+        self.assertEqual(result["ping"]["ready_p95_ms"], 3)
+        self.assertIsNone(result["health"]["ready_p50_ms"])
+        self.assertEqual(result["health"]["statuses"], {"app_unresponsive": 1, "daemon_unavailable": 1})
+        with self.assertRaises(ValueError):
+            doctor.benchmark(0)
 
     def test_doctor_reads_ui_diagnostics_log(self):
         import doctor

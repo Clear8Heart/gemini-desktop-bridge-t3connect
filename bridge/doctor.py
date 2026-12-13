@@ -2,12 +2,15 @@
 """Health check, AX contract self-test, and dual-host drift diagnostics for Gemini Desktop Bridge."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import socket
 import sqlite3
+import statistics
 import subprocess
 import sys
 import time
@@ -16,7 +19,7 @@ import acp
 import server
 import state_machine
 
-TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "doctor.py")
+TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "doctor.py", "api_server.py")
 
 
 def file_hashes(directory):
@@ -44,19 +47,50 @@ def check_daemon_socket():
         return {"ok": False, "path": str(sock_path), "detail": str(error)}
 
 
+def benchmark(samples):
+    if not 1 <= samples <= 100:
+        raise ValueError("Use between 1 and 100 samples.")
+    actions = ("ping", "health")
+    statuses = {action: Counter() for action in actions}
+    ready_ms = {action: [] for action in actions}
+    for iteration in range(samples):
+        if iteration:
+            time.sleep(1)
+        for action in actions:
+            start = time.monotonic()
+            response = server.invoke_daemon(action, 3)
+            elapsed = (time.monotonic() - start) * 1000
+            status = (response or {}).get("status", "daemon_unavailable")
+            statuses[action][status] += 1
+            if status == "ready":
+                ready_ms[action].append(elapsed)
+    results = {"samples": samples, "ok": True}
+    for action in actions:
+        values = sorted(ready_ms[action])
+        results[action] = {
+            "statuses": dict(statuses[action]),
+            "ready_p50_ms": round(statistics.median(values), 2) if values else None,
+            "ready_p95_ms": round(values[math.ceil(len(values) * 0.95) - 1], 2) if values else None,
+        }
+        if len(values) != samples:
+            results["ok"] = False
+    return results
+
+
 def check_tasks_and_events(limit_events=15):
     now = time.time()
     active_tasks = []
     orphaned_tasks = []
+    expired_tasks = []
     recent_events = []
     with server.read_journal() as db:
         if db is None:
-            return {"db_exists": False, "active_tasks": [], "orphaned_tasks": [], "recent_events": []}
+            return {"db_exists": False, "active_tasks": [], "orphaned_tasks": [], "expired_tasks": [], "recent_events": []}
         rows = db.execute(
-            "SELECT id, item FROM task WHERE json_extract(item, '$.status') NOT IN "
+            "SELECT id, item, active FROM task WHERE json_extract(item, '$.status') NOT IN "
             "('completed', 'task_failed', 'not_submitted', 'released', 'timed_out') ORDER BY rowid DESC"
         ).fetchall()
-        for task_id, encoded in rows:
+        for task_id, encoded, active in rows:
             item = json.loads(encoded)
             owner_pid = item.get("acp_owner_pid")
             owner_alive = acp._pid_alive(owner_pid) if owner_pid is not None else None
@@ -73,8 +107,14 @@ def check_tasks_and_events(limit_events=15):
                 "detached": bool(item.get("acp_track_detached")),
                 "window_title": item.get("window_title"),
             }
+            expires_at = item.get("expires_at")
+            if (not active and not item.get("binding_id") and not owner_alive and not entry["detached"]
+                    and isinstance(expires_at, (float, int)) and expires_at <= now):
+                expired_tasks.append(entry)
+                continue
             active_tasks.append(entry)
-            if owner_alive is False or entry["detached"] or (owner_pid is None and entry["age_s"] > 120):
+            if (owner_alive is False or entry["detached"]
+                    or (task_id.startswith("acp-") and owner_pid is None and entry["age_s"] > 120)):
                 orphaned_tasks.append(entry)
         try:
             ev_rows = db.execute(
@@ -99,6 +139,7 @@ def check_tasks_and_events(limit_events=15):
         "db_exists": True,
         "active_tasks": active_tasks,
         "orphaned_tasks": orphaned_tasks,
+        "expired_tasks": expired_tasks,
         "recent_events": recent_events,
     }
 
@@ -151,7 +192,7 @@ def check_remote_drift(host, local_dir):
             input=script, check=True, capture_output=True, text=True, timeout=15,
         )
         remote = json.loads(proc.stdout)
-        drifted = [f for f in TRACKED_FILES if local.get(f) != remote.get(f)]
+        drifted = [f for f in TRACKED_FILES if not local.get(f) or local.get(f) != remote.get(f)]
         return {"host": host, "ok": len(drifted) == 0, "local": local, "remote": remote, "drifted": drifted}
     except Exception as error:
         return {"host": host, "ok": False, "error": str(error)}
@@ -205,7 +246,19 @@ def main(argv=None):
     p.add_argument("--probe-ui", action="store_true", help="Run live AX UI contract probes against Gemini.app")
     p.add_argument("--remote", default=None, help="SSH host to compare deployed bridge file hashes against")
     p.add_argument("--json", action="store_true", help="Print JSON output")
+    p.add_argument("--benchmark", type=int, metavar="N", help="Only measure daemon ping and Gemini readiness, 1–100 samples")
     args = p.parse_args(argv)
+    if args.benchmark is not None:
+        if args.probe_ui or args.remote or not 1 <= args.benchmark <= 100:
+            p.error("--benchmark requires 1–100 samples and runs separately from --probe-ui and --remote")
+        report = benchmark(args.benchmark)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            for action in ("ping", "health"):
+                result = report[action]
+                print(f"{action} {result['statuses']}  ready p50 (ms) {result['ready_p50_ms']}  p95 (ms) {result['ready_p95_ms']}")
+        return 0 if report["ok"] else 1
     report = collect_report(probe_ui=args.probe_ui, remote_host=args.remote)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -213,6 +266,7 @@ def main(argv=None):
         print(f"Bridge Doctor: {'OK' if report['ok'] else 'ISSUES FOUND'}")
         print(f"  Daemon socket: {report['daemon']}")
         print(f"  Active tasks: {len(report['tasks']['active_tasks'])} (orphaned: {len(report['tasks']['orphaned_tasks'])})")
+        print(f"  Expired inactive records: {len(report['tasks']['expired_tasks'])}")
         for t in report["tasks"]["active_tasks"]:
             print(f"    - {t['task_id']} [{t['status']}/{t['phase']}] age={t['age_s']}s owner_alive={t['owner_alive']} {t['window_title'] or ''}")
         if report.get("ui_diagnostics"):

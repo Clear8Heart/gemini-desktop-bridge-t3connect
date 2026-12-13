@@ -26,6 +26,9 @@ class DeploymentTest(unittest.TestCase):
                     self.check_entrypoints(support, env)
 
     def check_entrypoints(self, support, env):
+        self.assertEqual((support / "api_server.py").read_bytes(), (ROOT / "bridge/api_server.py").read_bytes())
+        self.assertTrue(os.access(support / "api_server.py", os.X_OK))
+        self.assertFalse((support / "api-key.json").exists())
         requests = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}},
             {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(support)}},
@@ -48,6 +51,10 @@ class DeploymentTest(unittest.TestCase):
             target = root / "src/gemini-desktop-bridge-native/bridge"
             target.mkdir(parents=True)
             support = root / "Library/Application Support/Gemini Desktop Bridge"
+            support.mkdir(parents=True)
+            legacy = root / "web-api.py"
+            legacy.write_text("legacy")
+            (support / "api_server.py").symlink_to(legacy)
             stub = root / "ssh"
             stub.write_text('#!/bin/bash\nexec /bin/bash -c "${!#}"\n')
             stub.chmod(0o700)
@@ -58,4 +65,8 @@ class DeploymentTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((support / "acp.py").resolve(), (target / "acp.py").resolve())
+            self.assertEqual((support / "api_server.py").resolve(), (target / "api_server.py").resolve())
+            self.assertEqual(legacy.read_text(), "legacy")
+            backup = next((support / "backups").glob("*/support-api_server.py.link"))
+            self.assertEqual(backup.read_text().strip(), str(legacy))
             self.check_entrypoints(support, env)

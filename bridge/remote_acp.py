@@ -327,9 +327,10 @@ def _send_local_json(payload):
 class RemoteTunnel:
     """Self-healing SSH stdio tunnel that reconnects and reattaches in-flight prompts via /sync."""
 
-    def __init__(self, options, popen=subprocess.Popen):
+    def __init__(self, options, popen=subprocess.Popen, *, transport=None):
         self.options = options
         self.popen = popen
+        self.transport = transport or sys.modules[__name__]
         self.lock = threading.RLock()
         self.child = None
         self.stdin_eof = False
@@ -346,7 +347,7 @@ class RemoteTunnel:
     def _spawn(self):
         global _ACTIVE_CHILD
         child = self.popen(
-            ssh_arguments(self.options),
+            self.transport.ssh_arguments(self.options),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -357,7 +358,7 @@ class RemoteTunnel:
         return child
 
     def _prepare_request(self, request):
-        request = expose_t3_mcp(request)
+        request = self.transport.expose_t3_mcp(request)
         if not isinstance(request, dict):
             return request
         method = request.get("method")
@@ -377,7 +378,7 @@ class RemoteTunnel:
                 **request,
                 "params": {
                     **params,
-                    "prompt": rewrite_prompt_parts(params.get("prompt"), params.get("sessionId")),
+                    "prompt": self.transport.rewrite_prompt_parts(params.get("prompt"), params.get("sessionId")),
                 },
             }
             if "id" in request and isinstance(params.get("sessionId"), str):
@@ -386,6 +387,12 @@ class RemoteTunnel:
                     self.inflight_prompt = (request["id"], params["sessionId"])
                     self.cancelled = False
                     self.task_id = None
+                    parts = request["params"]["prompt"]
+                    if (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+                            and parts[0].get("type") == "text" and isinstance(parts[0].get("text"), str)):
+                        command = re.fullmatch(r"/sync\s+(acp-[A-Za-z0-9_-]+)", parts[0]["text"].strip())
+                        if command:
+                            self.task_id = command[1]
         elif method in {"session/cancel", "session/close"}:
             if self.inflight_prompt and self.inflight_prompt[1] == params.get("sessionId"):
                 self.cancelled = True
@@ -459,7 +466,10 @@ class RemoteTunnel:
             self._fail_prompt("")
             return
         request_id, session = self.inflight_prompt
-        command = f"/sync {self.task_id}" if self.task_id else "/sync"
+        if not self.task_id:
+            self._fail_prompt("SSH disconnected before a Gemini task ID was confirmed. Delivery is unknown. Nothing was resent.")
+            return
+        command = f"/sync {self.task_id}"
         request = {"jsonrpc": "2.0", "id": request_id, "method": "session/prompt",
                    "params": {"sessionId": session, "prompt": [{"type": "text", "text": command}]}}
         write_line(child.stdin, (json.dumps(request) + "\n").encode())
