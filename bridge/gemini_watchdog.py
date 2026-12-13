@@ -37,6 +37,42 @@ DEFAULT_POLICY = {
 }
 
 
+
+MACLATOR_LOG_PATH = Path("/tmp/maclator-gemini.log")
+MAX_MACLATOR_LOG_BYTES = 50 * 1024 * 1024
+
+
+def load_policy():
+    cfg = dict(DEFAULT_POLICY)
+    env_map = {
+        "GEMINI_WATCHDOG_MAX_UPTIME_HOURS": ("max_uptime_hours", float),
+        "GEMINI_WATCHDOG_RSS_ROTATE_MB": ("rss_rotate_mb", float),
+        "GEMINI_WATCHDOG_RSS_MIN_UPTIME_HOURS": ("rss_rotate_min_uptime_hours", float),
+        "GEMINI_WATCHDOG_COOLDOWN_S": ("cooldown_s", float),
+        "GEMINI_WATCHDOG_TARGET_NICE": ("target_nice", int),
+    }
+    for env_key, (policy_key, cast) in env_map.items():
+        raw = os.environ.get(env_key)
+        if raw:
+            try:
+                cfg[policy_key] = cast(raw)
+            except ValueError:
+                pass
+    return cfg
+
+
+def trim_maclator_log(max_bytes=MAX_MACLATOR_LOG_BYTES):
+    try:
+        if MACLATOR_LOG_PATH.exists():
+            size = MACLATOR_LOG_PATH.stat().st_size
+            if size > max_bytes:
+                with open(MACLATOR_LOG_PATH, "r+b") as f:
+                    f.truncate(0)
+                log_line(f"TRIM_LOG path={MACLATOR_LOG_PATH} prev_mb={size / (1024 * 1024):.1f}")
+    except OSError:
+        pass
+
+
 def ensure_nice(pid, target_nice=10):
     """Raise process nice value to target_nice (e.g. +10) so CPU spikes do not starve interactive apps."""
     try:
@@ -264,8 +300,9 @@ def run_once(*, dry_run=False, verbose=False):
     idle_s = hid_idle_seconds() if frontmost else None
     prev_state = load_state()
     now = time.time()
+    policy = load_policy()
     decision = evaluate_watchdog(
-        proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now
+        proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now, policy=policy
     )
     decision["gemini_process"] = proc
     decision["daemon_ping"] = {
@@ -276,9 +313,11 @@ def run_once(*, dry_run=False, verbose=False):
         "ax_consecutive_timeouts": daemon_ping.get("ax_consecutive_timeouts"),
     }
     if not dry_run:
+        trim_maclator_log()
         if proc.get("running") and proc.get("pid") and decision["action"] != "restart":
-            if ensure_nice(int(proc["pid"]), target_nice=int(DEFAULT_POLICY["target_nice"])):
-                log_line(f"RENICE pid={proc['pid']} nice=+{DEFAULT_POLICY['target_nice']}")
+            target_nice = int(policy["target_nice"])
+            if ensure_nice(int(proc["pid"]), target_nice=target_nice):
+                log_line(f"RENICE pid={proc['pid']} nice=+{target_nice}")
         save_state(decision["state"])
         if decision["action"] == "restart":
             log_line(
