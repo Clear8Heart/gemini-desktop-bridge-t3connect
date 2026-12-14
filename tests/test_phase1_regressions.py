@@ -104,10 +104,10 @@ class Phase1RegressionTests(unittest.TestCase):
         full = policy_shim.preamble("/tmp", compact=False, text_protocol=False)
         compact = policy_shim.preamble("/tmp", compact=True, text_protocol=False)
         self.assertIn("terminal MCP", full)
-        self.assertIn("task MCP", full)
+        self.assertIn("内置的 task 工具", full)
         self.assertNotIn("```tool_call", full)
         self.assertIn("terminal MCP", compact)
-        self.assertIn("task MCP", compact)
+        self.assertIn("内置的 task 工具", compact)
         self.assertNotIn("```tool_call", compact)
 
         fallback = policy_shim.preamble("/tmp", compact=False, text_protocol=True)
