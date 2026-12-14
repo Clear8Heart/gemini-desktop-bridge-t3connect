@@ -139,7 +139,13 @@ def resolve_args(spec: dict, given: dict, reg: dict, task_id: str) -> dict:
     declared = spec.get("args") or {}
     extra = set(given or {}) - set(declared)
     if extra:
-        raise Refused(f"任务 {task_id} 不接受参数: {sorted(extra)}")
+        hint = (
+            '（sh.exec 仅接受 UTF-8 base64 编码的 body 参数，不支持明文 cmd/command；'
+            '示例：{"task":"sh.exec","body":"dW5hbWUgLWE="}）'
+            if task_id == "sh.exec" and (extra & {"cmd", "command"})
+            else ""
+        )
+        raise Refused(f"任务 {task_id} 不接受参数: {sorted(extra)}{hint}")
     out = {}
     for key, rule in declared.items():
         if key in (given or {}):
@@ -856,7 +862,7 @@ def preamble(cwd=None, compact: bool = False, text_protocol: bool = False, **_ig
             "[本机工具]",
             f"cwd={cwd or HOME}",
             "- 日常文件读写、搜索和普通本机命令（git、构建、测试、CLI 等）一律使用原生 terminal MCP 静默执行。",
-            "- 需要执行登记任务或高风险/网络/远程命令（如 curl、wget、ssh、URL、本地地址等，start_process 会拦截）时，直接调用 terminal MCP 内置的 task 工具：task=\"sh.exec\", body=\"<命令的UTF-8 base64>\"（长命令可拆 body2~body4，可选 timeout 秒；若当前旧会话工具表尚未加载 task，可直接通过 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）。",
+            "- 需要执行登记任务或高风险/网络/远程命令（如 curl、wget、ssh、URL、本地地址等，start_process 会拦截）时，必须通过原生工具调用 terminal MCP 内置的 task 工具（禁止在回复正文输出 JSON）：task=\"sh.exec\", body=\"<命令的UTF-8 base64>\"（只接受 base64 编码的 body，不接受明文 cmd；长命令可拆 body2~body4，可选 timeout 秒；若当前旧会话工具表尚未加载 task，可直接通过 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）。",
             f"- 可用 task(任务:{'/'.join(task_ids) if task_ids else '无'}; "
             f"目标:{'/'.join(targets) if targets else '无'})",
         ]
