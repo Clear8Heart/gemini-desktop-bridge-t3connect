@@ -1,0 +1,1542 @@
+#!/usr/bin/env python3
+"""ACP-first multi-host pool router for Gemini Desktop Bridge.
+
+Routes ACP sessions across multiple Macs signed into the same Gemini account
+(for example, win-mac and lamac) with:
+  1. Automatic idle-based session allocation (parallel non-intrusive node probes
+     + short-lived inflight leases + LRU tie-breaking across idle nodes).
+  2. Device stickiness (session/binding/thread affinity persisted in SQLite so
+     follow-up turns, /sync, steer, and elicitation stay on the owning device).
+  3. Same-account synchronization & failover (mirrors conversation bindings and
+     sticky ownership across peers, and fails over cleanly to an idle peer if
+     the sticky node goes offline).
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+
+import acp
+import remote_acp
+
+
+SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Gemini Desktop Bridge"
+DEFAULT_POOL_CONFIG = SUPPORT_DIR / "pool.json"
+DEFAULT_STATE_DB = SUPPORT_DIR / "pool-state.sqlite3"
+DEFAULT_PROBE_TIMEOUT = 4.0
+DEFAULT_LEASE_TTL = 45.0
+DEFAULT_BINDING_LEASE_TTL = 180.0
+DEFAULT_CIRCUIT_COOLDOWN = 30.0
+DEFAULT_REMOTE_ACP = remote_acp.DEFAULT_REMOTE_ACP
+DEFAULT_REMOTE_PYTHON = remote_acp.DEFAULT_REMOTE_PYTHON
+DEFAULT_SSH = remote_acp.DEFAULT_SSH
+STDOUT_LOCK = threading.Lock()
+_ACTIVE_ROUTER = None
+
+
+class PoolError(RuntimeError):
+    """Pool routing or scheduling failure."""
+
+
+@dataclass
+class NodeConfig:
+    id: str
+    hosts: list[str]
+    is_local: bool = False
+    remote_acp: str = DEFAULT_REMOTE_ACP
+    remote_python: str = DEFAULT_REMOTE_PYTHON
+    ssh: str = DEFAULT_SSH
+    port: int | None = None
+    identity: str | None = None
+    weight: int = 1
+    extra_env: dict[str, str] = field(default_factory=dict)
+
+    def local_acp_path(self) -> str:
+        return str(Path(self.remote_acp).expanduser())
+
+
+@dataclass
+class PoolConfig:
+    nodes: list[NodeConfig]
+    account: str = "default"
+    self_node: str | None = None
+    probe_timeout: float = DEFAULT_PROBE_TIMEOUT
+    lease_ttl: float = DEFAULT_LEASE_TTL
+    allow_failover: bool = True
+    prefer_local: bool = False
+    sync_on_complete: bool = True
+    state_db: Path = DEFAULT_STATE_DB
+
+    def node_by_id(self, node_id: str) -> NodeConfig | None:
+        for node in self.nodes:
+            if node.id == node_id:
+                return node
+        return None
+
+
+def _parse_nodes_spec(spec: str, *, self_node: str | None = None, defaults: dict | None = None) -> list[NodeConfig]:
+    """Parse --nodes spec like 'win-mac=hackintosh-ula|win-mac,lamac=local' or 'win-mac,lamac'."""
+    defaults = defaults or {}
+    nodes: list[NodeConfig] = []
+    for raw_item in (spec or "").split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            node_id, hosts_raw = item.split("=", 1)
+            node_id = node_id.strip()
+            hosts = [h.strip() for h in hosts_raw.split("|") if h.strip()]
+        else:
+            node_id = item
+            hosts = [item]
+        if not node_id:
+            continue
+        is_local = (hosts == ["local"]) or (self_node is not None and node_id == self_node)
+        if is_local:
+            hosts = ["local"]
+        nodes.append(
+            NodeConfig(
+                id=node_id,
+                hosts=hosts,
+                is_local=is_local,
+                remote_acp=defaults.get("remote_acp", remote_acp.DEFAULT_REMOTE_ACP),
+                remote_python=defaults.get("remote_python", remote_acp.DEFAULT_REMOTE_PYTHON),
+                ssh=defaults.get("ssh", remote_acp.DEFAULT_SSH),
+                port=defaults.get("port"),
+                identity=defaults.get("identity"),
+            )
+        )
+    return nodes
+
+
+def load_pool_config(options) -> PoolConfig:
+    """Build PoolConfig from JSON config file and/or CLI/env overrides."""
+    config_path = getattr(options, "config", None) or os.environ.get("GEMINI_BRIDGE_POOL_CONFIG")
+    data: dict = {}
+    if config_path:
+        path = Path(config_path).expanduser()
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+        elif getattr(options, "config", None):
+            raise PoolError(f"Pool config file not found: {path}")
+    elif not getattr(options, "nodes", None) and not os.environ.get("GEMINI_BRIDGE_POOL_NODES"):
+        if DEFAULT_POOL_CONFIG.is_file():
+            data = json.loads(DEFAULT_POOL_CONFIG.read_text(encoding="utf-8"))
+
+    self_node = (
+        getattr(options, "self_node", None)
+        or os.environ.get("GEMINI_BRIDGE_POOL_SELF")
+        or data.get("self_node")
+    )
+    defaults = {
+        "remote_acp": getattr(options, "remote_acp", None) or data.get("remote_acp") or remote_acp.DEFAULT_REMOTE_ACP,
+        "remote_python": getattr(options, "remote_python", None) or data.get("remote_python") or remote_acp.DEFAULT_REMOTE_PYTHON,
+        "ssh": getattr(options, "ssh", None) or data.get("ssh") or remote_acp.DEFAULT_SSH,
+        "port": getattr(options, "port", None) or data.get("port"),
+        "identity": getattr(options, "identity", None) or data.get("identity"),
+    }
+
+    nodes_spec = getattr(options, "nodes", None) or os.environ.get("GEMINI_BRIDGE_POOL_NODES")
+    nodes: list[NodeConfig] = []
+    if nodes_spec:
+        nodes = _parse_nodes_spec(nodes_spec, self_node=self_node, defaults=defaults)
+    elif isinstance(data.get("nodes"), list):
+        for entry in data["nodes"]:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            node_id = str(entry["id"]).strip()
+            raw_hosts = entry.get("hosts")
+            if isinstance(raw_hosts, str):
+                hosts = [h.strip() for h in raw_hosts.split(",") if h.strip()]
+            elif isinstance(raw_hosts, list):
+                hosts = [str(h).strip() for h in raw_hosts if str(h).strip()]
+            else:
+                hosts = [node_id]
+            is_local = bool(entry.get("is_local")) or hosts == ["local"] or (self_node is not None and node_id == self_node)
+            if is_local:
+                hosts = ["local"]
+            nodes.append(
+                NodeConfig(
+                    id=node_id,
+                    hosts=hosts,
+                    is_local=is_local,
+                    remote_acp=str(entry.get("remote_acp") or defaults["remote_acp"]),
+                    remote_python=str(entry.get("remote_python") or defaults["remote_python"]),
+                    ssh=str(entry.get("ssh") or defaults["ssh"]),
+                    port=entry.get("port", defaults["port"]),
+                    identity=entry.get("identity", defaults["identity"]),
+                    weight=int(entry.get("weight", 1) or 1),
+                    extra_env=dict(entry.get("env") or {}),
+                )
+            )
+
+    if not nodes:
+        raise PoolError("No pool nodes configured. Provide --nodes or a pool.json config file.")
+
+    state_db = Path(
+        getattr(options, "state_db", None)
+        or os.environ.get("GEMINI_BRIDGE_POOL_STATE_DB")
+        or data.get("state_db")
+        or str(DEFAULT_STATE_DB)
+    ).expanduser()
+    allow_failover = not bool(getattr(options, "strict_sticky", False))
+    if "allow_failover" in data and not getattr(options, "strict_sticky", False):
+        allow_failover = bool(data["allow_failover"])
+
+    return PoolConfig(
+        nodes=nodes,
+        account=str(data.get("account") or "default"),
+        self_node=self_node,
+        probe_timeout=float(getattr(options, "probe_timeout", None) or data.get("probe_timeout_seconds") or DEFAULT_PROBE_TIMEOUT),
+        lease_ttl=float(data.get("lease_ttl_seconds") or DEFAULT_LEASE_TTL),
+        allow_failover=allow_failover,
+        prefer_local=bool(getattr(options, "prefer_local", False) or data.get("prefer_local", False)),
+        sync_on_complete=bool(data.get("sync_on_complete", True)),
+        state_db=state_db,
+    )
+
+
+class PoolStateStore:
+    """SQLite-backed sticky routing table, inflight allocation leases, and LRU history."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = Path(db_path)
+        self.lock = threading.RLock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        db = sqlite3.connect(self.db_path, timeout=5.0)
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        return db
+
+    def _init_db(self) -> None:
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS sticky_routes ("
+                    "key TEXT PRIMARY KEY, "
+                    "node_id TEXT NOT NULL, "
+                    "binding_id TEXT, "
+                    "conversation_id TEXT, "
+                    "robin_conversation_id TEXT, "
+                    "title TEXT, "
+                    "updated_at REAL NOT NULL, "
+                    "last_used_at REAL NOT NULL)"
+                )
+                cols = {row[1] for row in db.execute("PRAGMA table_info(sticky_routes)").fetchall()}
+                if "robin_conversation_id" not in cols:
+                    db.execute("ALTER TABLE sticky_routes ADD COLUMN robin_conversation_id TEXT")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sticky_binding ON sticky_routes(binding_id)"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sticky_robin ON sticky_routes(robin_conversation_id)"
+                )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS node_leases ("
+                    "lease_id TEXT PRIMARY KEY, "
+                    "node_id TEXT NOT NULL, "
+                    "session_key TEXT, "
+                    "created_at REAL NOT NULL, "
+                    "expires_at REAL NOT NULL)"
+                )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS binding_leases ("
+                    "binding_id TEXT PRIMARY KEY, "
+                    "owner_node TEXT NOT NULL, "
+                    "session_key TEXT, "
+                    "updated_at REAL NOT NULL, "
+                    "expires_at REAL NOT NULL)"
+                )
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS node_history ("
+                    "node_id TEXT PRIMARY KEY, "
+                    "last_assigned_at REAL NOT NULL)"
+                )
+
+    def lookup_sticky(self, keys: list[str]) -> dict | None:
+        clean = [k for k in keys if isinstance(k, str) and k]
+        if not clean:
+            return None
+        placeholders = ",".join("?" for _ in clean)
+        with self.lock, contextlib.closing(self._connect()) as db:
+            rows = db.execute(
+                f"SELECT key, node_id, binding_id, conversation_id, robin_conversation_id, title, updated_at, last_used_at "
+                f"FROM sticky_routes WHERE key IN ({placeholders}) ORDER BY updated_at DESC",
+                clean,
+            ).fetchall()
+            if not rows:
+                return None
+            # Prefer exact key order if timestamps are close, otherwise newest updated_at.
+            by_key = {row[0]: row for row in rows}
+            chosen = None
+            for k in clean:
+                if k in by_key:
+                    chosen = by_key[k]
+                    break
+            if chosen is None:
+                chosen = rows[0]
+            return {
+                "key": chosen[0],
+                "node_id": chosen[1],
+                "binding_id": chosen[2],
+                "conversation_id": chosen[3],
+                "robin_conversation_id": chosen[4],
+                "title": chosen[5],
+                "updated_at": chosen[6],
+                "last_used_at": chosen[7],
+            }
+
+    def record_sticky(
+        self,
+        keys: list[str],
+        node_id: str,
+        *,
+        binding_id: str | None = None,
+        conversation_id: str | None = None,
+        robin_conversation_id: str | None = None,
+        title: str | None = None,
+        updated_at: float | None = None,
+    ) -> None:
+        clean = list(dict.fromkeys(k for k in keys if isinstance(k, str) and k))
+        if not clean or not node_id:
+            return
+        now = time.time()
+        ts = float(updated_at) if updated_at is not None else now
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                for key in clean:
+                    db.execute(
+                        "INSERT INTO sticky_routes("
+                        "key, node_id, binding_id, conversation_id, robin_conversation_id, title, updated_at, last_used_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET "
+                        "node_id=excluded.node_id, "
+                        "binding_id=COALESCE(excluded.binding_id, sticky_routes.binding_id), "
+                        "conversation_id=COALESCE(excluded.conversation_id, sticky_routes.conversation_id), "
+                        "robin_conversation_id=COALESCE(excluded.robin_conversation_id, sticky_routes.robin_conversation_id), "
+                        "title=COALESCE(NULLIF(excluded.title, ''), sticky_routes.title), "
+                        "updated_at=MAX(sticky_routes.updated_at, excluded.updated_at), "
+                        "last_used_at=excluded.last_used_at",
+                        (key, node_id, binding_id, conversation_id, robin_conversation_id, title or "", ts, now),
+                    )
+                db.execute(
+                    "INSERT INTO node_history(node_id, last_assigned_at) VALUES (?, ?) "
+                    "ON CONFLICT(node_id) DO UPDATE SET last_assigned_at=MAX(node_history.last_assigned_at, excluded.last_assigned_at)",
+                    (node_id, now),
+                )
+
+    def acquire_binding_lease(
+        self,
+        binding_id: str,
+        owner_node: str,
+        *,
+        session_key: str | None = None,
+        ttl: float = DEFAULT_BINDING_LEASE_TTL,
+    ) -> None:
+        if not binding_id or not owner_node:
+            return
+        now = time.time()
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                db.execute("DELETE FROM binding_leases WHERE expires_at <= ?", (now,))
+                db.execute(
+                    "INSERT INTO binding_leases(binding_id, owner_node, session_key, updated_at, expires_at) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(binding_id) DO UPDATE SET "
+                    "owner_node=excluded.owner_node, "
+                    "session_key=excluded.session_key, "
+                    "updated_at=excluded.updated_at, "
+                    "expires_at=excluded.expires_at",
+                    (binding_id, owner_node, session_key or "", now, now + ttl),
+                )
+
+    def release_binding_lease(self, binding_id: str | None, *, owner_node: str | None = None) -> None:
+        if not binding_id:
+            return
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                if owner_node:
+                    db.execute(
+                        "DELETE FROM binding_leases WHERE binding_id=? AND owner_node=?",
+                        (binding_id, owner_node),
+                    )
+                else:
+                    db.execute("DELETE FROM binding_leases WHERE binding_id=?", (binding_id,))
+
+    def lookup_binding_lease(self, binding_id: str | None) -> dict | None:
+        if not binding_id:
+            return None
+        now = time.time()
+        with self.lock, contextlib.closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT binding_id, owner_node, session_key, updated_at, expires_at "
+                "FROM binding_leases WHERE binding_id=? AND expires_at > ?",
+                (binding_id, now),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "binding_id": row[0],
+                "owner_node": row[1],
+                "session_key": row[2],
+                "updated_at": row[3],
+                "expires_at": row[4],
+            }
+
+    def active_binding_leases(self) -> list[dict]:
+        now = time.time()
+        with self.lock, contextlib.closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT binding_id, owner_node, session_key, updated_at, expires_at "
+                "FROM binding_leases WHERE expires_at > ? ORDER BY updated_at DESC",
+                (now,),
+            ).fetchall()
+            return [
+                {
+                    "binding_id": r[0],
+                    "owner_node": r[1],
+                    "session_key": r[2],
+                    "updated_at": r[3],
+                    "expires_at": r[4],
+                }
+                for r in rows
+            ]
+
+    def touch_sticky(self, keys: list[str]) -> None:
+        clean = [k for k in keys if isinstance(k, str) and k]
+        if not clean:
+            return
+        now = time.time()
+        placeholders = ",".join("?" for _ in clean)
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                db.execute(f"UPDATE sticky_routes SET last_used_at=? WHERE key IN ({placeholders})", [now, *clean])
+
+    def acquire_lease(self, node_id: str, session_key: str | None = None, ttl: float = DEFAULT_LEASE_TTL) -> str:
+        lease_id = "lease-" + uuid.uuid4().hex
+        now = time.time()
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                db.execute("DELETE FROM node_leases WHERE expires_at <= ?", (now,))
+                db.execute(
+                    "INSERT INTO node_leases(lease_id, node_id, session_key, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                    (lease_id, node_id, session_key or "", now, now + ttl),
+                )
+                db.execute(
+                    "INSERT INTO node_history(node_id, last_assigned_at) VALUES (?, ?) "
+                    "ON CONFLICT(node_id) DO UPDATE SET last_assigned_at=MAX(node_history.last_assigned_at, excluded.last_assigned_at)",
+                    (node_id, now),
+                )
+        return lease_id
+
+    def release_lease(self, lease_id: str | None) -> None:
+        if not lease_id:
+            return
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                db.execute("DELETE FROM node_leases WHERE lease_id=?", (lease_id,))
+
+    def active_lease_counts(self) -> dict[str, int]:
+        now = time.time()
+        with self.lock, contextlib.closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT node_id, COUNT(*) FROM node_leases WHERE expires_at > ? GROUP BY node_id",
+                (now,),
+            ).fetchall()
+            return {row[0]: int(row[1]) for row in rows}
+
+    def last_assigned_map(self) -> dict[str, float]:
+        with self.lock, contextlib.closing(self._connect()) as db:
+            rows = db.execute("SELECT node_id, last_assigned_at FROM node_history").fetchall()
+            return {row[0]: float(row[1]) for row in rows}
+
+    def list_sticky(self, limit: int = 50) -> list[dict]:
+        with self.lock, contextlib.closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT key, node_id, binding_id, conversation_id, title, updated_at, last_used_at "
+                "FROM sticky_routes ORDER BY last_used_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "key": r[0],
+                    "node_id": r[1],
+                    "binding_id": r[2],
+                    "conversation_id": r[3],
+                    "title": r[4],
+                    "updated_at": r[5],
+                    "last_used_at": r[6],
+                }
+                for r in rows
+            ]
+
+
+def _ssh_exec_args(node: NodeConfig, remote_cmd: str, *, connect_timeout: int = 5) -> list[str]:
+    host_spec = ",".join(node.hosts)
+    dummy = argparse.Namespace(
+        host=host_spec,
+        ssh=node.ssh,
+        port=node.port,
+        identity=node.identity,
+    )
+    chosen_host = remote_acp.choose_host(dummy, host_spec)
+    args = [
+        node.ssh,
+        "-T",
+        "-o", "RequestTTY=no",
+        "-o", "BatchMode=yes",
+        "-o", "LogLevel=ERROR",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ControlPersist=no",
+        "-o", f"ConnectTimeout={connect_timeout}",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "TCPKeepAlive=yes",
+    ]
+    if node.port is not None:
+        args.extend(["-p", str(node.port)])
+    if node.identity:
+        args.extend(["-i", node.identity])
+    args.extend([chosen_host, remote_cmd])
+    return args
+
+
+def _acp_cli_command(node: NodeConfig, cli_args: list[str], *, connect_timeout: int = 5) -> list[str]:
+    if node.is_local:
+        return [node.remote_python, node.local_acp_path(), *cli_args]
+    parts = [
+        "/usr/bin/env",
+        "PYTHONUNBUFFERED=1",
+        remote_acp.shell_path(node.remote_python),
+        remote_acp.shell_path(node.remote_acp),
+        *(remote_acp.shlex.quote(arg) for arg in cli_args),
+    ]
+    return _ssh_exec_args(node, " ".join(parts), connect_timeout=connect_timeout)
+
+
+def _acp_worker_command(node: NodeConfig) -> list[str]:
+    if node.is_local:
+        return [node.remote_python, node.local_acp_path()]
+    host_spec = ",".join(node.hosts)
+    opts = argparse.Namespace(
+        host=host_spec,
+        remote_acp=node.remote_acp,
+        remote_python=node.remote_python,
+        ssh=node.ssh,
+        port=node.port,
+        identity=node.identity,
+    )
+    opts.host = remote_acp.choose_host(opts, host_spec)
+    return remote_acp.ssh_arguments(opts)
+
+
+def probe_node(
+    node: NodeConfig,
+    *,
+    with_bindings: bool = False,
+    find_session: str | None = None,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    run_fn=subprocess.run,
+) -> dict:
+    """Query a node's fast non-intrusive --node-status JSON."""
+    cli = ["--node-status"]
+    if with_bindings:
+        cli.append("--with-bindings")
+    if find_session:
+        cli.extend(["--find-session", find_session])
+    cmd = _acp_cli_command(node, cli, connect_timeout=max(2, int(timeout)))
+    started = time.monotonic()
+    try:
+        done = run_fn(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if done.returncode != 0:
+            err = (done.stderr or done.stdout or f"exit={done.returncode}").strip()
+            return {
+                "node_id": node.id,
+                "is_local": node.is_local,
+                "reachable": False,
+                "ready": False,
+                "idle": False,
+                "load_score": None,
+                "latency_ms": latency_ms,
+                "error": err[:240],
+            }
+        data = json.loads(done.stdout.strip().splitlines()[-1])
+        data.update(
+            node_id=node.id,
+            is_local=node.is_local,
+            reachable=True,
+            latency_ms=latency_ms,
+        )
+        return data
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {
+            "node_id": node.id,
+            "is_local": node.is_local,
+            "reachable": False,
+            "ready": False,
+            "idle": False,
+            "load_score": None,
+            "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
+            "error": str(error)[:240],
+        }
+
+
+def probe_all_nodes(
+    nodes: list[NodeConfig],
+    *,
+    with_bindings: bool = False,
+    find_session: str | None = None,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    probe_fn=probe_node,
+) -> dict[str, dict]:
+    """Probe all pool nodes concurrently and return {node_id: status_dict}."""
+    results: dict[str, dict] = {}
+    if not nodes:
+        return results
+    with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+        futures = {
+            executor.submit(
+                probe_fn,
+                node,
+                with_bindings=with_bindings,
+                find_session=find_session,
+                timeout=timeout,
+            ): node.id
+            for node in nodes
+        }
+        for future in as_completed(futures):
+            node_id = futures[future]
+            try:
+                results[node_id] = future.result()
+            except Exception as error:  # noqa: BLE001
+                results[node_id] = {
+                    "node_id": node_id,
+                    "reachable": False,
+                    "ready": False,
+                    "idle": False,
+                    "load_score": None,
+                    "error": str(error)[:240],
+                }
+    return results
+
+
+def select_idle_node(
+    probes: dict[str, dict],
+    state_store: PoolStateStore,
+    *,
+    prefer_local: bool = False,
+    exclude_nodes: set[str] | tuple[str, ...] = (),
+) -> dict:
+    """Pick the best ready node for an unbound new session using exact 4D concurrency invariants.
+
+    Strict lexicographic order (only across `ready == True` nodes — never falls back to unready nodes):
+      1. `one_active_busy == False` and no inflight new-session lease (free `one_active` slot)
+      2. `send_window_busy == False` and `high_priority_depth == 0` (free submission critical section)
+      3. `runtime_kind == "native"` preferred over `"maclator"` (4s vs 20s captureWait)
+      4. `ui_busy == False`
+      5. Lowest `active_binding_count` (or fallback from `active_tasks`/`load_score`)
+      6. Lowest inflight allocation lease count
+      7. LRU (`last_assigned_at`) to spread concurrent sessions evenly
+      8. Optional `prefer_local`, then latency & node_id
+    """
+    excluded = set(exclude_nodes)
+    leases = state_store.active_lease_counts()
+    last_assigned = state_store.last_assigned_map()
+
+    ready_candidates = [
+        probe for node_id, probe in probes.items()
+        if node_id not in excluded
+        and probe.get("ready")
+        and int(probe.get("ax_consecutive_timeouts") or 0) < 3
+    ]
+    if ready_candidates:
+        def sort_key(p: dict):
+            nid = p["node_id"]
+            lease_count = leases.get(nid, 0)
+            one_active_busy = bool(p.get("one_active_busy"))
+            one_active_rank = 1 if (one_active_busy or lease_count > 0) else 0
+            send_busy = bool(p.get("send_window_busy")) or int(p.get("high_priority_depth") or 0) > 0
+            send_rank = 1 if send_busy else 0
+            runtime_kind = p.get("runtime_kind")
+            runtime_rank = 0 if runtime_kind == "native" else 1
+            ui_rank = 1 if p.get("ui_busy") else 0
+            if p.get("active_binding_count") is not None:
+                active_bindings = int(p["active_binding_count"])
+            elif p.get("active_tasks") is not None:
+                active_bindings = int(p["active_tasks"])
+            elif p.get("load_score") is not None:
+                active_bindings = max(0, int(p["load_score"]) // 40)
+            else:
+                active_bindings = 0 if p.get("idle") else 1
+            lru = last_assigned.get(nid, 0.0)
+            local_rank = 0 if (prefer_local and p.get("is_local")) else 1
+            latency = float(p.get("latency_ms") or 0.0)
+            return (
+                one_active_rank,
+                send_rank,
+                runtime_rank,
+                ui_rank,
+                active_bindings,
+                lease_count,
+                lru,
+                local_rank,
+                latency,
+                nid,
+            )
+
+        ready_candidates.sort(key=sort_key)
+        return ready_candidates[0]
+
+    summary = ", ".join(
+        f"{nid}({p.get('block_reason') or p.get('error') or ('excluded' if nid in excluded else 'not_ready')})"
+        for nid, p in sorted(probes.items())
+    )
+    raise PoolError(f"No ready Gemini Bridge node available: {summary}")
+
+
+def export_node_bindings(
+    node: NodeConfig,
+    *,
+    since: float = 0.0,
+    binding_id: str | None = None,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> list[dict]:
+    cli = ["--export-bindings"]
+    if since > 0:
+        cli.extend(["--since", str(since)])
+    if binding_id:
+        cli.extend(["--binding", binding_id])
+    cmd = _acp_cli_command(node, cli, connect_timeout=max(2, int(timeout)))
+    done = run_fn(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"export-bindings failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    payload = json.loads(done.stdout.strip().splitlines()[-1])
+    return payload.get("bindings") or []
+
+
+def import_node_bindings(
+    node: NodeConfig,
+    bindings: list[dict],
+    *,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> dict:
+    if not bindings:
+        return {"imported": 0, "updated": 0, "skipped": 0}
+    cmd = _acp_cli_command(node, ["--import-bindings"], connect_timeout=max(2, int(timeout)))
+    raw = json.dumps({"bindings": bindings}, ensure_ascii=False)
+    done = run_fn(cmd, input=raw, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"import-bindings failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def push_sticky_to_peer(
+    peer: NodeConfig,
+    owner_node_id: str,
+    keys: list[str],
+    *,
+    binding_id: str | None = None,
+    conversation_id: str | None = None,
+    title: str | None = None,
+    timeout: float = 5.0,
+    run_fn=subprocess.run,
+) -> None:
+    """Best-effort sync of a sticky route to a remote peer's pool-state.sqlite3."""
+    if peer.is_local or not keys:
+        return
+    pool_script = str(Path(peer.remote_acp).with_name("acp_pool.py"))
+    cli = ["--record-sticky", owner_node_id]
+    if binding_id:
+        cli.extend(["--binding-id", binding_id])
+    if conversation_id:
+        cli.extend(["--conversation-id", conversation_id])
+    if title:
+        cli.extend(["--title", title])
+    cli.extend(keys)
+    parts = [
+        "/usr/bin/env",
+        "PYTHONUNBUFFERED=1",
+        remote_acp.shell_path(peer.remote_python),
+        remote_acp.shell_path(pool_script),
+        *(remote_acp.shlex.quote(arg) for arg in cli),
+    ]
+    cmd = _ssh_exec_args(peer, " ".join(parts), connect_timeout=max(2, int(timeout)))
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        run_fn(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+
+
+def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
+    """Two-way same-account binding synchronization across all reachable pool nodes (canonicalized by robin_id)."""
+    merged: dict[str, dict] = {}
+    node_errors: dict[str, str] = {}
+    reachable_nodes: list[NodeConfig] = []
+
+    for node in config.nodes:
+        try:
+            items = export_node_bindings(node, run_fn=run_fn)
+            reachable_nodes.append(node)
+            for item in items:
+                bid = item.get("binding_id")
+                cid = item.get("conversation_id")
+                if not bid or not isinstance(cid, str) or not cid.strip():
+                    continue
+                canonical_key = (item.get("robin_conversation_id") or "").strip() or bid
+                cur = merged.get(canonical_key)
+                if cur is None or float(item.get("updated_at") or 0.0) > float(cur.get("updated_at") or 0.0):
+                    merged[canonical_key] = item
+        except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
+            node_errors[node.id] = str(error)[:200]
+
+    all_bindings = list(merged.values())
+    results: dict[str, dict] = {}
+    for node in reachable_nodes:
+        try:
+            results[node.id] = import_node_bindings(node, all_bindings, run_fn=run_fn)
+        except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
+            node_errors[node.id] = str(error)[:200]
+    return {
+        "total_bindings": len(all_bindings),
+        "synced_nodes": results,
+        "errors": node_errors,
+    }
+
+
+def _send_json(payload: dict) -> None:
+    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with STDOUT_LOCK:
+        remote_acp.write_line(getattr(sys.stdout, "buffer", sys.stdout), line)
+
+
+def _send_error(request_id, message: str, code: int = -32000) -> None:
+    _send_json({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+
+class PoolWorker:
+    """Managed ACP child process (local or SSH) for a single pool node."""
+
+    def __init__(self, node: NodeConfig, router: "ACPPoolRouter", *, popen=subprocess.Popen):
+        self.node = node
+        self.router = router
+        self.popen = popen
+        self.lock = threading.RLock()
+        self.proc = None
+        self.alive = False
+        self.initialized = False
+        self._init_done = threading.Event()
+        self._init_id: str | None = None
+        self._init_error: str | None = None
+        self._pending_client_ids: set = set()
+        self._pending_internal: dict[str, tuple[threading.Event, list]] = {}
+
+    def ensure_started(self, init_request: dict | None) -> None:
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                proc = self.proc
+                need_init = not self.initialized and init_request is not None
+            else:
+                cmd = _acp_worker_command(self.node)
+                env = os.environ.copy()
+                env.update(self.node.extra_env)
+                proc = self.popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                self.proc = proc
+                self.alive = True
+                self.initialized = False
+                self._init_done.clear()
+                self._init_error = None
+                threading.Thread(target=self._stdout_loop, args=(proc,), daemon=True).start()
+                threading.Thread(target=self._stderr_loop, args=(proc,), daemon=True).start()
+                need_init = init_request is not None
+
+            if need_init:
+                internal_id = "pool-init-" + uuid.uuid4().hex
+                self._init_id = internal_id
+                payload = {**init_request, "id": internal_id}
+                self._write_locked(payload)
+        if need_init:
+            if not self._init_done.wait(timeout=15.0):
+                self.terminate()
+                raise PoolError(f"Timed out initializing Gemini Bridge node '{self.node.id}'.")
+            if self._init_error:
+                self.terminate()
+                raise PoolError(f"Node '{self.node.id}' initialize failed: {self._init_error}")
+
+    def _write_locked(self, payload: dict) -> None:
+        if self.proc is None or self.proc.stdin is None or self.proc.poll() is not None:
+            raise PoolError(f"Worker for node '{self.node.id}' is not running.")
+        encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        remote_acp.write_line(self.proc.stdin, encoded)
+
+    def send(self, payload: dict, *, track_client_id: bool = True) -> None:
+        with self.lock:
+            if track_client_id and "id" in payload and "method" in payload:
+                self._pending_client_ids.add(payload["id"])
+            self._write_locked(payload)
+
+    def call_sync(self, method: str, params: dict, *, timeout: float = 30.0) -> dict:
+        internal_id = "pool-call-" + uuid.uuid4().hex
+        event = threading.Event()
+        box: list = []
+        with self.lock:
+            self._pending_internal[internal_id] = (event, box)
+            self._write_locked({"jsonrpc": "2.0", "id": internal_id, "method": method, "params": params})
+        if not event.wait(timeout=timeout):
+            with self.lock:
+                self._pending_internal.pop(internal_id, None)
+            raise PoolError(f"Timed out waiting for {method} on node '{self.node.id}'.")
+        return box[0]
+
+    def _stdout_loop(self, proc) -> None:
+        try:
+            for raw in proc.stdout:
+                try:
+                    msg = json.loads(raw)
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                msg_id = msg.get("id")
+                is_response = ("result" in msg or "error" in msg) and "method" not in msg
+                with self.lock:
+                    if is_response and msg_id == self._init_id:
+                        self._init_id = None
+                        if "error" in msg:
+                            self._init_error = str((msg.get("error") or {}).get("message") or msg["error"])
+                        else:
+                            self.initialized = True
+                        self._init_done.set()
+                        continue
+                    if is_response and msg_id in self._pending_internal:
+                        ev, box = self._pending_internal.pop(msg_id)
+                        box.append(msg)
+                        ev.set()
+                        continue
+                    if is_response:
+                        self._pending_client_ids.discard(msg_id)
+                self.router._handle_worker_message(self.node.id, msg)
+        finally:
+            with self.lock:
+                self.alive = False
+                if not self._init_done.is_set():
+                    self._init_error = f"node '{self.node.id}' exited before initialize completed"
+                    self._init_done.set()
+                for ev, box in self._pending_internal.values():
+                    box.append({"error": {"code": -32000, "message": f"Node '{self.node.id}' disconnected."}})
+                    ev.set()
+                self._pending_internal.clear()
+                orphaned = list(self._pending_client_ids)
+                self._pending_client_ids.clear()
+            for req_id in orphaned:
+                _send_error(req_id, f"Gemini node '{self.node.id}' disconnected. Use /sync or retry.")
+            self.router._on_worker_exit(self.node.id, self)
+
+    def _stderr_loop(self, proc) -> None:
+        dest = getattr(sys.stderr, "buffer", sys.stderr)
+        prefix = f"[pool:{self.node.id}] ".encode("utf-8")
+        for line in proc.stderr:
+            if isinstance(line, str):
+                line = line.encode("utf-8")
+            remote_acp.write_line(dest, prefix + line)
+
+    def terminate(self) -> None:
+        with self.lock:
+            proc = self.proc
+            self.proc = None
+            self.alive = False
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2)
+
+
+def _sticky_keys_for(session_id: str | None = None, *, binding_id: str | None = None,
+                     conversation_id: str | None = None, thread_id: str | None = None) -> list[str]:
+    keys: list[str] = []
+    if session_id:
+        if acp.BINDING_ID.fullmatch(session_id):
+            keys.append(f"binding:{session_id}")
+        keys.append(f"session:{session_id}")
+    if binding_id:
+        keys.append(f"binding:{binding_id}")
+    if conversation_id:
+        keys.append(f"conv:{conversation_id}")
+    if thread_id:
+        keys.append(f"thread:{thread_id}")
+        if thread_id.startswith(acp.THREAD_PREFIX):
+            suffix = thread_id[len(acp.THREAD_PREFIX):]
+            if acp.BINDING_ID.fullmatch(suffix):
+                keys.append(f"binding:{suffix}")
+    return list(dict.fromkeys(keys))
+
+
+class ACPPoolRouter:
+    """Multiplexing ACP JSON-RPC router with idle scheduling, stickiness, and same-account sync."""
+
+    def __init__(
+        self,
+        config: PoolConfig,
+        *,
+        state_store: PoolStateStore | None = None,
+        popen=subprocess.Popen,
+        probe_fn=probe_node,
+        run_fn=subprocess.run,
+    ):
+        self.config = config
+        self.state = state_store or PoolStateStore(config.state_db)
+        self.popen = popen
+        self.probe_fn = probe_fn
+        self.run_fn = run_fn
+        self.lock = threading.RLock()
+        self.init_request: dict | None = None
+        self.workers: dict[str, PoolWorker] = {}
+        self.session_nodes: dict[str, str] = {}
+        self.session_leases: dict[str, str] = {}
+        self.inflight_prompts: dict = {}  # request_id -> (node_id, session_id)
+        self.pending_server_requests: dict = {}  # server_req_id -> node_id
+
+    def _get_worker(self, node_id: str) -> PoolWorker:
+        node = self.config.node_by_id(node_id)
+        if node is None:
+            raise PoolError(f"Unknown Gemini Bridge node: {node_id}")
+        with self.lock:
+            worker = self.workers.get(node_id)
+            if worker is None:
+                worker = PoolWorker(node, self, popen=self.popen)
+                self.workers[node_id] = worker
+        worker.ensure_started(self.init_request)
+        return worker
+
+    def _on_worker_exit(self, node_id: str, worker: PoolWorker) -> None:
+        with self.lock:
+            if self.workers.get(node_id) is worker:
+                self.workers.pop(node_id, None)
+
+    def _handle_worker_message(self, node_id: str, msg: dict) -> None:
+        msg_id = msg.get("id")
+        method = msg.get("method")
+        if method is not None and msg_id is not None:
+            with self.lock:
+                self.pending_server_requests[msg_id] = node_id
+        if ("result" in msg or "error" in msg) and method is None:
+            prompt_info = None
+            with self.lock:
+                prompt_info = self.inflight_prompts.pop(msg_id, None)
+            if prompt_info is not None:
+                p_node_id, p_session_id = prompt_info
+                lease_id = self.session_leases.pop(p_session_id, None)
+                self.state.release_lease(lease_id)
+                if "result" in msg and self.config.sync_on_complete:
+                    threading.Thread(
+                        target=self._post_prompt_sync,
+                        args=(p_node_id, p_session_id),
+                        daemon=True,
+                    ).start()
+        _send_json(msg)
+
+    def _post_prompt_sync(self, owner_node_id: str, session_id: str) -> None:
+        """After a turn completes, discover its binding_id, record stickiness, and mirror to peers."""
+        owner = self.config.node_by_id(owner_node_id)
+        if owner is None:
+            return
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        probe = self.probe_fn(
+            owner,
+            with_bindings=False,
+            find_session=session_id,
+            timeout=self.config.probe_timeout,
+            run_fn=self.run_fn,
+        )
+        matched = probe.get("matched_session") if isinstance(probe, dict) else None
+        binding_id = matched.get("binding_id") if isinstance(matched, dict) and matched.get("found") else None
+        conv_id = matched.get("conversation_id") if isinstance(matched, dict) and matched.get("found") else None
+        title = matched.get("title") if isinstance(matched, dict) and matched.get("found") else None
+        if not binding_id and acp.BINDING_ID.fullmatch(session_id or ""):
+            binding_id = session_id
+
+        keys = _sticky_keys_for(session_id, binding_id=binding_id, conversation_id=conv_id, thread_id=thread_id)
+        self.state.record_sticky(keys, owner_node_id, binding_id=binding_id, conversation_id=conv_id, title=title)
+        if binding_id:
+            with self.lock:
+                self.session_nodes[binding_id] = owner_node_id
+
+        peers = [n for n in self.config.nodes if n.id != owner_node_id]
+        if not peers or not binding_id:
+            return
+        try:
+            bindings = export_node_bindings(owner, binding_id=binding_id, run_fn=self.run_fn)
+        except (PoolError, OSError, ValueError, subprocess.SubprocessError):
+            bindings = []
+        for peer in peers:
+            if bindings:
+                with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                    import_node_bindings(peer, bindings, run_fn=self.run_fn)
+            push_sticky_to_peer(
+                peer,
+                owner_node_id,
+                keys,
+                binding_id=binding_id,
+                conversation_id=conv_id,
+                title=title,
+                run_fn=self.run_fn,
+            )
+
+    def _failover_binding(
+        self,
+        session_id: str,
+        old_node_id: str,
+        target_node_id: str,
+        probes: dict[str, dict],
+        sticky_record: dict | None,
+    ) -> None:
+        """Ensure the synced conversation binding exists on the failover peer before routing."""
+        target = self.config.node_by_id(target_node_id)
+        if target is None:
+            return
+        binding_id = (
+            (sticky_record or {}).get("binding_id")
+            or (session_id if acp.BINDING_ID.fullmatch(session_id or "") else None)
+        )
+        if not binding_id:
+            return
+        # Check if target already has the binding; if not, copy from any reachable peer that has it.
+        target_matched = (probes.get(target_node_id) or {}).get("matched_session") or {}
+        if not target_matched.get("found"):
+            for nid, p in probes.items():
+                if nid in {old_node_id, target_node_id} or not p.get("reachable"):
+                    continue
+                if (p.get("matched_session") or {}).get("found"):
+                    source_node = self.config.node_by_id(nid)
+                    if source_node:
+                        with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                            exported = export_node_bindings(source_node, binding_id=binding_id, run_fn=self.run_fn)
+                            if exported:
+                                import_node_bindings(target, exported, run_fn=self.run_fn)
+                                break
+
+    def resolve_session_node(self, session_id: str, *, for_new: bool = False) -> str:
+        """Resolve or allocate the owning node for a session, enforcing device stickiness."""
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        if not for_new:
+            with self.lock:
+                cached = self.session_nodes.get(session_id)
+            if cached and self.config.node_by_id(cached) is not None:
+                return cached
+
+        keys = _sticky_keys_for(session_id if not for_new else None, thread_id=thread_id)
+        sticky = None if for_new else self.state.lookup_sticky(keys)
+        probes = probe_all_nodes(
+            self.config.nodes,
+            with_bindings=False,
+            find_session=None if for_new else session_id,
+            timeout=self.config.probe_timeout,
+            probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+        )
+
+        # If not found in local sticky DB, check whether any node already owns this session/binding.
+        if not for_new and sticky is None:
+            matching_nodes = [
+                (nid, p["matched_session"])
+                for nid, p in probes.items()
+                if p.get("reachable") and (p.get("matched_session") or {}).get("found")
+            ]
+            if matching_nodes:
+                # Prefer ready node with newest updated_at.
+                matching_nodes.sort(
+                    key=lambda item: (
+                        1 if probes[item[0]].get("ready") else 0,
+                        float(item[1].get("updated_at") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                owner_id, matched = matching_nodes[0]
+                sticky = {
+                    "node_id": owner_id,
+                    "binding_id": matched.get("binding_id"),
+                    "conversation_id": matched.get("conversation_id"),
+                    "title": matched.get("title"),
+                }
+                self.state.record_sticky(
+                    _sticky_keys_for(
+                        session_id,
+                        binding_id=sticky["binding_id"],
+                        conversation_id=sticky["conversation_id"],
+                        thread_id=thread_id,
+                    ),
+                    owner_id,
+                    binding_id=sticky["binding_id"],
+                    conversation_id=sticky["conversation_id"],
+                    title=sticky["title"],
+                )
+
+        if sticky is not None and self.config.node_by_id(sticky["node_id"]) is not None:
+            owner_id = sticky["node_id"]
+            owner_probe = probes.get(owner_id) or {}
+            # Device stickiness: if the sticky node is ready (even if currently busy!), stay on it.
+            if owner_probe.get("ready"):
+                self.state.touch_sticky(keys)
+                with self.lock:
+                    self.session_nodes[session_id] = owner_id
+                return owner_id
+            # Sticky node is offline / not ready.
+            if not self.config.allow_failover:
+                reason = owner_probe.get("block_reason") or owner_probe.get("error") or "offline"
+                raise PoolError(f"Sticky node '{owner_id}' is unavailable ({reason}) and failover is disabled.")
+            fallback = select_idle_node(
+                probes,
+                self.state,
+                prefer_local=self.config.prefer_local,
+                exclude_nodes={owner_id},
+            )
+            new_owner = fallback["node_id"]
+            print(
+                f"[acp_pool] sticky node {owner_id} unavailable; failing over {session_id} -> {new_owner}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self._failover_binding(session_id, owner_id, new_owner, probes, sticky)
+            self.state.record_sticky(
+                _sticky_keys_for(
+                    session_id,
+                    binding_id=sticky.get("binding_id"),
+                    conversation_id=sticky.get("conversation_id"),
+                    thread_id=thread_id,
+                ),
+                new_owner,
+                binding_id=sticky.get("binding_id"),
+                conversation_id=sticky.get("conversation_id"),
+                title=sticky.get("title"),
+            )
+            with self.lock:
+                self.session_nodes[session_id] = new_owner
+            return new_owner
+
+        # New session allocation: pick the most idle node.
+        chosen = select_idle_node(probes, self.state, prefer_local=self.config.prefer_local)
+        node_id = chosen["node_id"]
+        print(
+            f"[acp_pool] allocated new session to idle node '{node_id}' "
+            f"(idle={chosen.get('idle')}, active_tasks={chosen.get('active_tasks')}, load={chosen.get('load_score')})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return node_id
+
+    def _prepare_request_for_node(self, node: NodeConfig, request: dict) -> dict:
+        if node.is_local:
+            return request
+        request = remote_acp.expose_t3_mcp(request)
+        if request.get("method") == "session/prompt" and isinstance(request.get("params"), dict):
+            params = request["params"]
+            request = {
+                **request,
+                "params": {
+                    **params,
+                    "prompt": remote_acp.rewrite_prompt_parts(params.get("prompt"), params.get("sessionId")),
+                },
+            }
+        return request
+
+    def handle_request(self, request: dict) -> None:
+        if not isinstance(request, dict):
+            _send_error(None, "Invalid request", -32600)
+            return
+        method = request.get("method")
+        req_id = request.get("id")
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+
+        # Response to a server-initiated request (e.g., elicitation/create).
+        if method is None:
+            if req_id is not None:
+                with self.lock:
+                    target_node = self.pending_server_requests.pop(req_id, None)
+                if target_node:
+                    worker = self.workers.get(target_node)
+                    if worker:
+                        with contextlib.suppress(PoolError, OSError):
+                            worker.send(request, track_client_id=False)
+            return
+
+        if method == "initialize":
+            self.init_request = request
+            if req_id is not None:
+                _send_json({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentInfo": {
+                            "name": "gemini-desktop-bridge",
+                            "title": "Gemini Desktop",
+                            "version": "1.0.0",
+                        },
+                        "agentCapabilities": {
+                            "loadSession": True,
+                            "sessionCapabilities": {"list": {}},
+                            "promptCapabilities": {"embeddedContext": True},
+                        },
+                    },
+                })
+            return
+
+        if method == "session/list":
+            def work():
+                cwd = params.get("cwd") or str(Path.home())
+                probes = probe_all_nodes(
+                    self.config.nodes,
+                    with_bindings=True,
+                    timeout=self.config.probe_timeout,
+                    probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+                )
+                merged: dict[str, tuple[dict, str]] = {}
+                for nid, probe in probes.items():
+                    if not probe.get("reachable"):
+                        continue
+                    for entry in probe.get("bindings") or []:
+                        bid = entry.get("binding_id")
+                        if not bid:
+                            continue
+                        existing = merged.get(bid)
+                        if existing is None or float(entry.get("updated_at") or 0.0) > float(existing[0].get("updated_at") or 0.0):
+                            merged[bid] = (entry, nid)
+                sessions = []
+                for bid, (entry, owner_id) in sorted(
+                    merged.items(),
+                    key=lambda kv: float(kv[1][0].get("updated_at") or 0.0),
+                    reverse=True,
+                ):
+                    if self.state.lookup_sticky([f"binding:{bid}"]) is None:
+                        self.state.record_sticky(
+                            _sticky_keys_for(bid, binding_id=bid, conversation_id=entry.get("conversation_id")),
+                            owner_id,
+                            binding_id=bid,
+                            conversation_id=entry.get("conversation_id"),
+                            title=entry.get("title"),
+                            updated_at=entry.get("updated_at"),
+                        )
+                    updated_at = float(entry.get("updated_at") or 0.0)
+                    sessions.append({
+                        "sessionId": bid,
+                        "title": entry.get("title") or "",
+                        "cwd": cwd,
+                        "updatedAt": datetime.fromtimestamp(updated_at, timezone.utc).isoformat(),
+                    })
+                _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": sessions}})
+
+            threading.Thread(target=self._run_guarded, args=(req_id, work), daemon=True).start()
+            return
+
+        if method == "session/new":
+            def work():
+                node_id = self.resolve_session_node("", for_new=True)
+                lease_id = self.state.acquire_lease(node_id, ttl=self.config.lease_ttl)
+                try:
+                    worker = self._get_worker(node_id)
+                    node = self.config.node_by_id(node_id)
+                    forwarded = self._prepare_request_for_node(node, request)
+                    response = worker.call_sync("session/new", forwarded.get("params") or {}, timeout=20.0)
+                except Exception:
+                    self.state.release_lease(lease_id)
+                    raise
+                if "result" in response and isinstance(response["result"], dict):
+                    session_id = response["result"].get("sessionId")
+                    if isinstance(session_id, str) and session_id:
+                        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+                        with self.lock:
+                            self.session_nodes[session_id] = node_id
+                            self.session_leases[session_id] = lease_id
+                        self.state.record_sticky(
+                            _sticky_keys_for(session_id, thread_id=thread_id),
+                            node_id,
+                        )
+                    _send_json({"jsonrpc": "2.0", "id": req_id, "result": response["result"]})
+                else:
+                    self.state.release_lease(lease_id)
+                    err = response.get("error") or {"code": -32000, "message": "session/new failed"}
+                    _send_json({"jsonrpc": "2.0", "id": req_id, "error": err})
+
+            threading.Thread(target=self._run_guarded, args=(req_id, work), daemon=True).start()
+            return
+
+        session_id = params.get("sessionId")
+        if not isinstance(session_id, str) or not session_id:
+            if req_id is not None:
+                _send_error(req_id, "Invalid params: missing sessionId", -32602)
+            return
+
+        def route_session_request():
+            node_id = self.resolve_session_node(session_id, for_new=False)
+            node = self.config.node_by_id(node_id)
+            worker = self._get_worker(node_id)
+            forwarded = self._prepare_request_for_node(node, request)
+            if method == "session/prompt" and req_id is not None:
+                with self.lock:
+                    self.inflight_prompts[req_id] = (node_id, session_id)
+            worker.send(forwarded)
+
+        threading.Thread(target=self._run_guarded, args=(req_id, route_session_request), daemon=True).start()
+
+    def _run_guarded(self, req_id, work) -> None:
+        try:
+            work()
+        except Exception as error:  # noqa: BLE001
+            if req_id is not None:
+                _send_error(req_id, str(error))
+
+    def run_stdio(self) -> int:
+        global _ACTIVE_ROUTER
+        _ACTIVE_ROUTER = self
+        source = getattr(sys.stdin, "buffer", sys.stdin)
+        try:
+            for raw_line in source:
+                if isinstance(raw_line, bytes):
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                else:
+                    line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    request = json.loads(line)
+                except ValueError:
+                    _send_error(None, "Parse error", -32700)
+                    continue
+                self.handle_request(request)
+        finally:
+            self.shutdown()
+        return 0
+
+    def shutdown(self) -> None:
+        with self.lock:
+            workers = list(self.workers.values())
+            self.workers.clear()
+        for worker in workers:
+            worker.terminate()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--config", help="Path to pool.json configuration file")
+    p.add_argument("--nodes", help="Comma-separated nodes, e.g. 'win-mac=hackintosh-ula|win-mac,lamac=local'")
+    p.add_argument("--self", dest="self_node", help="Current machine's node ID (runs locally without SSH)")
+    p.add_argument("--remote-acp", default=None, help="ACP script path on pool nodes")
+    p.add_argument("--remote-python", default=None, help="Python executable path on pool nodes")
+    p.add_argument("--ssh", default=None, help="SSH binary path")
+    p.add_argument("--port", type=int, default=None, help="SSH port override")
+    p.add_argument("--identity", default=None, help="SSH identity file override")
+    p.add_argument("--state-db", default=None, help="Path to pool-state.sqlite3")
+    p.add_argument("--probe-timeout", type=float, default=None, help="Per-node probe timeout in seconds")
+    p.add_argument("--strict-sticky", action="store_true", help="Disable failover when sticky node is offline")
+    p.add_argument("--prefer-local", action="store_true", help="Prefer local node on equal idle score & LRU")
+    p.add_argument("--status", action="store_true", help="Print pool node readiness, idle scores, and sticky routes")
+    p.add_argument("--sync", action="store_true", help="Run two-way same-account binding sync across all nodes")
+    p.add_argument("--record-sticky", nargs="+", metavar=("NODE_ID", "KEY"), help="Record sticky route keys for NODE_ID")
+    p.add_argument("--binding-id", default=None, help="Optional binding_id for --record-sticky")
+    p.add_argument("--conversation-id", default=None, help="Optional conversation_id for --record-sticky")
+    p.add_argument("--title", default=None, help="Optional title for --record-sticky")
+    return p
+
+
+def main(argv=None) -> int:
+    options = build_parser().parse_args(argv)
+    if options.record_sticky:
+        if len(options.record_sticky) < 2:
+            print("Usage: --record-sticky <node_id> <key1> [key2 ...]", file=sys.stderr)
+            return 2
+        state_db = Path(
+            options.state_db or os.environ.get("GEMINI_BRIDGE_POOL_STATE_DB") or str(DEFAULT_STATE_DB)
+        ).expanduser()
+        store = PoolStateStore(state_db)
+        store.record_sticky(
+            options.record_sticky[1:],
+            options.record_sticky[0],
+            binding_id=options.binding_id,
+            conversation_id=options.conversation_id,
+            title=options.title,
+        )
+        print(json.dumps({"ok": True, "node_id": options.record_sticky[0], "keys": options.record_sticky[1:]}))
+        return 0
+
+    config = load_pool_config(options)
+    store = PoolStateStore(config.state_db)
+
+    if options.status:
+        probes = probe_all_nodes(config.nodes, with_bindings=False, timeout=config.probe_timeout)
+        leases = store.active_lease_counts()
+        last_assigned = store.last_assigned_map()
+        out = {
+            "account": config.account,
+            "self_node": config.self_node,
+            "allow_failover": config.allow_failover,
+            "nodes": probes,
+            "active_leases": leases,
+            "last_assigned": last_assigned,
+            "sticky_routes": store.list_sticky(limit=30),
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    if options.sync:
+        result = sync_all_nodes(config)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if not result.get("errors") else 1
+
+    router = ACPPoolRouter(config, state_store=store)
+    return router.run_stdio()
+
+
+if __name__ == "__main__":
+    def _handle_signal(*_):
+        if _ACTIVE_ROUTER is not None:
+            _ACTIVE_ROUTER.shutdown()
+        os._exit(0)
+
+    for _sig_name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        _sig = getattr(signal, _sig_name, None)
+        if _sig is not None:
+            signal.signal(_sig, _handle_signal)
+    try:
+        _rc = main()
+    except SystemExit as _exc:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        _rc = _exc.code
+    except BaseException:
+        traceback.print_exc()
+        _rc = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(_rc if isinstance(_rc, int) else 0)

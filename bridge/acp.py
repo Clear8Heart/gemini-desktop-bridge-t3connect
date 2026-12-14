@@ -407,9 +407,9 @@ def detect_t3_divergence(binding, stored):
     )
 
 
-def _bridge_locks_busy():
-    """Non-blocking probe to yield background polling when foreground UI locks are held."""
-    for name in ("send-window.lock", "helper.lock", "send-priority.lock"):
+def _probe_lock_busy(names):
+    """Non-blocking probe to check whether any of the named flock files is currently held."""
+    for name in names:
         lock_file = server.SUPPORT / name
         if not lock_file.exists():
             continue
@@ -425,8 +425,96 @@ def _bridge_locks_busy():
     return False
 
 
+def _bridge_locks_busy():
+    """Non-blocking probe to yield background polling when foreground UI locks are held."""
+    return _probe_lock_busy(("send-window.lock", "helper.lock", "send-priority.lock"))
+
+
+def _detect_runtime_kind():
+    """Return 'maclator' when running via maclator launcher, else 'native'."""
+    if os.path.isfile(os.path.expanduser("~/bin/launch-gemini-native")):
+        return "maclator"
+    if os.path.isfile(os.path.expanduser("~/Library/LaunchAgents/local.gemini.native.plist")):
+        return "maclator"
+    return "native"
+
+
+def _strip_sidebar_prefix(cid):
+    if not isinstance(cid, str):
+        return ""
+    if cid.startswith("sidebar.conversation."):
+        return cid[len("sidebar.conversation."):]
+    return cid
+
+
+def _add_sidebar_prefix(raw):
+    if not isinstance(raw, str) or not raw:
+        return ""
+    if raw.startswith("sidebar.conversation."):
+        return raw
+    return "sidebar.conversation." + raw
+
+
+def _discover_active_chat_store(cache_root=None):
+    """Find the active Gemini.app ChatInfo2.store by latest WAL/store mtime (mirrors BridgeDaemon)."""
+    base = Path(cache_root) if cache_root is not None else (
+        Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
+    )
+    if not base.is_dir():
+        return None
+    best_path = None
+    best_mtime = -1.0
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.startswith("user") or not entry.is_dir():
+            continue
+        store = entry / "ChatInfo2.store"
+        if not store.is_file():
+            continue
+        wal = Path(str(store) + "-wal")
+        try:
+            mtime = wal.stat().st_mtime if wal.is_file() else store.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > best_mtime:
+            best_mtime = mtime
+            best_path = store
+    return best_path
+
+
+def _chat_store_id_maps(store_path=None):
+    """Return (uuid_to_robin, robin_to_uuid) from the active ChatInfo2.store (read-only, best-effort)."""
+    path = Path(store_path) if store_path is not None else _discover_active_chat_store()
+    if path is None or not path.is_file():
+        return {}, {}
+    uuid_to_robin = {}
+    robin_to_uuid = {}
+    try:
+        import sqlite3 as _sqlite3
+        con = _sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = con.execute(
+                "SELECT ZCHATUUID, ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL "
+                "ORDER BY ZLASTUPDATEDTIME ASC"
+            ).fetchall()
+        finally:
+            con.close()
+        for chat_uuid, robin_id in rows:
+            u = (chat_uuid or "").strip()
+            r = (robin_id or "").strip()
+            if u and r:
+                uuid_to_robin[u] = r
+                robin_to_uuid[r] = u
+    except Exception:
+        return {}, {}
+    return uuid_to_robin, robin_to_uuid
+
+
 def node_status(*, with_bindings=False, find_session=None):
-    """Return fast, non-intrusive node readiness, idle/load metrics, and optional binding index."""
+    """Return fast, non-intrusive node readiness, concurrency-dimension metrics, and optional binding index."""
     now = time.time()
     raw_ping = None
     try:
@@ -437,9 +525,24 @@ def node_status(*, with_bindings=False, find_session=None):
     daemon_alive = bool(probe.get("daemon_alive"))
     block_reason = probe.get("block_reason")
     daemon_queued = int(probe.get("queued") or 0)
-    if daemon_alive and not block_reason and isinstance(raw_ping, dict):
+    ui_busy = False
+    high_priority_depth = 0
+    ax_consecutive_timeouts = 0
+    allow_enabled = True
+    if isinstance(raw_ping, dict):
+        ui_busy = bool(raw_ping.get("ui_busy") or raw_ping.get("busy") or False)
+        high_priority_depth = int(
+            raw_ping.get("high_priority_queued")
+            or raw_ping.get("high_priority_depth")
+            or 0
+        )
+        ax_consecutive_timeouts = int(raw_ping.get("ax_consecutive_timeouts") or 0)
         if raw_ping.get("allow") == "accessibility_required":
-            block_reason = "accessibility_required"
+            allow_enabled = False
+    if daemon_alive and not block_reason and not allow_enabled:
+        block_reason = "accessibility_required"
+    if daemon_alive and not block_reason and ax_consecutive_timeouts >= 3:
+        block_reason = f"ax_timeouts:{ax_consecutive_timeouts}"
     if daemon_alive and not block_reason:
         try:
             gate_state = server._read_gemini_mcp_gate_state()
@@ -449,12 +552,19 @@ def node_status(*, with_bindings=False, find_session=None):
         except Exception:
             pass
 
-    locks_busy = _bridge_locks_busy()
+    runtime_kind = _detect_runtime_kind()
+    send_window_busy = _probe_lock_busy(("send-window.lock", "send-priority.lock", "stop-priority.lock"))
+    locks_busy = send_window_busy or _probe_lock_busy(("helper.lock",))
+    one_active_busy = False
     active_tasks = 0
     active_sessions = []
+    active_bindings = []
     bindings_count = 0
     bindings_summary = []
     matched_session = None
+
+    uuid_to_robin, _ = _chat_store_id_maps() if (with_bindings or find_session is not None) else ({}, {})
+    find_raw = _strip_sidebar_prefix(find_session) if find_session else None
 
     with server.read_journal() as db:
         if db is not None:
@@ -474,12 +584,17 @@ def node_status(*, with_bindings=False, find_session=None):
                         continue
                     status = item.get("status")
                     expires_at = float(item.get("expires_at") or 0.0)
-                    if status in {"completed", "failed", "task_failed", "not_submitted", "cancelled", "timed_out"}:
+                    if status in {"completed", "failed", "task_failed", "not_submitted", "cancelled", "timed_out", "released"}:
                         continue
                     if not active_flag and expires_at and expires_at <= now:
                         continue
                     active_tasks += 1
-                    sess = item.get("binding_id") or item.get("acp_session") or item.get("task_id")
+                    if active_flag:
+                        one_active_busy = True
+                    bid = item.get("binding_id")
+                    if bid and bid not in active_bindings:
+                        active_bindings.append(bid)
+                    sess = bid or item.get("acp_session") or item.get("task_id")
                     if sess and sess not in active_sessions:
                         active_sessions.append(sess)
             if "conversation" in tables:
@@ -492,23 +607,36 @@ def node_status(*, with_bindings=False, find_session=None):
                         continue
                     bid = conv.get("binding_id")
                     cid = conv.get("conversation_id")
-                    if with_bindings and bid:
+                    raw_cid = _strip_sidebar_prefix(cid)
+                    robin_id = (
+                        conv.get("robin_conversation_id")
+                        or uuid_to_robin.get(raw_cid)
+                        or raw_cid
+                        or None
+                    )
+                    if with_bindings and bid and cid:
                         bindings_summary.append({
                             "binding_id": bid,
                             "conversation_id": cid,
+                            "robin_conversation_id": robin_id,
                             "title": conv.get("title") or "",
                             "updated_at": float(conv.get("updated_at") or 0.0),
                             "t3_thread_id": conv.get("t3_thread_id"),
                         })
-                    if find_session and matched_session is None and find_session in {bid, cid}:
-                        matched_session = {
-                            "found": True,
-                            "binding_id": bid,
-                            "conversation_id": cid,
-                            "title": conv.get("title") or "",
-                            "updated_at": float(conv.get("updated_at") or 0.0),
-                            "acp_session": None,
-                        }
+                    if find_session and matched_session is None:
+                        match_set = {bid, cid, raw_cid, robin_id}
+                        if robin_id:
+                            match_set.add(_add_sidebar_prefix(robin_id))
+                        if find_session in match_set or (find_raw and find_raw in match_set):
+                            matched_session = {
+                                "found": True,
+                                "binding_id": bid,
+                                "conversation_id": cid,
+                                "robin_conversation_id": robin_id,
+                                "title": conv.get("title") or "",
+                                "updated_at": float(conv.get("updated_at") or 0.0),
+                                "acp_session": None,
+                            }
             if find_session and matched_session is None and "task" in tables:
                 row = db.execute(
                     "SELECT item FROM task WHERE json_extract(item, '$.acp_session')=? "
@@ -522,15 +650,20 @@ def node_status(*, with_bindings=False, find_session=None):
                         task_item = json.loads(row[0])
                         bid = task_item.get("binding_id")
                         cid = task_item.get("conversation_id")
+                        raw_cid = _strip_sidebar_prefix(cid)
+                        robin_id = uuid_to_robin.get(raw_cid) or raw_cid or None
                         title = ""
                         if bid and "conversation" in tables:
                             crow = db.execute("SELECT item FROM conversation WHERE id=?", (bid,)).fetchone()
                             if crow:
-                                title = (json.loads(crow[0]).get("title") or "")
+                                cdata = json.loads(crow[0])
+                                title = cdata.get("title") or ""
+                                robin_id = cdata.get("robin_conversation_id") or robin_id
                         matched_session = {
                             "found": True,
                             "binding_id": bid,
                             "conversation_id": cid,
+                            "robin_conversation_id": robin_id,
                             "title": title,
                             "updated_at": float(task_item.get("updated_at") or 0.0),
                             "acp_session": task_item.get("acp_session"),
@@ -540,18 +673,42 @@ def node_status(*, with_bindings=False, find_session=None):
                         pass
 
     ready = bool(daemon_alive and not block_reason)
-    idle = bool(ready and active_tasks == 0 and not locks_busy and daemon_queued == 0)
+    idle = bool(
+        ready
+        and not one_active_busy
+        and active_tasks == 0
+        and not send_window_busy
+        and not locks_busy
+        and not ui_busy
+        and daemon_queued == 0
+        and high_priority_depth == 0
+    )
     load_score = None if not ready else (
-        0 if idle else active_tasks * 100 + (50 if locks_busy else 0) + daemon_queued * 10
+        0 if idle else (
+            (200 if one_active_busy else 0)
+            + (80 if send_window_busy or high_priority_depth > 0 else 0)
+            + len(active_bindings) * 40
+            + (20 if ui_busy or locks_busy else 0)
+            + daemon_queued * 10
+        )
     )
     payload = {
         "hostname": os.uname().nodename,
         "timestamp": now,
+        "runtime_kind": runtime_kind,
         "daemon_alive": daemon_alive,
+        "allow_enabled": allow_enabled,
         "block_reason": block_reason,
         "ready": ready,
         "idle": idle,
+        "one_active_busy": one_active_busy,
+        "send_window_busy": send_window_busy,
+        "high_priority_depth": high_priority_depth,
+        "ui_busy": ui_busy,
+        "ax_consecutive_timeouts": ax_consecutive_timeouts,
         "active_tasks": active_tasks,
+        "active_bindings": active_bindings,
+        "active_binding_count": len(active_bindings),
         "active_sessions": active_sessions,
         "locks_busy": locks_busy,
         "daemon_queued": daemon_queued,
@@ -566,9 +723,10 @@ def node_status(*, with_bindings=False, find_session=None):
     return payload
 
 
-def export_bindings(*, since=0.0, binding_id=None):
-    """Export conversation binding records from local tasks.sqlite3 for same-account sync."""
+def export_bindings(*, since=0.0, binding_id=None, chat_store_path=None):
+    """Export valid conversation bindings from local tasks.sqlite3 with canonical robin_conversation_id."""
     items = []
+    uuid_to_robin, _ = _chat_store_id_maps(store_path=chat_store_path)
     with server.read_journal() as db:
         if db is None:
             return {"bindings": []}
@@ -584,15 +742,23 @@ def export_bindings(*, since=0.0, binding_id=None):
                 item = json.loads(raw)
             except ValueError:
                 continue
+            cid = item.get("conversation_id")
+            if not isinstance(cid, str) or not cid.strip():
+                continue
             if since and float(item.get("updated_at") or 0.0) < since:
                 continue
-            items.append(item)
+            raw_cid = _strip_sidebar_prefix(cid.strip())
+            robin_id = item.get("robin_conversation_id") or uuid_to_robin.get(raw_cid) or raw_cid
+            enriched = dict(item)
+            if robin_id:
+                enriched["robin_conversation_id"] = robin_id
+            items.append(enriched)
     items.sort(key=lambda entry: float(entry.get("updated_at") or 0.0), reverse=True)
     return {"bindings": items}
 
 
-def import_bindings(payload):
-    """Idempotently merge synced conversation bindings from a peer node into local tasks.sqlite3."""
+def import_bindings(payload, *, chat_store_path=None):
+    """Idempotently merge synced conversation bindings into local tasks.sqlite3, mapping robin_id -> local ZCHATUUID."""
     if isinstance(payload, dict) and isinstance(payload.get("bindings"), list):
         incoming_list = payload["bindings"]
     elif isinstance(payload, dict) and payload.get("binding_id"):
@@ -602,6 +768,7 @@ def import_bindings(payload):
     else:
         raise ValueError("Invalid bindings payload; expected {'bindings': [...]}.")
 
+    _, robin_to_uuid = _chat_store_id_maps(store_path=chat_store_path)
     imported = 0
     updated = 0
     skipped = 0
@@ -612,12 +779,24 @@ def import_bindings(payload):
                 continue
             bid = entry.get("binding_id")
             cid = entry.get("conversation_id")
-            if not isinstance(bid, str) or not BINDING_ID.fullmatch(bid) or not isinstance(cid, str) or not cid:
+            if not isinstance(bid, str) or not BINDING_ID.fullmatch(bid) or not isinstance(cid, str) or not cid.strip():
                 skipped += 1
                 continue
+            raw_cid = _strip_sidebar_prefix(cid.strip())
+            robin_id = (entry.get("robin_conversation_id") or "").strip() or raw_cid
+            if robin_id in robin_to_uuid:
+                local_cid = _add_sidebar_prefix(robin_to_uuid[robin_id])
+            elif robin_id.startswith("c_"):
+                local_cid = _add_sidebar_prefix(robin_id)
+            else:
+                local_cid = cid.strip()
+
             row = db.execute("SELECT item FROM conversation WHERE id=?", (bid,)).fetchone()
             if row is None:
                 normalized = dict(entry)
+                normalized["conversation_id"] = local_cid
+                if robin_id:
+                    normalized["robin_conversation_id"] = robin_id
                 normalized.setdefault("title", "")
                 normalized.setdefault("messages", [])
                 normalized.setdefault("unreadable_rows", 0)
@@ -634,10 +813,12 @@ def import_bindings(payload):
                 if merged.get("title") != entry["title"]:
                     merged["title"] = entry["title"]
                     changed = True
-            if isinstance(entry.get("conversation_id"), str) and entry["conversation_id"].startswith("sidebar.conversation."):
-                if merged.get("conversation_id") != entry["conversation_id"]:
-                    merged["conversation_id"] = entry["conversation_id"]
-                    changed = True
+            if local_cid and local_cid.startswith("sidebar.conversation.") and merged.get("conversation_id") != local_cid:
+                merged["conversation_id"] = local_cid
+                changed = True
+            if robin_id and merged.get("robin_conversation_id") != robin_id:
+                merged["robin_conversation_id"] = robin_id
+                changed = True
             inc_msgs = entry.get("messages") if isinstance(entry.get("messages"), list) else []
             cur_msgs = existing.get("messages") if isinstance(existing.get("messages"), list) else []
             if inc_msgs and (len(inc_msgs) > len(cur_msgs) or (inc_updated > cur_updated and len(inc_msgs) >= len(cur_msgs))):

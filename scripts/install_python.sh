@@ -6,7 +6,7 @@ source_dir="$(cd "$(dirname "$0")/../bridge" && pwd)"
 support="$HOME/Library/Application Support/Gemini Desktop Bridge"
 target="$support"
 native="$HOME/src/gemini-desktop-bridge-native/bridge"
-files=(state_machine.py host_adapter.py bridge_gate.py daemon_client.py media_store.py journal_store.py acp_skills.py acp_errors.py acp_context.py acp_watch.py acp_sync.py t3_adapter.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json local_tools.py tools_server.py)
+files=(state_machine.py host_adapter.py bridge_gate.py daemon_client.py media_store.py journal_store.py acp_skills.py acp_errors.py acp_context.py acp_watch.py acp_sync.py t3_adapter.py server.py acp.py acp_pool.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json local_tools.py tools_server.py)
 
 if [[ "${1:-}" == "--rollback" ]]; then
   backup_dir="${2:-}"
@@ -40,7 +40,7 @@ stage="$(mktemp -d "$target/.install.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 for file in "${files[@]}"; do
   case "$file" in
-    acp.py|remote_acp.py|doctor.py|api_server.py|gemini_watchdog.py|tools_server.py) mode=700 ;;
+    acp.py|acp_pool.py|remote_acp.py|doctor.py|api_server.py|gemini_watchdog.py|tools_server.py) mode=700 ;;
     *) mode=600 ;;
   esac
   /usr/bin/install -m "$mode" "$source_dir/$file" "$stage/$file"
@@ -51,6 +51,7 @@ verify_bridge() {
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' |
     "$directory/acp.py" |
     /usr/bin/python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["result"]["agentInfo"]["name"] != "gemini-desktop-bridge")'
+  "$directory/acp_pool.py" --help >/dev/null
   "$directory/remote_acp.py" --help >/dev/null
   "$directory/doctor.py" --help >/dev/null
   "$directory/api_server.py" --help >/dev/null
