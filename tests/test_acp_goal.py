@@ -461,6 +461,24 @@ class AcpGoalTests(unittest.TestCase):
         self.assertEqual(resumed[0][0], "req-g1")
         self.assertEqual(errors, [])
 
+    def test_evaluate_turn_reply_parses_markdown_escaped_status_tags(self):
+        reply_blocked = "当前缺少本地访问权限。\n\n\\[GOAL\\_STATUS: BLOCKED: 缺少 t3\\_thread\\_read 权限\\]"
+        self.assertEqual(
+            acp_goal.evaluate_turn_reply(reply_blocked),
+            ("blocked", "缺少 t3_thread_read 权限"),
+        )
+        self.assertEqual(acp_goal.strip_goal_status_tag(reply_blocked), "当前缺少本地访问权限。")
+
+        reply_done = "全部任务完成。\n`\\[GOAL\\_STATUS: COMPLETE\\]`"
+        self.assertEqual(acp_goal.evaluate_turn_reply(reply_done), ("complete", ""))
+        self.assertEqual(acp_goal.strip_goal_status_tag(reply_done), "全部任务完成。")
+
+        reply_inline = "本轮进展正常，\\[GOAL\\_STATUS: CONTINUE: 下轮继续核验\\]"
+        self.assertEqual(
+            acp_goal.evaluate_turn_reply(reply_inline),
+            ("continue", "下轮继续核验"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

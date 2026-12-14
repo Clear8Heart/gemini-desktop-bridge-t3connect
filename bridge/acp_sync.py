@@ -98,9 +98,11 @@ class SyncMixin:
             prior = item.get("cached_prior_matches", 0)
         prior = int(prior or 0)
         matches = _acp().server.prompt_matches(messages, prompt)
-        if partial_tail and prior > 0 and 0 < matches <= prior:
+        if matches > prior:
+            return True
+        if partial_tail:
             return None
-        return matches > prior
+        return False
 
     @staticmethod
     def _is_interrupted_error_turn(item, live_messages=None):
@@ -537,7 +539,14 @@ class SyncMixin:
                 })
 
     @staticmethod
-    def _deliver_stored_delta(session, *, emit=None, empty_message="当前 Gemini 任务没有新的可读消息。"):
+    def _deliver_stored_delta(
+        session,
+        *,
+        emit=None,
+        empty_message="当前 Gemini 任务没有新的可读消息。",
+        live_messages=None,
+        is_history_gap=False,
+    ):
         if not session:
             return empty_message
         with _acp().server.journal(wait_seconds=4) as db:
@@ -551,6 +560,10 @@ class SyncMixin:
                 messages,
                 recovered_tail=stored.pop("sync_tail_recovered", False),
             )
+            used_gap_tail = False
+            if not delta and is_history_gap and live_messages:
+                delta = SyncMixin._unmatched_visible_tail(messages, live_messages, stored.get("sync_gap_delivered"))
+                used_gap_tail = bool(delta)
             if not delta:
                 return empty_message
             reply = "\n\n".join(
@@ -560,6 +573,13 @@ class SyncMixin:
             )
             if emit and reply:
                 emit(reply)
+            if used_gap_tail:
+                delivered = list(stored.get("sync_gap_delivered") or [])
+                for m in delta:
+                    key = list(_acp().server.message_identity(m))
+                    if key not in delivered:
+                        delivered.append(key)
+                stored["sync_gap_delivered"] = delivered[-20:]
             stored["sync_cursor"] = messages
             _acp().server.save_conversation(db, stored)
         return "" if emit else reply
@@ -575,10 +595,11 @@ class SyncMixin:
         acp_session=None,
         title=None,
         auto_resend_used=False,
+        is_history_gap=False,
     ):
         """Automatically recover a conversation whose live Gemini state is task_failed."""
         rec = item if isinstance(item, dict) else {"task_id": None, "mode": "task"}
-        landed = self._prompt_landed_in_history(rec, live_messages) if item else "unknown"
+        landed = self._prompt_landed_in_history(rec, live_messages, partial_tail=is_history_gap) if item else None
         has_payload = bool((rec.get("prompt_text") or rec.get("acp_first_prompt") or "").strip())
         mode = "resend" if (landed is False and has_payload) else "continue"
         return self._auto_resend_or_continue(
@@ -1088,11 +1109,12 @@ class SyncMixin:
                 emit=emit,
                 acp_session=acp_session,
                 title=live_title,
+                is_history_gap=is_history_gap,
             )
         if latest and not latest.get("acp_delivered") and latest.get("status") != "released":
             landed = self._prompt_landed_in_history(latest, live_messages, partial_tail=is_history_gap)
             has_payload = bool((latest.get("prompt_text") or latest.get("acp_first_prompt") or "").strip())
-            if (latest["status"] == "not_submitted" or (latest["status"] in {"task_failed", "submission_unknown", "timed_out"} and landed is False)) and has_payload:
+            if latest["status"] in {"not_submitted", "task_failed", "submission_unknown", "timed_out"} and landed is False and has_payload:
                 return self._auto_resend_or_continue(
                     session,
                     session,
@@ -1113,6 +1135,25 @@ class SyncMixin:
                     emit=emit,
                     title=live_title,
                     tail_preview=self._tail_preview_from_messages(live_messages),
+                )
+            if latest["status"] == "not_submitted" and landed is None and has_payload:
+                delivered_delta = self._deliver_stored_delta(
+                    session,
+                    emit=emit,
+                    empty_message=None,
+                    live_messages=live_messages,
+                    is_history_gap=is_history_gap,
+                )
+                if delivered_delta is not None:
+                    return delivered_delta
+                return self._format_sync_diagnostic_zh(
+                    title=live_title,
+                    task_id=latest.get("task_id"),
+                    live_status="history_gap" if is_history_gap else live_status,
+                    landed="unknown",
+                    tail_preview=self._tail_preview_from_messages(live_messages),
+                    error_detail=(live.get("detail") if isinstance(live, dict) else None) or "历史片段不完整，无法确认未提交轮次是否已落地。",
+                    next_cmd="已拒绝盲目重发。请发送 `/sync tail` 查看最新内容，或确认未发送后执行 `/sync retry`。",
                 )
         with _acp().server.journal(wait_seconds=4) as db:
             stored = _acp().server.binding(db, session)
@@ -1232,6 +1273,7 @@ class SyncMixin:
                 emit=emit,
                 acp_session=acp_session,
                 title=live_title,
+                is_history_gap=is_history_gap,
             )
         landed = self._prompt_landed_in_history(latest, live_messages, partial_tail=is_history_gap)
         if landed is True and self._has_reply_after_prompt(latest, live_messages):
@@ -1241,22 +1283,15 @@ class SyncMixin:
                     delivered = self.deliver_reply(db, rec, _acp().server.expose(rec), emit)
                 self._advance_sync_cursor(session)
                 return delivered
-            with _acp().server.journal(wait_seconds=4) as db:
-                stored = _acp().server.binding(db, session)
-                previous = stored.get("sync_cursor", [])
-                messages = stored["messages"]
-                delta = _acp().unsynced_messages(db, session, previous, messages, recovered_tail=stored.pop("sync_tail_recovered", False))
-                if delta:
-                    reply = "\n\n".join(
-                        f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                        + m.get("markdown", m["text"])
-                        for m in delta
-                    )
-                    if emit:
-                        emit(reply)
-                    stored["sync_cursor"] = messages
-                    _acp().server.save_conversation(db, stored)
-                    return "" if emit else reply
+            delivered_delta = self._deliver_stored_delta(
+                session,
+                emit=emit,
+                empty_message=None,
+                live_messages=live_messages,
+                is_history_gap=is_history_gap,
+            )
+            if delivered_delta is not None:
+                return delivered_delta
             return "Gemini 已经完成了上一轮回复，未重复发送。如需查看最新消息可发 `/sync tail`。"
         mode = "continue" if landed is True else "resend"
         return self._auto_resend_or_continue(
@@ -1681,10 +1716,13 @@ class SyncMixin:
                         emit=emit,
                         acp_session=acp_session,
                         title=live.get("title"),
+                        is_history_gap=bool(live.get("history_gap")),
                     )
-                landed = self._prompt_landed_in_history(item, live.get("messages"), partial_tail=bool(live.get("history_gap")))
+                is_gap = bool(live.get("history_gap"))
+                live_msgs = live.get("messages") or []
+                landed = self._prompt_landed_in_history(item, live_msgs, partial_tail=is_gap)
                 if landed is True:
-                    if self._is_interrupted_error_turn(item, live.get("messages")):
+                    if self._is_interrupted_error_turn(item, live_msgs):
                         return self._auto_resend_or_continue(
                             session,
                             session,
@@ -1693,12 +1731,33 @@ class SyncMixin:
                             cancelled=cancelled,
                             emit=emit,
                             title=live.get("title"),
-                            tail_preview=self._tail_preview_from_messages(live.get("messages")),
+                            tail_preview=self._tail_preview_from_messages(live_msgs),
                         )
                     return self._deliver_stored_delta(
                         session,
                         emit=emit,
                         empty_message="消息已落地，当前 Gemini 没有新的未同步回复。",
+                        live_messages=live_msgs,
+                        is_history_gap=is_gap,
+                    )
+                if landed is None:
+                    delivered_delta = self._deliver_stored_delta(
+                        session,
+                        emit=emit,
+                        empty_message=None,
+                        live_messages=live_msgs,
+                        is_history_gap=is_gap,
+                    )
+                    if delivered_delta is not None:
+                        return delivered_delta
+                    return self._format_sync_diagnostic_zh(
+                        title=live.get("title"),
+                        task_id=task_id,
+                        live_status="history_gap" if is_gap else "ready",
+                        landed="unknown",
+                        tail_preview=self._tail_preview_from_messages(live_msgs),
+                        error_detail=live.get("detail") or "历史片段不完整，无法确认未提交轮次是否已落地。",
+                        next_cmd="已拒绝盲目重发。请发送 `/sync tail` 查看最新内容，或确认未发送后执行 `/sync retry`。",
                     )
             return self._auto_resend_or_continue(
                 session,
@@ -1722,7 +1781,21 @@ class SyncMixin:
                 with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
                     delivered = self.deliver_reply(db, _acp().server.read_task(db, task_id), result, emit)
                 self._advance_sync_cursor(session)
-                return delivered
+                if cancelled.is_set() or delivered is None:
+                    return delivered
+                follow_up = self._maybe_follow_live_running_after_delivery(
+                    session,
+                    cancelled=cancelled,
+                    emit=emit,
+                    acp_session=acp_session,
+                )
+                if follow_up is None:
+                    return None if cancelled.is_set() else delivered
+                if emit:
+                    return follow_up
+                if delivered and follow_up:
+                    return f"{delivered}\n\n{follow_up}"
+                return follow_up or delivered
             live, is_cached, probe_error = self._probe_native_task_live(
                 session,
                 budget=15,
@@ -1745,6 +1818,7 @@ class SyncMixin:
                     cached_fallback=is_cached,
                 )
             live_messages = live.get("messages") or []
+            is_gap = bool(live.get("history_gap"))
             if live["status"] == "running":
                 return self._track_live_running_conversation(
                     session, cancelled, emit=emit, acp_session=acp_session, title=live.get("title")
@@ -1758,8 +1832,9 @@ class SyncMixin:
                     emit=emit,
                     acp_session=acp_session,
                     title=live.get("title"),
+                    is_history_gap=is_gap,
                 )
-            landed = self._prompt_landed_in_history(item, live_messages, partial_tail=bool(live.get("history_gap")))
+            landed = self._prompt_landed_in_history(item, live_messages, partial_tail=is_gap)
             if landed is False:
                 return self._auto_resend_or_continue(
                     session,
@@ -1782,7 +1857,13 @@ class SyncMixin:
                     title=live.get("title"),
                     tail_preview=self._tail_preview_from_messages(live_messages),
                 )
-            delivered_delta = self._deliver_stored_delta(session, emit=emit, empty_message=None)
+            delivered_delta = self._deliver_stored_delta(
+                session,
+                emit=emit,
+                empty_message=None,
+                live_messages=live_messages,
+                is_history_gap=is_gap,
+            )
             if delivered_delta is not None:
                 return delivered_delta
             if landed is True:
@@ -1790,8 +1871,8 @@ class SyncMixin:
             return self._format_sync_diagnostic_zh(
                 title=live.get("title"),
                 task_id=task_id,
-                live_status="ready",
-                landed=landed,
+                live_status="history_gap" if is_gap else "ready",
+                landed="unknown" if landed is None else landed,
                 tail_preview=self._tail_preview_from_messages(live_messages),
                 next_cmd="可发送 `/sync tail` 查看最新对话内容，或发送 `/sync retry` 手动重试。",
             )

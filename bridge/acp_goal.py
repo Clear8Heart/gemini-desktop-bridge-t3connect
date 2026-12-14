@@ -38,10 +38,10 @@ _GOAL_STATUS_ZH = {
 }
 
 _STATUS_TAG_RE = re.compile(
-    r"(?im)^\s*\[GOAL_STATUS:\s*(COMPLETE|BLOCKED|CONTINUE)(?:\s*:\s*([^\]]*))?\]\s*$"
+    r"(?im)^\s*`?\\?\[GOAL\\?_STATUS:\s*(COMPLETE|BLOCKED|CONTINUE)(?:\s*:\s*([^\n\]]*?))?\\?\]`?\s*$"
 )
 _STATUS_TAG_INLINE_RE = re.compile(
-    r"(?i)\[GOAL_STATUS:\s*(COMPLETE|BLOCKED|CONTINUE)(?:\s*:\s*([^\]]*))?\]"
+    r"(?i)`?\\?\[GOAL\\?_STATUS:\s*(COMPLETE|BLOCKED|CONTINUE)(?:\s*:\s*([^\n\]]*?))?\\?\]`?"
 )
 _T3_CONTEXT_BLOCK_RE = re.compile(r'(?ms)\n*<t3_context\b[^>]*>.*?</t3_context>\s*')
 _T3_ATTACHMENT_LINE_RE = re.compile(
@@ -163,7 +163,7 @@ def evaluate_turn_reply(text: str):
         return ("unmarked", "")
     last = matches[-1]
     kind = last.group(1).lower()
-    detail = (last.group(2) or "").strip()
+    detail = re.sub(r"\\([\[\]_\\])", r"\1", (last.group(2) or "")).strip()
     return (kind, detail)
 
 

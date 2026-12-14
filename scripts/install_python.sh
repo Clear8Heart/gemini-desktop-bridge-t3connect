@@ -51,6 +51,81 @@ verify_bridge() {
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}' |
     "$directory/acp.py" |
     /usr/bin/python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["result"]["agentInfo"]["name"] != "gemini-desktop-bridge")'
+  "$directory/acp.py" --node-status |
+    /usr/bin/python3 -c 'import json, sys; d = json.load(sys.stdin); sys.exit(0 if isinstance(d, dict) and "ready" in d else 1)'
+  /usr/bin/python3 - "$directory" <<'PY'
+import ast, os, sys
+
+root = sys.argv[1]
+py_files = sorted(f for f in os.listdir(root) if f.endswith(".py"))
+mod_names = {os.path.splitext(f)[0] for f in py_files}
+exports = {}
+trees = {}
+
+
+def collect_defs(stmts, bag):
+    for node in stmts:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bag.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    bag.add(t.id)
+                elif isinstance(t, (ast.Tuple, ast.List)):
+                    for elt in t.elts:
+                        if isinstance(elt, ast.Name):
+                            bag.add(elt.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            bag.add(node.target.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bag.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    bag.add(alias.asname or alias.name)
+        elif isinstance(node, ast.If):
+            collect_defs(node.body, bag)
+            collect_defs(node.orelse, bag)
+        elif isinstance(node, ast.Try):
+            collect_defs(node.body, bag)
+            for h in node.handlers:
+                collect_defs(h.body, bag)
+            collect_defs(node.orelse, bag)
+            collect_defs(node.finalbody, bag)
+
+
+for f in py_files:
+    m = os.path.splitext(f)[0]
+    with open(os.path.join(root, f), encoding="utf-8") as fh:
+        tree = ast.parse(fh.read(), filename=f)
+    trees[m] = tree
+    bag = set()
+    collect_defs(tree.body, bag)
+    exports[m] = bag
+
+errors = []
+for m, tree in trees.items():
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name in mod_names:
+                    aliases[a.asname or a.name] = a.name
+        elif isinstance(node, ast.ImportFrom) and node.module in mod_names:
+            for a in node.names:
+                if a.name != "*" and a.name not in exports[node.module]:
+                    errors.append(f"{m}.py:{node.lineno}: from {node.module} import {a.name} (missing)")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            target_mod = aliases.get(node.value.id)
+            if target_mod and not (node.attr.startswith("__") and node.attr.endswith("__")) and node.attr not in exports[target_mod]:
+                errors.append(f"{m}.py:{node.lineno}: {target_mod}.{node.attr} (missing)")
+
+if errors:
+    sys.stderr.write("Cross-module verification failed:\n" + "\n".join(errors) + "\n")
+    sys.exit(1)
+PY
   "$directory/acp_pool.py" --help >/dev/null
   "$directory/remote_acp.py" --help >/dev/null
   "$directory/doctor.py" --help >/dev/null

@@ -877,6 +877,123 @@ class SyncRedesignTests(unittest.TestCase):
         self.assertEqual(emitted2, ["第二条已完成回复。"])
         track_mock2.assert_not_called()
 
+    def test_sync_never_blind_resends_not_submitted_when_landed_or_history_gap_unknown(self):
+        # Case A: latest status=not_submitted, but prompt actually landed in live history -> must NOT resend!
+        msgs = [
+            {"role": "user", "text": "执行最终汇总"},
+            {"role": "assistant", "text": "汇总已完成。"},
+        ]
+        bid = self._seed_binding(messages=msgs, sync_cursor=[])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-ns-landed",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "not_submitted",
+                "prompt_text": "执行最终汇总",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+        live_ready = {"binding_id": bid, "title": "测试任务", "status": "ready", "messages": msgs}
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=live_ready), \
+             mock.patch.object(server, "call") as submit_mock:
+            out = agent.sync(bid, threading.Event())
+        submit_mock.assert_not_called()
+        self.assertIn("汇总已完成。", out)
+
+        # Case B: latest status=not_submitted + history_gap where prompt scrolled out (matches=0) ->
+        # _prompt_landed_in_history(partial_tail=True) MUST return None (unknown) and refuse blind resend!
+        bid2 = self._seed_binding(
+            binding_id="gemini-" + "c" * 24,
+            messages=[{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}],
+            sync_cursor=[{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}],
+        )
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-ns-gap",
+                "binding_id": bid2,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "not_submitted",
+                "prompt_text": "新请求已滚出可视窗口",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+        gap_ready = {
+            "binding_id": bid2,
+            "title": "长对话",
+            "status": "history_gap",
+            "live_status": "ready",
+            "live_visible_messages": [{"role": "assistant", "text": "旧回复"}],
+            "messages": [{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}],
+        }
+        with mock.patch.object(server, "read_conversation", return_value=gap_ready), \
+             mock.patch.object(server, "call") as submit_mock2:
+            out2 = agent.sync(bid2, threading.Event())
+        submit_mock2.assert_not_called()
+        self.assertIn("已拒绝盲目重发", out2)
+
+        # Case C: sync_task(not_submitted) under history_gap with unseen visible reply delivers reply without resending
+        gap_ready_with_reply = {
+            "binding_id": bid2,
+            "title": "长对话",
+            "status": "history_gap",
+            "live_status": "ready",
+            "live_visible_messages": [
+                {"role": "assistant", "text": "旧回复"},
+                {"role": "assistant", "text": "局部窗口里的新回复"},
+            ],
+            "messages": [{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}],
+        }
+        with mock.patch.object(server, "read_conversation", return_value=gap_ready_with_reply), \
+             mock.patch.object(server, "call") as submit_mock3:
+            out3 = agent.sync_task(bid2, "acp-ns-gap", threading.Event())
+        submit_mock3.assert_not_called()
+        self.assertIn("局部窗口里的新回复", out3)
+
+    def test_sync_task_unconfirmed_bound_failure_follows_live_running_after_delivery(self):
+        bid = self._seed_binding(binding_id="gemini-" + "d" * 24)
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-unc-1",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "prompt_text": "核对上一轮结果",
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+        emitted = []
+        agent = acp.Agent()
+
+        def fake_get_result(task_id, **kwargs):
+            with server.journal() as db:
+                rec = server.read_task(db, task_id)
+                rec["status"] = "completed"
+                rec["reply"] = "补回的旧轮回复。"
+                server.save(db, rec)
+            return {"task_id": task_id, "status": "completed", "reply": "补回的旧轮回复。", "binding_id": bid}
+
+        def fake_track(binding_id, cancelled, *, emit=None, acp_session=None, title=None):
+            if emit:
+                emit("新轮追踪回复。")
+            return "" if emit else "新轮追踪回复。"
+
+        with (
+            mock.patch.object(server, "get_result", side_effect=fake_get_result),
+            mock.patch.object(agent, "_read_conversation_with_retry", return_value=({"status": "running", "title": "测试", "messages": []}, None)),
+            mock.patch.object(agent, "_track_live_running_conversation", side_effect=fake_track) as track_mock,
+        ):
+            res = agent.sync(bid, threading.Event(), emit=emitted.append, acp_session=bid)
+        self.assertEqual(res, "")
+        self.assertEqual(emitted, ["补回的旧轮回复。", "新轮追踪回复。"])
+        track_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
