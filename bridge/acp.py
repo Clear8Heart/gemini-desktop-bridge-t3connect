@@ -2145,7 +2145,13 @@ class Agent:
         """Read live Gemini conversation state with short backoff retries on transient busy/switch states."""
         last_live = None
         last_err = None
-        transient_statuses = {"helper_busy", "not_selected", "helper_timeout"}
+        transient_statuses = {
+            "helper_busy",
+            "not_selected",
+            "conversation_not_selected",
+            "submission_pending",
+            "helper_timeout",
+        }
         for attempt in range(retries + 1):
             if cancelled and cancelled.is_set():
                 return last_live, last_err
@@ -2164,8 +2170,10 @@ class Agent:
                     return live, None
             except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
                 last_err = str(err)
+                st = None
             if attempt < retries:
-                delay = 2.0 * (attempt + 1)
+                base_delay = 3.0 if st == "submission_pending" else 2.0
+                delay = base_delay * (attempt + 1)
                 if cancelled:
                     if cancelled.wait(delay):
                         return last_live, last_err

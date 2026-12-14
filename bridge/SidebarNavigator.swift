@@ -600,14 +600,14 @@ extension Gemini {
             } as Bool
         }
         do {
-            let selectionWait: TimeInterval = request.action == "submit" ? 6
-                : ((request.action == "query" || request.allowUnlabelledLookup == true) ? 20 : 12)
+            let selectionWait: TimeInterval = request.action == "submit" ? 5
+                : ((request.action == "query" || request.allowUnlabelledLookup == true) ? 8 : 6)
             try switchToTarget(in: main, seconds: selectionWait)
-        } catch let error as BridgeError where request.action == "submit" && error.code == code {
+        } catch let error as BridgeError where (request.action == "submit" || request.allowUnlabelledLookup == true) && error.code == code {
             try activateGemini()
             let current = try focusMainWindow()
             if !isSelected(id, in: current) {
-                try switchToTarget(in: current, seconds: 120)
+                try switchToTarget(in: current, seconds: 8)
             }
         }
     }
@@ -711,12 +711,28 @@ extension Gemini {
                 try selectTaskForTracking(id, in: main)
             }
         }
-        guard let main = mainWindow(), let selected = selectedConversation(main) else {
+        guard let main = mainWindow() else {
             throw BridgeError("conversation_not_selected", "Open the Gemini task and leave its sidebar visible.")
         }
-        let id = label(selected, "AXIdentifier")
-        if let expected = request.nativeConversationID, expected != id {
-            return ["status": "not_selected", "detail": "Gemini switched away from the bound task before it could be read."]
+        let selected = selectedConversation(main)
+        let id: String
+        let sidebarStatus: SidebarTaskStatus
+        if let selected {
+            id = label(selected, "AXIdentifier")
+            if let expected = request.nativeConversationID, expected != id {
+                return ["status": "not_selected", "detail": "Gemini switched away from the bound task before it could be read."]
+            }
+            sidebarStatus = SidebarTaskStatus(description: label(selected, "AXDescription"))
+        } else if let expected = request.nativeConversationID {
+            let expectedTitle = normalizedSidebarTitle((request.conversationTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+            let winTitle = normalizedWindowTitle(label(main))
+            guard !expectedTitle.isEmpty && !winTitle.isEmpty && winTitle == expectedTitle else {
+                throw BridgeError("conversation_not_selected", "Open the Gemini task and leave its sidebar visible.")
+            }
+            id = expected
+            sidebarStatus = SidebarTaskStatus(description: "")
+        } else {
+            throw BridgeError("conversation_not_selected", "Open the Gemini task and leave its sidebar visible.")
         }
         let visiblePairs = nodesWithRoles(main, skipRows: true, deadline: request.deadline, interrupted: shouldYield)
         let visible = visiblePairs.map { $0.0 }
@@ -728,7 +744,6 @@ extension Gemini {
             throw BridgeError("task_mode_unverified", "Select a native Gemini task with a visible task composer before binding.")
         }
         let running = visiblePairs.contains { $0.1 == "AXButton" && label($0.0, "AXIdentifier") == "stop_button" }
-        let sidebarStatus = SidebarTaskStatus(description: label(selected, "AXDescription"))
         let windowTitle = label(main).replacingOccurrences(of: "^Gemini - ", with: "", options: .regularExpression)
         var waitingForInput = false
         var lastRowFailure: [String: Any]? = nil

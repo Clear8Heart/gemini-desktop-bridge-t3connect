@@ -918,9 +918,9 @@ extension Gemini {
             return button(candidates, ["stop_button"]) != nil
         }
         if hasStopButton(in: beforeControls) {
-            // A long Gemini turn can still be streaming while the bridge has no task to
-            // track. Wait for it to finish instead of failing the new message outright.
-            let idleSeconds = min(600, max(0, request.deadline - Date().timeIntervalSince1970 - 5))
+            // Do not monopolize the shared UI worker waiting on a long streaming turn;
+            // allow only a brief grace period before returning composer_busy so other sessions can run.
+            let idleSeconds = min(2.0, max(0, request.deadline - Date().timeIntervalSince1970 - 3))
             _ = try? waitFor("composer_busy", "Gemini is still running in the target conversation.",
                              seconds: idleSeconds) {
                 let latest = self.pickerControls(in: main)

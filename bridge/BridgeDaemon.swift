@@ -284,6 +284,7 @@ final class BridgeDaemon {
     private var inFlightQuery: (convID: String, identity: QueryIdentity, job: ClientRequest)?
     private var lastActiveConvID: String?
     private var consecutiveLocalityHits = 0
+    private var consecutiveLocalityElapsedMs = 0
     private var activeHandlers = 0
     private var axEventPending = false
     private var lastAXWakeAt: TimeInterval = 0
@@ -1600,7 +1601,7 @@ final class BridgeDaemon {
                 completedQueryIndex = nil
             }
             let yieldCompletedForFairAllow = lastJobWasCompletedRead && allowPreemptsNormal && sinceAllow >= 2.0
-            let leaseActive = lastActiveConvID != nil && consecutiveLocalityHits < 3
+            let leaseActive = lastActiveConvID != nil && consecutiveLocalityHits < 3 && consecutiveLocalityElapsedMs < 6000
             if !highPriorityQueue.isEmpty {
                 let topRank = Self.highPriorityRank(highPriorityQueue[0].request.action)
                 if let preferredConv = lastActiveConvID, leaseActive, topRank > 0,
@@ -1610,12 +1611,21 @@ final class BridgeDaemon {
                    }) {
                     nextJob = highPriorityQueue.remove(at: localHighIdx)
                     consecutiveLocalityHits += 1
+                } else if let prevConv = lastActiveConvID, !leaseActive, topRank > 0,
+                          let otherHighIdx = highPriorityQueue.firstIndex(where: {
+                              Self.highPriorityRank($0.request.action) == topRank
+                              && $0.request.conversationID.map(canonicalKey) != prevConv
+                          }) {
+                    nextJob = highPriorityQueue.remove(at: otherHighIdx)
+                    consecutiveLocalityHits = 0
+                    consecutiveLocalityElapsedMs = 0
                 } else {
                     nextJob = highPriorityQueue.removeFirst()
                     if nextJob?.request.conversationID.map(canonicalKey) == lastActiveConvID {
                         consecutiveLocalityHits += 1
                     } else {
                         consecutiveLocalityHits = 0
+                        consecutiveLocalityElapsedMs = 0
                     }
                 }
                 isHigh = true
@@ -1629,15 +1639,22 @@ final class BridgeDaemon {
                     consecutiveLocalityHits += 1
                 } else {
                     consecutiveLocalityHits = 0
+                    consecutiveLocalityElapsedMs = 0
                 }
             } else if !normalQueue.isEmpty && !draining && !holdNormalForAllow && !allowPreemptsNormal {
                 if let preferredConv = lastActiveConvID, leaseActive,
                    let localIdx = normalQueue.firstIndex(where: { $0.request.conversationID.map(canonicalKey) == preferredConv }) {
                     nextJob = normalQueue.remove(at: localIdx)
                     consecutiveLocalityHits += 1
+                } else if let prevConv = lastActiveConvID, !leaseActive,
+                          let otherIdx = normalQueue.firstIndex(where: { $0.request.conversationID.map(canonicalKey) != prevConv }) {
+                    nextJob = normalQueue.remove(at: otherIdx)
+                    consecutiveLocalityHits = 0
+                    consecutiveLocalityElapsedMs = 0
                 } else {
                     nextJob = normalQueue.removeFirst()
                     consecutiveLocalityHits = 0
+                    consecutiveLocalityElapsedMs = 0
                 }
             } else if !draining && !holdNormalForAllow && !allowPreemptsNormal,
                       let watchJob = nextDueWatchJobLocked(now: Date().timeIntervalSince1970, accelerated: diagComplete) {
@@ -1647,6 +1664,7 @@ final class BridgeDaemon {
                     consecutiveLocalityHits += 1
                 } else {
                     consecutiveLocalityHits = 0
+                    consecutiveLocalityElapsedMs = 0
                 }
             } else if !allowPreemptsNormal && !draining {
                 let waitSecs = max(allowInterval - sinceAllow, backoffRemaining)
@@ -1725,7 +1743,13 @@ final class BridgeDaemon {
                     allowActionVersion = allow.actionCount
                 }
                 if let rawConvID = job.request.conversationID {
-                    lastActiveConvID = canonicalKey(rawConvID)
+                    let convKey = canonicalKey(rawConvID)
+                    if convKey == lastActiveConvID {
+                        consecutiveLocalityElapsedMs += jobElapsedMs
+                    } else {
+                        lastActiveConvID = convKey
+                        consecutiveLocalityElapsedMs = jobElapsedMs
+                    }
                 }
                 if isCompletedRead, let rawConvID = job.request.conversationID,
                    let convID = canonicalConversationID(rawConvID) {
@@ -1951,6 +1975,28 @@ final class BridgeDaemon {
         defer { flock(lockFD, LOCK_UN) }
 
         var effectiveRequest = job.request
+        let jobConvKey = effectiveRequest.conversationID.map(canonicalKey)
+        condition.lock()
+        let otherSessionWaiting = highPriorityQueue.contains(where: { $0.request.conversationID.map(canonicalKey) != jobConvKey })
+            || normalQueue.contains(where: { $0.request.conversationID.map(canonicalKey) != jobConvKey })
+        condition.unlock()
+        let sliceNow = Date().timeIntervalSince1970
+        let maxSliceSeconds: TimeInterval?
+        switch effectiveRequest.action {
+        case "query", "snapshot", "select":
+            maxSliceSeconds = otherSessionWaiting ? 6.0 : 10.0
+        case "submit":
+            if (effectiveRequest.files ?? []).isEmpty {
+                maxSliceSeconds = otherSessionWaiting ? 12.0 : 18.0
+            } else {
+                maxSliceSeconds = 45.0
+            }
+        default:
+            maxSliceSeconds = nil
+        }
+        if let maxSliceSeconds {
+            effectiveRequest.deadline = min(effectiveRequest.deadline, sliceNow + maxSliceSeconds)
+        }
         if effectiveRequest.action == "submit",
            effectiveRequest.skipBaselineScan == nil,
            let rawConvID = effectiveRequest.conversationID, !rawConvID.isEmpty,
