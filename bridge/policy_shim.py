@@ -843,7 +843,7 @@ def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
     if compact:
         return (
             "[本机工具] 沿用首轮规则：用 ```tool_call 代码块包裹 JSON；"
-            "执行本机命令用 task(task=\"sh.exec\", body=\"<UTF-8 base64>\")；"
+            "执行本机命令优先用 task(task=\"sh.exec\", body=\"<UTF-8 base64>\")（本机也配有 terminal MCP 可作备用）；"
             "写代码文件优先用 write_file 的 content_b64 参数。\n"
         )
     try:
@@ -862,7 +862,7 @@ def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
         "```",
         f"task(任务:{'/'.join(task_ids) if task_ids else '无'}; "
         f"目标:{'/'.join(targets) if targets else '无'})",
-        "- 执行本机 shell 命令（如 node --check、测试、CLI）请调用 task：{\"name\":\"task\",\"arguments\":{\"task\":\"sh.exec\",\"body\":\"<命令的UTF-8 base64>\"}}（长命令可拆 body2~body4，可选 timeout 秒）",
+        "- 执行本机 shell 命令（如 node --check、测试、CLI）优先调用 task：{\"name\":\"task\",\"arguments\":{\"task\":\"sh.exec\",\"body\":\"<命令的UTF-8 base64>\"}}（长命令可拆 body2~body4，可选 timeout 秒）；若当前会话同时挂载了原生 terminal MCP，仅在交互式/特殊场景下作为备用",
         "read_file | write_file(支持 content 或 content_b64，写代码/大文件优先 content_b64) | list_directory | search_files（限主目录与 /tmp）",
     ]
     return "\n".join(lines) + "\n"
