@@ -509,6 +509,155 @@ class SyncRedesignTests(unittest.TestCase):
         self.assertLess(pos_attn, pos_run)
         self.assertLess(pos_run, pos_done)
 
+    # 14. /sync enters running state and queues on transient submission_pending / BridgeBusy, then auto-resends
+    def test_sync_queues_in_running_state_on_busy_window_and_auto_resends(self):
+        binding = self._seed_binding(messages=[{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-busy-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "prompt_text": "排队后补发我",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        frames = []
+        agent = acp.Agent(frames.append)
+        live_ready = {
+            "binding_id": binding,
+            "title": "测试任务",
+            "status": "ready",
+            "messages": [{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}],
+        }
+        read_seq = [
+            {"status": "submission_pending"},
+            server.BridgeBusy("window busy"),
+            live_ready,
+        ]
+        submitted_calls = []
+
+        def fake_read(*args, **kwargs):
+            nxt = read_seq.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        def fake_call(name, args, **kwargs):
+            submitted_calls.append((name, args))
+            return {"task_id": args["task_id"], "status": "completed", "reply": "排队后成功执行！", "binding_id": binding}
+
+        with mock.patch.object(server, "get_result", return_value={"status": "task_failed", "code": "submission_unconfirmed"}), \
+             mock.patch.object(server, "read_conversation", side_effect=fake_read), \
+             mock.patch.object(server, "call", side_effect=fake_call), \
+             mock.patch("threading.Event.wait", return_value=False):
+            result = agent.sync(binding, threading.Event(), acp_session="acp-sess-1")
+
+        self.assertEqual(result, "排队后成功执行！")
+        self.assertEqual(len(submitted_calls), 1)
+        self.assertEqual(submitted_calls[0][1]["message"], "排队后补发我")
+        updates = [f["params"]["update"] for f in frames if f.get("method") == "session/update"]
+        self.assertTrue(any(u.get("sessionUpdate") == "tool_call" and u.get("status") == "in_progress" for u in updates))
+        self.assertTrue(any(u.get("sessionUpdate") == "tool_call_update" and u.get("status") == "completed" for u in updates))
+
+    # 15. /sync delivers unsynced reply directly when unconfirmed_bound_failure actually landed & completed
+    def test_sync_unconfirmed_failure_delivers_landed_reply_directly(self):
+        msgs = [
+            {"role": "user", "text": "旧消息"},
+            {"role": "assistant", "text": "旧回复"},
+            {"role": "user", "text": "实际已落地"},
+            {"role": "assistant", "text": "Gemini 已经给出完整答复"},
+        ]
+        binding = self._seed_binding(messages=msgs, sync_cursor=msgs[:2])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-landed-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "prompt_text": "实际已落地",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        live_ready = {"binding_id": binding, "title": "测试任务", "status": "ready", "messages": msgs}
+        agent = acp.Agent()
+        with mock.patch.object(server, "get_result", return_value={"status": "task_failed", "code": "submission_unconfirmed"}), \
+             mock.patch.object(server, "read_conversation", return_value=live_ready), \
+             mock.patch.object(server, "call") as submit_mock:
+            result = agent.sync(binding, threading.Event())
+
+        submit_mock.assert_not_called()
+        self.assertIn("Gemini 已经给出完整答复", result)
+        self.assertNotIn("同步诊断", result)
+
+    # 16. Periodic watch-daemon reconciliation: recovers unconfirmed failures (bounded) & syncs WatchHub deltas
+    def test_reconcile_bound_sessions_recovers_failures_and_syncs_watchhub_delta(self):
+        now = time.time()
+        b_fail = self._seed_binding(
+            binding_id="gemini-" + "f" * 24,
+            conv_id="sidebar.conversation.c_fail",
+            title="失败待对齐",
+            messages=[{"role": "user", "text": "old"}],
+            sync_cursor=[{"role": "user", "text": "old"}],
+        )
+        b_delta = self._seed_binding(
+            binding_id="gemini-" + "d" * 24,
+            conv_id="sidebar.conversation.c_delta",
+            title="有新回复",
+            messages=[{"role": "user", "text": "hi"}],
+            sync_cursor=[{"role": "user", "text": "hi"}],
+        )
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-rec-1",
+                "binding_id": b_fail,
+                "conversation_id": "sidebar.conversation.c_fail",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "submitted_at": now - 60,
+                "expires_at": now + 300,
+            })
+        server.DAEMON_SOCK.touch()
+
+        def fake_watch_snap(cid, **kwargs):
+            if cid == "sidebar.conversation.c_delta":
+                return {
+                    "status": "ready",
+                    "payload": {
+                        "status": "ready",
+                        "messages": [
+                            {"role": "user", "text": "hi"},
+                            {"role": "assistant", "text": "WatchHub 新回复"},
+                        ],
+                    },
+                }
+            return None
+
+        reconcile_state = {}
+        with mock.patch.object(server, "invoke_daemon", return_value={"status": "ready", "queued": 0, "ax_backoff_s": 0}), \
+             mock.patch.object(server, "daemon_watch_snapshot", side_effect=fake_watch_snap), \
+             mock.patch.object(acp, "_bridge_locks_busy", return_value=False), \
+             mock.patch.object(acp, "t3_status", return_value={"running": False, "t3_status": "idle"}), \
+             mock.patch.object(acp, "run_t3_cli") as cli_mock, \
+             mock.patch.object(acp, "watch_once", return_value="changed") as watch_mock:
+            acp.reconcile_bound_sessions(reconcile_state, now)
+            # Immediate second call within cooldown must be skipped
+            acp.reconcile_bound_sessions(reconcile_state, now + 10)
+            # After cooldown (attempt #2), b_fail dispatches once more; attempt #3 is capped
+            acp.reconcile_bound_sessions(reconcile_state, now + 130)
+            acp.reconcile_bound_sessions(reconcile_state, now + 300)
+
+        self.assertEqual(cli_mock.call_count, 2)
+        self.assertEqual(cli_mock.call_args.args, ("thread", "send", acp.THREAD_PREFIX + b_fail, "/sync"))
+        self.assertGreaterEqual(watch_mock.call_count, 1)
+        self.assertEqual(watch_mock.call_args_list[0].args, (b_delta,))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ import acp_errors
 import acp_skills
 import acp_sync
 import acp_watch
+import bridge_gate
 import host_adapter
 import server
 import t3_adapter
@@ -422,6 +423,245 @@ def _bridge_locks_busy():
         except OSError:
             continue
     return False
+
+
+def node_status(*, with_bindings=False, find_session=None):
+    """Return fast, non-intrusive node readiness, idle/load metrics, and optional binding index."""
+    now = time.time()
+    raw_ping = None
+    try:
+        raw_ping = server.daemon_ping(timeout=0.8)
+    except Exception:
+        raw_ping = None
+    probe = bridge_gate.probe_daemon_readiness(lambda timeout=0.8: raw_ping)
+    daemon_alive = bool(probe.get("daemon_alive"))
+    block_reason = probe.get("block_reason")
+    daemon_queued = int(probe.get("queued") or 0)
+    if daemon_alive and not block_reason and isinstance(raw_ping, dict):
+        if raw_ping.get("allow") == "accessibility_required":
+            block_reason = "accessibility_required"
+    if daemon_alive and not block_reason:
+        try:
+            gate_state = server._read_gemini_mcp_gate_state()
+            if gate_state is not None:
+                expect_custom = server._has_custom_local_mcp_servers()
+                block_reason = server._mcp_gate_block_reason(gate_state, now, expect_custom)
+        except Exception:
+            pass
+
+    locks_busy = _bridge_locks_busy()
+    active_tasks = 0
+    active_sessions = []
+    bindings_count = 0
+    bindings_summary = []
+    matched_session = None
+
+    with server.read_journal() as db:
+        if db is not None:
+            tables = {
+                row[0]
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "task" in tables:
+                rows = db.execute(
+                    "SELECT item, active FROM task WHERE active = 1 OR json_extract(item, '$.status') IN "
+                    "('running', 'submission_unknown', 'attention_required', 'queued', 'starting')"
+                ).fetchall()
+                for raw, active_flag in rows:
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    status = item.get("status")
+                    expires_at = float(item.get("expires_at") or 0.0)
+                    if status in {"completed", "failed", "task_failed", "not_submitted", "cancelled", "timed_out"}:
+                        continue
+                    if not active_flag and expires_at and expires_at <= now:
+                        continue
+                    active_tasks += 1
+                    sess = item.get("binding_id") or item.get("acp_session") or item.get("task_id")
+                    if sess and sess not in active_sessions:
+                        active_sessions.append(sess)
+            if "conversation" in tables:
+                conv_rows = db.execute("SELECT item FROM conversation").fetchall()
+                bindings_count = len(conv_rows)
+                for (raw,) in conv_rows:
+                    try:
+                        conv = json.loads(raw)
+                    except ValueError:
+                        continue
+                    bid = conv.get("binding_id")
+                    cid = conv.get("conversation_id")
+                    if with_bindings and bid:
+                        bindings_summary.append({
+                            "binding_id": bid,
+                            "conversation_id": cid,
+                            "title": conv.get("title") or "",
+                            "updated_at": float(conv.get("updated_at") or 0.0),
+                            "t3_thread_id": conv.get("t3_thread_id"),
+                        })
+                    if find_session and matched_session is None and find_session in {bid, cid}:
+                        matched_session = {
+                            "found": True,
+                            "binding_id": bid,
+                            "conversation_id": cid,
+                            "title": conv.get("title") or "",
+                            "updated_at": float(conv.get("updated_at") or 0.0),
+                            "acp_session": None,
+                        }
+            if find_session and matched_session is None and "task" in tables:
+                row = db.execute(
+                    "SELECT item FROM task WHERE json_extract(item, '$.acp_session')=? "
+                    "OR json_extract(item, '$.binding_id')=? "
+                    "OR json_extract(item, '$.conversation_id')=? "
+                    "ORDER BY json_extract(item, '$.updated_at') DESC LIMIT 1",
+                    (find_session, find_session, find_session),
+                ).fetchone()
+                if row is not None:
+                    try:
+                        task_item = json.loads(row[0])
+                        bid = task_item.get("binding_id")
+                        cid = task_item.get("conversation_id")
+                        title = ""
+                        if bid and "conversation" in tables:
+                            crow = db.execute("SELECT item FROM conversation WHERE id=?", (bid,)).fetchone()
+                            if crow:
+                                title = (json.loads(crow[0]).get("title") or "")
+                        matched_session = {
+                            "found": True,
+                            "binding_id": bid,
+                            "conversation_id": cid,
+                            "title": title,
+                            "updated_at": float(task_item.get("updated_at") or 0.0),
+                            "acp_session": task_item.get("acp_session"),
+                            "task_status": task_item.get("status"),
+                        }
+                    except ValueError:
+                        pass
+
+    ready = bool(daemon_alive and not block_reason)
+    idle = bool(ready and active_tasks == 0 and not locks_busy and daemon_queued == 0)
+    load_score = None if not ready else (
+        0 if idle else active_tasks * 100 + (50 if locks_busy else 0) + daemon_queued * 10
+    )
+    payload = {
+        "hostname": os.uname().nodename,
+        "timestamp": now,
+        "daemon_alive": daemon_alive,
+        "block_reason": block_reason,
+        "ready": ready,
+        "idle": idle,
+        "active_tasks": active_tasks,
+        "active_sessions": active_sessions,
+        "locks_busy": locks_busy,
+        "daemon_queued": daemon_queued,
+        "load_score": load_score,
+        "bindings_count": bindings_count,
+    }
+    if with_bindings:
+        bindings_summary.sort(key=lambda entry: entry.get("updated_at", 0.0), reverse=True)
+        payload["bindings"] = bindings_summary
+    if find_session is not None:
+        payload["matched_session"] = matched_session or {"found": False}
+    return payload
+
+
+def export_bindings(*, since=0.0, binding_id=None):
+    """Export conversation binding records from local tasks.sqlite3 for same-account sync."""
+    items = []
+    with server.read_journal() as db:
+        if db is None:
+            return {"bindings": []}
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").fetchone():
+            return {"bindings": []}
+        if binding_id:
+            row = db.execute("SELECT item FROM conversation WHERE id=?", (binding_id,)).fetchone()
+            rows = [row] if row else []
+        else:
+            rows = db.execute("SELECT item FROM conversation").fetchall()
+        for (raw,) in rows:
+            try:
+                item = json.loads(raw)
+            except ValueError:
+                continue
+            if since and float(item.get("updated_at") or 0.0) < since:
+                continue
+            items.append(item)
+    items.sort(key=lambda entry: float(entry.get("updated_at") or 0.0), reverse=True)
+    return {"bindings": items}
+
+
+def import_bindings(payload):
+    """Idempotently merge synced conversation bindings from a peer node into local tasks.sqlite3."""
+    if isinstance(payload, dict) and isinstance(payload.get("bindings"), list):
+        incoming_list = payload["bindings"]
+    elif isinstance(payload, dict) and payload.get("binding_id"):
+        incoming_list = [payload]
+    elif isinstance(payload, list):
+        incoming_list = payload
+    else:
+        raise ValueError("Invalid bindings payload; expected {'bindings': [...]}.")
+
+    imported = 0
+    updated = 0
+    skipped = 0
+    with server.journal(wait_seconds=4) as db:
+        for entry in incoming_list:
+            if not isinstance(entry, dict):
+                skipped += 1
+                continue
+            bid = entry.get("binding_id")
+            cid = entry.get("conversation_id")
+            if not isinstance(bid, str) or not BINDING_ID.fullmatch(bid) or not isinstance(cid, str) or not cid:
+                skipped += 1
+                continue
+            row = db.execute("SELECT item FROM conversation WHERE id=?", (bid,)).fetchone()
+            if row is None:
+                normalized = dict(entry)
+                normalized.setdefault("title", "")
+                normalized.setdefault("messages", [])
+                normalized.setdefault("unreadable_rows", 0)
+                normalized.setdefault("updated_at", time.time())
+                server.journal_store.save_conversation(db, normalized)
+                imported += 1
+                continue
+            existing = json.loads(row[0])
+            merged = dict(existing)
+            changed = False
+            inc_updated = float(entry.get("updated_at") or 0.0)
+            cur_updated = float(existing.get("updated_at") or 0.0)
+            if entry.get("title") and (not existing.get("title") or inc_updated > cur_updated):
+                if merged.get("title") != entry["title"]:
+                    merged["title"] = entry["title"]
+                    changed = True
+            if isinstance(entry.get("conversation_id"), str) and entry["conversation_id"].startswith("sidebar.conversation."):
+                if merged.get("conversation_id") != entry["conversation_id"]:
+                    merged["conversation_id"] = entry["conversation_id"]
+                    changed = True
+            inc_msgs = entry.get("messages") if isinstance(entry.get("messages"), list) else []
+            cur_msgs = existing.get("messages") if isinstance(existing.get("messages"), list) else []
+            if inc_msgs and (len(inc_msgs) > len(cur_msgs) or (inc_updated > cur_updated and len(inc_msgs) >= len(cur_msgs))):
+                merged["messages"] = inc_msgs
+                changed = True
+            for thread_key in ("t3_thread_id",):
+                if entry.get(thread_key) and not merged.get(thread_key):
+                    merged[thread_key] = entry[thread_key]
+                    changed = True
+            inc_threads = entry.get("t3_thread_ids") if isinstance(entry.get("t3_thread_ids"), list) else []
+            cur_threads = merged.get("t3_thread_ids") if isinstance(merged.get("t3_thread_ids"), list) else []
+            combined_threads = list(dict.fromkeys([*cur_threads, *inc_threads]))
+            if combined_threads != cur_threads and combined_threads:
+                merged["t3_thread_ids"] = combined_threads
+                changed = True
+            if inc_updated > cur_updated:
+                merged["updated_at"] = inc_updated
+                changed = True
+            if changed:
+                server.journal_store.save_conversation(db, merged)
+                updated += 1
+            else:
+                skipped += 1
+    return {"imported": imported, "updated": updated, "skipped": skipped}
 
 
 def _remote_api_get(path, timeout=4.0):
@@ -2107,6 +2347,55 @@ def _dispatch_json_line(agent, line):
 def run():
     if sys.argv[1:] == ["--watch-daemon"]:
         return run_watch_daemon()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--node-status":
+        try:
+            args = sys.argv[2:]
+            with_bindings = False
+            find_session = None
+            idx = 0
+            while idx < len(args):
+                if args[idx] == "--with-bindings":
+                    with_bindings = True
+                    idx += 1
+                elif args[idx] == "--find-session" and idx + 1 < len(args):
+                    find_session = args[idx + 1]
+                    idx += 2
+                else:
+                    raise ValueError(f"Unknown --node-status argument: {args[idx]}")
+            server.send(node_status(with_bindings=with_bindings, find_session=find_session))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+    if len(sys.argv) >= 2 and sys.argv[1] == "--export-bindings":
+        try:
+            args = sys.argv[2:]
+            since = 0.0
+            binding_id = None
+            idx = 0
+            while idx < len(args):
+                if args[idx] == "--since" and idx + 1 < len(args):
+                    since = float(args[idx + 1])
+                    idx += 2
+                elif args[idx] == "--binding" and idx + 1 < len(args):
+                    binding_id = args[idx + 1]
+                    idx += 2
+                else:
+                    raise ValueError(f"Unknown --export-bindings argument: {args[idx]}")
+            server.send(export_bindings(since=since, binding_id=binding_id))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+    if sys.argv[1:] == ["--import-bindings"]:
+        try:
+            raw = sys.stdin.read()
+            payload = json.loads(raw) if raw.strip() else {"bindings": []}
+            server.send(import_bindings(payload))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            print(str(error), file=sys.stderr)
+            return 1
     if len(sys.argv) == 3 and sys.argv[1] == "--default-folder":
         try:
             server.send({"status": "ready", "default_shared_folder": server.set_default_shared_folder(sys.argv[2])})
@@ -2319,6 +2608,10 @@ def update_watch_schedule(session, *, checked_at, next_check_at, changed_at=None
 
 def reconcile_sidebar_bindings(sidebar_state, now):
     return acp_watch.reconcile_sidebar_bindings(sidebar_state, now, acp_mod=sys.modules[__name__])
+
+
+def reconcile_bound_sessions(reconcile_state, now):
+    return acp_watch.reconcile_bound_sessions(reconcile_state, now, acp_mod=sys.modules[__name__])
 
 
 def run_watch_daemon():

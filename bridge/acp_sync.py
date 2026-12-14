@@ -14,6 +14,16 @@ import uuid
 
 _ACP_MODULE = None
 
+TRANSIENT_SYNC_STATUSES = frozenset({
+    "helper_busy",
+    "window_busy",
+    "submission_pending",
+    "helper_timeout",
+    "read_yielded",
+    "ui_deadline",
+})
+SYNC_QUEUE_WAIT_SECONDS = 120.0
+
 
 def bind_acp_module(mod):
     """Bind the live acp module so tests monkeypatching acp.* take effect."""
@@ -163,6 +173,9 @@ class SyncMixin:
         use_watch_first=True,
         follow_sidebar=False,
         select_bound=False,
+        queue_wait_seconds=0.0,
+        cancelled=None,
+        acp_session=None,
     ):
         with _acp().server.read_journal() as db:
             try:
@@ -192,20 +205,58 @@ class SyncMixin:
                     return live, False, None
                 if snap.get("sidebar_status") in {"running", "generating"}:
                     return {**_acp().server.expose_conversation(conv, "running"), "messages": conv.get("messages", [])}, False, None
+        deadline = time.monotonic() + max(0.0, float(queue_wait_seconds or 0.0))
+        wait_tool = None
+        last_live = None
+        last_detail = "helper_timeout"
         try:
-            live = _acp().server.read_conversation(
-                binding_id,
-                follow_sidebar=follow_sidebar,
-                select_bound=select_bound,
-                budget=budget,
-                wait_seconds=1,
-            )
-        except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
-            return None, True, str(err)
-        if isinstance(live, dict) and live.get("status") in {"ready", "running"}:
-            return live, False, None
-        detail = (live.get("detail") or live.get("status")) if isinstance(live, dict) else "helper_timeout"
-        return live, True, detail
+            while True:
+                if cancelled and cancelled.is_set():
+                    return None, True, "cancelled"
+                try:
+                    live = _acp().server.read_conversation(
+                        binding_id,
+                        follow_sidebar=follow_sidebar,
+                        select_bound=select_bound,
+                        budget=budget,
+                        wait_seconds=4 if queue_wait_seconds > 0 else 1,
+                    )
+                    last_live = live
+                    st = live.get("status") if isinstance(live, dict) else None
+                    if st in {"ready", "running", "task_failed"}:
+                        return live, False, None
+                    last_detail = (live.get("detail") or st) if isinstance(live, dict) else "helper_timeout"
+                    is_transient = st in TRANSIENT_SYNC_STATUSES
+                except _acp().server.BridgeBusy as err:
+                    last_live = None
+                    last_detail = str(err)
+                    is_transient = True
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+                    return None, True, str(err)
+                if not is_transient or queue_wait_seconds <= 0 or time.monotonic() >= deadline:
+                    return last_live, True, last_detail
+                if acp_session and wait_tool is None:
+                    wait_tool = {"toolCallId": f"sync-queue-{uuid.uuid4().hex[:12]}", "kind": "other"}
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call",
+                        **wait_tool,
+                        "title": "窗口繁忙，正在排队核验并对齐 Gemini 会话…",
+                        "status": "in_progress",
+                    })
+                delay = min(2.5, max(0.2, deadline - time.monotonic()))
+                if cancelled:
+                    if cancelled.wait(delay):
+                        return None, True, "cancelled"
+                else:
+                    time.sleep(delay)
+        finally:
+            if acp_session and wait_tool is not None:
+                self.update(acp_session, {
+                    "sessionUpdate": "tool_call_update",
+                    **wait_tool,
+                    "title": "已完成 Gemini 窗口排队核验",
+                    "status": "completed",
+                })
 
     def _poll_task_with_elicitation(self, session, task_id, cancelled, *, emit=None, binding=None, cwd=None):
         deadline = time.monotonic() + _acp().server.MAX_TRACKING_SECONDS
@@ -349,45 +400,114 @@ class SyncMixin:
                 with self.state_lock:
                     self.elicitations.pop(input_request, None)
 
-    def _read_conversation_with_retry(self, session, *, cancelled=None, budget=None, wait_seconds=4, retries=2):
-        """Read live Gemini conversation state with short backoff retries on transient busy/switch states."""
+    def _read_conversation_with_retry(
+        self,
+        session,
+        *,
+        cancelled=None,
+        budget=None,
+        wait_seconds=4,
+        retries=2,
+        queue_wait_seconds=0.0,
+        acp_session=None,
+    ):
+        """Read live Gemini conversation state, queuing in running state when the window is transiently busy."""
         last_live = None
         last_err = None
-        transient_statuses = {
-            "helper_busy",
-            "not_selected",
-            "conversation_not_selected",
-            "submission_pending",
-            "helper_timeout",
-        }
-        for attempt in range(retries + 1):
-            if cancelled and cancelled.is_set():
-                return last_live, last_err
-            try:
-                live = _acp().server.read_conversation(
-                    session,
-                    follow_sidebar=True,
-                    select_bound=True,
-                    budget=budget or _acp().server.BOUND_READ_SECONDS,
-                    wait_seconds=wait_seconds,
-                )
-                last_live = live
-                last_err = None
-                st = live.get("status") if isinstance(live, dict) else None
-                if st not in transient_statuses:
-                    return live, None
-            except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
-                last_err = str(err)
-                st = None
-            if attempt < retries:
-                base_delay = 3.0 if st == "submission_pending" else 2.0
-                delay = base_delay * (attempt + 1)
+        use_queue = float(queue_wait_seconds or 0.0) > 0.0
+        deadline = time.monotonic() + max(0.0, float(queue_wait_seconds or 0.0))
+        wait_tool = None
+        attempt = 0
+        try:
+            while True:
+                if cancelled and cancelled.is_set():
+                    return last_live, last_err
+                try:
+                    live = _acp().server.read_conversation(
+                        session,
+                        follow_sidebar=True,
+                        select_bound=True,
+                        budget=budget or _acp().server.BOUND_READ_SECONDS,
+                        wait_seconds=wait_seconds,
+                    )
+                    last_live = live
+                    last_err = None
+                    st = live.get("status") if isinstance(live, dict) else None
+                    if st not in TRANSIENT_SYNC_STATUSES:
+                        return live, None
+                    is_transient = True
+                except _acp().server.BridgeBusy as err:
+                    last_err = str(err)
+                    st = None
+                    is_transient = True
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+                    last_err = str(err)
+                    st = None
+                    is_transient = False
+                if not is_transient:
+                    if not use_queue and attempt < retries:
+                        pass
+                    else:
+                        return last_live, last_err
+                if use_queue:
+                    if time.monotonic() >= deadline:
+                        return last_live, last_err
+                    if acp_session and wait_tool is None:
+                        wait_tool = {"toolCallId": f"sync-queue-{uuid.uuid4().hex[:12]}", "kind": "other"}
+                        self.update(acp_session, {
+                            "sessionUpdate": "tool_call",
+                            **wait_tool,
+                            "title": "窗口繁忙，正在排队读取并对齐 Gemini 会话…",
+                            "status": "in_progress",
+                        })
+                    delay = min(2.5, max(0.2, deadline - time.monotonic()))
+                else:
+                    if attempt >= retries:
+                        return last_live, last_err
+                    base_delay = 3.0 if st == "submission_pending" else 2.0
+                    delay = base_delay * (attempt + 1)
+                attempt += 1
                 if cancelled:
                     if cancelled.wait(delay):
                         return last_live, last_err
                 else:
                     time.sleep(delay)
-        return last_live, last_err
+        finally:
+            if acp_session and wait_tool is not None:
+                self.update(acp_session, {
+                    "sessionUpdate": "tool_call_update",
+                    **wait_tool,
+                    "title": "已完成 Gemini 窗口排队读取",
+                    "status": "completed",
+                })
+
+    @staticmethod
+    def _deliver_stored_delta(session, *, emit=None, empty_message="当前 Gemini 任务没有新的可读消息。"):
+        if not session:
+            return empty_message
+        with _acp().server.journal(wait_seconds=4) as db:
+            stored = _acp().server.binding(db, session)
+            previous = stored.get("sync_cursor", [])
+            messages = stored["messages"]
+            delta = _acp().unsynced_messages(
+                db,
+                session,
+                previous,
+                messages,
+                recovered_tail=stored.pop("sync_tail_recovered", False),
+            )
+            if not delta:
+                return empty_message
+            reply = "\n\n".join(
+                f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
+                + m.get("markdown", m["text"])
+                for m in delta
+            )
+            if emit and reply:
+                emit(reply)
+            stored["sync_cursor"] = messages
+            _acp().server.save_conversation(db, stored)
+        return "" if emit else reply
 
     def _recover_failed_live_turn(
         self,
@@ -784,6 +904,8 @@ class SyncMixin:
             budget=_acp().server.BOUND_READ_SECONDS,
             wait_seconds=4,
             retries=2,
+            queue_wait_seconds=SYNC_QUEUE_WAIT_SECONDS,
+            acp_session=acp_session,
         )
         if cancelled and cancelled.is_set():
             return None
@@ -916,6 +1038,8 @@ class SyncMixin:
             budget=30,
             wait_seconds=4,
             retries=2,
+            queue_wait_seconds=SYNC_QUEUE_WAIT_SECONDS,
+            acp_session=acp_session,
         )
         if cancelled and cancelled.is_set():
             return None
@@ -1384,15 +1508,24 @@ class SyncMixin:
         if item["status"] == "not_submitted":
             if session:
                 live, is_cached, probe_error = self._probe_native_task_live(
-                    session, budget=15, use_watch_first=False, follow_sidebar=True, select_bound=True
+                    session,
+                    budget=15,
+                    use_watch_first=False,
+                    follow_sidebar=True,
+                    select_bound=True,
+                    queue_wait_seconds=SYNC_QUEUE_WAIT_SECONDS,
+                    cancelled=cancelled,
+                    acp_session=acp_session,
                 )
+                if cancelled and cancelled.is_set():
+                    return None
                 if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
                     return self._format_sync_diagnostic_zh(
                         task_id=task_id,
                         live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
                         landed="unknown",
                         error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法读取 Gemini 实时状态。",
-                        next_cmd="实时读取受阻，已拒绝盲目重发。请稍后重试 `/sync` 或 `/sync retry`。",
+                        next_cmd="排队等待后实时读取仍受阻，已拒绝盲目重发。请稍后重试 `/sync` 或 `/sync retry`。",
                         cached_fallback=is_cached,
                     )
                 if live["status"] == "running":
@@ -1422,13 +1555,10 @@ class SyncMixin:
                             title=live.get("title"),
                             tail_preview=self._tail_preview_from_messages(live.get("messages")),
                         )
-                    return self._format_sync_diagnostic_zh(
-                        title=live.get("title"),
-                        task_id=task_id,
-                        live_status="ready",
-                        landed=True,
-                        tail_preview=self._tail_preview_from_messages(live.get("messages")),
-                        next_cmd="消息已落地，请发送 `/sync` 同步最新回复或 `/sync tail` 查看内容。",
+                    return self._deliver_stored_delta(
+                        session,
+                        emit=emit,
+                        empty_message="消息已落地，当前 Gemini 没有新的未同步回复。",
                     )
             return self._auto_resend_or_continue(
                 session,
@@ -1441,24 +1571,37 @@ class SyncMixin:
             )
 
         if _acp().server.unconfirmed_bound_failure(item):
-            result = _acp().server.get_result(task_id, cancelled=cancelled, recheck_delivery=True, budget=30)
+            result = None
+            try:
+                result = _acp().server.get_result(task_id, cancelled=cancelled, recheck_delivery=True, budget=30)
+            except _acp().server.BridgeBusy:
+                result = None
             if cancelled.is_set():
                 return None
-            if result["status"] == "completed":
+            if isinstance(result, dict) and result.get("status") == "completed":
                 with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
                     delivered = self.deliver_reply(db, _acp().server.read_task(db, task_id), result, emit)
                 self._advance_sync_cursor(session)
                 return delivered
             live, is_cached, probe_error = self._probe_native_task_live(
-                session, budget=15, use_watch_first=False, follow_sidebar=True, select_bound=True
+                session,
+                budget=15,
+                use_watch_first=False,
+                follow_sidebar=True,
+                select_bound=True,
+                queue_wait_seconds=SYNC_QUEUE_WAIT_SECONDS,
+                cancelled=cancelled,
+                acp_session=acp_session,
             )
+            if cancelled and cancelled.is_set():
+                return None
             if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
                 return self._format_sync_diagnostic_zh(
                     task_id=task_id,
                     live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
                     landed="unknown",
                     error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法核验该轮消息是否落地。",
-                    next_cmd="实时读取受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或发送 `/sync status`。",
+                    next_cmd="排队等待后实时读取仍受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或发送 `/sync status`。",
                     cached_fallback=is_cached,
                 )
             live_messages = live.get("messages") or []
@@ -1499,6 +1642,11 @@ class SyncMixin:
                     title=live.get("title"),
                     tail_preview=self._tail_preview_from_messages(live_messages),
                 )
+            delivered_delta = self._deliver_stored_delta(session, emit=emit, empty_message=None)
+            if delivered_delta is not None:
+                return delivered_delta
+            if landed is True:
+                return "上一轮消息已落地，Gemini 回复已同步（暂无新的未读消息）。"
             return self._format_sync_diagnostic_zh(
                 title=live.get("title"),
                 task_id=task_id,
