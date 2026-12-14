@@ -937,6 +937,54 @@ class SyncMixin:
         self.ensure_background_watch(binding_id)
         return "Gemini 仍在运行中，已转入后台自动同步，完成后会自动推送到当前对话。"
 
+    def _maybe_follow_live_running_after_delivery(
+        self,
+        session,
+        *,
+        cancelled,
+        emit=None,
+        acp_session=None,
+        stored_snapshot=None,
+    ):
+        """After delivering an unsynced completed reply, stay attached if Gemini is already running a newer turn."""
+        if not session or (cancelled and cancelled.is_set()) or _acp().remote_mode():
+            return None
+        cached_msgs = (stored_snapshot or {}).get("messages") or []
+        title = (stored_snapshot or {}).get("title")
+        try:
+            live, _ = self._read_conversation_with_retry(
+                session,
+                cancelled=cancelled,
+                budget=6,
+                wait_seconds=1,
+                retries=0,
+                queue_wait_seconds=0.0,
+                acp_session=acp_session,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+        if (cancelled and cancelled.is_set()) or not isinstance(live, dict):
+            return None
+        live_status, _, _ = self._effective_live_state(live, cached_msgs)
+        if live_status != "running":
+            return None
+        live_title = live.get("title") or title
+        if acp_session:
+            self.update(acp_session, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "已投递前一条已完成回复，检测到 Gemini 当前仍在运行新轮次，继续同步跟踪…",
+                },
+            })
+        return self._track_live_running_conversation(
+            session,
+            cancelled,
+            emit=emit,
+            acp_session=acp_session,
+            title=live_title,
+        )
+
     def sync(self, session, cancelled=None, *, emit=None, acp_session=None):
         if cancelled is None:
             with self.state_lock:
@@ -957,7 +1005,24 @@ class SyncMixin:
                     return "最新 Gemini 回复正在投递中，请稍后再试 `/sync`。"
                 pending_reply = latest
         if pending_reply:
-            return self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit, acp_session=acp_session)
+            was_completed = pending_reply.get("status") == "completed"
+            delivered = self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit, acp_session=acp_session)
+            if not was_completed or (cancelled and cancelled.is_set()) or delivered is None:
+                return delivered
+            follow_up = self._maybe_follow_live_running_after_delivery(
+                session,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                stored_snapshot=stored_snapshot,
+            )
+            if follow_up is None:
+                return None if (cancelled and cancelled.is_set()) else delivered
+            if emit:
+                return follow_up
+            if delivered and follow_up:
+                return f"{delivered}\n\n{follow_up}"
+            return follow_up or delivered
         if latest and latest["status"] == "not_submitted" and not (latest.get("prompt_text") or latest.get("acp_first_prompt")):
             return self.report_failure(session, latest["task_id"], emit)
         if latest and latest["status"] in _acp().TRACKING_STATES and not latest.get("acp_track_detached") and _acp()._pid_alive(latest.get("acp_owner_pid")):

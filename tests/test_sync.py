@@ -813,6 +813,70 @@ class SyncRedesignTests(unittest.TestCase):
         self.assertIn("generic_driver.py", paragraphs[1])
         self.assertEqual(ref, {"threadId": tid, "environmentId": "env-test-1"})
 
+    def test_sync_delivers_completed_reply_and_continues_tracking_if_live_running(self):
+        bid = self._seed_binding()
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-prev-done",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "completed",
+                "reply": "上一轮已完成回复。",
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+        frames = []
+        emitted = []
+        agent = acp.Agent(frames.append)
+
+        def fake_track(binding_id, cancelled, *, emit=None, acp_session=None, title=None):
+            if emit:
+                emit("新轮次追踪完成回复。")
+            return "" if emit else "新轮次追踪完成回复。"
+
+        with (
+            mock.patch.object(agent, "_read_conversation_with_retry", return_value=({"status": "running", "title": "测试会话", "messages": []}, None)),
+            mock.patch.object(agent, "_track_live_running_conversation", side_effect=fake_track) as track_mock,
+        ):
+            res = agent.sync(bid, threading.Event(), emit=emitted.append, acp_session=bid)
+
+        self.assertEqual(res, "")
+        self.assertEqual(emitted, ["上一轮已完成回复。", "新轮次追踪完成回复。"])
+        track_mock.assert_called_once()
+        thoughts = [
+            f["params"]["update"]["content"]["text"]
+            for f in frames
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
+        ]
+        self.assertTrue(any("继续同步跟踪" in t for t in thoughts))
+
+        # Idle (ready) live check after completed delivery does NOT invoke live tracking
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-prev-done-2",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "completed",
+                "reply": "第二条已完成回复。",
+                "acp_delivered": False,
+                "updated_at": time.time() + 1,
+                "expires_at": time.time() + 300,
+            })
+        emitted2 = []
+        with (
+            mock.patch.object(agent, "_read_conversation_with_retry", return_value=({"status": "ready", "title": "测试会话", "messages": []}, None)),
+            mock.patch.object(agent, "_track_live_running_conversation") as track_mock2,
+        ):
+            res2 = agent.sync(bid, threading.Event(), emit=emitted2.append, acp_session=bid)
+
+        self.assertEqual(res2, "")
+        self.assertEqual(emitted2, ["第二条已完成回复。"])
+        track_mock2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
