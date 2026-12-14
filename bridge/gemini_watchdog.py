@@ -46,7 +46,7 @@ DEFAULT_POLICY = {
     "freeze_consecutive_ticks": 2,
     "stalled_busy_action_ms": 8000,
     "stalled_busy_consecutive_ticks": 3,
-    "target_nice": 10,
+    "target_nice": 0,
 }
 
 
@@ -131,8 +131,10 @@ def count_open_fds(pid):
         return None
 
 
-def ensure_nice(pid, target_nice=10):
-    """Raise process nice value to target_nice (e.g. +10) so CPU spikes do not starve interactive apps."""
+def ensure_nice(pid, target_nice=0):
+    """Optionally raise process nice value when target_nice > 0."""
+    if target_nice <= 0:
+        return False
     try:
         out = subprocess.run(
             ["/bin/ps", "-o", "ni=", "-p", str(pid)],
