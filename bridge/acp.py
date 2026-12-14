@@ -2077,7 +2077,7 @@ class Agent:
                                 "detail": f"Gemini 正在等待交互输入：{question}（选项：{opt_text}）",
                             },
                         )
-                elif result.get("status") == "running":
+                elif result.get("status") != "attention_required":
                     asked_card = None
                     answer = None
                     if input_request is not None:
@@ -2241,7 +2241,138 @@ class Agent:
             next_cmd="自动补发/续跑未能完成。请发送 `/sync retry` 再次重试，或 `/sync tail` 查看最新输出。",
         )
 
-    def sync(self, session, cancelled=None, *, emit=None):
+    def _track_live_running_conversation(self, binding_id, cancelled, *, emit=None, acp_session=None, title=None):
+        """Attach an active T3 turn to an already-running Native Task until it settles or T3 cancels.
+
+        On cancellation in T3 Code, detaches cleanly without stopping the Native Task and ensures
+        background Auto-Sync Watch delivers the final reply once Gemini finishes.
+        """
+        tool = {"toolCallId": f"sync-live-{binding_id}", "kind": "other"}
+        if acp_session:
+            self.update(acp_session, {
+                "sessionUpdate": "tool_call",
+                **tool,
+                "title": f"Gemini 正在运行中（{title or binding_id}），正在同步进度",
+                "status": "in_progress",
+            })
+        conv_id = None
+        with server.read_journal() as db:
+            if db is not None:
+                with contextlib.suppress(ValueError):
+                    conv_id = server.binding(db, binding_id).get("conversation_id")
+        canon_conv = conv_id.split("sidebar.conversation.", 1)[-1] if isinstance(conv_id, str) else None
+        deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
+        last_full_read = time.monotonic()
+        last_preview = ""
+        interval = 3.0
+        while time.monotonic() < deadline:
+            if cancelled.wait(interval):
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "已退出 T3 追踪（Gemini 后台继续运行）",
+                        "status": "completed",
+                    })
+                self.ensure_background_watch(binding_id)
+                return None
+            need_full_read = (time.monotonic() - last_full_read) >= 15.0
+            if canon_conv and server.daemon_socket_path().exists():
+                sb = server.invoke_daemon("sidebar-status", 2)
+                if isinstance(sb, dict) and sb.get("status") == "ready":
+                    entries = sb.get("entries") or []
+                    matched = None
+                    for e in entries:
+                        eid = str(e.get("id") or "")
+                        if eid == conv_id or eid.split("sidebar.conversation.", 1)[-1] == canon_conv:
+                            matched = e
+                            break
+                    if matched is not None:
+                        st = str(matched.get("status") or "")
+                        if st not in {"running", "generating"}:
+                            need_full_read = True
+            if not need_full_read:
+                interval = min(5.0, interval + 0.5)
+                continue
+            last_full_read = time.monotonic()
+            try:
+                live = server.read_conversation(
+                    binding_id,
+                    follow_sidebar=True,
+                    select_bound=True,
+                    budget=server.BOUND_READ_SECONDS,
+                    wait_seconds=2,
+                )
+            except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error):
+                interval = 5.0
+                continue
+            if cancelled.is_set():
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "已退出 T3 追踪（Gemini 后台继续运行）",
+                        "status": "completed",
+                    })
+                self.ensure_background_watch(binding_id)
+                return None
+            live_status = live.get("status") if isinstance(live, dict) else None
+            if live_status == "running":
+                preview = self._tail_preview_from_messages(live.get("messages") or [])
+                if acp_session and preview and preview != last_preview:
+                    last_preview = preview
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": f"Gemini 正在生成中（{live.get('title') or title or binding_id}）",
+                        "status": "in_progress",
+                        "content": [{"type": "content", "content": {"type": "text", "text": preview[:500]}}],
+                    })
+                interval = 3.5
+                continue
+            if live_status == "ready":
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "Gemini 已完成，正在同步最新回复",
+                        "status": "completed",
+                    })
+                with server.journal(wait_seconds=4) as db:
+                    stored = server.binding(db, binding_id)
+                    previous = stored.get("sync_cursor", [])
+                    messages = stored["messages"]
+                    delta = unsynced_messages(
+                        db,
+                        binding_id,
+                        previous,
+                        messages,
+                        recovered_tail=stored.pop("sync_tail_recovered", False),
+                    )
+                    reply = "\n\n".join(
+                        f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
+                        + m.get("markdown", m["text"])
+                        for m in delta
+                    )
+                    if emit and reply:
+                        emit(reply)
+                    stored["sync_cursor"] = messages
+                    server.save_conversation(db, stored)
+                if not delta:
+                    return "Gemini 已完成运行，当前没有新的可读消息。"
+                return "" if emit else reply
+            interval = 5.0
+        if acp_session:
+            self.update(acp_session, {
+                "sessionUpdate": "tool_call_update",
+                **tool,
+                "title": "同步追踪已达上限（Gemini 后台继续运行）",
+                "status": "completed",
+            })
+        self.ensure_background_watch(binding_id)
+        return "Gemini 仍在运行中，已转入后台自动同步，完成后会自动推送到当前对话。"
+
+    def sync(self, session, cancelled=None, *, emit=None, acp_session=None):
         if cancelled is None:
             with self.state_lock:
                 active = self.active.get(session)
@@ -2301,13 +2432,8 @@ class Agent:
         if live_status == "running":
             if latest and latest["status"] in TRACKING_STATES:
                 return self.sync_task(session, latest["task_id"], cancelled, emit=emit)
-            return self._format_sync_diagnostic_zh(
-                title=live_title,
-                task_id=latest.get("task_id") if latest else None,
-                live_status="running",
-                landed=self._prompt_landed_in_history(latest, live_messages) if latest else None,
-                tail_preview=self._tail_preview_from_messages(live_messages),
-                next_cmd="Gemini 仍在运行中，未重复发送。请稍后再发 `/sync` 拉取结果，或发 `/sync tail` 查看最新输出。",
+            return self._track_live_running_conversation(
+                session, cancelled, emit=emit, acp_session=acp_session, title=live_title
             )
         if latest and not latest.get("acp_delivered") and latest.get("status") != "released":
             landed = self._prompt_landed_in_history(latest, live_messages)
@@ -2848,13 +2974,8 @@ class Agent:
                         cached_fallback=is_cached,
                     )
                 if live["status"] == "running":
-                    return self._format_sync_diagnostic_zh(
-                        title=live.get("title"),
-                        task_id=task_id,
-                        live_status="running",
-                        landed=self._prompt_landed_in_history(item, live.get("messages")),
-                        tail_preview=self._tail_preview_from_messages(live.get("messages")),
-                        next_cmd="Gemini 正在运行中，未重复发送。请稍后发 `/sync` 拉取结果。",
+                    return self._track_live_running_conversation(
+                        session, cancelled, emit=emit, title=live.get("title")
                     )
                 landed = self._prompt_landed_in_history(item, live.get("messages"))
                 if landed is True:
@@ -3333,7 +3454,7 @@ class Agent:
                     elif cmd == "task":
                         reply = self.sync_task(binding, payload, cancelled, pending=None if binding else pending, emit=emit)
                     elif binding:
-                        reply = self.sync(binding, cancelled, emit=emit)
+                        reply = self.sync(binding, cancelled, emit=emit, acp_session=session)
                     else:
                         with server.read_journal() as db:
                             first = latest_acp_task(db, pending, pending=True)
@@ -3688,7 +3809,7 @@ class Agent:
                             answer = None
                         if input_request is not None and card == asked_card:
                             options = ()
-                elif result["status"] == "running":
+                elif result["status"] != "attention_required":
                     asked_card = None
                     answer = None
                     if input_request is not None:
@@ -4415,6 +4536,83 @@ def update_watch_schedule(session, *, checked_at, next_check_at, changed_at=None
             )
 
 
+def reconcile_sidebar_bindings(sidebar_state, now):
+    """Compare Bridge Daemon sidebar-status with T3 Code native thread status for all visible bound conversations.
+
+    Dispatches `t3 thread send <thread> /sync` once per Gemini running/attention episode (so T3 enters
+    native in_progress/waiting state) and once upon transitioning from running/attention to settled
+    (so completed replies are delivered even if the user detached earlier).
+    """
+    if remote_mode() or not server.daemon_socket_path().exists():
+        return
+    if _bridge_locks_busy():
+        return
+    sb = server.invoke_daemon("sidebar-status", 2)
+    if not isinstance(sb, dict) or sb.get("status") != "ready":
+        return
+    if (sb.get("queued") or 0) >= 3 or (sb.get("ax_backoff_s") or 0) > 0:
+        return
+    entries = sb.get("entries") or []
+    if not entries:
+        return
+    conv_to_binding = {}
+    with server.read_journal() as db:
+        if db is None:
+            return
+        rows = db.execute("SELECT id, item FROM conversation").fetchall()
+        for row in rows:
+            try:
+                data = json.loads(row[1])
+            except (TypeError, ValueError):
+                continue
+            cid = data.get("conversation_id")
+            if isinstance(cid, str) and cid:
+                conv_to_binding[cid] = row[0]
+                conv_to_binding[cid.split("sidebar.conversation.", 1)[-1]] = row[0]
+    active_statuses = {"running", "generating", "attention"}
+    prev_statuses = sidebar_state.setdefault("prev_status", {})
+    dispatched_running = sidebar_state.setdefault("dispatched_running", set())
+    cooldowns = sidebar_state.setdefault("cooldowns", {})
+    for entry in entries:
+        raw_id = str(entry.get("id") or "")
+        canon_id = raw_id.split("sidebar.conversation.", 1)[-1]
+        binding = conv_to_binding.get(raw_id) or conv_to_binding.get(canon_id)
+        if not binding:
+            continue
+        sb_status = str(entry.get("status") or "")
+        prev = prev_statuses.get(binding)
+        prev_statuses[binding] = sb_status
+        is_active = sb_status in active_statuses
+        was_active = prev in active_statuses
+        if not is_active:
+            dispatched_running.discard(binding)
+        if now < cooldowns.get(binding, 0.0):
+            continue
+        try:
+            st = t3_status(binding)
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
+            continue
+        if st.get("running"):
+            continue
+        thread = resolve_t3_thread_id(binding, persist=False) or (THREAD_PREFIX + binding)
+        if is_active and binding not in dispatched_running:
+            dispatched_running.add(binding)
+            cooldowns[binding] = now + 45.0
+            try:
+                run_t3_cli("thread", "send", thread, "/sync")
+                log_auto_sync(f"sidebar_reconcile dispatched /sync for active {binding} (gemini={sb_status}, t3={st.get('t3_status')})")
+            except (OSError, subprocess.SubprocessError) as err:
+                log_auto_sync(f"sidebar_reconcile send failed for {binding}: {err}")
+        elif was_active and not is_active:
+            cooldowns[binding] = now + 20.0
+            try:
+                outcome = watch_once(binding)
+                if outcome in {"changed", "detached_dispatched"}:
+                    log_auto_sync(f"sidebar_reconcile synced settled {binding} ({outcome})")
+            except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
+                log_auto_sync(f"sidebar_reconcile settle check failed for {binding}: {err}")
+
+
 def run_watch_daemon():
     server.SUPPORT.mkdir(parents=True, exist_ok=True)
     lock_path = server.SUPPORT / "watch-daemon.lock"
@@ -4441,11 +4639,18 @@ def run_watch_daemon():
         signal.signal(signal.SIGINT, request_stop)
         previous_errors = {}
         error_streaks = {}
+        sidebar_state = {}
+        last_sidebar_reconcile = 0.0
         try:
             log_auto_sync(f"Watch daemon started pid={os.getpid()}")
             while not stop_event.is_set():
+                now = time.time()
+                if not remote_mode() and now - last_sidebar_reconcile >= 5.0:
+                    last_sidebar_reconcile = now
+                    with contextlib.suppress(Exception):
+                        reconcile_sidebar_bindings(sidebar_state, now)
                 watches = list_watches()
-                if not watches:
+                if not watches and remote_mode():
                     log_auto_sync("Watch daemon exiting: no active watches")
                     return 0
                 now = time.time()
