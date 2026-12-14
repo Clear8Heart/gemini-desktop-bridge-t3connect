@@ -18,6 +18,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1519,6 +1520,28 @@ class Agent:
         self.selections = {}
         self.working_directories = {}
         self._last_session_list_snapshot = None
+
+    def is_idle(self):
+        with self.state_lock:
+            return not self.active and not self.elicitations and not self.stop_workers
+
+    def export_hot_state(self):
+        with self.state_lock:
+            return {
+                "elicitation_supported": bool(self.elicitation_supported),
+                "selections": dict(self.selections),
+                "working_directories": dict(self.working_directories),
+            }
+
+    def import_hot_state(self, state):
+        if not isinstance(state, dict):
+            return
+        with self.state_lock:
+            self.elicitation_supported = bool(state.get("elicitation_supported", False))
+            if isinstance(state.get("selections"), dict):
+                self.selections.update(state["selections"])
+            if isinstance(state.get("working_directories"), dict):
+                self.working_directories.update(state["working_directories"])
 
     @staticmethod
     def ensure_background_watch(binding):
@@ -4362,6 +4385,132 @@ class Agent:
             self.error(request_id, f"Unsupported ACP method: {method}", -32601)
 
 
+HOT_RELOAD_ENV = "GEMINI_BRIDGE_HOT_RELOAD"
+HOT_STATE_ENV = "GEMINI_BRIDGE_HOT_STATE_FILE"
+
+
+def _hot_reload_watch_paths():
+    paths = []
+    here = Path(__file__).resolve()
+    candidates = [here]
+    if getattr(server, "__file__", None):
+        candidates.append(Path(server.__file__).resolve())
+    sm = here.parent / "state_machine.py"
+    if sm.exists():
+        candidates.append(sm.resolve())
+    seen = set()
+    for p in candidates:
+        sp = str(p)
+        if sp not in seen and p.exists():
+            seen.add(sp)
+            paths.append(p)
+    return paths
+
+
+def _hot_reload_snapshot(paths):
+    snap = {}
+    for p in paths:
+        try:
+            st = p.stat()
+            snap[str(p)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            snap[str(p)] = None
+    return snap
+
+
+def _hot_reload_changed(paths, baseline):
+    if os.environ.get(HOT_RELOAD_ENV) == "0":
+        return False
+    return _hot_reload_snapshot(paths) != baseline
+
+
+def _hot_reload_syntax_ok(paths):
+    for p in paths:
+        try:
+            source = p.read_text(encoding="utf-8")
+            compile(source, str(p), "exec")
+        except (OSError, SyntaxError, ValueError) as err:
+            print(f"[acp hot-reload] skipped due to invalid {p.name}: {err}", file=sys.stderr)
+            return False
+    return True
+
+
+def _execv_self():
+    sys.stdout.flush()
+    sys.stderr.flush()
+    script = str(Path(__file__).resolve())
+    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+
+
+class _StdinLineReader:
+    """Unbuffered fd-0 line reader whose unread remainder can be serialized across os.execv."""
+
+    def __init__(self, initial_bytes=b""):
+        self.buf = bytearray(initial_bytes)
+        self.eof = False
+
+    def readline(self):
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self.buf[: nl + 1])
+                del self.buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+            if self.eof:
+                if self.buf:
+                    line = bytes(self.buf)
+                    self.buf.clear()
+                    return line.decode("utf-8", errors="replace")
+                return ""
+            chunk = os.read(0, 65536)
+            if not chunk:
+                self.eof = True
+            else:
+                self.buf.extend(chunk)
+
+
+def _save_hot_state(agent, pending_line, remainder_bytes):
+    payload = {
+        "agent": agent.export_hot_state(),
+        "pending_line": pending_line,
+        "remainder_b64": base64.b64encode(remainder_bytes).decode("ascii") if remainder_bytes else "",
+    }
+    fd, path = tempfile.mkstemp(prefix="gemini-acp-hot-", suffix=".json")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return path
+
+
+def _load_hot_state():
+    path = os.environ.pop(HOT_STATE_ENV, None)
+    if not path:
+        return None
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+        return json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _dispatch_json_line(agent, line):
+    request = None
+    try:
+        request = json.loads(line)
+        agent.dispatch(request, async_dispatch=True)
+    except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+        if isinstance(request, dict) and "id" in request:
+            agent.error(request["id"], str(error))
+
+
 def run():
     if sys.argv[1:] == ["--watch-daemon"]:
         return run_watch_daemon()
@@ -4421,14 +4570,38 @@ def run():
             return 1
         return 0
     agent = Agent()
-    for line in sys.stdin:
-        request = None
-        try:
-            request = json.loads(line)
-            agent.dispatch(request, async_dispatch=True)
-        except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
-            if isinstance(request, dict) and "id" in request:
-                agent.error(request["id"], str(error))
+    watch_paths = _hot_reload_watch_paths()
+    watch_baseline = _hot_reload_snapshot(watch_paths)
+    hot_state = _load_hot_state()
+    initial_remainder = b""
+    if isinstance(hot_state, dict):
+        agent.import_hot_state(hot_state.get("agent"))
+        rem_b64 = hot_state.get("remainder_b64") or ""
+        if rem_b64:
+            with contextlib.suppress(ValueError):
+                initial_remainder = base64.b64decode(rem_b64)
+        pending_line = hot_state.get("pending_line")
+        if isinstance(pending_line, str) and pending_line:
+            _dispatch_json_line(agent, pending_line)
+    reader = _StdinLineReader(initial_bytes=initial_remainder)
+    while True:
+        line = reader.readline()
+        if not line:
+            break
+        if (
+            _hot_reload_changed(watch_paths, watch_baseline)
+            and agent.is_idle()
+            and _hot_reload_syntax_ok(watch_paths)
+        ):
+            try:
+                state_path = _save_hot_state(agent, line, bytes(reader.buf))
+                os.environ[HOT_STATE_ENV] = state_path
+                print(f"[acp hot-reload] execv pid={os.getpid()}", file=sys.stderr)
+                _execv_self()
+            except OSError as err:
+                print(f"[acp hot-reload] failed: {err}", file=sys.stderr)
+                os.environ.pop(HOT_STATE_ENV, None)
+        _dispatch_json_line(agent, line)
     return 0
 
 
@@ -4864,6 +5037,9 @@ def reconcile_sidebar_bindings(sidebar_state, now):
 def run_watch_daemon():
     server.SUPPORT.mkdir(parents=True, exist_ok=True)
     lock_path = server.SUPPORT / "watch-daemon.lock"
+    watch_paths = _hot_reload_watch_paths()
+    watch_baseline = _hot_reload_snapshot(watch_paths)
+    should_hot_reload = False
     with lock_path.open("a") as lock:
         acquired = False
         for _ in range(15):
@@ -4892,6 +5068,10 @@ def run_watch_daemon():
         try:
             log_auto_sync(f"Watch daemon started pid={os.getpid()}")
             while not stop_event.is_set():
+                if _hot_reload_changed(watch_paths, watch_baseline) and _hot_reload_syntax_ok(watch_paths):
+                    log_auto_sync(f"Watch daemon hot-reloading pid={os.getpid()}")
+                    should_hot_reload = True
+                    break
                 now = time.time()
                 if not remote_mode() and now - last_sidebar_reconcile >= 5.0:
                     last_sidebar_reconcile = now
@@ -4977,11 +5157,15 @@ def run_watch_daemon():
                         earliest_next = min(earliest_next, next_at)
                 sleep_for = max(0.5, min(5.0, earliest_next - time.time()))
                 stop_event.wait(sleep_for)
-            log_auto_sync("Watch daemon stopped")
-            return 0
+            if not should_hot_reload:
+                log_auto_sync("Watch daemon stopped")
+                return 0
         finally:
             signal.signal(signal.SIGTERM, previous_term)
             signal.signal(signal.SIGINT, previous_int)
+    if should_hot_reload:
+        _execv_self()
+    return 0
 
 
 if __name__ == "__main__":
