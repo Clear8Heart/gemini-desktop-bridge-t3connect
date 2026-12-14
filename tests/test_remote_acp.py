@@ -652,6 +652,37 @@ class RemoteACPTest(unittest.TestCase):
         delivered = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(delivered[-1], {"jsonrpc": "2.0", "id": 99, "result": {"stopReason": "end_turn"}})
 
+    def test_choose_host_fails_over_and_respects_proxyjump(self):
+        options = remote_acp.parser().parse_args(["--host", "hackintosh-ula,hackintosh"])
+        resolved = {
+            "hackintosh-ula": ("fd7a:115c:a1e0::882c:232f", 22, None),
+            "hackintosh": ("100.126.35.46", 22, "dee"),
+            "dee": ("100.68.170.121", 22, None),
+        }
+        probed = []
+
+        def fake_reachable(host, port, timeout=3.0):
+            probed.append((host, port))
+            return host == "100.68.170.121"
+
+        with mock.patch.object(remote_acp, "resolve_ssh_host", side_effect=lambda _ssh, alias: resolved[alias]), \
+             mock.patch.object(remote_acp, "is_host_reachable", side_effect=fake_reachable):
+            chosen = remote_acp.choose_host(options)
+
+        self.assertEqual(chosen, "hackintosh")
+        self.assertEqual(probed, [("fd7a:115c:a1e0::882c:232f", 22), ("100.68.170.121", 22)])
+
+    def test_choose_host_single_host_skips_probe(self):
+        options = remote_acp.parser().parse_args(["--host", "win-mac"])
+        with mock.patch.object(remote_acp, "resolve_ssh_host") as resolve_mock:
+            self.assertEqual(remote_acp.choose_host(options), "win-mac")
+        resolve_mock.assert_not_called()
+
+    def test_remote_command_does_not_force_chat_tool_loop(self):
+        options = remote_acp.parser().parse_args(["--host", "hackintosh-ula"])
+        command = remote_acp.remote_command(options)
+        self.assertNotIn("GEMINI_BRIDGE_CHAT_TOOL_LOOP", command)
+
 
 if __name__ == "__main__":
     unittest.main()

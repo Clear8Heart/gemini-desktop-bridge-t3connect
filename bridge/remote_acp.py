@@ -18,10 +18,12 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 
 import acp
@@ -264,6 +266,64 @@ def ssh_arguments(options):
     return arguments
 
 
+def host_candidates(host_spec):
+    """Split comma-separated SSH host candidates, tried left to right."""
+    return [item.strip() for item in (host_spec or "").split(",") if item.strip()]
+
+
+def resolve_ssh_host(ssh_binary, alias):
+    """Resolve an SSH alias to (hostname, port, proxyjump) through ssh -G."""
+    try:
+        done = subprocess.run(
+            [ssh_binary, "-G", alias],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return alias, 22, None
+    hostname, port, proxyjump = alias, 22, None
+    for line in done.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        value = value.strip()
+        if key == "hostname" and value:
+            hostname = value
+        elif key == "port" and value.isdigit():
+            port = int(value)
+        elif key == "proxyjump" and value and value.lower() != "none":
+            proxyjump = value
+    return hostname, port, proxyjump
+
+
+def is_host_reachable(host, port, timeout=3.0):
+    try:
+        with socket.create_connection((host, port or 22), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def choose_host(options, host_spec=None):
+    """Return the first reachable SSH host from a comma-separated list."""
+    candidates = host_candidates(options.host if host_spec is None else host_spec)
+    if len(candidates) <= 1:
+        return candidates[0] if candidates else options.host
+    for host in candidates:
+        hostname, port, proxyjump = resolve_ssh_host(options.ssh, host)
+        probe_host, probe_port = hostname, options.port or port
+        if proxyjump:
+            jump_alias = proxyjump.split(",")[0].strip().rsplit("@", 1)[-1]
+            jump_host, jump_port, _ = resolve_ssh_host(options.ssh, jump_alias)
+            probe_host, probe_port = jump_host, jump_port
+        if is_host_reachable(probe_host, probe_port):
+            if host != candidates[0]:
+                print(f"[remote_acp] {candidates[0]} unreachable; using {host}", file=sys.stderr, flush=True)
+            return host
+    print(f"[remote_acp] no reachable host among {candidates}; trying {candidates[0]}", file=sys.stderr, flush=True)
+    return candidates[0]
+
+
 def send_json_error(request_id, message):
     payload = {
         "jsonrpc": "2.0",
@@ -337,6 +397,7 @@ class RemoteTunnel:
 
     def __init__(self, options, popen=subprocess.Popen, *, transport=None):
         self.options = options
+        self.host_spec = getattr(options, "host", None)
         self.popen = popen
         self.transport = transport or sys.modules[__name__]
         self.lock = threading.RLock()
@@ -357,6 +418,8 @@ class RemoteTunnel:
 
     def _spawn(self):
         global _ACTIVE_CHILD
+        if self.host_spec and "," in self.host_spec:
+            self.options.host = self.transport.choose_host(self.options, self.host_spec)
         child = self.popen(
             self.transport.ssh_arguments(self.options),
             stdin=subprocess.PIPE,
@@ -727,4 +790,15 @@ if __name__ == "__main__":
         _sig = getattr(signal, _sig_name, None)
         if _sig is not None:
             signal.signal(_sig, _handle_signal)
-    sys.exit(main())
+    try:
+        _exit_code = main()
+    except SystemExit as _exit_status:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        _exit_code = _exit_status.code
+    except BaseException:
+        traceback.print_exc()
+        _exit_code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(_exit_code if isinstance(_exit_code, int) else 0)
