@@ -1036,7 +1036,36 @@ def handoff_pack_path(staging, *, cwd, path_folder, task_id):
     return cwd_path / HANDOFF_DIR_NAME / safe_id / "t3-code-handoff.md"
 
 
-def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False):
+def _handoff_source_thread(context, session):
+    """Extract originating T3 Code threadId (and optional environmentId) for MCP fallback."""
+    thread_id = ""
+    env_id = ""
+    if context:
+        m_call = re.search(r"t3_thread_read\(\{([^}]*)\}\)", context)
+        if m_call:
+            m_tid = re.search(r'threadId\s*:\s*"([^"]+)"', m_call.group(1))
+            if m_tid:
+                thread_id = m_tid.group(1).strip()
+            m_env = re.search(r'environmentId\s*:\s*"([^"]+)"', m_call.group(1))
+            if m_env:
+                env_id = m_env.group(1).strip()
+        if not thread_id:
+            m_hdr = re.search(r"(?m)^Provider context handoff\.\s+Thread:\s+(\S+?)\.?\s*$", context)
+            if m_hdr:
+                thread_id = m_hdr.group(1).strip()
+    if not thread_id:
+        thread_id = (os.environ.get("T3CODE_THREAD_ID") or "").strip()
+    if not thread_id and session and not remote_mode():
+        thread_id = (resolve_t3_thread_id(session, persist=False) or "").strip()
+    if not thread_id:
+        return None
+    ref = {"threadId": thread_id}
+    if env_id:
+        ref["environmentId"] = env_id
+    return ref
+
+
+def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None):
     if len(files) > server.FILES["maxItems"]:
         raise ValueError("An ACP prompt cannot contain more than 10 attachments.")
     if not message.strip() and not files and not references:
@@ -1074,12 +1103,23 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
         return json.dumps(str(path), ensure_ascii=False)
 
     if history:
-        handoff = "Historical context from T3 Code:\n\n" + "\n\n".join(history)
+        thread_tag = ""
+        if isinstance(handoff_thread, dict) and handoff_thread.get("threadId"):
+            tid = handoff_thread["threadId"]
+            mcp_args = json.dumps(handoff_thread, ensure_ascii=False, separators=(",", ":"))
+            thread_tag = f" [T3 Thread: {tid}; mcp=t3_thread_read({mcp_args})]"
+        handoff = f"Historical context from T3 Code{thread_tag}:\n\n" + "\n\n".join(history)
         if len(prefix) + len(handoff) + len(message) + len("\n\nCurrent request:\n") + 1 <= server.MAX_MESSAGE_CHARS:
             prefix += handoff + "\n\nCurrent request:\n"
         else:
             pack = stage_text("t3-code-handoff.md", handoff)
-            prefix += f"Read historical context with terminal.read_file from {pack}.\nCurrent request:\n"
+            if thread_tag:
+                prefix += (
+                    f"Read historical context with terminal.read_file from {pack}{thread_tag} "
+                    "(if the file is unreadable, read this thread via T3 MCP).\nCurrent request:\n"
+                )
+            else:
+                prefix += f"Read historical context with terminal.read_file from {pack}.\nCurrent request:\n"
     if len(prefix) + len(message) + 1 > server.MAX_MESSAGE_CHARS:
         request = stage_text("t3-request.txt", message)
         message = f"Read the current user request with terminal.read_file from {request}."
@@ -2428,7 +2468,11 @@ class Agent:
             with self.state_lock:
                 cwd = self.working_directories.get(session)
             is_followup = bool(binding)
-            message = bridge_prompt(message, files, references, history, cwd, staging, compact=is_followup)
+            handoff_ref = _handoff_source_thread(context, context_session) if history else None
+            message = bridge_prompt(
+                message, files, references, history, cwd, staging,
+                compact=is_followup, handoff_thread=handoff_ref,
+            )
             # 文字协议：首轮注入精简规则，续轮仅 1 行提醒，避免每轮刷屏
             tools_cwd = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
             preamble = ""
