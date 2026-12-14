@@ -6,7 +6,7 @@ source_dir="$(cd "$(dirname "$0")/../bridge" && pwd)"
 support="$HOME/Library/Application Support/Gemini Desktop Bridge"
 target="$support"
 native="$HOME/src/gemini-desktop-bridge-native/bridge"
-files=(state_machine.py host_adapter.py bridge_gate.py daemon_client.py media_store.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json local_tools.py tools_server.py)
+files=(state_machine.py host_adapter.py bridge_gate.py daemon_client.py media_store.py acp_skills.py acp_errors.py t3_adapter.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json local_tools.py tools_server.py)
 
 if [[ "${1:-}" == "--rollback" ]]; then
   backup_dir="${2:-}"

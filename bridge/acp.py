@@ -29,189 +29,33 @@ except Exception:  # noqa: BLE001 - 缺模块不影响桥本身
     local_tools = None
 from urllib.parse import quote, unquote, urlsplit
 
+import acp_errors
+import acp_skills
 import host_adapter
 import server
+import t3_adapter
 
 
 MODEL = "gemini-desktop"
 DEFAULT = {"value": MODEL, "name": "Use Gemini’s current model"}
 DEFAULT_EFFORT = {"value": "default", "name": "Use Gemini’s current thinking level"}
-SYNC_COMMAND = {
-    "name": "sync",
-    "description": "实时对账并拉取 Gemini 新回复、自动补发/续跑中断轮次，或查看会话状态（/sync status | /sync all | /sync retry | /sync tail）",
-    "input": {"hint": "可选: status [目标] | all | retry | tail [N] [raw] | acp-<task_id> | <session_id>"},
-}
-
-_SYNC_TARGET_RE = re.compile(
-    r"acp-[A-Za-z0-9_-]+|gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+"
-)
-
-
-def _parse_sync_command(text):
-    if not isinstance(text, str):
-        return None
-    stripped = text.strip()
-    if stripped == "/sync":
-        return ("sync", None)
-    if not stripped.startswith("/sync"):
-        return None
-    m = re.match(r"^/sync(?:\s+(.*))?$", stripped)
-    if not m:
-        return None
-    rest = (m.group(1) or "").strip()
-    if not rest:
-        return ("sync", None)
-    tokens = rest.split()
-    head = tokens[0]
-    if head == "retry" and len(tokens) == 1:
-        return ("retry", None)
-    if head in {"all", "sessions", "list"} and len(tokens) == 1:
-        return ("all", None)
-    if head in {"status", "info"} and len(tokens) <= 2:
-        target = tokens[1] if len(tokens) == 2 else None
-        if target is None or _SYNC_TARGET_RE.fullmatch(target):
-            return ("status", target)
-        return None
-    if head == "tail" and len(tokens) <= 3:
-        count = 2
-        raw = False
-        for tok in tokens[1:]:
-            if tok == "raw" and not raw:
-                raw = True
-            elif tok.isdigit() and 1 <= int(tok) <= 50:
-                count = int(tok)
-            else:
-                return None
-        return ("tail", (count, raw))
-    if len(tokens) == 1:
-        if re.fullmatch(r"acp-[A-Za-z0-9_-]+", head):
-            return ("task", head)
-        if re.fullmatch(r"gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+", head):
-            return ("status", head)
-    return None
-
-
-_SYNC_STATUS_ZH = {
-    "ready": "空闲就绪",
-    "running": "正在运行",
-    "completed": "已完成",
-    "submission_unknown": "待确认投递",
-    "result_unavailable": "等待读取回复",
-    "attention_required": "等待处理/确认",
-    "conversation_not_found": "未找到目标会话",
-    "task_failed": "执行失败",
-    "not_submitted": "未成功发送",
-    "timed_out": "等待超时",
-    "released": "已释放",
-    "window_unavailable": "Gemini 窗口不可用",
-    "not_selected": "目标会话未选中",
-    "helper_timeout": "辅助读取超时",
-    "helper_busy": "窗口繁忙",
-    "history_gap": "历史片段不完整",
-    "history_changed": "历史已更新",
-}
-
-
-def _status_zh(status):
-    if not status:
-        return "未知"
-    return _SYNC_STATUS_ZH.get(status, str(status))
-SKILL_DIRS = (
-    Path.home() / ".gemini" / "config" / "skills",
-    Path.home() / ".config" / "magpie" / "library" / "skills",
-)
-
-
-def _parse_skill_frontmatter(skill_md: Path):
-    try:
-        text = skill_md.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    if not text.startswith("---"):
-        return None
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return None
-    name = ""
-    desc = ""
-    lines = parts[1].splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if line.startswith("name:"):
-            name = line.split(":", 1)[1].strip().strip('"').strip("'")
-        elif line.startswith("description:"):
-            val = line.split(":", 1)[1].strip()
-            if val in ("|", ">", "|-", ">-"):
-                buf = []
-                i += 1
-                while i < len(lines) and (lines[i].startswith(" ") or lines[i].startswith("\t") or not lines[i].strip()):
-                    if lines[i].strip():
-                        buf.append(lines[i].strip())
-                    i += 1
-                desc = " ".join(buf)
-                continue
-            desc = val.strip('"').strip("'")
-        i += 1
-    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
-        return None
-    desc = " ".join(desc.split())
-    if len(desc) > 160:
-        desc = desc[:157].rstrip() + "..."
-    return name, (desc or f"Run skill {name}")
+SYNC_COMMAND = acp_skills.SYNC_COMMAND
+_SYNC_TARGET_RE = acp_skills._SYNC_TARGET_RE
+_parse_sync_command = acp_skills.parse_sync_command
+_SYNC_STATUS_ZH = acp_skills._SYNC_STATUS_ZH
+_status_zh = acp_skills.status_zh
+SKILL_DIRS = acp_skills.SKILL_DIRS
+_parse_skill_frontmatter = acp_skills.parse_skill_frontmatter
 
 
 def discover_skill_commands():
-    commands = []
-    skill_map = {}
-    roots = [d for d in SKILL_DIRS if d.is_dir()]
-    if not roots:
-        return [SYNC_COMMAND], skill_map
-    for root in roots:
-        try:
-            entries = sorted(root.iterdir(), key=lambda x: x.name)
-        except OSError:
-            continue
-        for entry in entries:
-            skill_md = entry / "SKILL.md"
-            if not skill_md.is_file():
-                continue
-            parsed = _parse_skill_frontmatter(skill_md)
-            if not parsed:
-                continue
-            name, desc = parsed
-            if name == "sync" or name in skill_map:
-                continue
-            skill_map[name] = skill_md.resolve()
-            commands.append({
-                "name": name,
-                "description": desc,
-                "input": {"hint": "Optional prompt or context for this skill"},
-            })
-    commands.sort(key=lambda c: c["name"])
-    return [SYNC_COMMAND] + commands, skill_map
+    return acp_skills.discover_skill_commands(skill_dirs=SKILL_DIRS)
 
 
 def expand_skill_slash_command(message: str):
-    stripped = message.lstrip()
-    if not stripped.startswith("/"):
-        return message
-    m = re.match(r"^/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+(.*))?$", stripped, re.DOTALL)
-    if not m:
-        return message
-    cmd = m.group(1)
-    rest = (m.group(2) or "").strip()
-    if cmd == "sync":
-        return message
-    _, skill_map = discover_skill_commands()
-    skill_md = skill_map.get(cmd)
-    if skill_md is None:
-        return message
-    header = (
-        f"[ACP Skill: /{cmd}] Read and follow the skill instructions in `{skill_md}` "
-        f"(skill directory: `{skill_md.parent}`)."
-    )
-    return f"{header}\n\n{rest}" if rest else header
+    return acp_skills.expand_skill_slash_command(message, discover_fn=discover_skill_commands)
+
+
 T3 = Path.home() / ".local/bin/t3"
 THREAD_PREFIX = "thread:provider:acpRegistry:provider-instance:gemini-desktop-bridge:native-thread:"
 PROBE_SESSION = "gemini-acp-probe"
@@ -419,87 +263,12 @@ def t3_userdata():
     return root / "userdata"
 
 
-def format_t3_thread_history(heading, rows_by_role, budget):
-    messages = []
-    remaining = budget - len(heading)
-    for role, limit, role_budget in (("user", 20, remaining * 3 // 4), ("assistant", 5, remaining // 4)):
-        speaker = "User" if role == "user" else "Assistant"
-        for order, text in rows_by_role[role][:limit]:
-            text = text.replace("\0", "").strip()
-            if not text:
-                continue
-            prefix = f"\n> **{speaker}**\n"
-            if role_budget < len(prefix) + 32:
-                break
-            quoted = "\n".join("> " + line for line in text.splitlines())
-            length = min(role_budget - len(prefix) - 1, 1600)
-            if len(quoted) > length:
-                quoted = quoted[:length].rstrip() + "…"
-            entry = prefix + quoted
-            messages.append((order, entry))
-            role_budget -= len(entry) + 1
-    excerpt = "\n".join(entry for _, entry in sorted(messages))
-    fallback = "\nNo readable messages in the excerpt."
-    return heading + (excerpt or (fallback if remaining >= len(fallback) else ""))
-
-
-def local_t3_thread_history(userdata, thread):
-    database = userdata / "statev2.sqlite"
-    try:
-        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
-            row = db.execute(
-                "SELECT title FROM orchestration_v2_projection_threads WHERE thread_id=? AND deleted_at IS NULL", (thread,)
-            ).fetchone()
-            if row is None:
-                raise ValueError(f"T3 Code reference {thread} was not found on the local T3 environment.")
-            rows = {}
-            for role, limit in (("user", 20), ("assistant", 5)):
-                rows[role] = [
-                    ((created, message_id), text) for created, message_id, text in db.execute(
-                        "SELECT created_at, message_id, substr(json_extract(payload_json, '$.text'), 1, 1601) "
-                        "FROM orchestration_v2_projection_messages "
-                        "WHERE thread_id=? AND role=? AND streaming=0 "
-                        "AND json_type(payload_json, '$.text')='text' "
-                        "AND (role!='user' OR COALESCE(json_extract(payload_json, '$.createdBy'), 'user')='user') "
-                        "ORDER BY created_at DESC, message_id DESC LIMIT ?",
-                        (thread, role, limit),
-                    )
-                ]
-            return row[0], rows
-    except (OSError, sqlite3.Error) as error:
-        raise ValueError("Bridge could not read the referenced messages from the local T3 Code history.") from error
+format_t3_thread_history = t3_adapter.format_t3_thread_history
+local_t3_thread_history = t3_adapter.local_t3_thread_history
 
 
 def linked_t3_thread_history(arguments):
-    origin = arguments["environmentId"]
-    thread = arguments["threadId"]
-    if not all(os.environ.get(name) for name in ("T3_ACP_MCP_ENDPOINT", "T3_ACP_MCP_AUTHORIZATION")):
-        raise ValueError(f"T3 Code thread {thread} belongs to {origin}. "
-                         "The originating ACP session has no T3 Code MCP connection for linked environments.")
-    command = os.environ.get("T3CODE_CLI_PATH") or T3
-    try:
-        result = subprocess.run(
-            [command, "acp-mcp-call", "t3_thread_read", "-"],
-            input=json.dumps({**arguments, "limit": 50, "runLimit": 1, "maxCharsPerItem": 1600}),
-            text=True, capture_output=True, check=True, timeout=15,
-        )
-        response = json.loads(result.stdout)
-        page = response.get("structuredContent")
-        if response.get("isError") or not isinstance(page, dict) or page.get("thread", {}).get("threadId") != thread:
-            raise ValueError("The MCP response did not contain the requested thread.")
-        rows = {"user": [], "assistant": []}
-        roles = {"user_message": "user", "assistant_message": "assistant"}
-        for item in sorted(page["items"], key=lambda item: item["position"], reverse=True):
-            role = roles.get(item.get("type"))
-            if role is None or item.get("status") != "completed" or item.get("sourceThreadId") != thread:
-                continue
-            if role == "user" and item.get("createdBy") != "user":
-                continue
-            if isinstance(item.get("text"), str):
-                rows[role].append((item["position"], item["text"]))
-        return page["thread"]["title"], rows
-    except (OSError, subprocess.SubprocessError, KeyError, ValueError, AttributeError, TypeError) as error:
-        raise ValueError(f"T3 Code MCP could not read thread {thread} from linked environment {origin}.") from error
+    return t3_adapter.linked_t3_thread_history(arguments, t3_cli=T3)
 
 
 def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0, local_terminal=True):
@@ -557,50 +326,14 @@ def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0, local_te
 
 
 def t3_active_task(thread, *, restart_only=False):
-    if remote_mode():
-        return None
-    database = t3_userdata() / "statev2.sqlite"
-    unresolved = "Bridge could not verify the interrupted Gemini submission. Check the original task or recover it with /sync."
-    try:
-        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
-            row = db.execute(
-                "SELECT run_id, json_extract(payload_json, '$.restartContinuationOfRunId') "
-                "FROM orchestration_v2_projection_runs WHERE thread_id=? AND provider_instance_id='gemini-desktop-bridge' "
-                "AND status IN ('starting', 'running', 'waiting') ORDER BY ordinal DESC LIMIT 1", (thread,),
-            ).fetchone()
-            original = (row[1] if restart_only else row[0]) if row else None
-            visited = set()
-            while original and original not in visited:
-                visited.add(original)
-                previous = db.execute(
-                    "SELECT json_extract(payload_json, '$.restartContinuationOfRunId') "
-                    "FROM orchestration_v2_projection_runs "
-                    "WHERE run_id=? AND thread_id=? AND provider_instance_id='gemini-desktop-bridge'",
-                    (original, thread),
-                ).fetchone()
-                if previous is None:
-                    break
-                ids = {
-                    task_id for (task_id,) in db.execute(
-                        "SELECT json_extract(payload_json, '$.nativeItemRef.nativeId') "
-                        "FROM orchestration_v2_projection_turn_items WHERE run_id=? AND thread_id=? "
-                        "AND type='dynamic_tool' AND json_extract(payload_json, '$.nativeItemRef.driver')='acpRegistry' "
-                        "AND json_extract(payload_json, '$.nativeItemRef.strength')='strong'",
-                        (original, thread),
-                    ) if isinstance(task_id, str) and re.fullmatch(r"acp-[A-Za-z0-9_-]+", task_id)
-                }
-                with server.read_journal() as journal:
-                    recorded = {task_id for task_id in ids if server.read_task(journal, task_id) is not None}
-                if recorded:
-                    if len(recorded) == 1:
-                        return recorded.pop()
-                    break
-                original = previous[0]
-            if visited and restart_only:
-                raise ValueError(unresolved)
-    except (OSError, sqlite3.Error):
-        pass
-    return None
+    return t3_adapter.t3_active_task(
+        thread,
+        restart_only=restart_only,
+        remote=remote_mode(),
+        userdata=t3_userdata(),
+        read_journal_fn=server.read_journal,
+        read_task_fn=server.read_task,
+    )
 
 
 def t3_restart_task(message):
@@ -679,106 +412,22 @@ def _collect_binding_session_candidates(binding):
 
 
 def resolve_t3_thread_id(session, *, persist=True):
-    """Resolve the real T3 Code thread ID (legacy prefixed or modern UUID) for a binding."""
-    if not session or not BINDING_ID.fullmatch(session):
-        return None
-    stored_thread, candidates, prefixes, task_ids = _collect_binding_session_candidates(session)
-    legacy_thread = THREAD_PREFIX + session
-    database = t3_userdata() / "statev2.sqlite"
-    if database.is_file():
-        try:
-            with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
-                # 1. Fast path: stored t3_thread_id or legacy prefixed thread_id
-                for candidate_tid in (stored_thread, legacy_thread):
-                    if not candidate_tid:
-                        continue
-                    row = db.execute(
-                        "SELECT thread_id FROM orchestration_v2_projection_threads "
-                        "WHERE thread_id=? AND deleted_at IS NULL AND provider_instance_id='gemini-desktop-bridge'",
-                        (candidate_tid,),
-                    ).fetchone()
-                    if row:
-                        if persist and stored_thread != row[0]:
-                            remember_t3_thread(session, row[0])
-                        return row[0]
-                # 2. Modern UUID thread lookup via run_attempts nativeThreadId (exact or gemini-acp-session-<core>-%)
-                placeholders = ",".join("?" for _ in candidates)
-                row = db.execute(
-                    f"SELECT a.thread_id FROM orchestration_v2_projection_run_attempts a "
-                    f"JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id "
-                    f"WHERE a.provider='gemini-desktop-bridge' AND t.deleted_at IS NULL "
-                    f"AND json_extract(a.payload_json, '$.nativeThreadId') IN ({placeholders}) "
-                    f"ORDER BY a.rowid DESC LIMIT 1",
-                    candidates,
-                ).fetchone()
-                if not row and prefixes:
-                    like_clause = " OR ".join("json_extract(a.payload_json, '$.nativeThreadId') LIKE ?" for _ in prefixes)
-                    row = db.execute(
-                        f"SELECT a.thread_id FROM orchestration_v2_projection_run_attempts a "
-                        f"JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id "
-                        f"WHERE a.provider='gemini-desktop-bridge' AND t.deleted_at IS NULL "
-                        f"AND ({like_clause}) ORDER BY a.rowid DESC LIMIT 1",
-                        prefixes,
-                    ).fetchone()
-                # 3. Fallback: match by recent acp-* task_id in turn_items (nativeItemRef.nativeId)
-                if not row and task_ids:
-                    t_placeholders = ",".join("?" for _ in task_ids[:8])
-                    row = db.execute(
-                        f"SELECT ti.thread_id FROM orchestration_v2_projection_turn_items ti "
-                        f"JOIN orchestration_v2_projection_threads t ON t.thread_id = ti.thread_id "
-                        f"WHERE t.deleted_at IS NULL AND t.provider_instance_id='gemini-desktop-bridge' "
-                        f"AND ti.type='dynamic_tool' "
-                        f"AND json_extract(ti.payload_json, '$.nativeItemRef.nativeId') IN ({t_placeholders}) "
-                        f"ORDER BY ti.rowid DESC LIMIT 1",
-                        task_ids[:8],
-                    ).fetchone()
-                if row:
-                    if persist and stored_thread != row[0]:
-                        remember_t3_thread(session, row[0])
-                    return row[0]
-        except (OSError, sqlite3.Error):
-            pass
-    return stored_thread or legacy_thread
+    return t3_adapter.resolve_t3_thread_id(
+        session,
+        persist=persist,
+        userdata=t3_userdata(),
+        collect_candidates_fn=_collect_binding_session_candidates,
+        remember_fn=remember_t3_thread,
+    )
 
 
 def detect_t3_divergence(binding, stored):
-    """Check whether T3 Code rolled back at least one completed turn ahead of its latest completed run."""
-    database = t3_userdata() / "statev2.sqlite"
-    if not binding or not database.is_file():
-        return False, ""
-    thread = resolve_t3_thread_id(binding, persist=False)
-    if not thread:
-        return False, ""
-    try:
-        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
-            comp_row = db.execute(
-                "SELECT SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END), "
-                "MAX(CASE WHEN status='completed' THEN ordinal ELSE 0 END) "
-                "FROM orchestration_v2_projection_runs "
-                "WHERE thread_id=? AND provider_instance_id='gemini-desktop-bridge'",
-                (thread,),
-            ).fetchone()
-            completed_runs = int((comp_row[0] if comp_row else 0) or 0)
-            max_completed_ord = int((comp_row[1] if comp_row else 0) or 0)
-            rb_row = db.execute(
-                "SELECT COUNT(DISTINCT r.run_id), MAX(r.ordinal) "
-                "FROM orchestration_v2_projection_runs r "
-                "JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id "
-                "WHERE r.thread_id=? AND r.provider_instance_id='gemini-desktop-bridge' "
-                "AND r.status='rolled_back' AND a.status='completed' AND r.ordinal > ?",
-                (thread, max_completed_ord),
-            ).fetchone()
-            rolled_completed = int((rb_row[0] if rb_row else 0) or 0)
-            max_rolled_ord = int((rb_row[1] if rb_row else 0) or 0)
-            if rolled_completed > 0:
-                detail = (
-                    f"T3 Code rolled back {rolled_completed} completed turn(s) "
-                    f"(up to #{max_rolled_ord}, active completed={completed_runs}) that remain in Gemini's history."
-                )
-                return True, detail
-    except (OSError, sqlite3.Error):
-        pass
-    return False, ""
+    return t3_adapter.detect_t3_divergence(
+        binding,
+        stored,
+        userdata=t3_userdata(),
+        resolve_thread_fn=resolve_t3_thread_id,
+    )
 
 
 def _bridge_locks_busy():
@@ -836,26 +485,13 @@ def recover_after_reopen(thread, binding, task_id, result, cancelled):
 
 
 def handoff_diffs(matches, threads):
-    if remote_mode():
-        return {}
-    ids = [item_id for kind, thread, item_id, _ in (match.groups() for match in matches)
-           if kind == "file_change" and thread in threads][:256]
-    if not ids:
-        return {}
-    database = t3_userdata() / "statev2.sqlite"
-    placeholders = ",".join("?" for _ in ids)
-    try:
-        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
-            rows = db.execute(
-                f"SELECT turn_item_id, thread_id, json_extract(payload_json, '$.diffStr') "
-                f"FROM orchestration_v2_projection_turn_items WHERE type='file_change' "
-                f"AND turn_item_id IN ({placeholders}) "
-                f"AND length(json_extract(payload_json, '$.diffStr')) <= ?",
-                (*ids, HANDOFF_DIFF_BYTES),
-            ).fetchall()
-    except (OSError, sqlite3.Error, ValueError):
-        return {}
-    return {item_id: diff for item_id, thread, diff in rows if thread in threads and isinstance(diff, str) and diff.strip()}
+    return t3_adapter.handoff_diffs(
+        matches,
+        threads,
+        remote=remote_mode(),
+        userdata=t3_userdata(),
+        max_bytes=HANDOFF_DIFF_BYTES,
+    )
 
 
 def _is_own_provider_thread(provider_thread, session, threads, has_prior_turns):
@@ -1336,173 +972,17 @@ def detached_task(db, session, *, completed_only=False):
 
 
 
-RETRYABLE_NOT_SUBMITTED_CODES = frozenset({
-    "gemini_not_frontmost",
-    "window_unavailable",
-    "gemini_main_window_not_focused",
-    "conversation_not_selected",
-    "composer_changed",
-    "composer_missing",
-    "composer_not_ready",
-    "draft_present",
-    "ax_control_unavailable",
-    "control_missing",
-    "folder_menu_missing",
-    "folder_control_missing",
-    "model_selector_missing",
-    "model_not_selected",
-    "effort_not_selected",
-    "history_read_timeout",
-    "submission_baseline_unavailable",
-    "app_starting",
-    "app_restarted",
-    "daemon_restarting",
-    "helper_busy",
-    "submission_pending",
-    "ui_deadline",
-})
-MAX_SUBMIT_TRANSIENT_RETRIES = 2
+RETRYABLE_NOT_SUBMITTED_CODES = acp_errors.RETRYABLE_NOT_SUBMITTED_CODES
+MAX_SUBMIT_TRANSIENT_RETRIES = acp_errors.MAX_SUBMIT_TRANSIENT_RETRIES
+_ERROR_ZH_EXACT = acp_errors._ERROR_ZH_EXACT
+_ERROR_ZH_SUBSTRINGS = acp_errors._ERROR_ZH_SUBSTRINGS
+localize_error_zh = acp_errors.localize_error_zh
 
 T3_ACP_MCP_STATE = server.SUPPORT / "t3-acp-mcp.json"
 
 
 def save_t3_acp_mcp_context():
-    """Persist active T3 Code ACP MCP credentials (0600) so t3-sudo can invoke request_secret."""
-    endpoint = os.environ.get("T3_ACP_MCP_ENDPOINT", "").strip()
-    authorization = os.environ.get("T3_ACP_MCP_AUTHORIZATION", "").strip()
-    if not endpoint or not authorization:
-        return
-    payload = {
-        "endpoint": endpoint,
-        "authorization": authorization,
-        "cli_path": os.environ.get("T3CODE_CLI_PATH") or str(T3),
-        "node_path": os.environ.get("T3_ACP_MCP_NODE") or "",
-        "entrypoint": os.environ.get("T3_ACP_MCP_ENTRYPOINT") or "",
-        "pid": os.getpid(),
-        "updated_at": time.time(),
-    }
-    try:
-        server.SUPPORT.mkdir(parents=True, exist_ok=True)
-        tmp = T3_ACP_MCP_STATE.with_name(f".t3-acp-mcp.{os.getpid()}.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh)
-        except Exception:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, T3_ACP_MCP_STATE)
-    except OSError:
-        pass
-
-
-_ERROR_ZH_EXACT = {
-    "Close Gemini's separate dialog and bring its main window forward.": "请先关闭 Gemini 的独立弹窗或搜索浮窗，并将主窗口切到前台。",
-    "Gemini could not become the active app.": "无法将 Gemini 切换到前台，请检查桌面状态后重试。",
-    "Gemini has no accessible window. Unlock the Mac and check Gemini.": "未找到可用的 Gemini 窗口，请确认 Mac 未锁屏且 Gemini 已打开。",
-    "Gemini's main window did not become accessible. Open Gemini and check that its main window is visible.": "Gemini 主窗口未能就绪，请打开 Gemini 并确认主窗口可见。",
-    "Gemini's main window lost focus before submission.": "发送前 Gemini 主窗口失去焦点，请重试。",
-    "Gemini's main window is not accessible.": "无法访问 Gemini 主窗口。",
-    "Bring Gemini's main window forward and retry.": "请将 Gemini 主窗口切到前台后重试。",
-    "Gemini has an open dialog. Review it before continuing.": "Gemini 当前有未关闭的弹窗，请处理后再继续。",
-    "Gemini has an open dialog. Review it in Gemini, then query the same task.": "Gemini 当前有未关闭的弹窗，请在 Gemini 中处理后再重试。",
-    "Gemini has an open file picker. Finish or cancel it in Gemini.": "Gemini 当前打开了文件选择器，请先完成或取消。",
-    "Close the existing file picker in Gemini and retry.": "请先关闭 Gemini 中已打开的文件选择器后重试。",
-    "Could not verify that Gemini's file picker is closed.": "无法确认 Gemini 文件选择器已关闭。",
-    "Gemini is starting. Bridge will check the original task again.": "Gemini 正在启动，Bridge 稍后会自动重新检查原任务。",
-    "Gemini submission cancelled before sending.": "发送前已取消本次 Gemini 提交。",
-    "Gemini did not finish the requested read in time.": "读取 Gemini 页面内容超时。",
-    "A Gemini submission is waiting for the window.": "当前有另一条 Gemini 发送任务正在等待窗口。",
-    "The launcher could not open Gemini Desktop.": "启动器无法打开 Gemini Desktop。",
-    "Launch Services could not open Gemini Desktop.": "系统 Launch Services 无法打开 Gemini Desktop。",
-    "Gemini exited while Bridge was waiting for its window.": "等待窗口期间 Gemini 进程已退出。",
-    "The desktop operation ran out of time.": "桌面自动化操作超时。",
-    "Gemini must be active and the bridge must have keyboard event permission.": "Gemini 必须处于前台，且 Bridge 需要具备键盘事件（辅助功能）权限。",
-    "Gemini did not expose its window controls.": "Gemini 未暴露窗口控件，请检查辅助功能权限或窗口状态。",
-    "Gemini's controls are unavailable.": "Gemini 界面控件暂不可用。",
-    "Gemini did not expose the bound task in the sidebar or search. Open the original task in Gemini Desktop.": "在侧边栏和搜索中未找到绑定的会话，请在 Gemini Desktop 中手动打开原会话。",
-    "Gemini has an unsent draft in the selected task.": "目标会话输入框中存在未发送的草稿，为避免覆盖已暂停发送。",
-    "Gemini switched conversations before the message could be sent.": "发送前 Gemini 切换到了其他会话，已拦截发送以防发错会话。",
-    "Gemini did not expose the target task composer.": "目标会话未暴露输入框，请确认会话已加载后重试。",
-    "The original Gemini composer did not return after reopening the menu.": "重新打开菜单后原会话输入框未恢复，请重试。",
-    "Gemini's draft changed before pasting.": "粘贴前输入框草稿内容发生变化，为避免覆盖已暂停发送。",
-    "Gemini is still running in the target conversation.": "目标会话仍在生成回复，请等待当前轮次完成后再发送。",
-    "Finish or clear the unsent draft in Gemini first.": "目标会话输入框中存在未发送的草稿，请先发送或清空。",
-    "This task already has a prompt in progress.": "当前会话已有正在进行中的请求，请等待完成或取消后再发。",
-    "Gemini did not submit the prompt.": "未能确认消息已提交到 Gemini。",
-    "Gemini turn stopped in Gemini Desktop.": "该轮回复已在 Gemini Desktop 中停止。",
-    "T3 Code stopped waiting. Bridge will keep tracking the original Gemini task in the background.": "T3 Code 已停止等待，Bridge 将继续在后台跟踪原 Gemini 任务。",
-    "Invalid request": "无效的 ACP 请求。",
-    "Invalid params": "无效的请求参数。",
-    "Open Gemini's main window before refreshing folders.": "刷新共享文件夹前请先打开 Gemini 主窗口。",
-    "Review Gemini's open dialog before switching tasks.": "切换会话前请先处理 Gemini 中的弹窗。",
-    "Waiting for other Gemini tasks before restarting.": "正在等待其他 Gemini 任务结束后再重启。",
-    "Gemini did not accept the restart request.": "Gemini 未接受重启请求。",
-    "Gemini did not finish quitting.": "Gemini 未在规定时间内完成退出。",
-    "Gemini did not start after restarting.": "Gemini 重启后未能正常启动。",
-    "This exact folder is no longer in Gemini's shared folder menu.": "该目录已不在 Gemini 的共享文件夹菜单中。",
-    "Gemini did not select the exact shared folder.": "Gemini 未能选中指定的共享文件夹。",
-    "Gemini did not close the shared folder menu.": "Gemini 未能关闭共享文件夹菜单。",
-    "Bridge could not read the referenced messages from the local T3 Code history.": "Bridge 无法读取本机 T3 Code 历史引用消息。",
-    "Gemini may have received the message. Check the original conversation before sending it again.": "Gemini 可能已收到该消息，请先查看原会话确认后再决定是否重发。",
-    "Gemini did not expose the submitted task yet. Query this task ID.": "Gemini 尚未展示刚提交的任务，请稍后查询该任务状态。",
-    "Bridge attempted to send, but could not verify the submitted turn. Query the same task ID.": "Bridge 已尝试发送但未能确认本轮是否落盘，请查询同一任务 ID 确认。",
-    "Gemini did not expose the folder menu.": "Gemini 未展开共享文件夹菜单，请重试。",
-    "Gemini did not expose the model selector.": "Gemini 未暴露模型选择器，请重试。",
-    "Gemini did not select the requested model.": "Gemini 未能切换到指定模型，请重试。",
-    "Gemini did not select the requested effort level.": "Gemini 未能切换到指定思考强度，请重试。",
-    "Gemini did not expose the message history in time.": "读取 Gemini 历史消息超时，请重试。",
-    "Could not capture the submission baseline before sending.": "发送前未能获取会话基线状态，已暂停发送，请重试。",
-}
-
-_ERROR_ZH_SUBSTRINGS = [
-    ("Gemini has no accessible window", "未找到可用的 Gemini 窗口，请确认 Mac 未锁屏且 Gemini 已打开。"),
-    ("Gemini could not become the active app", "无法将 Gemini 切换到前台，请检查桌面状态后重试。"),
-    ("Close Gemini's separate dialog", "请先关闭 Gemini 的独立弹窗或搜索浮窗，并将主窗口切到前台。"),
-    ("accessibility permission", "缺少 macOS 辅助功能权限，请在系统设置中为 Gemini Desktop Bridge 授权。"),
-    ("login_required", "Gemini 需要重新登录账号，请在 Gemini Desktop 中完成登录后重试。"),
-    ("account_unavailable", "当前 Gemini 账号不可用，请检查 Gemini Desktop 登录状态。"),
-    ("search_open", "Gemini 当前处于搜索浮窗状态，请关闭搜索栏后重试。"),
-    ("window_unavailable", "未找到可用的 Gemini 窗口，请确认 Mac 未锁屏且 Gemini 已打开。"),
-    ("gemini_not_frontmost", "无法将 Gemini 切换到前台，请检查桌面状态后重试。"),
-    ("gemini_dialog", "Gemini 当前有未关闭的弹窗，请处理后再继续。"),
-    ("composer_missing", "未找到 Gemini 输入框，请确认主窗口已加载完成。"),
-    ("send_button_missing", "未找到 Gemini 发送按钮，请检查输入框状态。"),
-    ("model_unavailable", "请求的模型当前不可用，请在 Gemini 中检查可用模型列表。"),
-    ("ui_deadline", "等待 Gemini 界面响应超时，请稍后重试。"),
-    ("submission_cancelled", "本次发送已取消。"),
-    ("helper_busy", "Bridge 正在处理其他桌面操作，请稍后重试。"),
-]
-
-
-def localize_error_zh(message):
-    if not isinstance(message, str) or not message.strip():
-        return "发生未知错误。"
-    text = message.strip()
-    if text in _ERROR_ZH_EXACT:
-        return _ERROR_ZH_EXACT[text]
-    m = re.match(r"^Gemini did not receive ([^.]+)\. (.+?) No reply exists for this turn\. Nothing was resent\.$", text)
-    if m:
-        tid, inner = m.group(1), localize_error_zh(m.group(2))
-        return f"Gemini 未收到任务 {tid}：{inner} 本轮未生成回复，也未重复发送。"
-    m = re.match(r"^Gemini returned AX error (-?\d+)\.$", text)
-    if m:
-        return f"Gemini 辅助功能接口返回错误码 {m.group(1)}，请检查窗口状态或重试。"
-    m = re.match(r"^Attachment must be an existing regular file: (.+)$", text)
-    if m:
-        return f"附件必须是存在的普通文件：{m.group(1)}"
-    m = re.match(r"^Gemini task ([^:]+): (.+)$", text)
-    if m:
-        tid, inner = m.group(1), localize_error_zh(m.group(2))
-        return f"Gemini 任务 {tid} 异常：{inner}"
-    for key, zh in _ERROR_ZH_SUBSTRINGS:
-        if key in text:
-            return zh
-    return text
+    return t3_adapter.save_t3_acp_mcp_context(server.SUPPORT, T3_ACP_MCP_STATE, t3_cli=T3)
 
 
 class Agent:
@@ -4411,9 +3891,11 @@ def _hot_reload_watch_paths():
     candidates = [here]
     if getattr(server, "__file__", None):
         candidates.append(Path(server.__file__).resolve())
-    sm = here.parent / "state_machine.py"
-    if sm.exists():
-        candidates.append(sm.resolve())
+    try:
+        for sibling in sorted(here.parent.glob("*.py")):
+            candidates.append(sibling.resolve())
+    except OSError:
+        pass
     seen = set()
     for p in candidates:
         sp = str(p)
@@ -4852,30 +4334,11 @@ def watch_once(session):
 
 
 def fallback_t3_cli():
-    for candidate in (
-        Path("/Applications/T3 Code.app/Contents/Resources/bin/t3"),
-        Path("/Applications/T3 Code (Beta).app/Contents/Resources/bin/t3"),
-        Path.home() / "Applications/T3 Code.app/Contents/Resources/bin/t3",
-        Path.home() / "Applications/T3 Code (Beta).app/Contents/Resources/bin/t3",
-    ):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    found = shutil.which("t3")
-    if found and Path(found) != T3:
-        return Path(found)
-    return None
+    return t3_adapter.fallback_t3_cli(t3_cli=T3)
 
 
 def run_t3_cli(*args, timeout=12):
-    try:
-        return subprocess.run([T3, *args], check=True, capture_output=True, timeout=timeout)
-    except (FileNotFoundError, subprocess.CalledProcessError) as error:
-        if isinstance(error, subprocess.CalledProcessError) and error.returncode != 127:
-            raise
-        alt = fallback_t3_cli()
-        if alt is None or alt == T3:
-            raise
-        return subprocess.run([alt, *args], check=True, capture_output=True, timeout=timeout)
+    return t3_adapter.run_t3_cli(*args, timeout=timeout, t3_cli=T3)
 
 
 def sync_if_changed(session):
