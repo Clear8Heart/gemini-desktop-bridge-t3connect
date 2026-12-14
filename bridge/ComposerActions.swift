@@ -1515,7 +1515,7 @@ extension Gemini {
                 return control
             }
             do {
-                send = try waitFor("composer_not_ready", detail, seconds: canPaste ? 1 : 20, enabledSubmit)
+                send = try waitFor("composer_not_ready", detail, seconds: canPaste ? (usesNativeLauncher ? 2.0 : 1.0) : 20, enabledSubmit)
             } catch let error as BridgeError where error.code == "composer_not_ready" && canPaste {
                 // Some composers update AXValue before Gemini processes the text edit.
                 try pasteDraft(replacingBridgeDraft: true)

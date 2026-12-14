@@ -1972,7 +1972,11 @@ class Agent:
             raise ValueError(detail or "Gemini did not submit the tool follow-up.")
         task_id = args["task_id"]
         deadline = time.monotonic() + args["timeout_seconds"]
-        interval = 0.2 if server.daemon_socket_path().exists() else 2
+        maclator_host = os.path.isfile(os.path.expanduser("~/Library/LaunchAgents/local.gemini.native.plist"))
+        interval = 1.5 if (maclator_host and result["status"] == "submission_unknown") else (
+            0.2 if server.daemon_socket_path().exists() else 2
+        )
+        unconfirmed_streak = 0
         while result["status"] in TRACKING_STATES and wait_to_poll(
             task_id, deadline, cancelled, interval=interval,
         ):
@@ -1983,7 +1987,12 @@ class Agent:
                 if server.daemon_socket_path().exists()
                 else server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled)
             )
-            interval = max(0.1, 0.4 - (time.monotonic() - started))
+            if maclator_host and result.get("status") in {"submission_unknown", "conversation_not_found"}:
+                unconfirmed_streak += 1
+                interval = (1.5, 2.5, 4.0)[min(unconfirmed_streak - 1, 2)]
+            else:
+                unconfirmed_streak = 0
+                interval = max(0.1, 0.4 - (time.monotonic() - started))
         return result
 
     def run_tool_loop(self, session, task_id, result, binding, cancelled, cwd, tool):
@@ -2369,8 +2378,12 @@ class Agent:
             answer = None
             tracking_deadline = time.monotonic() + args["timeout_seconds"]
             use_long_poll = server.daemon_socket_path().exists()
-            interval = 0.2 if use_long_poll else 2
+            maclator_host = os.path.isfile(os.path.expanduser("~/Library/LaunchAgents/local.gemini.native.plist"))
+            interval = 1.5 if (maclator_host and result["status"] == "submission_unknown") else (
+                0.2 if use_long_poll else 2
+            )
             read_yielded_streak = 0
+            unconfirmed_streak = 0
             last_watch_reg = 0.0
             watch_version = 0
             while result["status"] in TRACKING_STATES and wait_to_poll(
@@ -2461,8 +2474,13 @@ class Agent:
                 if result.get("code") == "helper_busy" and result.get("phase") == "read_yielded":
                     read_yielded_streak += 1
                     interval = min(5.0, 1.5 * (2 ** min(read_yielded_streak - 1, 2))) + random.uniform(0.1, 0.6)
+                elif maclator_host and result.get("status") in {"submission_unknown", "conversation_not_found"}:
+                    read_yielded_streak = 0
+                    unconfirmed_streak += 1
+                    interval = (1.5, 2.5, 4.0)[min(unconfirmed_streak - 1, 2)]
                 else:
                     read_yielded_streak = 0
+                    unconfirmed_streak = 0
                     if use_long_poll:
                         interval = 0.25 if (elapsed < 0.8 or result.get("phase") in {"user_input_required", "completed_reply_unavailable"}) else 0.35
                     else:
