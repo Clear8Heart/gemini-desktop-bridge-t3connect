@@ -17,7 +17,7 @@ extension Gemini {
         if request.mode == "task" {
             var expanded: [AXUIElement] = []
             func collectWrappedReplyNodes(_ container: AXUIElement, depth: Int, into out: inout [AXUIElement]) {
-                guard depth < 4 else { return }
+                guard depth < 8 else { return }
                 for child in attr(container, "AXChildren") as? [AXUIElement] ?? [] {
                     if CFEqual(child, copy) { continue }
                     let childRole = label(child, "AXRole")
@@ -123,7 +123,8 @@ extension Gemini {
     }
 
     func copiedReply(_ copy: AXUIElement, matching text: String?) -> (text: String, markdown: String?, mediaURLs: [String])? {
-        guard request.deadline - Date().timeIntervalSince1970 >= 5 else { return nil }
+        let remaining = request.deadline - Date().timeIntervalSince1970
+        guard remaining >= 2.0 else { return nil }
         func alnum(_ text: String) -> String {
             String(String.UnicodeScalarView(text.unicodeScalars.lazy.filter { CharacterSet.alphanumerics.contains($0) }))
         }
@@ -138,9 +139,10 @@ extension Gemini {
         let board = NSPasteboard.general
         let prior = board.changeCount
         let original = preserveClipboard()
+        let copyWait = min(4.0, max(1.5, remaining - 0.5))
         guard board.changeCount == prior,
               (try? press(copy, verifyEffect: expected != nil)) != nil,
-              let change: Int = try? waitFor("clipboard_unavailable", "Gemini did not copy the response.", seconds: 4, {
+              let change: Int = try? waitFor("clipboard_unavailable", "Gemini did not copy the response.", seconds: copyWait, {
                   board.changeCount != prior ? board.changeCount : nil
               }) else { return nil }
         defer { restoreClipboard(original, change: change) }
@@ -155,7 +157,8 @@ extension Gemini {
         }
         guard board.changeCount == change, expected.flatMap({ $0.isEmpty ? nil : $0 }) != nil || html != nil,
               !plain.isEmpty || !(html?.mediaURLs ?? []).isEmpty else { return nil }
-        return (plain, html?.markdown, html?.mediaURLs ?? [])
+        let fallbackMarkdown: String? = (html?.markdown == nil && !plain.isEmpty && plain != (text ?? "")) ? plain : nil
+        return (plain, html?.markdown ?? fallbackMarkdown, html?.mediaURLs ?? [])
     }
 
 

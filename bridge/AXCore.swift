@@ -694,6 +694,7 @@ enum ReplyBody {
 
     static func needsClipboardMarkdown(roles: [String], identifiers: [String], rawText: String) -> Bool {
         if rawText.isEmpty || rawText.contains("\u{FFFC}") || rawText.contains("\u{2060}") { return true }
+        if rawText.contains("\n") || rawText.count >= 80 { return true }
         if roles.contains(where: { ["AXLink", "AXTable", "AXList"].contains($0) }) { return true }
         return identifiers.contains {
             $0 == "copy-table-button" || $0.hasPrefix("code-widget-") || $0.hasPrefix("copy-button-copy-button")

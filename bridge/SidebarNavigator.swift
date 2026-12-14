@@ -728,7 +728,10 @@ extension Gemini {
             throw BridgeError("task_mode_unverified", "Select a native Gemini task with a visible task composer before binding.")
         }
         let running = visiblePairs.contains { $0.1 == "AXButton" && label($0.0, "AXIdentifier") == "stop_button" }
-        var waitingForInput = SidebarTaskStatus(description: label(selected, "AXDescription")) == .attention
+        let sidebarStatus = SidebarTaskStatus(description: label(selected, "AXDescription"))
+        let windowTitle = label(main).replacingOccurrences(of: "^Gemini - ", with: "", options: .regularExpression)
+        var waitingForInput = false
+        var lastRowFailure: [String: Any]? = nil
         var messages: [[String: String]] = []
         var latestCopy: AXUIElement?
         var latestNeedsCopy = false
@@ -746,6 +749,8 @@ extension Gemini {
                 if let reply = readableReply(content, copy: copy) {
                     let cleanText = MarkdownReply.cleanAX(reply.text).trimmingCharacters(in: .whitespacesAndNewlines)
                     if isGeminiFailurePlaceholder(cleanText) {
+                        lastRowFailure = turnFailure(in: content, replyText: cleanText, title: windowTitle)
+                            ?? ["status": "task_failed", "code": "gemini_turn_error", "detail": cleanText]
                         latestCopy = nil
                         latestNeedsCopy = false
                         continue
@@ -756,6 +761,7 @@ extension Gemini {
                         messages.append(message)
                         latestCopy = copy
                         latestNeedsCopy = reply.needsCopy
+                        lastRowFailure = nil
                     } else {
                         latestCopy = nil
                         latestNeedsCopy = false
@@ -768,6 +774,7 @@ extension Gemini {
                 }
             } else if isRowWaitingForInput(in: content) {
                 waitingForInput = true
+                lastRowFailure = nil
                 latestCopy = nil
                 latestNeedsCopy = false
                 continue
@@ -777,6 +784,7 @@ extension Gemini {
                 if !text.isEmpty {
                     messages.append(["role": "user", "text": text])
                 }
+                lastRowFailure = turnFailure(in: content, replyText: nil, title: windowTitle)
                 latestCopy = nil
                 latestNeedsCopy = false
             } else if let stopped = stoppedResponseFooter(in: content) {
@@ -789,6 +797,11 @@ extension Gemini {
                         messages.append(message)
                     }
                 }
+                lastRowFailure = nil
+                latestCopy = nil
+                latestNeedsCopy = false
+            } else if let failure = turnFailure(in: content, replyText: nil, title: windowTitle) {
+                lastRowFailure = failure
                 latestCopy = nil
                 latestNeedsCopy = false
             }
@@ -799,16 +812,41 @@ extension Gemini {
         guard isSelected(id, in: main) else {
             return ["status": "not_selected", "detail": "Gemini switched away from the bound task while it was being read."]
         }
-        let active = running || waitingForInput
-        if !active, latestNeedsCopy, let latestCopy, let last = messages.indices.last,
+        let status: String
+        var extra: [String: Any] = [:]
+        if running {
+            status = "running"
+        } else if waitingForInput {
+            status = "attention_required"
+            extra["phase"] = "user_input_required"
+            extra["detail"] = "Gemini Desktop is waiting for user input on a task card."
+        } else if let failure = lastRowFailure {
+            status = "task_failed"
+            if let phase = failure["phase"] { extra["phase"] = phase }
+            if let code = failure["code"] { extra["code"] = code }
+            if let detail = failure["detail"] { extra["detail"] = detail }
+        } else if sidebarStatus == .failed {
+            status = "task_failed"
+            extra["code"] = "gemini_turn_error"
+            extra["detail"] = "Gemini Desktop marked this conversation as failed."
+        } else if sidebarStatus == .attention {
+            status = "attention_required"
+            extra["detail"] = "Gemini Desktop requires attention for this conversation."
+        } else {
+            status = "ready"
+        }
+        if status == "ready", latestNeedsCopy, let latestCopy, let last = messages.indices.last,
            let text = messages[last]["text"], text != request.cachedReplyText,
            let markdown = copiedReply(latestCopy, matching: text)?.markdown {
             messages[last]["markdown"] = markdown
             messages[last]["markdown_source"] = "copy"
         }
-        return ["status": active ? "running" : "ready", "conversation_id": id, "truncated": count < rows.count,
-                "title": label(main).replacingOccurrences(of: "^Gemini - ", with: "", options: .regularExpression),
-                "messages": messages, "unreadable_rows": gaps]
+        var result: [String: Any] = [
+            "status": status, "conversation_id": id, "truncated": count < rows.count,
+            "title": windowTitle, "messages": messages, "unreadable_rows": gaps,
+        ]
+        for (k, v) in extra { result[k] = v }
+        return result
     }
 
 }

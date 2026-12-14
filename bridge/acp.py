@@ -2283,18 +2283,15 @@ class Agent:
                 snap = server.daemon_watch_snapshot(conv_id, since_version=watch_version, long_poll_ms=2000)
                 if isinstance(snap, dict) and snap.get("status") in {"ready", "ok"}:
                     watch_version = max(watch_version, int(snap.get("version") or 0))
-                    payload = snap.get("result") if isinstance(snap.get("result"), dict) else None
+                    payload = (
+                        snap.get("payload")
+                        if isinstance(snap.get("payload"), dict)
+                        else (snap.get("result") if isinstance(snap.get("result"), dict) else None)
+                    )
                     if payload:
                         pst = str(payload.get("status") or "")
-                        if pst == "completed" and payload.get("reply"):
-                            if acp_session:
-                                self.update(acp_session, {
-                                    "sessionUpdate": "tool_call_update",
-                                    **tool,
-                                    "title": "Gemini 已完成回复",
-                                    "status": "completed",
-                                })
-                            return str(payload.get("reply_markdown") or payload.get("reply"))
+                        # WatchHub snapshots are wake-up hints, not sync_cursor authority:
+                        # any non-running status triggers authoritative read_conversation().
                         if pst and pst not in {"running", "generating"}:
                             need_full_read = True
                 elif canon_conv:
@@ -2381,6 +2378,27 @@ class Agent:
                 if not delta:
                     return "Gemini 已完成运行，当前没有新的可读消息。"
                 return "" if emit else reply
+            if live_status in {"task_failed", "attention_required"}:
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "Gemini 已停止运行（需要处理或重试）",
+                        "status": "completed",
+                    })
+                next_cmd = (
+                    "Gemini 当前处于失败/报错状态，请发送 `/sync retry` 重试，或发送 `/sync tail` 查看最新输出。"
+                    if live_status == "task_failed"
+                    else "Gemini 当前正在等待人工确认或输入，请在 Gemini 窗口处理后发送 `/sync`。"
+                )
+                return self._format_sync_diagnostic_zh(
+                    title=(live.get("title") if isinstance(live, dict) else None) or title,
+                    live_status=live_status,
+                    landed="unknown",
+                    tail_preview=self._tail_preview_from_messages((live.get("messages") or []) if isinstance(live, dict) else []),
+                    error_detail=(live.get("detail") if isinstance(live, dict) else None) or f"Gemini 状态已变更为 {live_status}",
+                    next_cmd=next_cmd,
+                )
             interval = 5.0
         if acp_session:
             self.update(acp_session, {
@@ -3638,14 +3656,27 @@ class Agent:
             read_yielded_streak = 0
             unconfirmed_streak = 0
             native_retry_streak = 0
-            last_watch_reg = 0.0
+            last_watch_reg = None
+            last_watch_spec = None
             watch_version = 0
             while result["status"] in TRACKING_STATES and wait_to_poll(
                 task_id, tracking_deadline, cancelled, interval=interval,
             ):
                 use_long_poll = server.daemon_socket_path().exists()
                 poll_started = time.monotonic()
-                if use_long_poll and not remote_mode() and (poll_started - last_watch_reg >= 30.0):
+                in_native_recovery = result.get("phase") in {
+                    "native_recovery_sending", "native_recovery_waiting", "recovery_waiting",
+                }
+                needs_watch_sync = (
+                    last_watch_reg is None
+                    or watch_stream is None
+                    or watch_stream.closed
+                    or in_native_recovery
+                    or (poll_started - last_watch_reg >= 30.0)
+                )
+                if (use_long_poll and not remote_mode()
+                        and result.get("status") != "submission_unknown"
+                        and needs_watch_sync):
                     native_conv_id = None
                     watch_marker = None
                     watch_mode = None
@@ -3654,24 +3685,31 @@ class Agent:
                         with server.read_journal() as db:
                             if db is not None:
                                 task_rec = server.read_task(db, task_id) if task_id else None
+                                bind_rec = None
                                 if task_rec:
-                                    native_conv_id = task_rec.get("conversation_id")
-                                    watch_marker = task_rec.get("marker")
-                                    watch_mode = task_rec.get("mode")
-                                    for src, dst in (
-                                        ("previous_prompt_id", "previousPromptID"),
-                                        ("previous_prompt_text", "previousPromptText"),
-                                        ("prior_matches", "priorMatches"),
-                                        ("prompt_text", "message"),
-                                    ):
-                                        if task_rec.get(src) is not None:
-                                            watch_extra[dst] = task_rec[src]
+                                    task_copy = dict(task_rec)
+                                    server.normalize_task_anchor(task_copy)
+                                    native_conv_id = task_copy.get("conversation_id")
+                                    watch_marker = task_copy.get("marker")
+                                    watch_mode = task_copy.get("mode")
+                                    server.populate_query_anchor(db, task_copy, watch_extra, binding_id=binding)
+                                    bind_id = task_copy.get("binding_id") or binding
+                                    if bind_id:
+                                        bind_rec = server.binding(db, bind_id)
+                                        if bind_rec and bind_rec.get("title"):
+                                            watch_extra["conversationTitle"] = bind_rec["title"]
                                 if not native_conv_id and binding:
-                                    bind_rec = server.binding(db, binding)
+                                    bind_rec = bind_rec or server.binding(db, binding)
                                     native_conv_id = bind_rec.get("conversation_id") if bind_rec else None
                     except (OSError, ValueError, sqlite3.Error):
                         pass
                     if native_conv_id:
+                        watch_spec = (
+                            str(native_conv_id),
+                            watch_marker,
+                            watch_mode,
+                            tuple(sorted(watch_extra.items())),
+                        )
                         if watch_stream is None or watch_stream.closed or watch_stream.conv_id != str(native_conv_id):
                             if watch_stream is not None:
                                 watch_stream.close()
@@ -3680,14 +3718,22 @@ class Agent:
                                 since_version=watch_version,
                                 marker=watch_marker, mode=watch_mode, extra=watch_extra,
                             )
-                        if watch_stream.closed:
+                            if watch_stream.closed:
+                                reg = server.daemon_watch_register(
+                                    native_conv_id, priority=2, ttl=90.0,
+                                    marker=watch_marker, mode=watch_mode, extra=watch_extra,
+                                )
+                                if isinstance(reg, dict) and isinstance(reg.get("version"), int) and watch_version == 0:
+                                    watch_version = reg["version"]
+                        elif watch_spec != last_watch_spec:
                             reg = server.daemon_watch_register(
-                                native_conv_id, priority=2, ttl=90.0,
+                                native_conv_id, priority=2, ttl=120.0,
                                 marker=watch_marker, mode=watch_mode, extra=watch_extra,
                             )
-                            if isinstance(reg, dict) and isinstance(reg.get("version"), int) and watch_version == 0:
+                            if isinstance(reg, dict) and isinstance(reg.get("version"), int) and reg["version"] > watch_version:
                                 watch_version = reg["version"]
                         last_watch_reg = poll_started
+                        last_watch_spec = watch_spec
                         registered_watch_conv_id = native_conv_id
                 try:
                     if use_long_poll:
@@ -3703,10 +3749,12 @@ class Agent:
                                 ev_ver = int(ev.get("version") or 0)
                                 if ev_ver > watch_version:
                                     watch_version = ev_ver
+                                ev_payload = ev.get("payload")
                                 if (ev.get("event") == "snapshot"
-                                        and isinstance(ev.get("payload"), dict)
-                                        and ev["payload"].get("status")):
-                                    pushed_payload = ev["payload"]
+                                        and isinstance(ev_payload, dict)
+                                        and ev_payload.get("status")
+                                        and ev_payload.get("status") not in server.WATCH_REJECTED_STATUSES):
+                                    pushed_payload = ev_payload
                                 elif (ev.get("event") in {"sidebar", "heartbeat"}
                                       and ev.get("sidebar_status") in {"running", "generating"}
                                       and result.get("turn_observed")):
@@ -4634,6 +4682,9 @@ def reconcile_sidebar_bindings(sidebar_state, now):
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
             continue
         if st.get("running"):
+            continue
+        if sb_status == "attention" and st.get("t3_status") in {"failed", "error"}:
+            dispatched_running.add(binding)
             continue
         thread = resolve_t3_thread_id(binding, persist=False) or (THREAD_PREFIX + binding)
         if is_active and binding not in dispatched_running:
