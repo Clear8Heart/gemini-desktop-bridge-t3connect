@@ -1900,7 +1900,9 @@ final class BridgeDaemon {
             condition.lock()
             let walFresh = lastChatStoreAliveAt > 0 && (uptimeNow - lastChatStoreAliveAt) < 60.0 && chatStoreSummaries[convID] != nil
             condition.unlock()
-            if walFresh {
+            let hasCachedAnchor = !(effectiveRequest.previousPromptID ?? "").isEmpty
+                || !(effectiveRequest.previousPromptText ?? "").isEmpty
+            if walFresh || hasCachedAnchor {
                 effectiveRequest.skipBaselineScan = true
             }
         }

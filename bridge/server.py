@@ -956,6 +956,17 @@ def prune_media_outputs(root, now):
         pass
 
 
+def prune_acp_attachments(root, now, *, keep_task_ids=()):
+    keep = set(keep_task_ids)
+    try:
+        for folder in root.iterdir():
+            if (folder.is_dir() and folder.name not in keep
+                    and now - folder.stat().st_mtime > MAX_TRACKING_SECONDS):
+                shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def collect_generated_media(task_id, reply_urls, *, cache=None, output=None):
     """Read cached bytes for image URLs obtained from the actual Gemini reply."""
     cache = Path(cache) if cache else GEMINI_CACHE
@@ -1157,8 +1168,18 @@ def save(db, item):
                 "DELETE FROM task_events WHERE id <= (SELECT id FROM task_events ORDER BY id DESC LIMIT 1 OFFSET ?)",
                 (TASK_EVENTS_MAX_ROWS,),
             )
-    if item["status"] in TERMINAL and item["task_id"].startswith("acp-"):
-        shutil.rmtree(SUPPORT / "acp-attachments" / item["task_id"], ignore_errors=True)
+    if item["task_id"].startswith("acp-"):
+        attachments_root = SUPPORT / "acp-attachments"
+        if item["status"] in {"completed", "released"}:
+            shutil.rmtree(attachments_root / item["task_id"], ignore_errors=True)
+            if item["status"] == "completed" and item.get("binding_id"):
+                for (old_id,) in db.execute(
+                    "SELECT id FROM task WHERE id LIKE 'acp-%' AND id != ? "
+                    "AND json_extract(item, '$.binding_id')=?",
+                    (item["task_id"], item["binding_id"]),
+                ):
+                    shutil.rmtree(attachments_root / old_id, ignore_errors=True)
+        prune_acp_attachments(attachments_root, time.time(), keep_task_ids=(item["task_id"],))
     if (item.get("conversation_id") and item["status"] in TERMINAL | {"timed_out"}
             and item.get("code") != "native_recovery_exhausted"):
         (SUPPORT / "conversation-pins" / (item["task_id"] + ".json")).unlink(missing_ok=True)
@@ -1641,11 +1662,18 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
         item.update(binding_id=binding_id, conversation_id=native["conversation_id"])
     elif parent is not None and parent.get("conversation_id"):
         item.update(binding_id=parent["binding_id"], conversation_id=parent["conversation_id"])
+    cached_prev_prompt = None
     if item.get("conversation_id"):
         native = native or binding(db, bound_id)
         item["prompt_text"] = message.replace("\r\n", "\n").replace("\r", "\n")
         item["cached_prior_matches"] = prompt_matches(native["messages"], item["prompt_text"])
         item["next_sidebar_lookup"] = time.time() + SIDEBAR_FALLBACK_SECONDS
+        for msg in reversed(native.get("messages") or ()):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                text = (msg.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+                if text:
+                    cached_prev_prompt = text
+                    break
     if handoff_items:
         item["handoff_items"] = handoff_items
     if acp_session:
@@ -1659,6 +1687,7 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
         windowTitle=parent.get("window_title") if parent else None,
         **({"effort": effort} if effort is not None else {}),
         **({"conversationID": item["conversation_id"], "conversationTitle": native["title"]} if native else {}),
+        **({"previousPromptText": cached_prev_prompt} if cached_prev_prompt else {}),
         **({"captureConversation": True} if acp_session else {}),
     )
     if model is not None and effort is None:

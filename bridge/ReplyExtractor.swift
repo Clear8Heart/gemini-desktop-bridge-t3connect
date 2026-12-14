@@ -483,7 +483,20 @@ extension Gemini {
             }
         }
         let fromTail = anchored || marker != nil || request.recoveryAfter != nil
-        let indices = promptIndex != nil ? [] : (fromTail ? Array(rows.indices.reversed()) : Array(rows.indices))
+        let indices: [Int]
+        if promptIndex != nil {
+            indices = []
+        } else if fromTail {
+            if request.recoverUniquePrompt != true && rows.count > 36 {
+                indices = Array(rows.indices.suffix(36).reversed())
+            } else {
+                indices = Array(rows.indices.reversed())
+            }
+        } else if (priorMatches ?? 0) == 0 && request.recoverUniquePrompt != true && rows.count > 48 {
+            indices = Array(rows.indices.suffix(48))
+        } else {
+            indices = Array(rows.indices)
+        }
         for index in indices {
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < deadline else { return waiting }

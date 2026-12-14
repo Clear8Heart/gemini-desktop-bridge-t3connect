@@ -36,9 +36,84 @@ DEFAULT = {"value": MODEL, "name": "Use Gemini’s current model"}
 DEFAULT_EFFORT = {"value": "default", "name": "Use Gemini’s current thinking level"}
 SYNC_COMMAND = {
     "name": "sync",
-    "description": "Read new Gemini messages, recover a task by ID, or inspect session status (/sync status | /sync all)",
-    "input": {"hint": "Optional: status | all | acp-<task_id> | <session_id>"},
+    "description": "实时对账并拉取 Gemini 新回复、自动补发/续跑中断轮次，或查看会话状态（/sync status | /sync all | /sync retry | /sync tail）",
+    "input": {"hint": "可选: status [目标] | all | retry | tail [N] [raw] | acp-<task_id> | <session_id>"},
 }
+
+_SYNC_TARGET_RE = re.compile(
+    r"acp-[A-Za-z0-9_-]+|gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+"
+)
+
+
+def _parse_sync_command(text):
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if stripped == "/sync":
+        return ("sync", None)
+    if not stripped.startswith("/sync"):
+        return None
+    m = re.match(r"^/sync(?:\s+(.*))?$", stripped)
+    if not m:
+        return None
+    rest = (m.group(1) or "").strip()
+    if not rest:
+        return ("sync", None)
+    tokens = rest.split()
+    head = tokens[0]
+    if head == "retry" and len(tokens) == 1:
+        return ("retry", None)
+    if head in {"all", "sessions", "list"} and len(tokens) == 1:
+        return ("all", None)
+    if head in {"status", "info"} and len(tokens) <= 2:
+        target = tokens[1] if len(tokens) == 2 else None
+        if target is None or _SYNC_TARGET_RE.fullmatch(target):
+            return ("status", target)
+        return None
+    if head == "tail" and len(tokens) <= 3:
+        count = 2
+        raw = False
+        for tok in tokens[1:]:
+            if tok == "raw" and not raw:
+                raw = True
+            elif tok.isdigit() and 1 <= int(tok) <= 50:
+                count = int(tok)
+            else:
+                return None
+        return ("tail", (count, raw))
+    if len(tokens) == 1:
+        if re.fullmatch(r"acp-[A-Za-z0-9_-]+", head):
+            return ("task", head)
+        if re.fullmatch(r"gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+", head):
+            return ("status", head)
+    return None
+
+
+_SYNC_STATUS_ZH = {
+    "ready": "空闲就绪",
+    "running": "正在运行",
+    "completed": "已完成",
+    "submission_unknown": "待确认投递",
+    "result_unavailable": "等待读取回复",
+    "attention_required": "等待处理/确认",
+    "conversation_not_found": "未找到目标会话",
+    "task_failed": "执行失败",
+    "not_submitted": "未成功发送",
+    "timed_out": "等待超时",
+    "released": "已释放",
+    "window_unavailable": "Gemini 窗口不可用",
+    "not_selected": "目标会话未选中",
+    "helper_timeout": "辅助读取超时",
+    "helper_busy": "窗口繁忙",
+    "history_gap": "历史片段不完整",
+    "history_changed": "历史已更新",
+}
+
+
+def _status_zh(status):
+    if not status:
+        return "未知"
+    return _SYNC_STATUS_ZH.get(status, str(status))
 SKILL_DIRS = (
     Path.home() / ".gemini" / "config" / "skills",
     Path.home() / ".config" / "magpie" / "library" / "skills",
@@ -2417,39 +2492,39 @@ class Agent:
             )
             context, _ = split_handoff(raw, context_session)
             message = user_prompt(raw, context_session)
-            sync_command = re.fullmatch(
-                r"/sync(?:\s+(status|info|all|sessions|list|acp-[A-Za-z0-9_-]+|gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+))?",
-                message.strip(),
+            sync_parsed = (
+                _parse_sync_command(message)
+                if all(part.get("type") == "text" for part in parts)
+                else None
             )
-            if sync_command and not all(part.get("type") == "text" for part in parts):
-                sync_command = None
-            restart_task = None if sync_command else t3_restart_task(message)
-            if sync_command or restart_task:
+            restart_task = None if sync_parsed else t3_restart_task(message)
+            if sync_parsed or restart_task:
                 def emit(text):
                     self.text(session, "assistant", text)
 
-                arg = sync_command[1] if sync_command else None
-                task_id = restart_task or (arg if arg and arg.startswith("acp-") else None)
-                if not restart_task and arg in {"status", "info"}:
-                    reply = self.sync_status(binding, pending=pending)
-                elif not restart_task and arg in {"all", "sessions", "list"}:
-                    reply = self.sync_all()
-                elif not restart_task and arg and not task_id:
-                    reply = self.sync_status(binding, pending=pending, target=arg)
-                elif task_id:
-                    reply = self.sync_task(binding, task_id, cancelled, pending=None if binding else pending, emit=emit)
-                elif binding:
-                    reply = self.sync(binding, cancelled, emit=emit)
+                if restart_task:
+                    reply = self.sync_task(binding, restart_task, cancelled, pending=None if binding else pending, emit=emit)
                 else:
-                    with server.read_journal() as db:
-                        first = latest_acp_task(db, pending, pending=True)
-                    if not first:
-                        raise ValueError("Send a first message to create the Gemini task before using /sync.")
-                    task_id = first["task_id"]
-                    if first["status"] == "not_submitted":
-                        reply = self.report_failure(None, task_id, emit, pending=pending)
+                    cmd, payload = sync_parsed
+                    if cmd == "status":
+                        reply = self.sync_status(binding, pending=pending, target=payload)
+                    elif cmd == "all":
+                        reply = self.sync_all()
+                    elif cmd == "tail":
+                        count, raw = payload
+                        reply = self.sync_tail(binding, count=count, raw=raw, pending=pending)
+                    elif cmd == "retry":
+                        reply = self.sync_retry(binding, cancelled, pending=None if binding else pending, emit=emit)
+                    elif cmd == "task":
+                        reply = self.sync_task(binding, payload, cancelled, pending=None if binding else pending, emit=emit)
+                    elif binding:
+                        reply = self.sync(binding, cancelled, emit=emit)
                     else:
-                        reply = self.sync_task(None, task_id, cancelled, pending=pending, emit=emit)
+                        with server.read_journal() as db:
+                            first = latest_acp_task(db, pending, pending=True)
+                        if not first:
+                            raise ValueError("请先发送首条消息创建 Gemini 任务后再使用 /sync。")
+                        reply = self.sync_task(None, first["task_id"], cancelled, pending=pending, emit=emit)
                 if reply:
                     emit(reply)
                 self.result(request_id, {"stopReason": "cancelled" if reply is None else "end_turn"})
@@ -2595,6 +2670,7 @@ class Agent:
             )
             read_yielded_streak = 0
             unconfirmed_streak = 0
+            native_retry_streak = 0
             last_watch_reg = 0.0
             watch_version = 0
             while result["status"] in TRACKING_STATES and wait_to_poll(
@@ -2687,14 +2763,27 @@ class Agent:
                 elapsed = time.monotonic() - poll_started
                 if result.get("code") == "helper_busy" and result.get("phase") == "read_yielded":
                     read_yielded_streak += 1
+                    native_retry_streak = 0
                     interval = min(5.0, 1.5 * (2 ** min(read_yielded_streak - 1, 2))) + random.uniform(0.1, 0.6)
-                elif maclator_host and result.get("status") in {"submission_unknown", "conversation_not_found"}:
+                elif result.get("phase") == "native_retry":
                     read_yielded_streak = 0
+                    unconfirmed_streak = 0
+                    native_retry_streak += 1
+                    interval = min(60.0, 4.0 * (2 ** min(native_retry_streak - 1, 4))) + random.uniform(0.1, 0.5)
+                elif result.get("status") == "conversation_not_found":
+                    read_yielded_streak = 0
+                    native_retry_streak = 0
+                    unconfirmed_streak += 1
+                    interval = (2.0, 4.0, 8.0, 15.0)[min(unconfirmed_streak - 1, 3)]
+                elif maclator_host and result.get("status") == "submission_unknown":
+                    read_yielded_streak = 0
+                    native_retry_streak = 0
                     unconfirmed_streak += 1
                     interval = (1.5, 2.5, 4.0)[min(unconfirmed_streak - 1, 2)]
                 else:
                     read_yielded_streak = 0
                     unconfirmed_streak = 0
+                    native_retry_streak = 0
                     if use_long_poll:
                         interval = 0.25 if (elapsed < 0.8 or result.get("phase") in {"user_input_required", "completed_reply_unavailable"}) else 0.35
                     else:
@@ -2880,7 +2969,16 @@ class Agent:
                 except (OSError, RuntimeError, sqlite3.Error):
                     pass
             if staging is not None and not submitted:
-                shutil.rmtree(staging, ignore_errors=True)
+                keep_staging = False
+                if task_id is not None and not cancelled.is_set():
+                    try:
+                        with server.read_journal() as db:
+                            rec = server.read_task(db, task_id)
+                            keep_staging = bool(rec and rec.get("status") == "not_submitted")
+                    except (OSError, sqlite3.Error, ValueError):
+                        keep_staging = False
+                if not keep_staging:
+                    shutil.rmtree(staging, ignore_errors=True)
             with self.state_lock:
                 if input_request is not None:
                     self.elicitations.pop(input_request, None)

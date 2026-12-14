@@ -29,6 +29,9 @@ DEFAULT_POLICY = {
     "max_uptime_hours": 18.0,
     "rss_rotate_mb": 1200.0,
     "rss_rotate_min_uptime_hours": 4.0,
+    "attr_graph_cycle_rotate": 500,
+    "attr_graph_min_cpu": 80.0,
+    "attr_graph_min_uptime_hours": 0.5,
     "cooldown_s": 1800.0,
     "frontmost_idle_s": 180.0,
     "freeze_ax_timeouts": 3,
@@ -73,6 +76,25 @@ def trim_maclator_log(max_bytes=MAX_MACLATOR_LOG_BYTES):
         pass
 
 
+def count_new_attribute_graph_cycles(prev_offset=0, log_path=MACLATOR_LOG_PATH, max_read=262144):
+    """Count newly appended SwiftUI AttributeGraph cycle warnings in maclator log."""
+    try:
+        if not log_path.is_file():
+            return 0, 0
+        size = log_path.stat().st_size
+        start = prev_offset if 0 <= prev_offset <= size else 0
+        if size - start > max_read:
+            start = size - max_read
+        if size <= start:
+            return 0, size
+        with open(log_path, "rb") as f:
+            f.seek(start)
+            chunk = f.read(size - start)
+        return chunk.count(b"AttributeGraph: cycle detected"), size
+    except OSError:
+        return 0, prev_offset
+
+
 def ensure_nice(pid, target_nice=10):
     """Raise process nice value to target_nice (e.g. +10) so CPU spikes do not starve interactive apps."""
     try:
@@ -101,7 +123,10 @@ def state_path():
 def load_state(path=None):
     target = Path(path) if path else state_path()
     if not target.is_file():
-        return {"consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None}
+        return {
+            "consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None,
+            "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
+        }
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -110,10 +135,15 @@ def load_state(path=None):
                 "last_restart_at": float(data.get("last_restart_at", 0.0)),
                 "last_reason": data.get("last_reason"),
                 "restart_count": int(data.get("restart_count", 0)),
+                "attr_graph_log_offset": int(data.get("attr_graph_log_offset", 0)),
+                "attr_graph_cycles": int(data.get("attr_graph_cycles", 0)),
             }
     except (OSError, ValueError, TypeError):
         pass
-    return {"consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None, "restart_count": 0}
+    return {
+        "consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None,
+        "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
+    }
 
 
 def save_state(state, path=None):
@@ -175,13 +205,14 @@ def hid_idle_seconds():
     return None
 
 
-def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, idle_seconds, state, now, policy=None):
+def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, idle_seconds, state, now, policy=None, *, attr_graph_cycles=0):
     """Pure decision function for whether Gemini.app should be restarted."""
     cfg = {**DEFAULT_POLICY, **(policy or {})}
     next_state = dict(state)
     next_state.setdefault("consecutive_freeze", 0)
     next_state.setdefault("last_restart_at", 0.0)
     next_state.setdefault("restart_count", 0)
+    next_state["attr_graph_cycles"] = int(attr_graph_cycles)
 
     if not proc or not proc.get("running") or not proc.get("pid"):
         next_state["consecutive_freeze"] = 0
@@ -220,12 +251,19 @@ def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, id
             "state": next_state,
         }
 
-    # Trigger A: preventive idle rotation before memory/XPC accumulation degrades UI
+    # Trigger A: preventive idle rotation before memory/XPC/AttributeGraph accumulation degrades UI
     uptime = proc.get("uptime_hours")
     rss_mb = float(proc.get("rss_mb") or 0.0)
+    cpu_pct = float(proc.get("cpu_percent") or 0.0)
     aged = uptime is not None and uptime >= cfg["max_uptime_hours"]
     bloated = uptime is not None and uptime >= cfg["rss_rotate_min_uptime_hours"] and rss_mb >= cfg["rss_rotate_mb"]
-    if not (aged or bloated):
+    attr_graph_storm = (
+        uptime is not None
+        and uptime >= cfg["attr_graph_min_uptime_hours"]
+        and cpu_pct >= cfg["attr_graph_min_cpu"]
+        and int(attr_graph_cycles) >= int(cfg["attr_graph_cycle_rotate"])
+    )
+    if not (aged or bloated or attr_graph_storm):
         return {"action": "noop", "reason": "healthy", "state": next_state}
 
     ui_busy = bool((daemon_ping or {}).get("ui_busy"))
@@ -248,14 +286,18 @@ def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, id
             "state": next_state,
         }
 
-    reason = "idle_rotation_uptime" if aged else "idle_rotation_memory"
+    reason = (
+        "idle_rotation_uptime" if aged
+        else ("idle_rotation_memory" if bloated else "idle_rotation_attr_graph_cycle")
+    )
     next_state["last_restart_at"] = now
     next_state["last_reason"] = reason
     next_state["restart_count"] = int(next_state.get("restart_count", 0)) + 1
+    next_state["attr_graph_cycles"] = 0
     return {
         "action": "restart",
         "reason": reason,
-        "detail": f"cpu={proc.get('cpu_percent')}% rss={rss_mb}MB uptime={uptime}h",
+        "detail": f"cpu={cpu_pct}% rss={rss_mb}MB uptime={uptime}h attr_graph_cycles={attr_graph_cycles}",
         "state": next_state,
     }
 
@@ -301,8 +343,12 @@ def run_once(*, dry_run=False, verbose=False):
     prev_state = load_state()
     now = time.time()
     policy = load_policy()
+    new_cycles, new_offset = count_new_attribute_graph_cycles(prev_state.get("attr_graph_log_offset", 0))
+    total_cycles = int(prev_state.get("attr_graph_cycles", 0)) + new_cycles
+    prev_state["attr_graph_log_offset"] = new_offset
     decision = evaluate_watchdog(
-        proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now, policy=policy
+        proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now,
+        policy=policy, attr_graph_cycles=total_cycles,
     )
     decision["gemini_process"] = proc
     decision["daemon_ping"] = {
