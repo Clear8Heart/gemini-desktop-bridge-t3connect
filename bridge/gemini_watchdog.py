@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -32,6 +33,9 @@ DEFAULT_POLICY = {
     "attr_graph_cycle_rotate": 500,
     "attr_graph_min_cpu": 80.0,
     "attr_graph_min_uptime_hours": 0.5,
+    "idle_cpu_rotate_pct": 80.0,
+    "idle_cpu_min_uptime_hours": 1.0,
+    "idle_cpu_consecutive_ticks": 3,
     "cooldown_s": 1800.0,
     "frontmost_idle_s": 180.0,
     "freeze_ax_timeouts": 3,
@@ -122,16 +126,19 @@ def state_path():
 
 def load_state(path=None):
     target = Path(path) if path else state_path()
+    default_state = {
+        "consecutive_freeze": 0, "consecutive_idle_high_cpu": 0,
+        "last_restart_at": 0.0, "last_reason": None,
+        "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
+    }
     if not target.is_file():
-        return {
-            "consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None,
-            "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
-        }
+        return default_state
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return {
                 "consecutive_freeze": int(data.get("consecutive_freeze", 0)),
+                "consecutive_idle_high_cpu": int(data.get("consecutive_idle_high_cpu", 0)),
                 "last_restart_at": float(data.get("last_restart_at", 0.0)),
                 "last_reason": data.get("last_reason"),
                 "restart_count": int(data.get("restart_count", 0)),
@@ -140,10 +147,7 @@ def load_state(path=None):
             }
     except (OSError, ValueError, TypeError):
         pass
-    return {
-        "consecutive_freeze": 0, "last_restart_at": 0.0, "last_reason": None,
-        "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
-    }
+    return default_state
 
 
 def save_state(state, path=None):
@@ -255,6 +259,20 @@ def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, id
     uptime = proc.get("uptime_hours")
     rss_mb = float(proc.get("rss_mb") or 0.0)
     cpu_pct = float(proc.get("cpu_percent") or 0.0)
+    ui_busy = bool((daemon_ping or {}).get("ui_busy"))
+    queued = int((daemon_ping or {}).get("queued") or 0)
+    is_bridge_idle = active_task_count == 0 and not ui_busy and queued == 0
+
+    if (
+        is_bridge_idle
+        and uptime is not None
+        and uptime >= cfg["idle_cpu_min_uptime_hours"]
+        and cpu_pct >= cfg["idle_cpu_rotate_pct"]
+    ):
+        next_state["consecutive_idle_high_cpu"] = int(next_state.get("consecutive_idle_high_cpu", 0)) + 1
+    else:
+        next_state["consecutive_idle_high_cpu"] = 0
+
     aged = uptime is not None and uptime >= cfg["max_uptime_hours"]
     bloated = uptime is not None and uptime >= cfg["rss_rotate_min_uptime_hours"] and rss_mb >= cfg["rss_rotate_mb"]
     attr_graph_storm = (
@@ -263,12 +281,11 @@ def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, id
         and cpu_pct >= cfg["attr_graph_min_cpu"]
         and int(attr_graph_cycles) >= int(cfg["attr_graph_cycle_rotate"])
     )
-    if not (aged or bloated or attr_graph_storm):
+    idle_high_cpu = next_state["consecutive_idle_high_cpu"] >= int(cfg["idle_cpu_consecutive_ticks"])
+    if not (aged or bloated or attr_graph_storm or idle_high_cpu):
         return {"action": "noop", "reason": "healthy", "state": next_state}
 
-    ui_busy = bool((daemon_ping or {}).get("ui_busy"))
-    queued = int((daemon_ping or {}).get("queued") or 0)
-    if active_task_count > 0 or ui_busy or queued > 0:
+    if not is_bridge_idle:
         return {
             "action": "defer",
             "reason": "bridge_busy",
@@ -288,18 +305,45 @@ def evaluate_watchdog(proc, daemon_ping, active_task_count, frontmost_gemini, id
 
     reason = (
         "idle_rotation_uptime" if aged
-        else ("idle_rotation_memory" if bloated else "idle_rotation_attr_graph_cycle")
+        else ("idle_rotation_memory" if bloated
+              else ("idle_rotation_attr_graph_cycle" if attr_graph_storm else "idle_rotation_high_cpu"))
     )
     next_state["last_restart_at"] = now
     next_state["last_reason"] = reason
     next_state["restart_count"] = int(next_state.get("restart_count", 0)) + 1
     next_state["attr_graph_cycles"] = 0
+    next_state["consecutive_idle_high_cpu"] = 0
     return {
         "action": "restart",
         "reason": reason,
-        "detail": f"cpu={cpu_pct}% rss={rss_mb}MB uptime={uptime}h attr_graph_cycles={attr_graph_cycles}",
+        "detail": (
+            f"cpu={cpu_pct}% rss={rss_mb}MB uptime={uptime}h "
+            f"attr_graph_cycles={attr_graph_cycles} idle_high_cpu_ticks={state.get('consecutive_idle_high_cpu', 0) + (1 if idle_high_cpu else 0)}"
+        ),
         "state": next_state,
     }
+
+
+def maintain_offline_chat_store(min_wal_bytes=1024 * 1024):
+    """Safely checkpoint ChatInfo2.store WAL only while Gemini.app is fully stopped."""
+    cache_root = Path.home() / "Library/Caches/com.google.GeminiMacOS/Gemini"
+    if not cache_root.is_dir():
+        return
+    for db_path in cache_root.glob("*/ChatInfo2.store"):
+        wal_path = Path(str(db_path) + "-wal")
+        try:
+            if not wal_path.is_file() or wal_path.stat().st_size < min_wal_bytes:
+                continue
+            prev_mb = wal_path.stat().st_size / (1024 * 1024)
+            conn = sqlite3.connect(str(db_path), timeout=2.0)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            finally:
+                conn.close()
+            new_mb = wal_path.stat().st_size / (1024 * 1024) if wal_path.is_file() else 0.0
+            log_line(f"WAL_CHECKPOINT path={db_path} prev_wal_mb={prev_mb:.2f} new_wal_mb={new_mb:.2f}")
+        except Exception as exc:
+            log_line(f"WAL_CHECKPOINT_SKIP path={db_path} err={exc}")
 
 
 def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
@@ -327,6 +371,7 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    maintain_offline_chat_store()
     time.sleep(1.0)
     subprocess.run(["/usr/bin/open", "-g", "-a", app_path], check=False, timeout=10)
 

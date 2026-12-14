@@ -1449,29 +1449,41 @@ final class AutomaticConfirmation {
                 break
             }
             if rules.idleParkEnabled, !suppressIdlePark, !app.isActive, pendingSwitch == nil, inspected.flagged.isEmpty,
-               selectedStatus == .running {
+               let currentSession = session, selectedStatus != .attention, selectedStatus != .failed {
                 let now = ProcessInfo.processInfo.systemUptime
                 let elapsed = lastIdleParkAt == 0 ? rules.idleParkCooldownSeconds : (now - lastIdleParkAt)
-                if let targetID = selectIdleParkCandidate(
-                    entries: combinedEntries,
-                    tracked: trackedSessions(),
-                    preferredID: rules.idleParkConversationID,
-                    selectedStatus: selectedStatus,
-                    geminiActive: app.isActive,
-                    hasPendingSwitch: pendingSwitch != nil,
-                    hasFlagged: !inspected.flagged.isEmpty,
-                    elapsedSincePark: elapsed,
-                    cooldown: rules.idleParkCooldownSeconds
-                ), let targetButton = inspected.buttons[targetID], targetButton.enabled != false,
-                !hasUnsentDraftOrDialog(window), !interrupted() {
-                    let outcome = AXUIElementPerformAction(targetButton.element, "AXPress" as CFString)
-                    lastIdleParkAt = ProcessInfo.processInfo.systemUptime
-                    recordPressOutcome(outcome, isAllowConfirm: false)
-                    log("Allow idle_park from=\(session ?? "none") to=\(targetID) AXPress=\(outcome.rawValue)")
-                    if outcome == .cannotComplete {
-                        recordAXTimeout(reason: "AXPress_park=-25204")
+                if elapsed >= rules.idleParkCooldownSeconds, !hasUnsentDraftOrDialog(window), !interrupted() {
+                    let preferNewChat = rules.idleParkConversationID.isEmpty
+                        || rules.idleParkConversationID.lowercased() == "new_chat"
+                    if preferNewChat, let newChatBtn = findNewChatButton(in: window) {
+                        let outcome = AXUIElementPerformAction(newChatBtn, "AXPress" as CFString)
+                        lastIdleParkAt = ProcessInfo.processInfo.systemUptime
+                        recordPressOutcome(outcome, isAllowConfirm: false)
+                        log("Allow idle_park from=\(currentSession) to=new_chat AXPress=\(outcome.rawValue)")
+                        if outcome == .cannotComplete {
+                            recordAXTimeout(reason: "AXPress_park=-25204")
+                        }
+                        break
+                    } else if !preferNewChat, let targetID = selectIdleParkCandidate(
+                        entries: combinedEntries,
+                        tracked: trackedSessions(),
+                        preferredID: rules.idleParkConversationID,
+                        selectedStatus: selectedStatus,
+                        geminiActive: app.isActive,
+                        hasPendingSwitch: pendingSwitch != nil,
+                        hasFlagged: !inspected.flagged.isEmpty,
+                        elapsedSincePark: elapsed,
+                        cooldown: rules.idleParkCooldownSeconds
+                    ), let targetButton = inspected.buttons[targetID], targetButton.enabled != false {
+                        let outcome = AXUIElementPerformAction(targetButton.element, "AXPress" as CFString)
+                        lastIdleParkAt = ProcessInfo.processInfo.systemUptime
+                        recordPressOutcome(outcome, isAllowConfirm: false)
+                        log("Allow idle_park from=\(currentSession) to=\(targetID) AXPress=\(outcome.rawValue)")
+                        if outcome == .cannotComplete {
+                            recordAXTimeout(reason: "AXPress_park=-25204")
+                        }
+                        break
                     }
-                    break
                 }
             }
         }
@@ -1488,6 +1500,38 @@ final class AutomaticConfirmation {
         return SidebarSnapshot(entries: combinedEntries, selectedID: activeSelectedID,
                                updatedAt: Date().timeIntervalSince1970, windowFound: true,
                                isFullScan: isFull)
+    }
+
+    private func findNewChatButton(in window: AXUIElement) -> AXUIElement? {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.35
+        let names: Set<String> = ["发起新对话", "New chat", "Start a new chat"]
+        var stack: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        while let (element, depth) = stack.popLast(), visited < 220,
+              ProcessInfo.processInfo.systemUptime < deadline, !interrupted() {
+            visited += 1
+            let role = label(element, "AXRole")
+            if role == "AXRow" || role == "AXList" || role == "AXOutline" {
+                continue
+            }
+            if role == "AXButton" {
+                let id = label(element, "AXIdentifier")
+                let title = label(element, "AXTitle")
+                let desc = label(element, "AXDescription")
+                if id == "newChat_button" || names.contains(title) || names.contains(desc) {
+                    if (attr(element, "AXEnabled") as? Bool) != false {
+                        return element
+                    }
+                }
+            }
+            guard depth < 8 else { continue }
+            if let children = attr(element, "AXChildren") as? [AXUIElement] {
+                for child in children.reversed() {
+                    stack.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
     }
 
     private func targetVirtualDisplayFrame() -> CGRect? {
