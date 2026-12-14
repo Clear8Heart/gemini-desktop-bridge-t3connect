@@ -171,11 +171,40 @@ def pending_session(session):
     return current if current and (session in {current, PROBE_SESSION} or is_current_acp_session(session)) else None
 
 
+def _conversation_binding_for_t3_thread(db, thread_id):
+    if db is None or not thread_id or thread_id.startswith(THREAD_PREFIX):
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").fetchone():
+        return None
+    best = None
+    for (raw,) in db.execute("SELECT item FROM conversation"):
+        try:
+            conv = json.loads(raw)
+        except ValueError:
+            continue
+        bid = conv.get("binding_id")
+        if not isinstance(bid, str) or not BINDING_ID.fullmatch(bid):
+            continue
+        tids = conv.get("t3_thread_ids") if isinstance(conv.get("t3_thread_ids"), list) else []
+        if conv.get("t3_thread_id") == thread_id or thread_id in tids:
+            ts = float(conv.get("updated_at") or 0.0)
+            if best is None or ts > best[0]:
+                best = (ts, bid)
+    return best[1] if best else None
+
+
 def session_binding(session):
     if pending := pending_session(session):
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
         with server.read_journal() as db:
             item = server.acp_first_task(db, pending)
-        return item.get("binding_id") if item else None
+            if item and item.get("binding_id"):
+                return item.get("binding_id")
+            if thread_id:
+                found = _conversation_binding_for_t3_thread(db, thread_id)
+                if found:
+                    return found
+        return None
     if session and session.startswith(NEW_SESSION_PREFIX):
         raise ValueError("This Gemini ACP session belongs to another T3 Code thread.")
     return imported_t3_binding() if session == PROBE_SESSION or is_current_acp_session(session) else session
@@ -341,6 +370,11 @@ def remember_t3_thread(binding, thread_id=None, acp_session=None, *, allow_env=F
             if tid and stored.get("t3_thread_id") != tid:
                 stored["t3_thread_id"] = tid
                 changed = True
+            if tid:
+                tids = stored.get("t3_thread_ids") if isinstance(stored.get("t3_thread_ids"), list) else []
+                if tid not in tids:
+                    stored["t3_thread_ids"] = [*tids, tid]
+                    changed = True
             if acp_session and stored.get("acp_session_id") != acp_session:
                 stored["acp_session_id"] = acp_session
                 changed = True
@@ -748,10 +782,12 @@ def export_bindings(*, since=0.0, binding_id=None, chat_store_path=None):
             if since and float(item.get("updated_at") or 0.0) < since:
                 continue
             raw_cid = _strip_sidebar_prefix(cid.strip())
-            robin_id = item.get("robin_conversation_id") or uuid_to_robin.get(raw_cid) or raw_cid
+            resolved_robin = uuid_to_robin.get(raw_cid)
+            robin_id = resolved_robin or item.get("robin_conversation_id") or raw_cid
             enriched = dict(item)
             if robin_id:
                 enriched["robin_conversation_id"] = robin_id
+            enriched["robin_resolved"] = bool(resolved_robin)
             items.append(enriched)
     items.sort(key=lambda entry: float(entry.get("updated_at") or 0.0), reverse=True)
     return {"bindings": items}
@@ -1711,12 +1747,19 @@ class Agent(acp_sync.SyncMixin):
                 self.active_task_ids[session] = task_id
             staging = server.SUPPORT / "acp-attachments" / task_id
             items, history = handoff_history(context, context_session)
+            handoff_ref = _handoff_source_thread(context, context_session) if history else None
+            if not binding and not history and thread and not thread.startswith(THREAD_PREFIX):
+                fb_history, fb_ref = acp_context.fallback_t3_thread_history(
+                    thread, message, acp_mod=sys.modules[__name__],
+                )
+                if fb_history:
+                    history = fb_history
+                    handoff_ref = fb_ref
             files, references = prompt_attachments(parts, staging)
             message = t3_saved_attachments(message, files)
             with self.state_lock:
                 cwd = self.working_directories.get(session)
             is_followup = bool(binding)
-            handoff_ref = _handoff_source_thread(context, context_session) if history else None
             message = bridge_prompt(
                 message, files, references, history, cwd, staging,
                 compact=is_followup, handoff_thread=handoff_ref,
@@ -1823,6 +1866,8 @@ class Agent(acp_sync.SyncMixin):
             if result["status"] in {"busy", "not_submitted"}:
                 raise ValueError(result.get("detail", "Gemini did not submit the prompt."))
             binding = binding or result.get("binding_id")
+            if binding:
+                remember_t3_thread(binding, acp_session=session, allow_env=True)
             try:
                 with server.journal(wait_seconds=4) as db:
                     active_item = server.read_task(db, task_id)

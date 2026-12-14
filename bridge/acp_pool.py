@@ -1417,6 +1417,7 @@ class ACPPoolRouter:
         return node_id
 
     def _prepare_request_for_node(self, node: NodeConfig, request: dict) -> dict:
+        sid = None
         if isinstance(request.get("params"), dict):
             sid = request["params"].get("sessionId")
             alias_bid = self.session_failover_aliases.get(sid) if isinstance(sid, str) else None
@@ -1425,16 +1426,56 @@ class ACPPoolRouter:
                     **request,
                     "params": {**request["params"], "sessionId": alias_bid},
                 }
+                sid = alias_bid
         if node.is_local:
             return request
         request = remote_acp.expose_t3_mcp(request)
         if request.get("method") == "session/prompt" and isinstance(request.get("params"), dict):
             params = request["params"]
+            prompt_parts = remote_acp.rewrite_prompt_parts(params.get("prompt"), params.get("sessionId"))
+            thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
+            has_binding = bool(
+                isinstance(sid, str) and (acp.BINDING_ID.fullmatch(sid) or sid in self.session_bindings)
+            )
+            if not has_binding and thread_id and not thread_id.startswith(acp.THREAD_PREFIX) and isinstance(prompt_parts, list):
+                combined_text = "\n".join(
+                    p.get("text", "") for p in prompt_parts
+                    if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+                )
+                if "Context handoff (" not in combined_text and "Historical context from T3 Code" not in combined_text:
+                    user_msg = acp.user_prompt(combined_text)
+                    fb_history, fb_ref = acp.acp_context.fallback_t3_thread_history(
+                        thread_id, user_msg, acp_mod=acp,
+                    )
+                    if fb_history:
+                        thread_tag = ""
+                        if isinstance(fb_ref, dict) and fb_ref.get("threadId"):
+                            mcp_args = json.dumps(fb_ref, ensure_ascii=False, separators=(",", ":"))
+                            thread_tag = f" [T3 Thread: {fb_ref['threadId']}; mcp=t3_thread_read({mcp_args})]"
+                        # Keep newest turns within budget so remote submission never overflows MAX_MESSAGE_CHARS.
+                        kept = []
+                        budget = 10_000
+                        for para in reversed(fb_history):
+                            if budget - len(para) - 2 < 0 and kept:
+                                break
+                            kept.append(para)
+                            budget -= len(para) + 2
+                        kept.reverse()
+                        handoff_block = (
+                            f"Historical context from T3 Code{thread_tag}:\n\n"
+                            + "\n\n".join(kept)
+                            + "\n\nCurrent request:\n"
+                        )
+                        prompt_parts = [dict(p) if isinstance(p, dict) else p for p in prompt_parts]
+                        for part in prompt_parts:
+                            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                                part["text"] = handoff_block + part["text"]
+                                break
             request = {
                 **request,
                 "params": {
                     **params,
-                    "prompt": remote_acp.rewrite_prompt_parts(params.get("prompt"), params.get("sessionId")),
+                    "prompt": prompt_parts,
                 },
             }
         return request

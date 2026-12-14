@@ -146,6 +146,48 @@ def handoff_history(context, session, *, acp_mod):
     return items, paragraphs
 
 
+def fallback_t3_thread_history(thread_id, current_message, *, acp_mod):
+    """Synthesize handoff history from local T3 statev2.sqlite when starting a new Gemini session for an existing thread."""
+    if not thread_id or thread_id.startswith(THREAD_PREFIX) or acp_mod.remote_mode():
+        return [], None
+    userdata = acp_mod.t3_userdata()
+    try:
+        _, rows_by_role = acp_mod.local_t3_thread_history(userdata, thread_id)
+    except Exception:  # noqa: BLE001
+        return [], None
+    combined = []
+    for role in ("user", "assistant"):
+        for order, text in rows_by_role.get(role) or ():
+            cleaned = (text or "").replace("\0", "").strip()
+            if not cleaned:
+                continue
+            if role == "user":
+                cleaned = user_prompt(cleaned)
+            if cleaned:
+                combined.append((order, role, cleaned))
+    if not combined:
+        return [], None
+    combined.sort(key=lambda entry: entry[0])
+    # T3 usually persists the current user message to statev2.sqlite before calling ACP; drop a duplicate tail entry.
+    cur_norm = (current_message or "").strip()
+    if cur_norm and combined and combined[-1][1] == "user" and combined[-1][2].strip() == cur_norm:
+        combined.pop()
+    if not combined:
+        return [], None
+    paragraphs = []
+    for _, role, text in combined:
+        label = HISTORY_LABELS["user_message"] if role == "user" else HISTORY_LABELS["assistant_message"]
+        paragraphs.append(f"### {label}\n\n{text}")
+    ref = {"threadId": thread_id}
+    try:
+        env_id = (userdata / "environment-id").read_text(encoding="utf-8").strip()
+        if env_id:
+            ref["environmentId"] = env_id
+    except OSError:
+        pass
+    return paragraphs, ref
+
+
 def local_resource(uri):
     if not isinstance(uri, str):
         raise ValueError("The ACP resource is missing its URI.")

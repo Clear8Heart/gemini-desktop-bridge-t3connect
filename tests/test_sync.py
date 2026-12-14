@@ -772,6 +772,47 @@ class SyncRedesignTests(unittest.TestCase):
             acp.reconcile_bound_sessions(state, now)
         self.assertEqual(cli_mock.call_count, 1)
 
+    def test_session_binding_falls_back_to_conversation_t3_thread_id(self):
+        bid = "gemini-" + "a" * 24
+        tid = "11111111-2222-3333-4444-555555555555"
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_fallback",
+                "title": "Synced Cross-Host Binding",
+                "messages": [],
+                "unreadable_rows": 0,
+                "updated_at": 1000.0,
+                "t3_thread_id": tid,
+            })
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": tid}):
+            acp_sid = acp.acp_session_prefix() + "0" * 32
+            self.assertEqual(acp.session_binding(acp_sid), bid)
+
+    def test_fallback_t3_thread_history_synthesizes_handoff_and_drops_duplicate_tail(self):
+        tid = "22222222-3333-4444-5555-666666666666"
+        t3_home = self.support / "t3home"
+        userdata = t3_home / "userdata"
+        userdata.mkdir(parents=True, exist_ok=True)
+        (userdata / "environment-id").write_text("env-test-1\n", encoding="utf-8")
+        rows = {
+            "user": [
+                (("2026-12-14T10:02:00Z", "m3"), "先修复"),
+                (("2026-12-14T10:00:00Z", "m1"), "排查滑块回读漏判问题"),
+            ],
+            "assistant": [
+                (("2026-12-14T10:01:00Z", "m2"), "根因在 generic_driver.py 的 _stage_for_state"),
+            ],
+        }
+        with mock.patch.object(acp, "t3_userdata", return_value=userdata), \
+             mock.patch.object(acp, "remote_mode", return_value=False), \
+             mock.patch.object(acp, "local_t3_thread_history", return_value=("完善 App Agent", rows)):
+            paragraphs, ref = acp.acp_context.fallback_t3_thread_history(tid, "先修复", acp_mod=acp)
+        self.assertEqual(len(paragraphs), 2)
+        self.assertIn("排查滑块回读漏判问题", paragraphs[0])
+        self.assertIn("generic_driver.py", paragraphs[1])
+        self.assertEqual(ref, {"threadId": tid, "environmentId": "env-test-1"})
+
 
 if __name__ == "__main__":
     unittest.main()
