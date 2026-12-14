@@ -809,10 +809,16 @@ def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
                 cid = item.get("conversation_id")
                 if not bid or not isinstance(cid, str) or not cid.strip():
                     continue
-                canonical_key = (item.get("robin_conversation_id") or "").strip() or bid
-                cur = merged.get(canonical_key)
-                if cur is None or float(item.get("updated_at") or 0.0) > float(cur.get("updated_at") or 0.0):
-                    merged[canonical_key] = item
+                cur = merged.get(bid)
+                if cur is None:
+                    merged[bid] = item
+                    continue
+                item_resolved = bool(item.get("robin_resolved"))
+                cur_resolved = bool(cur.get("robin_resolved"))
+                item_ts = float(item.get("updated_at") or 0.0)
+                cur_ts = float(cur.get("updated_at") or 0.0)
+                if (item_resolved, item_ts) > (cur_resolved, cur_ts):
+                    merged[bid] = item
         except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
             node_errors[node.id] = str(error)[:200]
 
@@ -828,6 +834,35 @@ def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
         "synced_nodes": results,
         "errors": node_errors,
     }
+
+
+def _enrich_model_config_options(result: dict) -> dict:
+    """Backfill model options from local task_models() if a peer returned only the fallback entry."""
+    if not isinstance(result, dict):
+        return result
+    config_options = result.get("configOptions")
+    if not isinstance(config_options, list):
+        return result
+    for option in config_options:
+        if not isinstance(option, dict) or option.get("id") != "model":
+            continue
+        existing = option.get("options")
+        if not isinstance(existing, list) or len(existing) > 1:
+            continue
+        try:
+            local_models = acp.task_models()
+        except Exception:
+            local_models = {}
+        if not local_models:
+            continue
+        seen = {item.get("value") for item in existing if isinstance(item, dict)}
+        enriched = list(existing)
+        for model_id, model_info in local_models.items():
+            if model_id not in seen and isinstance(model_info, dict) and model_info.get("label"):
+                enriched.append({"value": model_id, "name": model_info["label"]})
+                seen.add(model_id)
+        option["options"] = enriched
+    return result
 
 
 def _send_json(payload: dict) -> None:
@@ -984,8 +1019,14 @@ class PoolWorker:
                 proc.wait(timeout=2)
 
 
-def _sticky_keys_for(session_id: str | None = None, *, binding_id: str | None = None,
-                     conversation_id: str | None = None, thread_id: str | None = None) -> list[str]:
+def _sticky_keys_for(
+    session_id: str | None = None,
+    *,
+    binding_id: str | None = None,
+    conversation_id: str | None = None,
+    robin_conversation_id: str | None = None,
+    thread_id: str | None = None,
+) -> list[str]:
     keys: list[str] = []
     if session_id:
         if acp.BINDING_ID.fullmatch(session_id):
@@ -993,9 +1034,14 @@ def _sticky_keys_for(session_id: str | None = None, *, binding_id: str | None = 
         keys.append(f"session:{session_id}")
     if binding_id:
         keys.append(f"binding:{binding_id}")
+    if robin_conversation_id:
+        keys.append(f"robin:{robin_conversation_id}")
     if conversation_id:
         keys.append(f"conv:{conversation_id}")
-    if thread_id:
+        raw_cid = acp._strip_sidebar_prefix(conversation_id)
+        if raw_cid and raw_cid != robin_conversation_id:
+            keys.append(f"robin:{raw_cid}")
+    if thread_id and session_id:
         keys.append(f"thread:{thread_id}")
         if thread_id.startswith(acp.THREAD_PREFIX):
             suffix = thread_id[len(acp.THREAD_PREFIX):]
@@ -1005,7 +1051,7 @@ def _sticky_keys_for(session_id: str | None = None, *, binding_id: str | None = 
 
 
 class ACPPoolRouter:
-    """Multiplexing ACP JSON-RPC router with idle scheduling, stickiness, and same-account sync."""
+    """Multiplexing ACP JSON-RPC router with 4D concurrency scheduling, binding leases, stickiness, and sync."""
 
     def __init__(
         self,
@@ -1026,8 +1072,41 @@ class ACPPoolRouter:
         self.workers: dict[str, PoolWorker] = {}
         self.session_nodes: dict[str, str] = {}
         self.session_leases: dict[str, str] = {}
-        self.inflight_prompts: dict = {}  # request_id -> (node_id, session_id)
+        self.session_failover_aliases: dict[str, str] = {}  # original acp_session -> binding_id on failover
+        self.session_bindings: dict[str, str] = {}  # session_id -> known binding_id
+        self.inflight_prompts: dict = {}  # request_id -> (node_id, session_id, binding_id)
         self.pending_server_requests: dict = {}  # server_req_id -> node_id
+        self._session_locks: dict[str, threading.Lock] = {}
+        self._probe_failures: dict[str, int] = {}
+        self._degraded_until: dict[str, float] = {}
+
+    def _session_lock(self, session_id: str) -> threading.Lock:
+        with self.lock:
+            lock = self._session_locks.get(session_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._session_locks[session_id] = lock
+            return lock
+
+    def _update_circuit_breaker(self, probes: dict[str, dict]) -> set[str]:
+        """Update per-node consecutive failure counters and return currently degraded node IDs."""
+        now = time.monotonic()
+        degraded: set[str] = set()
+        with self.lock:
+            for nid, p in probes.items():
+                ax_timeouts = int(p.get("ax_consecutive_timeouts") or 0)
+                if p.get("reachable") and ax_timeouts < 3:
+                    self._probe_failures[nid] = 0
+                    if self._degraded_until.get(nid, 0.0) <= now:
+                        self._degraded_until.pop(nid, None)
+                else:
+                    fails = self._probe_failures.get(nid, 0) + 1
+                    self._probe_failures[nid] = fails
+                    if fails >= 2 or ax_timeouts >= 3:
+                        self._degraded_until[nid] = now + DEFAULT_CIRCUIT_COOLDOWN
+                if self._degraded_until.get(nid, 0.0) > now:
+                    degraded.add(nid)
+        return degraded
 
     def _get_worker(self, node_id: str) -> PoolWorker:
         node = self.config.node_by_id(node_id)
@@ -1042,9 +1121,21 @@ class ACPPoolRouter:
         return worker
 
     def _on_worker_exit(self, node_id: str, worker: PoolWorker) -> None:
+        released_bindings: list[str] = []
         with self.lock:
             if self.workers.get(node_id) is worker:
                 self.workers.pop(node_id, None)
+            # Invalidate cached session_nodes pointing to the exited worker so next call re-probes/fails over.
+            for sid, owner in list(self.session_nodes.items()):
+                if owner == node_id:
+                    self.session_nodes.pop(sid, None)
+            for req_id, info in list(self.inflight_prompts.items()):
+                if info[0] == node_id:
+                    self.inflight_prompts.pop(req_id, None)
+                    if info[2]:
+                        released_bindings.append(info[2])
+        for bid in released_bindings:
+            self.state.release_binding_lease(bid, owner_node=node_id)
 
     def _handle_worker_message(self, node_id: str, msg: dict) -> None:
         msg_id = msg.get("id")
@@ -1053,13 +1144,17 @@ class ACPPoolRouter:
             with self.lock:
                 self.pending_server_requests[msg_id] = node_id
         if ("result" in msg or "error" in msg) and method is None:
+            if isinstance(msg.get("result"), dict) and "configOptions" in msg["result"]:
+                _enrich_model_config_options(msg["result"])
             prompt_info = None
             with self.lock:
                 prompt_info = self.inflight_prompts.pop(msg_id, None)
             if prompt_info is not None:
-                p_node_id, p_session_id = prompt_info
+                p_node_id, p_session_id, p_binding_id = prompt_info
                 lease_id = self.session_leases.pop(p_session_id, None)
                 self.state.release_lease(lease_id)
+                if p_binding_id:
+                    self.state.release_binding_lease(p_binding_id, owner_node=p_node_id)
                 if "result" in msg and self.config.sync_on_complete:
                     threading.Thread(
                         target=self._post_prompt_sync,
@@ -1069,7 +1164,7 @@ class ACPPoolRouter:
         _send_json(msg)
 
     def _post_prompt_sync(self, owner_node_id: str, session_id: str) -> None:
-        """After a turn completes, discover its binding_id, record stickiness, and mirror to peers."""
+        """After a turn completes, discover its binding_id + robin_id, record stickiness, and mirror to peers."""
         owner = self.config.node_by_id(owner_node_id)
         if owner is None:
             return
@@ -1084,15 +1179,30 @@ class ACPPoolRouter:
         matched = probe.get("matched_session") if isinstance(probe, dict) else None
         binding_id = matched.get("binding_id") if isinstance(matched, dict) and matched.get("found") else None
         conv_id = matched.get("conversation_id") if isinstance(matched, dict) and matched.get("found") else None
+        robin_id = matched.get("robin_conversation_id") if isinstance(matched, dict) and matched.get("found") else None
         title = matched.get("title") if isinstance(matched, dict) and matched.get("found") else None
         if not binding_id and acp.BINDING_ID.fullmatch(session_id or ""):
             binding_id = session_id
 
-        keys = _sticky_keys_for(session_id, binding_id=binding_id, conversation_id=conv_id, thread_id=thread_id)
-        self.state.record_sticky(keys, owner_node_id, binding_id=binding_id, conversation_id=conv_id, title=title)
+        keys = _sticky_keys_for(
+            session_id,
+            binding_id=binding_id,
+            conversation_id=conv_id,
+            robin_conversation_id=robin_id,
+            thread_id=thread_id,
+        )
+        self.state.record_sticky(
+            keys,
+            owner_node_id,
+            binding_id=binding_id,
+            conversation_id=conv_id,
+            robin_conversation_id=robin_id,
+            title=title,
+        )
         if binding_id:
             with self.lock:
                 self.session_nodes[binding_id] = owner_node_id
+                self.session_bindings[session_id] = binding_id
 
         peers = [n for n in self.config.nodes if n.id != owner_node_id]
         if not peers or not binding_id:
@@ -1122,18 +1232,18 @@ class ACPPoolRouter:
         target_node_id: str,
         probes: dict[str, dict],
         sticky_record: dict | None,
-    ) -> None:
-        """Ensure the synced conversation binding exists on the failover peer before routing."""
+    ) -> str | None:
+        """Ensure the synced conversation binding exists on the failover peer; return canonical binding_id."""
         target = self.config.node_by_id(target_node_id)
         if target is None:
-            return
+            return None
         binding_id = (
             (sticky_record or {}).get("binding_id")
+            or self.session_bindings.get(session_id)
             or (session_id if acp.BINDING_ID.fullmatch(session_id or "") else None)
         )
         if not binding_id:
-            return
-        # Check if target already has the binding; if not, copy from any reachable peer that has it.
+            return None
         target_matched = (probes.get(target_node_id) or {}).get("matched_session") or {}
         if not target_matched.get("found"):
             for nid, p in probes.items():
@@ -1147,25 +1257,60 @@ class ACPPoolRouter:
                             if exported:
                                 import_node_bindings(target, exported, run_fn=self.run_fn)
                                 break
+        return binding_id
 
     def resolve_session_node(self, session_id: str, *, for_new: bool = False) -> str:
-        """Resolve or allocate the owning node for a session, enforcing device stickiness."""
+        """Resolve or allocate the owning node, enforcing cross-host binding_lease & device stickiness."""
         thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
         if not for_new:
             with self.lock:
                 cached = self.session_nodes.get(session_id)
-            if cached and self.config.node_by_id(cached) is not None:
+                worker = self.workers.get(cached) if cached else None
+                degraded_until = self._degraded_until.get(cached, 0.0) if cached else 0.0
+            if (
+                cached
+                and self.config.node_by_id(cached) is not None
+                and worker is not None
+                and worker.alive
+                and degraded_until <= time.monotonic()
+            ):
                 return cached
 
-        keys = _sticky_keys_for(session_id if not for_new else None, thread_id=thread_id)
+        keys = [] if for_new else _sticky_keys_for(session_id, thread_id=thread_id)
         sticky = None if for_new else self.state.lookup_sticky(keys)
+        known_binding_id = None
+        if not for_new:
+            known_binding_id = (
+                (sticky or {}).get("binding_id")
+                or self.session_bindings.get(session_id)
+                or (session_id if acp.BINDING_ID.fullmatch(session_id or "") else None)
+            )
+
         probes = probe_all_nodes(
             self.config.nodes,
             with_bindings=False,
-            find_session=None if for_new else session_id,
+            find_session=None if for_new else (known_binding_id or session_id),
             timeout=self.config.probe_timeout,
             probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
         )
+        degraded = self._update_circuit_breaker(probes)
+
+        # Single-writer enforcement: if any ready node currently runs this binding_id (live active_bindings
+        # or local binding_lease), route directly there so it enters that node's BOUND_TASK_PENDING queue.
+        if not for_new and known_binding_id:
+            for nid, p in probes.items():
+                if p.get("ready") and known_binding_id in (p.get("active_bindings") or []):
+                    with self.lock:
+                        self.session_nodes[session_id] = nid
+                        self.session_bindings[session_id] = known_binding_id
+                    return nid
+            lease = self.state.lookup_binding_lease(known_binding_id)
+            if lease and (probes.get(lease["owner_node"]) or {}).get("ready"):
+                owner_id = lease["owner_node"]
+                with self.lock:
+                    self.session_nodes[session_id] = owner_id
+                    self.session_bindings[session_id] = known_binding_id
+                return owner_id
 
         # If not found in local sticky DB, check whether any node already owns this session/binding.
         if not for_new and sticky is None:
@@ -1175,7 +1320,6 @@ class ACPPoolRouter:
                 if p.get("reachable") and (p.get("matched_session") or {}).get("found")
             ]
             if matching_nodes:
-                # Prefer ready node with newest updated_at.
                 matching_nodes.sort(
                     key=lambda item: (
                         1 if probes[item[0]].get("ready") else 0,
@@ -1188,6 +1332,7 @@ class ACPPoolRouter:
                     "node_id": owner_id,
                     "binding_id": matched.get("binding_id"),
                     "conversation_id": matched.get("conversation_id"),
+                    "robin_conversation_id": matched.get("robin_conversation_id"),
                     "title": matched.get("title"),
                 }
                 self.state.record_sticky(
@@ -1195,11 +1340,13 @@ class ACPPoolRouter:
                         session_id,
                         binding_id=sticky["binding_id"],
                         conversation_id=sticky["conversation_id"],
+                        robin_conversation_id=sticky["robin_conversation_id"],
                         thread_id=thread_id,
                     ),
                     owner_id,
                     binding_id=sticky["binding_id"],
                     conversation_id=sticky["conversation_id"],
+                    robin_conversation_id=sticky["robin_conversation_id"],
                     title=sticky["title"],
                 )
 
@@ -1207,12 +1354,14 @@ class ACPPoolRouter:
             owner_id = sticky["node_id"]
             owner_probe = probes.get(owner_id) or {}
             # Device stickiness: if the sticky node is ready (even if currently busy!), stay on it.
-            if owner_probe.get("ready"):
+            if owner_probe.get("ready") and owner_id not in degraded:
                 self.state.touch_sticky(keys)
                 with self.lock:
                     self.session_nodes[session_id] = owner_id
+                    if sticky.get("binding_id"):
+                        self.session_bindings[session_id] = sticky["binding_id"]
                 return owner_id
-            # Sticky node is offline / not ready.
+            # Sticky node is offline / not ready / degraded.
             if not self.config.allow_failover:
                 reason = owner_probe.get("block_reason") or owner_probe.get("error") or "offline"
                 raise PoolError(f"Sticky node '{owner_id}' is unavailable ({reason}) and failover is disabled.")
@@ -1220,7 +1369,7 @@ class ACPPoolRouter:
                 probes,
                 self.state,
                 prefer_local=self.config.prefer_local,
-                exclude_nodes={owner_id},
+                exclude_nodes=degraded | {owner_id},
             )
             new_owner = fallback["node_id"]
             print(
@@ -1228,35 +1377,54 @@ class ACPPoolRouter:
                 file=sys.stderr,
                 flush=True,
             )
-            self._failover_binding(session_id, owner_id, new_owner, probes, sticky)
+            failover_bid = self._failover_binding(session_id, owner_id, new_owner, probes, sticky)
             self.state.record_sticky(
                 _sticky_keys_for(
                     session_id,
-                    binding_id=sticky.get("binding_id"),
+                    binding_id=failover_bid or sticky.get("binding_id"),
                     conversation_id=sticky.get("conversation_id"),
+                    robin_conversation_id=sticky.get("robin_conversation_id"),
                     thread_id=thread_id,
                 ),
                 new_owner,
-                binding_id=sticky.get("binding_id"),
+                binding_id=failover_bid or sticky.get("binding_id"),
                 conversation_id=sticky.get("conversation_id"),
+                robin_conversation_id=sticky.get("robin_conversation_id"),
                 title=sticky.get("title"),
             )
             with self.lock:
                 self.session_nodes[session_id] = new_owner
+                if failover_bid and failover_bid != session_id:
+                    self.session_failover_aliases[session_id] = failover_bid
+                    self.session_bindings[session_id] = failover_bid
             return new_owner
 
-        # New session allocation: pick the most idle node.
-        chosen = select_idle_node(probes, self.state, prefer_local=self.config.prefer_local)
+        # New session allocation: pick the best ready node using 4D concurrency order.
+        chosen = select_idle_node(
+            probes,
+            self.state,
+            prefer_local=self.config.prefer_local,
+            exclude_nodes=degraded,
+        )
         node_id = chosen["node_id"]
         print(
-            f"[acp_pool] allocated new session to idle node '{node_id}' "
-            f"(idle={chosen.get('idle')}, active_tasks={chosen.get('active_tasks')}, load={chosen.get('load_score')})",
+            f"[acp_pool] allocated new session to node '{node_id}' "
+            f"(runtime={chosen.get('runtime_kind')}, one_active={chosen.get('one_active_busy')}, "
+            f"send_busy={chosen.get('send_window_busy')}, active_bindings={chosen.get('active_binding_count')})",
             file=sys.stderr,
             flush=True,
         )
         return node_id
 
     def _prepare_request_for_node(self, node: NodeConfig, request: dict) -> dict:
+        if isinstance(request.get("params"), dict):
+            sid = request["params"].get("sessionId")
+            alias_bid = self.session_failover_aliases.get(sid) if isinstance(sid, str) else None
+            if alias_bid and alias_bid != sid:
+                request = {
+                    **request,
+                    "params": {**request["params"], "sessionId": alias_bid},
+                }
         if node.is_local:
             return request
         request = remote_acp.expose_t3_mcp(request)
@@ -1383,6 +1551,7 @@ class ACPPoolRouter:
                             _sticky_keys_for(session_id, thread_id=thread_id),
                             node_id,
                         )
+                    _enrich_model_config_options(response["result"])
                     _send_json({"jsonrpc": "2.0", "id": req_id, "result": response["result"]})
                 else:
                     self.state.release_lease(lease_id)
@@ -1399,14 +1568,22 @@ class ACPPoolRouter:
             return
 
         def route_session_request():
-            node_id = self.resolve_session_node(session_id, for_new=False)
-            node = self.config.node_by_id(node_id)
-            worker = self._get_worker(node_id)
-            forwarded = self._prepare_request_for_node(node, request)
-            if method == "session/prompt" and req_id is not None:
-                with self.lock:
-                    self.inflight_prompts[req_id] = (node_id, session_id)
-            worker.send(forwarded)
+            with self._session_lock(session_id):
+                node_id = self.resolve_session_node(session_id, for_new=False)
+                node = self.config.node_by_id(node_id)
+                worker = self._get_worker(node_id)
+                forwarded = self._prepare_request_for_node(node, request)
+                if method == "session/prompt" and req_id is not None:
+                    with self.lock:
+                        known_bid = (
+                            self.session_bindings.get(session_id)
+                            or self.session_failover_aliases.get(session_id)
+                            or (session_id if acp.BINDING_ID.fullmatch(session_id) else None)
+                        )
+                        self.inflight_prompts[req_id] = (node_id, session_id, known_bid)
+                    if known_bid:
+                        self.state.acquire_binding_lease(known_bid, node_id, session_key=session_id)
+                worker.send(forwarded)
 
         threading.Thread(target=self._run_guarded, args=(req_id, route_session_request), daemon=True).start()
 
@@ -1503,6 +1680,7 @@ def main(argv=None) -> int:
             "allow_failover": config.allow_failover,
             "nodes": probes,
             "active_leases": leases,
+            "active_binding_leases": store.active_binding_leases(),
             "last_assigned": last_assigned,
             "sticky_routes": store.list_sticky(limit=30),
         }

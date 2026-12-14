@@ -335,6 +335,174 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
             self.assertEqual(store.lookup_sticky([f"binding:{b1}"])["node_id"], "lamac")
             self.assertEqual(store.lookup_sticky([f"binding:{b2}"])["node_id"], "win-mac")
 
+    def test_robin_conversation_id_canonicalization_and_empty_filter(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src_support = root / "winmac_sup"
+            dst_support = root / "lamac_sup"
+            src_store = root / "winmac_ChatInfo2.store"
+            dst_store = root / "lamac_ChatInfo2.store"
+
+            # win-mac has local ZCHATUUID != cloud ZROBINCONVERSATIONID
+            con = sqlite3.connect(src_store)
+            con.execute(
+                "CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)"
+            )
+            con.execute(
+                "INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_local_uuid_1', 'c_cloud_robin_1', 100.0)"
+            )
+            con.commit()
+            con.close()
+
+            # lamac has cloud-synced ZCHATUUID == ZROBINCONVERSATIONID
+            con2 = sqlite3.connect(dst_store)
+            con2.execute(
+                "CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)"
+            )
+            con2.execute(
+                "INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('c_cloud_robin_1', 'c_cloud_robin_1', 100.0)"
+            )
+            con2.commit()
+            con2.close()
+
+            bid_valid = "gemini-" + "d" * 24
+            bid_empty = "gemini-" + "e" * 24
+            with mock.patch.object(server, "SUPPORT", src_support):
+                with server.journal() as db:
+                    server.journal_store.save_conversation(db, {
+                        "binding_id": bid_valid,
+                        "conversation_id": "sidebar.conversation.c_local_uuid_1",
+                        "title": "Split ID Chat",
+                        "updated_at": 1000.0,
+                    })
+                    server.journal_store.save_conversation(db, {
+                        "binding_id": bid_empty,
+                        "conversation_id": "",
+                        "title": "Empty Junk",
+                        "updated_at": 900.0,
+                    })
+                exported = acp.export_bindings(chat_store_path=src_store)
+                # Empty conversation_id must be filtered out; valid one carries canonical robin_conversation_id
+                self.assertEqual(len(exported["bindings"]), 1)
+                self.assertEqual(exported["bindings"][0]["binding_id"], bid_valid)
+                self.assertEqual(exported["bindings"][0]["robin_conversation_id"], "c_cloud_robin_1")
+
+            # Seed stale local UUID on lamac first, then verify import_bindings heals it to c_cloud_robin_1!
+            with mock.patch.object(server, "SUPPORT", dst_support):
+                with server.journal() as db:
+                    server.journal_store.save_conversation(db, {
+                        "binding_id": bid_valid,
+                        "conversation_id": "sidebar.conversation.c_local_uuid_1",
+                        "title": "Split ID Chat",
+                        "updated_at": 1000.0,
+                    })
+                res = acp.import_bindings(exported, chat_store_path=dst_store)
+                self.assertEqual(res, {"imported": 0, "updated": 1, "skipped": 0})
+                healed = acp.export_bindings(chat_store_path=dst_store)["bindings"][0]
+                self.assertEqual(healed["conversation_id"], "sidebar.conversation.c_cloud_robin_1")
+                self.assertEqual(healed["robin_conversation_id"], "c_cloud_robin_1")
+
+    def test_select_idle_node_4d_priority_and_hard_ready_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = acp_pool.PoolStateStore(Path(folder) / "pool-state.sqlite3")
+            # 1. one_active_busy=False with 3 active bindings MUST beat one_active_busy=True with 0 bindings!
+            probes = {
+                "win-mac": {
+                    "node_id": "win-mac", "reachable": True, "ready": True, "runtime_kind": "maclator",
+                    "one_active_busy": True, "send_window_busy": False, "active_binding_count": 0, "latency_ms": 10.0,
+                },
+                "lamac": {
+                    "node_id": "lamac", "reachable": True, "ready": True, "runtime_kind": "native",
+                    "one_active_busy": False, "send_window_busy": False, "active_binding_count": 3, "latency_ms": 10.0,
+                },
+            }
+            self.assertEqual(acp_pool.select_idle_node(probes, store)["node_id"], "lamac")
+
+            # 2. Both one_active free & send_window free -> native beats maclator
+            probes["win-mac"]["one_active_busy"] = False
+            probes["lamac"]["active_binding_count"] = 0
+            self.assertEqual(acp_pool.select_idle_node(probes, store)["node_id"], "lamac")
+
+            # 3. Hard ready gate: reachable=True but ready=False must NEVER be selected -> PoolError
+            unready_probes = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": False, "block_reason": "ax_timeouts:3"},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": False, "block_reason": "daemon_down"},
+            }
+            with self.assertRaises(acp_pool.PoolError) as ctx:
+                acp_pool.select_idle_node(unready_probes, store)
+            self.assertIn("ax_timeouts:3", str(ctx.exception))
+            self.assertIn("daemon_down", str(ctx.exception))
+
+    def test_single_writer_binding_lease_and_failover_session_id_rewrite(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bid = "gemini-" + "f" * 24
+            ephemeral_sid = "gemini-acp-session-ephemeral-1"
+            cfg = self._make_config(folder, allow_failover=True)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            store.record_sticky([f"session:{ephemeral_sid}", f"binding:{bid}"], "lamac", binding_id=bid)
+
+            # Case A: live active_bindings reports bid running on win-mac -> must route to win-mac
+            probes_live = {
+                "win-mac": {
+                    "node_id": "win-mac", "reachable": True, "ready": True, "runtime_kind": "maclator",
+                    "active_bindings": [bid], "active_binding_count": 1, "matched_session": {"found": True, "binding_id": bid},
+                },
+                "lamac": {
+                    "node_id": "lamac", "reachable": True, "ready": True, "runtime_kind": "native",
+                    "active_bindings": [], "active_binding_count": 0, "matched_session": {"found": True, "binding_id": bid},
+                },
+            }
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=lambda node, **kw: dict(probes_live[node.id]))
+            self.assertEqual(router.resolve_session_node(ephemeral_sid), "win-mac")
+
+            # Case B: failover from offline lamac -> win-mac rewrites ephemeral sessionId to canonical binding_id
+            store2 = acp_pool.PoolStateStore(Path(folder) / "pool-state-2.sqlite3")
+            store2.record_sticky([f"session:{ephemeral_sid}", f"binding:{bid}"], "lamac", binding_id=bid)
+            probes_failover = {
+                "win-mac": {
+                    "node_id": "win-mac", "reachable": True, "ready": True, "runtime_kind": "maclator",
+                    "one_active_busy": False, "active_bindings": [], "matched_session": {"found": True, "binding_id": bid},
+                },
+                "lamac": {
+                    "node_id": "lamac", "reachable": False, "ready": False, "error": "offline",
+                },
+            }
+            router2 = acp_pool.ACPPoolRouter(cfg, state_store=store2, probe_fn=lambda node, **kw: dict(probes_failover[node.id]))
+            new_owner = router2.resolve_session_node(ephemeral_sid)
+            self.assertEqual(new_owner, "win-mac")
+            prepared = router2._prepare_request_for_node(
+                cfg.node_by_id("win-mac"),
+                {"jsonrpc": "2.0", "id": 99, "method": "session/prompt", "params": {"sessionId": ephemeral_sid, "prompt": []}},
+            )
+            self.assertEqual(prepared["params"]["sessionId"], bid)
+
+    def test_enrich_model_config_options_backfills_when_peer_catalog_empty(self):
+        result = {
+            "sessionId": "gemini-acp-session-test",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "name": "Gemini model",
+                    "type": "select",
+                    "currentValue": "gemini-desktop",
+                    "options": [{"value": "gemini-desktop", "name": "Use Gemini’s current model"}],
+                }
+            ],
+        }
+        fake_models = {
+            "gemini-8b0ee5cabd04d5ba": {"label": "日常帮助、4 Hydrogen", "available": True},
+            "gemini-5fd0a487730c84de": {"label": "更深入的分析、4 Neon", "available": True},
+        }
+        with mock.patch.object(acp, "task_models", return_value=fake_models):
+            acp_pool._enrich_model_config_options(result)
+        opts = result["configOptions"][0]["options"]
+        self.assertEqual(
+            [o["value"] for o in opts],
+            ["gemini-desktop", "gemini-8b0ee5cabd04d5ba", "gemini-5fd0a487730c84de"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
