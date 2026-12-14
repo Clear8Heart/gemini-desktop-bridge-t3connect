@@ -15,6 +15,11 @@ import {
   interceptToolCall,
   parseStartProcessTaskCommand,
 } from './task_guard.mjs'
+import {
+  appendT3BridgeTools,
+  handleT3BridgeToolCall,
+  isT3BridgeTool,
+} from './t3_mcp_bridge.mjs'
 
 const IS_WIN = process.platform === 'win32'
 const NODE = process.execPath
@@ -26,6 +31,8 @@ const TASK_GUARD_INSTRUCTIONS =
   + 'are intercepted on start_process/interact_with_process/read_file(isUrl) and return a ready-to-use '
   + 'template for the bundled `task` tool in this same terminal MCP (e.g. task(task="sh.exec", body="<UTF-8 base64>") '
   + 'or registered task IDs).'
+  + ' Also bundles live T3 Code thread & environment tools (t3_thread_read, t3_thread_send, t3_thread_list, '
+  + 't3_thread_wait, t3_environment_links, t3_tool_search, t3_tool_call) directly in this same MCP server.'
 
 const INSTRUCTIONS = (IS_WIN
   ? 'Runs on the user\'s Windows PC outside Gemini\'s sandbox, with their real user environment '
@@ -156,10 +163,13 @@ export function createBridgeServer() {
   )
   server.setRequestHandler(ListToolsRequestSchema, async request => {
     const result = await (await getClient()).listTools(request.params)
-    return appendTaskTool(result)
+    return appendT3BridgeTools(appendTaskTool(result))
   })
   server.setRequestHandler(CallToolRequestSchema, async request => {
     const params = request.params || {}
+    if (isT3BridgeTool(params.name)) {
+      return handleT3BridgeToolCall(params.name, params.arguments)
+    }
     if (params.name === 'task') {
       const env = await loadShellEnv()
       return handleTaskToolCall(params.arguments, { env })

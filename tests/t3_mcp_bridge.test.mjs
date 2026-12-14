@@ -329,6 +329,30 @@ test('host.mjs: /mcp/t3/<token> serves static 7 tools, enforces auth/CSRF, and p
     const payload = JSON.parse(rpcResult.content[0].text)
     assert.equal(payload.tool, 't3_thread_read')
     assert.equal(payload.args.threadId, 'c858b9e7-195c-4485-8855-f991ca15a046')
+
+    // Bundled T3 tools also work directly on /mcp/terminal/<token> (unified server avoids Top-1 router split)
+    const termCallRes = await rawRequest(
+      ep.port,
+      'POST',
+      `/mcp/terminal/${ep.token}`,
+      postHeaders,
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 't3_thread_read', arguments: { threadId: 'c858b9e7-195c-4485-8855-f991ca15a046' } },
+      }),
+    )
+    assert.equal(termCallRes.status, 200)
+    const termPayload = JSON.parse(JSON.parse(termCallRes.data).result.content[0].text)
+    assert.equal(termPayload.tool, 't3_thread_read')
+    assert.equal(termPayload.args.threadId, 'c858b9e7-195c-4485-8855-f991ca15a046')
+
+    // All T3 tool schemas include draft-07 $schema and omit additionalProperties:true
+    for (const tool of T3_BRIDGE_TOOLS) {
+      assert.equal(tool.inputSchema.$schema, 'http://json-schema.org/draft-07/schema#')
+      assert.ok(!JSON.stringify(tool.inputSchema).includes('"additionalProperties":true'))
+    }
   } finally {
     await stopChild(child)
     await mockT3.close()

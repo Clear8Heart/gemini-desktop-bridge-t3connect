@@ -227,6 +227,7 @@ export function buildTaskToolDefinition(reg = null) {
 
   const targetKeys = Object.keys(targets).sort()
   const schema = {
+    $schema: 'http://json-schema.org/draft-07/schema#',
     type: 'object',
     properties: {
       task: { type: 'string', enum: taskIds, description: '登记表中的任务 id' },

@@ -40,7 +40,9 @@ export const T3_BRIDGE_TOOLS = [
   {
     name: 't3_thread_read',
     description: 'Read a T3 Code thread (summary, messages, or detailed turn items). Works for local threads and linked environments (pass environmentId).',
+    annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
       properties: {
         threadId: { type: 'string', description: 'T3 Code thread UUID.' },
@@ -64,7 +66,9 @@ export const T3_BRIDGE_TOOLS = [
   {
     name: 't3_thread_send',
     description: 'Send a message to an existing T3 Code thread (local or linked environment) to collaborate or assign follow-up work.',
+    annotations: { readOnlyHint: false, destructiveHint: false },
     inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
       properties: {
         threadId: { type: 'string', description: 'Target T3 Code thread UUID.' },
@@ -80,7 +84,9 @@ export const T3_BRIDGE_TOOLS = [
   {
     name: 't3_thread_list',
     description: 'List T3 Code threads in the current or linked environment, optionally filtered by title, project, or status.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
       properties: {
         environmentId: { type: 'string', description: 'Optional linked environment UUID.' },
@@ -102,7 +108,9 @@ export const T3_BRIDGE_TOOLS = [
   {
     name: 't3_thread_wait',
     description: 'Wait for a T3 Code thread turn or delegated work to finish and return its latest state/output.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
       properties: {
         threadId: { type: 'string', description: 'Target T3 Code thread UUID.' },
@@ -118,7 +126,9 @@ export const T3_BRIDGE_TOOLS = [
   {
     name: 't3_environment_links',
     description: 'List linked T3 Code environments (machines) and their environmentIds, labels, and reachability status.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
       properties: {},
     },
@@ -126,7 +136,9 @@ export const T3_BRIDGE_TOOLS = [
   {
     name: 't3_tool_search',
     description: 'Search all live T3 Code MCP tools by name or keyword (e.g. "delegate", "thread", "preview", "device", "html", "project", "pull_request", "schedule", "secret", or "*" to list all) and return their exact names and input schemas for t3_tool_call.',
+    annotations: { readOnlyHint: true, destructiveHint: false },
     inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
       properties: {
         query: {
@@ -144,20 +156,38 @@ export const T3_BRIDGE_TOOLS = [
   {
     name: 't3_tool_call',
     description: 'Invoke any live T3 Code MCP tool by exact name and JSON arguments (find schemas via t3_tool_search first).',
+    annotations: { readOnlyHint: false, destructiveHint: false },
     inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
       type: 'object',
       properties: {
         name: { type: 'string', description: 'Exact T3 Code MCP tool name.' },
         arguments: {
           type: 'object',
           description: 'Arguments object for that T3 Code MCP tool.',
-          additionalProperties: true,
         },
       },
       required: ['name'],
     },
   },
 ]
+
+export const T3_BRIDGE_TOOL_NAMES = new Set(T3_BRIDGE_TOOLS.map(t => t.name))
+
+export function isT3BridgeTool(toolName) {
+  return typeof toolName === 'string' && T3_BRIDGE_TOOL_NAMES.has(toolName)
+}
+
+export function appendT3BridgeTools(listToolsResult) {
+  if (!listToolsResult || !Array.isArray(listToolsResult.tools)) return listToolsResult
+  const existing = new Set(listToolsResult.tools.map(t => t && t.name).filter(Boolean))
+  const extra = T3_BRIDGE_TOOLS.filter(t => !existing.has(t.name))
+  if (!extra.length) return listToolsResult
+  return {
+    ...listToolsResult,
+    tools: [...listToolsResult.tools, ...extra],
+  }
+}
 
 const sessionCache = new Map()
 const rejectedTokens = new Map()
