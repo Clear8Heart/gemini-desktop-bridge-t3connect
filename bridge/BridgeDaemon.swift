@@ -367,6 +367,27 @@ final class BridgeDaemon {
         ["running", "attention_required", "completed", "ready"].contains(status)
     }
 
+    private static func sameWatchTarget(_ lhs: Request?, _ rhs: Request) -> Bool {
+        guard let lhs else { return false }
+        return lhs.marker == rhs.marker && lhs.recoveryMarker == rhs.recoveryMarker
+    }
+
+    private func watchPayloadLocked(for convID: String, entry: WatchEntry?) -> [String: Any]? {
+        let rawPayload: [String: Any]?
+        if let last = entry?.lastPayload {
+            rawPayload = last
+        } else if let recent = recentQueryResults[convID],
+                  entry?.sampleRequest == nil || (
+                      recent.identity.marker == entry?.sampleRequest?.marker
+                      && recent.identity.recoveryMarker == entry?.sampleRequest?.recoveryMarker
+                  ) {
+            rawPayload = recent.payload
+        } else {
+            rawPayload = nil
+        }
+        return rawPayload.flatMap { Self.isWatchPushableStatus($0["status"] as? String ?? "") ? $0 : nil }
+    }
+
     private func readChatStoreSummaries(at storePath: String) -> [String: ChatStoreSummary]? {
         var db: OpaquePointer?
         let uri = "file:\(storePath)?mode=ro"
@@ -1054,8 +1075,9 @@ final class BridgeDaemon {
                 existing.priority = priority
                 existing.expiresAt = max(existing.expiresAt, now + ttl)
                 if request.marker?.isEmpty == false {
-                    if existing.sampleRequest?.marker != request.marker {
+                    if !Self.sameWatchTarget(existing.sampleRequest, request) {
                         existing.lastPayload = nil
+                        recentQueryResults.removeValue(forKey: convID)
                         watchSnapshotSeq &+= 1
                         existing.snapshotVersion = watchSnapshotSeq
                     }
@@ -1107,8 +1129,7 @@ final class BridgeDaemon {
                 let now = Date().timeIntervalSince1970
                 let entry = watchedSessions[convID]
                 let ver = entry?.snapshotVersion ?? 0
-                let rawPayload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
-                let payload = rawPayload.flatMap { Self.isWatchPushableStatus($0["status"] as? String ?? "") ? $0 : nil }
+                let payload = watchPayloadLocked(for: convID, entry: entry)
                 let sbEntry = sidebarEntry(for: convID)
                 if draining {
                     condition.unlock()
@@ -1153,8 +1174,9 @@ final class BridgeDaemon {
                 existing.priority = max(existing.priority, priority)
                 existing.expiresAt = max(existing.expiresAt, startNow + ttl)
                 if request.marker?.isEmpty == false {
-                    if existing.sampleRequest?.marker != request.marker {
+                    if !Self.sameWatchTarget(existing.sampleRequest, request) {
                         existing.lastPayload = nil
+                        recentQueryResults.removeValue(forKey: convID)
                         watchSnapshotSeq &+= 1
                         existing.snapshotVersion = watchSnapshotSeq
                     }
@@ -1205,8 +1227,7 @@ final class BridgeDaemon {
                 }
                 let entry = watchedSessions[convID]
                 let ver = entry?.snapshotVersion ?? 0
-                let rawPayload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
-                let payload = rawPayload.flatMap { Self.isWatchPushableStatus($0["status"] as? String ?? "") ? $0 : nil }
+                let payload = watchPayloadLocked(for: convID, entry: entry)
                 let sbEntry = sidebarEntry(for: convID)
                 let sbStatus = sbEntry.map { "\($0.status)" } ?? ""
                 let sbVer = sidebarVersion
@@ -1739,7 +1760,8 @@ final class BridgeDaemon {
                         let isTerminal = ["completed", "ready"].contains(status)
                         if var watched = watchedSessions[convID] {
                             watched.lastPolledAt = now
-                            if isWatchPushable {
+                            let targetMatches = watched.sampleRequest == nil || Self.sameWatchTarget(watched.sampleRequest, job.request)
+                            if isWatchPushable && targetMatches {
                                 watched.lastPayload = result
                                 watchSnapshotSeq &+= 1
                                 watched.snapshotVersion = watchSnapshotSeq

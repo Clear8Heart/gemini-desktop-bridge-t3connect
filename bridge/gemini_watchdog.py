@@ -125,7 +125,7 @@ def count_open_fds(pid):
         )
         if proc.returncode != 0:
             return None
-        count = sum(1 for line in proc.stdout.splitlines() if line.startswith("f"))
+        count = sum(1 for line in proc.stdout.splitlines() if line.startswith("f") and line[1:].isdigit())
         return count if count > 0 else None
     except Exception:
         return None
@@ -501,6 +501,13 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
     maintain_offline_chat_store()
     time.sleep(1.0)
     if is_maclator:

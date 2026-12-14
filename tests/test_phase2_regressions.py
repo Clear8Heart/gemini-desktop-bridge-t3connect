@@ -102,6 +102,7 @@ class Phase2RegressionTests(unittest.TestCase):
                 "conversation_id": "sidebar.conversation.c_watch1",
                 "title": "WatchHub 测试",
                 "messages": [{"role": "user", "text": "长任务"}],
+                "sync_cursor": [{"role": "user", "text": "长任务"}],
                 "unreadable_rows": 0,
                 "updated_at": time.time(),
             })
@@ -109,19 +110,33 @@ class Phase2RegressionTests(unittest.TestCase):
 
         agent = acp.Agent()
         cancelled = threading.Event()
-        watch_resp = {
-            "status": "ready",
-            "version": 5,
-            "result": {"status": "completed", "reply": "WatchHub 推送的最终回复"},
-        }
+        watch_seq = [
+            {"status": "ready", "version": 4, "payload": {"status": "running", "phase": "generating"}},
+            {"status": "ready", "version": 5, "payload": {"status": "completed", "reply": "WatchHub 推送的最终回复"}},
+        ]
+
+        def fake_read(bid, **_kwargs):
+            with server.journal() as db:
+                rec = server.binding(db, bid)
+                rec["messages"] = [
+                    {"role": "user", "text": "长任务"},
+                    {"role": "assistant", "text": "WatchHub 推送的最终回复"},
+                ]
+                server.save_conversation(db, rec)
+            return {"status": "ready", "title": "WatchHub 测试", "messages": rec["messages"]}
+
         with mock.patch.object(cancelled, "wait", return_value=False), \
-             mock.patch.object(server, "daemon_watch_snapshot", return_value=watch_resp) as watch_mock, \
-             mock.patch.object(server, "read_conversation") as read_mock:
+             mock.patch.object(server, "daemon_watch_snapshot", side_effect=watch_seq) as watch_mock, \
+             mock.patch.object(server, "read_conversation", side_effect=fake_read) as read_mock:
             out = agent._track_live_running_conversation(binding, cancelled, title="WatchHub 测试")
 
-        self.assertEqual(out, "WatchHub 推送的最终回复")
-        watch_mock.assert_called_once()
-        read_mock.assert_not_called()
+        self.assertIn("WatchHub 推送的最终回复", out)
+        # Tick 1 (running) skipped AX read; Tick 2 (completed) triggered authoritative read_conversation once.
+        self.assertEqual(watch_mock.call_count, 2)
+        read_mock.assert_called_once()
+        with server.read_journal() as db:
+            saved = server.binding(db, binding)
+        self.assertEqual(len(saved.get("sync_cursor") or []), 2)
 
     def test_wait_for_previous_turn_enables_watch_snapshot_when_daemon_present(self):
         server.DAEMON_SOCK.write_text("", encoding="utf-8")

@@ -195,6 +195,11 @@ TOOLS = [
 ]
 
 
+WATCH_REJECTED_STATUSES = frozenset({"conversation_not_found", "result_unavailable"})
+MAX_WATCH_BUFFER_BYTES = 4 * 1024 * 1024
+MAX_WATCH_BURST_EVENTS = 4096
+
+
 def daemon_socket_path():
     if DAEMON_SOCK.parent != _DEFAULT_SUPPORT:
         return DAEMON_SOCK
@@ -306,6 +311,7 @@ class DaemonWatchStream:
                  marker=None, mode=None, extra=None, duration=280.0):
         self.conv_id = str(conv_id)
         self.closed = True
+        self._eof = False
         self._sock = None
         self._buf = bytearray()
         sock_path = daemon_socket_path()
@@ -341,25 +347,122 @@ class DaemonWatchStream:
             except OSError:
                 pass
 
+    def _close_sock(self):
+        sock, self._sock = self._sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _drain_available(self, max_bytes=262144):
+        """Read immediately available bytes from the non-blocking socket without waiting."""
+        if self.closed or self._eof or self._sock is None:
+            return False
+        total = 0
+        got_any = False
+        while total < max_bytes:
+            try:
+                chunk = self._sock.recv(65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                self._eof = True
+                self._close_sock()
+                break
+            if not chunk:
+                self._eof = True
+                self._close_sock()
+                break
+            self._buf.extend(chunk)
+            got_any = True
+            total += len(chunk)
+            if len(self._buf) > MAX_WATCH_BUFFER_BYTES:
+                self.close()
+                return False
+        return got_any
+
+    def _pop_all_events(self):
+        events = []
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl < 0:
+                break
+            raw = bytes(self._buf[:nl])
+            del self._buf[:nl + 1]
+            try:
+                ev = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(ev, dict):
+                events.append(ev)
+        if len(self._buf) > MAX_WATCH_BUFFER_BYTES:
+            self.close()
+        return events
+
+    def _drain_burst_events(self):
+        """Drain all currently queued events across potentially >256KB socket bursts."""
+        events = []
+        while not self.closed and len(events) < MAX_WATCH_BURST_EVENTS:
+            got_more = self._drain_available()
+            batch = self._pop_all_events()
+            if batch:
+                events.extend(batch)
+            if not got_more or self._eof or self.closed:
+                break
+            if not batch and len(self._buf) >= MAX_WATCH_BUFFER_BYTES:
+                self.close()
+                break
+        return events
+
+    def drain(self):
+        """Discard any currently queued buffered events."""
+        if self.closed:
+            return 0
+        events = self._drain_burst_events()
+        for ev in events:
+            if ev.get("event") in {"daemon_restarting", "timeout"} or ev.get("status") == "invalid_request":
+                self.close()
+                break
+        if self._eof and b"\n" not in self._buf:
+            self.close()
+        return len(events)
+
     def next_event(self, timeout=5.0, *, cancelled=None):
-        """Wait for the next pushed JSON event; returns None on timeout or closed stream."""
-        if self.closed or self._sock is None:
+        """Wait for the next pushed JSON event, coalescing any queued burst to the newest event."""
+        if self.closed:
             return None
         deadline = time.monotonic() + max(0.05, float(timeout))
         while True:
-            nl = self._buf.find(b"\n")
-            if nl >= 0:
-                raw = bytes(self._buf[:nl])
-                del self._buf[:nl + 1]
-                try:
-                    ev = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    continue
-                if isinstance(ev, dict):
-                    if ev.get("event") in {"daemon_restarting", "timeout"} or ev.get("status") == "invalid_request":
-                        self.close()
-                    return ev
-                continue
+            events = self._drain_burst_events()
+            if events:
+                should_close = False
+                control_event = None
+                latest_snapshot = None
+                latest_event = None
+                for ev in events:
+                    latest_event = ev
+                    ev_type = ev.get("event")
+                    if ev_type == "daemon_restarting" or ev.get("status") == "invalid_request":
+                        should_close = True
+                        control_event = ev
+                    elif ev_type == "timeout":
+                        should_close = True
+                    elif ev_type == "snapshot" and isinstance(ev.get("payload"), dict):
+                        pst = ev["payload"].get("status")
+                        if pst and pst not in WATCH_REJECTED_STATUSES:
+                            latest_snapshot = ev
+                if should_close or (self._eof and b"\n" not in self._buf):
+                    self.close()
+                if (latest_snapshot is not None
+                        and latest_snapshot["payload"].get("status") in {"completed", "ready"}):
+                    return latest_snapshot
+                if control_event is not None:
+                    return control_event
+                return latest_snapshot if latest_snapshot is not None else latest_event
+            if self.closed or self._eof or self._sock is None:
+                self.close()
+                return None
             if cancelled is not None and cancelled.is_set():
                 return None
             rem = deadline - time.monotonic()
@@ -372,26 +475,16 @@ class DaemonWatchStream:
                 return None
             if not ready:
                 continue
-            try:
-                chunk = self._sock.recv(65536)
-            except BlockingIOError:
-                continue
-            except OSError:
+            self._drain_available()
+            if (self.closed or self._eof) and b"\n" not in self._buf:
                 self.close()
                 return None
-            if not chunk:
-                self.close()
-                return None
-            self._buf.extend(chunk)
 
     def close(self):
         self.closed = True
-        sock, self._sock = self._sock, None
-        if sock is not None:
-            try:
-                sock.close()
-            except OSError:
-                pass
+        self._eof = True
+        self._buf.clear()
+        self._close_sock()
 
     def __enter__(self):
         return self
@@ -2049,6 +2142,37 @@ def newer_bound_turn(db, item):
     ).fetchone() is not None
 
 
+def populate_query_anchor(db, item, target, *, binding_id=None):
+    """Populate prompt/anchor/recovery fields shared by live queries and daemon watch registration."""
+    recovery_marker = item.get("native_recovery_marker")
+    if not recovery_marker and "previous_reply_hash" in item:
+        target["previousReplyHash"] = item["previous_reply_hash"]
+    if recovery_marker:
+        target["recoveryMarker"] = recovery_marker
+    elif "previous_prompt_id" in item:
+        target["previousPromptID"] = item["previous_prompt_id"]
+        if item.get("prompt_text") is not None:
+            target["message"] = item["prompt_text"]
+    elif "previous_prompt_text" in item:
+        target["previousPromptText"] = item["previous_prompt_text"]
+        if item.get("prompt_text") is not None:
+            target["message"] = item["prompt_text"]
+    elif "prior_matches" in item:
+        target["priorMatches"] = item["prior_matches"]
+        if item.get("prompt_text") is not None:
+            target["message"] = item["prompt_text"]
+    elif item.get("prompt_text") and (item.get("binding_id") or binding_id):
+        effective_binding = item.get("binding_id") or binding_id
+        cached = item.get("cached_prior_matches")
+        if cached is None and db is not None:
+            cached = prompt_matches(binding(db, effective_binding)["messages"], item["prompt_text"])
+        if cached == 0:
+            target.update(message=item["prompt_text"], priorMatches=0, recoverUniquePrompt=True)
+    if item.get("cached_prior_matches") == 0 and ("previousPromptID" in target or "previousPromptText" in target):
+        target["recoverUniquePrompt"] = True
+    return target
+
+
 def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancelled=None, long_poll_ms=0, budget=None,
                recheck_delivery=False, use_watch_snapshot=False, watch_version=0, pre_observed=None):
     with read_journal() as db:
@@ -2083,24 +2207,7 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
             if should_reveal:
                 target["allowScrollReveal"] = True
         recovery_marker = item.get("native_recovery_marker")
-        if not recovery_marker and "previous_reply_hash" in item:
-            target["previousReplyHash"] = item["previous_reply_hash"]
-        if recovery_marker:
-            target["recoveryMarker"] = recovery_marker
-        elif "previous_prompt_id" in item:
-            target.update(message=item["prompt_text"], previousPromptID=item["previous_prompt_id"])
-        elif "previous_prompt_text" in item:
-            target.update(message=item["prompt_text"], previousPromptText=item["previous_prompt_text"])
-        elif "prior_matches" in item:
-            target.update(message=item["prompt_text"], priorMatches=item["prior_matches"])
-        elif item.get("prompt_text") and item.get("binding_id"):
-            cached = item.get("cached_prior_matches")
-            if cached is None:
-                cached = prompt_matches(binding(db, item["binding_id"])["messages"], item["prompt_text"])
-            if cached == 0:
-                target.update(message=item["prompt_text"], priorMatches=0, recoverUniquePrompt=True)
-        if item.get("cached_prior_matches") == 0 and ("previousPromptID" in target or "previousPromptText" in target):
-            target["recoverUniquePrompt"] = True
+        populate_query_anchor(db, item, target)
         if target.get("priorMatches") == 0 and not item.get("turn_observed") and not target.get("recoverUniquePrompt"):
             target["requireTrailingPrompt"] = True
         if (item.get("conversation_id") and item.get("prompt_text") and not item.get("turn_observed")
@@ -2114,7 +2221,13 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
     extra = {"long_poll_ms": long_poll_ms} if long_poll_ms > 0 else {}
     if cancelled is not None:
         extra["cancelled"] = cancelled
-    observed = dict(pre_observed) if isinstance(pre_observed, dict) and pre_observed.get("status") else None
+    observed = (
+        dict(pre_observed)
+        if isinstance(pre_observed, dict)
+        and pre_observed.get("status")
+        and pre_observed.get("status") not in WATCH_REJECTED_STATUSES
+        else None
+    )
     snapshot_version = watch_version
     if (observed is None and use_watch_snapshot and not force_lookup and not recheck_delivery
             and not target.get("verifyDelivery")
@@ -2129,7 +2242,10 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
             if ver > snapshot_version:
                 snapshot_version = ver
             payload = snap.get("payload")
-            if snap.get("status") == "ready" and isinstance(payload, dict) and payload.get("status"):
+            if (snap.get("status") == "ready"
+                    and isinstance(payload, dict)
+                    and payload.get("status")
+                    and payload.get("status") not in WATCH_REJECTED_STATUSES):
                 observed = dict(payload)
             elif (snap.get("status") == "unchanged"
                   and snap.get("sidebar_status") in {"running", "generating"}
