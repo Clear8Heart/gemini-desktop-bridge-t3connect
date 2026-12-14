@@ -436,6 +436,8 @@ def update_conversation(db, item, snapshot):
     if messages is None:
         return {
             **expose_conversation(item, "history_gap"),
+            "live_status": status,
+            "live_visible_messages": visible,
             "detail": "Gemini exposed only part of the conversation. Bridge kept the last verified history.",
         }
     changes = {

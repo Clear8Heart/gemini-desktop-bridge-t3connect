@@ -43,7 +43,44 @@ def _acp():
 
 class SyncMixin:
     @staticmethod
-    def _prompt_landed_in_history(item, messages):
+    def _effective_live_state(live, cached_msgs):
+        """Unwrap live status & messages, including partial-tail history_gap snapshots."""
+        if not isinstance(live, dict):
+            return None, cached_msgs, False
+        st = live.get("status")
+        if st == "history_gap" and live.get("live_status") in {"ready", "running", "task_failed"}:
+            visible = live.get("live_visible_messages")
+            msgs = visible if isinstance(visible, list) and visible else (live.get("messages") or cached_msgs)
+            return live["live_status"], msgs, True
+        return st, (live.get("messages") or cached_msgs), False
+
+    @staticmethod
+    def _unmatched_visible_tail(cached_msgs, visible_msgs):
+        if not isinstance(visible_msgs, list) or not visible_msgs:
+            return []
+        known_ids = {
+            _acp().server.message_identity(m)
+            for m in (cached_msgs or [])
+            if isinstance(m, dict) and m.get("text")
+        }
+        new_tail = []
+        for msg in reversed(visible_msgs):
+            if not isinstance(msg, dict) or not msg.get("text"):
+                continue
+            if _acp().server.message_identity(msg) in known_ids:
+                break
+            new_tail.append(msg)
+        new_tail.reverse()
+        filtered = []
+        for idx, msg in enumerate(new_tail):
+            nxt = new_tail[idx + 1] if idx + 1 < len(new_tail) else None
+            if _acp()._is_internal_tool_message(msg, nxt):
+                continue
+            filtered.append(msg)
+        return filtered
+
+    @staticmethod
+    def _prompt_landed_in_history(item, messages, *, partial_tail=False):
         if not item:
             return None
         if item.get("turn_observed"):
@@ -54,7 +91,11 @@ class SyncMixin:
         prior = item.get("prior_matches")
         if prior is None:
             prior = item.get("cached_prior_matches", 0)
-        return _acp().server.prompt_matches(messages, prompt) > int(prior or 0)
+        prior = int(prior or 0)
+        matches = _acp().server.prompt_matches(messages, prompt)
+        if partial_tail and prior > 0 and 0 < matches <= prior:
+            return None
+        return matches > prior
 
     @staticmethod
     def _is_interrupted_error_turn(item, live_messages=None):
@@ -225,6 +266,15 @@ class SyncMixin:
                     st = live.get("status") if isinstance(live, dict) else None
                     if st in {"ready", "running", "task_failed"}:
                         return live, False, None
+                    if st == "history_gap" and live.get("live_status") in {"ready", "running", "task_failed"}:
+                        visible = live.get("live_visible_messages")
+                        unwrapped = {
+                            **live,
+                            "status": live["live_status"],
+                            "messages": visible if isinstance(visible, list) and visible else (live.get("messages") or []),
+                            "history_gap": True,
+                        }
+                        return unwrapped, False, None
                     last_detail = (live.get("detail") or st) if isinstance(live, dict) else "helper_timeout"
                     is_transient = st in TRANSIENT_SYNC_STATUSES
                 except _acp().server.BridgeBusy as err:
@@ -780,9 +830,9 @@ class SyncMixin:
                     })
                 self.ensure_background_watch(binding_id)
                 return None
-            live_status = live.get("status") if isinstance(live, dict) else None
+            live_status, live_msgs, is_history_gap = self._effective_live_state(live, [])
             if live_status == "running":
-                preview = self._tail_preview_from_messages(live.get("messages") or [])
+                preview = self._tail_preview_from_messages(live_msgs or [])
                 if acp_session and preview and preview != last_preview:
                     last_preview = preview
                     self.update(acp_session, {
@@ -813,6 +863,8 @@ class SyncMixin:
                         messages,
                         recovered_tail=stored.pop("sync_tail_recovered", False),
                     )
+                    if not delta and is_history_gap:
+                        delta = self._unmatched_visible_tail(messages, live_msgs)
                     reply = "\n\n".join(
                         f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
                         + m.get("markdown", m["text"])
@@ -920,8 +972,7 @@ class SyncMixin:
                 next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync` 或发送 `/sync status`。",
                 cached_fallback=True,
             )
-        live_status = live.get("status") if isinstance(live, dict) else None
-        live_messages = (live.get("messages") if isinstance(live, dict) else None) or cached_msgs
+        live_status, live_messages, is_history_gap = self._effective_live_state(live, cached_msgs)
         live_title = (live.get("title") if isinstance(live, dict) else None) or title
         if live_status == "attention_required":
             return self._format_sync_diagnostic_zh(
@@ -960,7 +1011,7 @@ class SyncMixin:
                 title=live_title,
             )
         if latest and not latest.get("acp_delivered") and latest.get("status") != "released":
-            landed = self._prompt_landed_in_history(latest, live_messages)
+            landed = self._prompt_landed_in_history(latest, live_messages, partial_tail=is_history_gap)
             has_payload = bool((latest.get("prompt_text") or latest.get("acp_first_prompt") or "").strip())
             if (latest["status"] == "not_submitted" or (latest["status"] in {"task_failed", "submission_unknown", "timed_out"} and landed is False)) and has_payload:
                 return self._auto_resend_or_continue(
@@ -995,6 +1046,8 @@ class SyncMixin:
                 messages,
                 recovered_tail=stored.pop("sync_tail_recovered", False),
             )
+            if not delta and is_history_gap:
+                delta = self._unmatched_visible_tail(messages, live_messages)
             reply = "\n\n".join(
                 f"**{'Gemini' if message['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
                 + message.get("markdown", message["text"])
@@ -1005,7 +1058,7 @@ class SyncMixin:
             stored["sync_cursor"] = messages
             _acp().server.save_conversation(db, stored)
         if not delta:
-            return "当前 Gemini 任务没有新的可读消息。"
+            return "当前 Gemini 任务没有新的可读消息（窗口已对齐）。" if is_history_gap else "当前 Gemini 任务没有新的可读消息。"
         return "" if emit else reply
 
     def sync_retry(self, session, cancelled, *, pending=None, emit=None, acp_session=None):
@@ -1054,8 +1107,7 @@ class SyncMixin:
                 next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync retry` 或 `/sync status`。",
                 cached_fallback=True,
             )
-        live_status = live.get("status") if isinstance(live, dict) else None
-        live_messages = (live.get("messages") if isinstance(live, dict) else None) or cached_msgs
+        live_status, live_messages, is_history_gap = self._effective_live_state(live, cached_msgs)
         live_title = (live.get("title") if isinstance(live, dict) else None) or title
         if live_status == "attention_required":
             return self._format_sync_diagnostic_zh(
@@ -1093,7 +1145,7 @@ class SyncMixin:
                 acp_session=acp_session,
                 title=live_title,
             )
-        landed = self._prompt_landed_in_history(latest, live_messages)
+        landed = self._prompt_landed_in_history(latest, live_messages, partial_tail=is_history_gap)
         if landed is True and self._has_reply_after_prompt(latest, live_messages):
             if latest["status"] == "completed" and not latest.get("acp_delivered"):
                 with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
@@ -1542,7 +1594,7 @@ class SyncMixin:
                         acp_session=acp_session,
                         title=live.get("title"),
                     )
-                landed = self._prompt_landed_in_history(item, live.get("messages"))
+                landed = self._prompt_landed_in_history(item, live.get("messages"), partial_tail=bool(live.get("history_gap")))
                 if landed is True:
                     if self._is_interrupted_error_turn(item, live.get("messages")):
                         return self._auto_resend_or_continue(
@@ -1619,7 +1671,7 @@ class SyncMixin:
                     acp_session=acp_session,
                     title=live.get("title"),
                 )
-            landed = self._prompt_landed_in_history(item, live_messages)
+            landed = self._prompt_landed_in_history(item, live_messages, partial_tail=bool(live.get("history_gap")))
             if landed is False:
                 return self._auto_resend_or_continue(
                     session,

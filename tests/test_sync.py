@@ -658,6 +658,106 @@ class SyncRedesignTests(unittest.TestCase):
         self.assertGreaterEqual(watch_mock.call_count, 1)
         self.assertEqual(watch_mock.call_args_list[0].args, (b_delta,))
 
+    # 17. history_gap with live_status=running attaches to live tracking; live_status=ready delivers new tail or aligns cleanly
+    def test_history_gap_handles_running_and_ready_gracefully(self):
+        msgs = [
+            {"role": "user", "text": "第一轮"},
+            {"role": "assistant", "text": "第一轮回复"},
+        ]
+        binding = self._seed_binding(messages=msgs, sync_cursor=msgs)
+        agent = acp.Agent()
+
+        # Case A: history_gap with live_status=running -> attaches via _track_live_running_conversation
+        gap_running = {
+            "binding_id": binding,
+            "title": "长对话",
+            "status": "history_gap",
+            "live_status": "running",
+            "live_visible_messages": [{"role": "user", "text": "最新问题"}],
+            "messages": msgs,
+        }
+        with mock.patch.object(server, "read_conversation", return_value=gap_running), \
+             mock.patch.object(agent, "_track_live_running_conversation", return_value="已接管运行中会话") as track_mock:
+            out_run = agent.sync(binding, threading.Event())
+        track_mock.assert_called_once()
+        self.assertEqual(out_run, "已接管运行中会话")
+
+        # Case B: history_gap with live_status=ready & new visible tail -> delivers new tail (no 同步诊断)
+        gap_ready_new = {
+            "binding_id": binding,
+            "title": "长对话",
+            "status": "history_gap",
+            "live_status": "ready",
+            "live_visible_messages": [
+                {"role": "user", "text": "第一轮"},
+                {"role": "assistant", "text": "第一轮回复"},
+                {"role": "assistant", "text": "局部尾部新回复"},
+            ],
+            "messages": msgs,
+        }
+        with mock.patch.object(server, "read_conversation", return_value=gap_ready_new):
+            out_new = agent.sync(binding, threading.Event())
+        self.assertIn("局部尾部新回复", out_new)
+        self.assertNotIn("同步诊断", out_new)
+
+        # Case C: history_gap with live_status=ready & no unseen tail -> clean aligned message (no 同步诊断)
+        gap_ready_same = {
+            "binding_id": binding,
+            "title": "长对话",
+            "status": "history_gap",
+            "live_status": "ready",
+            "live_visible_messages": [{"role": "assistant", "text": "第一轮回复"}],
+            "messages": msgs,
+        }
+        with mock.patch.object(server, "read_conversation", return_value=gap_ready_same):
+            out_same = agent.sync(binding, threading.Event())
+        self.assertIn("窗口已对齐", out_same)
+        self.assertNotIn("同步诊断", out_same)
+
+    # 18. Periodic reconciliation skips when ui_busy/queued and caps /sync dispatch to 1 per tick
+    def test_reconcile_bound_sessions_skips_when_busy_and_caps_one_per_tick(self):
+        now = time.time()
+        b1 = self._seed_binding(binding_id="gemini-" + "a" * 24, conv_id="sidebar.conversation.c_a", title="A")
+        b2 = self._seed_binding(binding_id="gemini-" + "b" * 24, conv_id="sidebar.conversation.c_b", title="B")
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-cap-a",
+                "binding_id": b1,
+                "conversation_id": "sidebar.conversation.c_a",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "submitted_at": now - 60,
+                "expires_at": now + 300,
+            })
+            server.save(db, {
+                "task_id": "acp-cap-b",
+                "binding_id": b2,
+                "conversation_id": "sidebar.conversation.c_b",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "submitted_at": now - 60,
+                "expires_at": now + 300,
+            })
+        server.DAEMON_SOCK.touch()
+
+        state = {}
+        # ui_busy=True -> must skip completely
+        with mock.patch.object(server, "invoke_daemon", return_value={"status": "ready", "ui_busy": True, "queued": 0, "ax_backoff_s": 0}), \
+             mock.patch.object(acp, "_bridge_locks_busy", return_value=False), \
+             mock.patch.object(acp, "t3_status", return_value={"running": False}), \
+             mock.patch.object(acp, "run_t3_cli") as cli_mock:
+            acp.reconcile_bound_sessions(state, now)
+        cli_mock.assert_not_called()
+
+        # Idle -> dispatches at most 1 /sync per tick even with 2 failing bindings
+        with mock.patch.object(server, "invoke_daemon", return_value={"status": "ready", "ui_busy": False, "queued": 0, "ax_backoff_s": 0}), \
+             mock.patch.object(server, "daemon_watch_snapshot", return_value=None), \
+             mock.patch.object(acp, "_bridge_locks_busy", return_value=False), \
+             mock.patch.object(acp, "t3_status", return_value={"running": False}), \
+             mock.patch.object(acp, "run_t3_cli") as cli_mock:
+            acp.reconcile_bound_sessions(state, now)
+        self.assertEqual(cli_mock.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

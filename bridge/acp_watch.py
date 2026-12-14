@@ -390,7 +390,7 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
     ping = server.invoke_daemon("ping", 2)
     if not isinstance(ping, dict) or ping.get("status") != "ready":
         return
-    if (ping.get("queued") or 0) >= 2 or (ping.get("ax_backoff_s") or 0) > 0:
+    if ping.get("ui_busy") or (ping.get("queued") or 0) > 0 or (ping.get("ax_backoff_s") or 0) > 0:
         return
     cutoff = now - max_age_s
     recent_bindings = []
@@ -413,6 +413,7 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
             latest_tasks[binding] = acp_mod.latest_acp_task(db, binding)
     cooldowns = reconcile_state.setdefault("cooldowns", {})
     task_attempts = reconcile_state.setdefault("task_attempts", {})
+    dispatched_this_tick = 0
     for _, binding, conv in recent_bindings:
         if now < cooldowns.get(binding, 0.0):
             continue
@@ -436,7 +437,7 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
                 or conv.get("updated_at")
                 or 0.0
             )
-            recent_failure = (now - task_updated) <= 7200.0
+            recent_failure = (now - task_updated) <= 1800.0
             stale_unknown = (
                 task_status == "submission_unknown"
                 and (not acp_mod._pid_alive(latest.get("acp_owner_pid")) or (now - task_updated) >= 180.0)
@@ -449,6 +450,9 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
                 )
             )
             if recoverable and task_attempts.get(task_id, 0) < 2:
+                if dispatched_this_tick >= 1:
+                    continue
+                dispatched_this_tick += 1
                 task_attempts[task_id] = task_attempts.get(task_id, 0) + 1
                 cooldowns[binding] = now + 120.0
                 try:
