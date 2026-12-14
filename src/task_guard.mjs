@@ -332,7 +332,10 @@ function resolveArgs(spec, given, reg, taskId) {
   const input = (given && typeof given === 'object' && !Array.isArray(given)) ? given : {}
   const extra = Object.keys(input).filter(k => !Object.prototype.hasOwnProperty.call(declared, k)).sort()
   if (extra.length) {
-    throw new TaskRefused(`任务 ${taskId} 不接受参数: ${JSON.stringify(extra)}`)
+    const hint = taskId === 'sh.exec' && extra.some(k => k === 'cmd' || k === 'command')
+      ? '（sh.exec 仅接受 UTF-8 base64 编码的 body 参数，不支持明文 cmd/command；示例：{"task":"sh.exec","body":"dW5hbWUgLWE="}）'
+      : ''
+    throw new TaskRefused(`任务 ${taskId} 不接受参数: ${JSON.stringify(extra)}${hint}`)
   }
   const out = {}
   for (const [key, rule] of Object.entries(declared)) {

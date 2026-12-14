@@ -164,6 +164,10 @@ describe('task tool schema & execution', () => {
     const r2 = await handleTaskToolCall({ task: 'sh.exec', body: 'dW5hbWU=', extra_arg: 'nope' })
     assert.equal(r2.isError, true)
 
+    const rCmd = await handleTaskToolCall({ task: 'sh.exec', cmd: 'uname -a' })
+    assert.equal(rCmd.isError, true)
+    assert.match(rCmd.content[0].text, /base64 编码的 body/)
+
     const r3 = await handleTaskToolCall({ task: 'sh.exec', body: 'not valid base64!!' })
     assert.equal(r3.isError, true)
   })
