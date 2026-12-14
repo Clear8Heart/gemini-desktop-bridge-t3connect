@@ -810,7 +810,7 @@ def detect_malformed_tool_call(reply: str, allowed_names=None) -> str | None:
             return "<tool_call> 块缺少合法的 name/arguments 字段"
         except ValueError as error:
             return f"<tool_call> JSON 解析失败（{error}）"
-    if "<tool_call>" in reply.lower() or "</tool_call>" in reply.lower():
+    if re.search(r"(?m)^\s*<tool_call>\s*\{", reply, re.IGNORECASE):
         return "检测到未闭合的 <tool_call> 标签"
 
     # 情形 B：整段回复以 {"name":"<known_tool>","arguments": 开头但 JSON 损坏

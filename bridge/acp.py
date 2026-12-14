@@ -1012,8 +1012,7 @@ def _is_internal_tool_message(message):
                     return True
             except Exception:  # noqa: BLE001
                 pass
-        lowered = text.lower()
-        if "```tool_call" in lowered or "<tool_call>" in lowered:
+        if re.search(r"(?m)^\s*(?:`{3,4}tool_call\b|<tool_call>\s*\{)", text, re.IGNORECASE):
             return True
     return False
 
