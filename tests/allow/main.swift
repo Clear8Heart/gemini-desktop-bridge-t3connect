@@ -272,3 +272,13 @@ do {
 } catch {
     fatalError("MCP gate test failed: \(error)")
 }
+
+// AXPress error classification (-25200 AXError.failure must not bypass verifyEffect or transient retry)
+precondition(Gemini.classifyAXPressError(.success, verifyEffect: false) == nil)
+precondition(Gemini.classifyAXPressError(.failure, verifyEffect: true) == nil)
+precondition(Gemini.classifyAXPressError(.cannotComplete, verifyEffect: true) == nil)
+precondition(Gemini.classifyAXPressError(.attributeUnsupported, verifyEffect: true) == nil)
+precondition(Gemini.classifyAXPressError(.failure, verifyEffect: false) == "ax_control_unavailable")
+precondition(Gemini.classifyAXPressError(.invalidUIElement, verifyEffect: true) == "ax_control_unavailable")
+precondition(Gemini.classifyAXPressError(.apiDisabled, verifyEffect: true) == "accessibility_required")
+precondition(Gemini.classifyAXPressError(.illegalArgument, verifyEffect: true) == "ax_press_failed")

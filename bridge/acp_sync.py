@@ -22,6 +22,8 @@ TRANSIENT_SYNC_STATUSES = frozenset({
     "read_yielded",
     "ui_deadline",
     "history_changed",
+    "ax_control_unavailable",
+    "ax_press_failed",
 })
 SYNC_QUEUE_WAIT_SECONDS = 120.0
 

@@ -335,6 +335,16 @@ final class Gemini {
         }
     }
 
+    static func classifyAXPressError(_ result: AXError, verifyEffect: Bool) -> String? {
+        if result == .success { return nil }
+        if result == .apiDisabled { return "accessibility_required" }
+        if verifyEffect && (result == .failure || result == .cannotComplete || result == .attributeUnsupported) {
+            return nil
+        }
+        let transient: [AXError] = [.failure, .cannotComplete, .invalidUIElement, .attributeUnsupported, .actionUnsupported]
+        return transient.contains(result) ? "ax_control_unavailable" : "ax_press_failed"
+    }
+
     func press(_ item: AXUIElement, verifyEffect: Bool = false,
                        beforeAction: () throws -> Void = {}) throws {
         guard Date().timeIntervalSince1970 < request.deadline else {
@@ -343,9 +353,7 @@ final class Gemini {
         try checkCancellation()
         try beforeAction()
         let result = AXUIElementPerformAction(item, "AXPress" as CFString)
-        if result != .success && !(verifyEffect && (result == .cannotComplete || result == .attributeUnsupported)) {
-            let transient: [AXError] = [.cannotComplete, .invalidUIElement, .attributeUnsupported, .actionUnsupported]
-            let code = transient.contains(result) ? "ax_control_unavailable" : "ax_press_failed"
+        if let code = Self.classifyAXPressError(result, verifyEffect: verifyEffect) {
             throw BridgeError(code, "Gemini returned AX error \(result.rawValue).")
         }
     }

@@ -603,7 +603,8 @@ extension Gemini {
             let selectionWait: TimeInterval = request.action == "submit" ? 5
                 : ((request.action == "query" || request.allowUnlabelledLookup == true) ? 8 : 6)
             try switchToTarget(in: main, seconds: selectionWait)
-        } catch let error as BridgeError where (request.action == "submit" || request.allowUnlabelledLookup == true) && error.code == code {
+        } catch let error as BridgeError where (request.action == "submit" || request.action == "snapshot" || request.allowUnlabelledLookup == true)
+            && (error.code == code || error.code == "ax_control_unavailable") {
             try activateGemini()
             let current = try focusMainWindow()
             if !isSelected(id, in: current) {
