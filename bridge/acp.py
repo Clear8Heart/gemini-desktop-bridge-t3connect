@@ -992,6 +992,32 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
     return prefix.rstrip() + "\n" + message
 
 
+def _is_internal_tool_message(message):
+    """Identify intermediate tool-loop messages (<tool_result> / tool_call) that must not be synced to chat."""
+    if not isinstance(message, dict):
+        return False
+    role = message.get("role")
+    text = (message.get("markdown") or message.get("text") or "").strip()
+    if not text:
+        return False
+    if role == "user":
+        return text.startswith("<tool_result ") or text.startswith("<tool_result>")
+    if role == "assistant":
+        if local_tools is not None:
+            try:
+                if local_tools.parse_tool_calls(text):
+                    return True
+                detector = getattr(local_tools, "detect_malformed_tool_call", None)
+                if callable(detector) and detector(text):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        lowered = text.lower()
+        if "```tool_call" in lowered or "<tool_call>" in lowered:
+            return True
+    return False
+
+
 def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
     previous_text = map(server.message_identity, previous)
     current_text = map(server.message_identity, messages)
@@ -1022,7 +1048,10 @@ def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
                 skip.update((index, index + 1, index + 2))
     if recovered_tail and skip:
         offset = max(offset, max(skip) + 1)
-    return [message for index, message in enumerate(messages) if index >= offset and index not in skip]
+    return [
+        message for index, message in enumerate(messages)
+        if index >= offset and index not in skip and not _is_internal_tool_message(message)
+    ]
 
 
 def _pid_alive(pid):
@@ -2025,6 +2054,7 @@ class Agent:
                         "timeout_seconds": server.MAX_TRACKING_SECONDS,
                         "continue_from_task_id": task_id,
                     }
+                    self._mark_internal_tool_turn_delivered(task_id)
                     result = self.submit_tool_followup(session, args, cancelled, tool)
                     task_id = follow_id
                     binding = binding or result.get("binding_id")
@@ -2077,6 +2107,7 @@ class Agent:
                 "timeout_seconds": server.MAX_TRACKING_SECONDS,
                 "continue_from_task_id": task_id,
             }
+            self._mark_internal_tool_turn_delivered(task_id)
             result = self.submit_tool_followup(session, args, cancelled, tool)
             task_id = follow_id
             binding = binding or result.get("binding_id")
@@ -2084,6 +2115,20 @@ class Agent:
                 raise ValueError(f"Gemini tool follow-up: {result.get('detail') or result['status']}")
         # 轮数上限到了还在要工具：标记一下，让交付的文本解释为什么停。
         return {**(result or {}), "tool_loop_exhausted": True}, binding, task_id
+
+    @staticmethod
+    def _mark_internal_tool_turn_delivered(task_id):
+        """Mark consumed intermediate tool-loop task as delivered so preflight_reconcile never replays it."""
+        if not task_id:
+            return
+        try:
+            with server.journal(wait_seconds=2) as db:
+                item = server.read_task(db, task_id)
+                if item and not item.get("acp_delivered"):
+                    item["acp_delivered"] = True
+                    server.save(db, item)
+        except (OSError, RuntimeError, sqlite3.Error):
+            pass
 
     def preflight_reconcile(self, session, binding, tool, prior_turn_deadline, cancelled):
         """Reconcile orphaned tasks and unsynced assistant turns before submitting a new prompt."""
