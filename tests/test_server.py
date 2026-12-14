@@ -838,6 +838,93 @@ class ServerTest(unittest.TestCase):
         self.assertIsNone(server.recover_visible_tail(existing, visible[3:] + visible[3:]))
         self.assertIsNone(server.recover_visible_tail(existing, existing[:2]))
 
+    def test_merge_and_recover_tolerate_ax_virtualized_table_drop_in_assistant_history(self):
+        full_reply = (
+            "可以自动检测，也能在大部分场景下更新 T3 Code 的原生进行状态，但必须走原生协议。\n"
+            "三类状态不一致的能力边界如下：\n"
+            "状态不一致场景\n"
+            "自动检测\n"
+            "① Gemini 正在跑，T3 显示空闲\n"
+            "可\n"
+            "② Gemini 已完成新回复，T3 仍是旧状态\n"
+            "可\n"
+            "要不要我先把 ① 和 ② 这两块直接落地？"
+        )
+        ax_stripped_reply = (
+            "可以自动检测，也能在大部分场景下更新 T3 Code 的原生进行状态，但必须走原生协议。\n"
+            "三类状态不一致的能力边界如下：\n"
+            "要不要我先把 ① 和 ② 这两块直接落地？"
+        )
+        existing = [
+            {"role": "user", "text": "前序问题"},
+            {"role": "assistant", "text": "前序回复"},
+            {"role": "user", "text": "sync 能力边界是什么"},
+            {"role": "assistant", "text": full_reply, "markdown": "| table |", "markdown_source": "copy"},
+            {"role": "user", "text": "可以直接落地"},
+        ]
+        new_tail = [
+            {"role": "assistant", "text": "已完成落地并部署。"},
+            {"role": "user", "text": "为什么双端 bridge 没运行？"},
+        ]
+        # 1. merge_messages overlap where existing[-2] lost its AX table in passive snapshot
+        visible = [
+            existing[1],
+            existing[2],
+            {"role": "assistant", "text": ax_stripped_reply},
+            existing[4],
+            *new_tail,
+        ]
+        merged = server.merge_messages(existing, visible, False)
+        self.assertIsNotNone(merged)
+        self.assertEqual(len(merged), len(existing) + len(new_tail))
+        # High-fidelity stored assistant reply must be preserved rather than downgraded
+        self.assertEqual(merged[3]["text"], full_reply)
+        self.assertEqual(merged[3]["markdown_source"], "copy")
+        self.assertEqual(merged[5:], new_tail)
+
+        # Even without markdown_source="copy", fuller stored assistant text is preserved
+        existing_no_copy = [dict(m) for m in existing]
+        existing_no_copy[3].pop("markdown_source", None)
+        merged_no_copy = server.merge_messages(existing_no_copy, visible, False)
+        self.assertIsNotNone(merged_no_copy)
+        self.assertEqual(merged_no_copy[3]["text"], full_reply)
+
+        # 2. recover_visible_tail when an earlier row was inserted AND existing[-2] lost its table
+        visible_with_gap = [
+            {"role": "user", "text": "inserted earlier row"},
+            existing[2],
+            {"role": "assistant", "text": ax_stripped_reply},
+            existing[4],
+            *new_tail,
+        ]
+        recovered = server.recover_visible_tail(existing, visible_with_gap)
+        self.assertEqual(recovered, existing_no_copy[:3] + [existing[3], existing[4]] + new_tail)
+
+        # 3. Safety: user message subset must NOT match
+        bad_user_visible = [
+            existing[1],
+            {"role": "user", "text": "sync 能力"},
+            {"role": "assistant", "text": ax_stripped_reply},
+            existing[4],
+            *new_tail,
+        ]
+        self.assertIsNone(server.merge_messages(existing, bad_user_visible, False))
+
+        # 4. Safety: trivial short assistant text (< 40 chars) must NOT fuzzy-match
+        short_existing = [
+            {"role": "user", "text": "u1"},
+            {"role": "assistant", "text": "好的\n这里有详细步骤一\n步骤二"},
+            {"role": "user", "text": "u2"},
+        ]
+        short_visible = [
+            {"role": "user", "text": "u1"},
+            {"role": "assistant", "text": "好的"},
+            {"role": "user", "text": "u2"},
+            {"role": "assistant", "text": "new"},
+        ]
+        self.assertIsNone(server.merge_messages(short_existing, short_visible, False))
+        self.assertIsNone(server.recover_visible_tail(short_existing, short_visible))
+
     def test_acp_watch_checks_sidebar_for_unselected_completion(self):
         snapshot = {"status": "ready", "conversation_id": "sidebar.conversation.example",
                     "title": "Task", "unreadable_rows": 0, "messages": []}

@@ -1355,6 +1355,66 @@ def message_identity(message):
     return message["role"], " ".join(cleaned.split())
 
 
+def _normalized_lines(text):
+    cleaned = re.sub(r"[\ufffc\u2060\u200b]", "", text or "")
+    return [
+        " ".join(line.split())
+        for line in cleaned.splitlines()
+        if line.strip()
+    ]
+
+
+def assistant_text_subset_match(previous, current):
+    """Return True when one assistant text is a passive-AX subset of the other.
+
+    Gemini Desktop's SwiftUI AX tree can drop virtualized AXTable or rich blocks
+    from older assistant rows while keeping the surrounding paragraphs intact.
+    Require same role ('assistant'), substantial remaining text (>= 40 chars),
+    matching start or end paragraph, and every non-empty line of the shorter
+    text appearing in order inside the longer text.
+    """
+    if previous.get("role") != "assistant" or current.get("role") != "assistant":
+        return False
+    prev_lines = _normalized_lines(previous.get("text"))
+    curr_lines = _normalized_lines(current.get("text"))
+    if not prev_lines or not curr_lines or len(prev_lines) == len(curr_lines):
+        return False
+    shorter, longer = (prev_lines, curr_lines) if len(prev_lines) < len(curr_lines) else (curr_lines, prev_lines)
+    if sum(len(line) for line in shorter) < 40:
+        return False
+    if shorter[0] != longer[0] and shorter[-1] != longer[-1]:
+        return False
+    if len(shorter) == 1 and not (shorter[0] == longer[0] and shorter[-1] == longer[-1]):
+        return False
+    pos = 0
+    for line in shorter:
+        try:
+            pos = longer.index(line, pos) + 1
+        except ValueError:
+            return False
+    return True
+
+
+def _messages_equivalent(previous, current, *, allow_assistant_subset=False):
+    if message_identity(previous) == message_identity(current):
+        return True
+    return allow_assistant_subset and assistant_text_subset_match(previous, current)
+
+
+def _sequences_equivalent(old_slice, new_slice, *, allow_assistant_subset=False):
+    if len(old_slice) != len(new_slice):
+        return False
+    exact_hits = 0
+    for previous, current in zip(old_slice, new_slice):
+        if message_identity(previous) == message_identity(current):
+            exact_hits += 1
+        elif not (allow_assistant_subset and assistant_text_subset_match(previous, current)):
+            return False
+    if allow_assistant_subset and len(old_slice) > 1 and exact_hits == 0:
+        return False
+    return True
+
+
 def prompt_matches(messages, prompt):
     normalized = " ".join(re.sub(r"[\ufffc\u2060\u200b]", "", prompt).split())
     return sum(
@@ -1369,31 +1429,50 @@ def merge_messages(existing, visible, running):
         return existing
     if not existing:
         return visible
-    old_text = list(map(message_identity, existing))
-    new_text = list(map(message_identity, visible))
+
+    def _merge_pair(previous, current):
+        if previous.get("markdown_source") == "copy" and current.get("markdown_source") != "copy":
+            return previous
+        if (previous.get("role") == current.get("role") == "assistant"
+                and current.get("markdown_source") != "copy"
+                and len(previous.get("text") or "") > len(current.get("text") or "")
+                and assistant_text_subset_match(previous, current)):
+            return previous
+        return {**previous, **current}
 
     def overlay(offset, overlap):
         updated = [
-            previous if previous.get("markdown_source") == "copy" and current.get("markdown_source") != "copy"
-            else {**previous, **current}
+            _merge_pair(previous, current)
             for previous, current in zip(existing[offset:], visible[:overlap])
         ]
         remaining = existing[offset + overlap:] if overlap == len(visible) else visible[overlap:]
         return existing[:offset] + updated + remaining
 
-    if len(visible) >= len(existing) and new_text[:len(existing)] == old_text:
-        return overlay(0, len(existing))
-    if old_text[-len(visible):] == new_text:
-        return overlay(len(existing) - len(visible), len(visible))
-    for offset in range(len(existing) - len(visible)):
-        if old_text[offset:offset + len(visible)] == new_text:
-            return overlay(offset, len(visible))
-    for overlap in range(min(len(existing), len(visible)), 0, -1):
-        if old_text[-overlap:] == new_text[:overlap]:
-            return overlay(len(existing) - overlap, overlap)
-    if (not running and len(visible) == len(existing) and len(visible) > 1
-            and new_text[:-1] == old_text[:-1] and visible[-1]["role"] == existing[-1]["role"] == "assistant"):
-        return overlay(0, len(visible) - 1)
+    for allow_subset in (False, True):
+        if len(visible) >= len(existing) and _sequences_equivalent(
+            existing, visible[:len(existing)], allow_assistant_subset=allow_subset
+        ):
+            return overlay(0, len(existing))
+        if len(existing) >= len(visible) and _sequences_equivalent(
+            existing[-len(visible):], visible, allow_assistant_subset=allow_subset
+        ):
+            return overlay(len(existing) - len(visible), len(visible))
+        for offset in range(len(existing) - len(visible)):
+            if _sequences_equivalent(
+                existing[offset:offset + len(visible)], visible, allow_assistant_subset=allow_subset
+            ):
+                return overlay(offset, len(visible))
+        for overlap in range(min(len(existing), len(visible)), 0, -1):
+            if allow_subset and overlap == 1 and len(existing) > 1 and len(visible) > 1:
+                continue
+            if _sequences_equivalent(
+                existing[-overlap:], visible[:overlap], allow_assistant_subset=allow_subset
+            ):
+                return overlay(len(existing) - overlap, overlap)
+        if (not running and len(visible) == len(existing) and len(visible) > 1
+                and _sequences_equivalent(existing[:-1], visible[:-1], allow_assistant_subset=allow_subset)
+                and visible[-1]["role"] == existing[-1]["role"] == "assistant"):
+            return overlay(0, len(visible) - 1)
     return None
 
 
@@ -1406,18 +1485,22 @@ def recover_visible_tail(existing, visible):
     """
     if len(existing) < 2 or len(visible) < 2:
         return None
-    old_text = list(map(message_identity, existing))
-    new_text = list(map(message_identity, visible))
     maximum = min(12, len(existing))
-    for size in range(maximum, 1, -1):
-        suffix = old_text[-size:]
-        if any(old_text[index:index + size] == suffix for index in range(len(old_text) - size)):
-            continue
-        positions = [index for index in range(len(new_text) - size + 1)
-                     if new_text[index:index + size] == suffix]
-        if len(positions) == 1:
-            end = positions[0] + size
-            return existing + visible[end:]
+    for allow_subset in (False, True):
+        for size in range(maximum, 1, -1):
+            suffix = existing[-size:]
+            if any(
+                _sequences_equivalent(existing[index:index + size], suffix, allow_assistant_subset=allow_subset)
+                for index in range(len(existing) - size)
+            ):
+                continue
+            positions = [
+                index for index in range(len(visible) - size + 1)
+                if _sequences_equivalent(suffix, visible[index:index + size], allow_assistant_subset=allow_subset)
+            ]
+            if len(positions) == 1:
+                end = positions[0] + size
+                return existing + visible[end:]
     return None
 
 
