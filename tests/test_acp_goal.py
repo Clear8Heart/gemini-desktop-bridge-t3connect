@@ -298,6 +298,169 @@ class AcpGoalTests(unittest.TestCase):
         self.assertIn("先看 OAuth 回调", captured[0])
         self.assertEqual(agent.goal_store.get([binding])["iterations"], 1)
 
+    def test_goal_with_attachments_strips_objective_and_keeps_turn1_context(self):
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        captured = []
+
+        def fake_turn(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            captured.append((parts, message))
+            return ("completed", cur_binding, "已分析截图并修复。\n[GOAL_STATUS: COMPLETE]")
+
+        t3_msg = (
+            "/goal 修复截图里的登录弹窗错位\n"
+            "[Attached image: /tmp/login.png]\n"
+            "<t3_context version=\"1\"><context kind=\"image\" id=\"img-1\">name: login.png</context></t3_context>"
+        )
+        parts = [
+            {"type": "text", "text": t3_msg},
+            {"type": "resource_link", "uri": "file:///tmp/login.png", "name": "login.png"},
+        ]
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=fake_turn):
+            agent.prompt("req-att", binding, parts, threading.Event())
+
+        self.assertEqual(len(captured), 1)
+        goal = agent.goal_store.get([binding])
+        self.assertEqual(goal["objective"], "修复截图里的登录弹窗错位")
+        self.assertNotIn("<t3_context", goal["objective"])
+        self.assertIn("<t3_context", captured[0][1])
+        self.assertEqual(len(captured[0][0]), 2)
+
+    def test_unmarked_reply_nudges_once_then_auto_pauses(self):
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        prompts = []
+
+        def unmarked_turn(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            prompts.append(message)
+            return ("completed", cur_binding, f"我做了一些修改（第 {len(prompts)} 次），但忘记加标记。")
+
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=unmarked_turn):
+            agent.prompt("req-unmarked", binding, [{"type": "text", "text": "/goal 清理死代码"}], threading.Event())
+
+        self.assertEqual(len(prompts), acp_goal.UNMARKED_RETRY_LIMIT)
+        self.assertIn("[GOAL_STATUS:", prompts[1])
+        goal = agent.goal_store.get([binding])
+        self.assertEqual(goal["status"], "paused")
+        self.assertEqual(goal["unmarked_streak"], acp_goal.UNMARKED_RETRY_LIMIT)
+
+    def test_fuzzy_stagnation_and_compact_continuation_prompt(self):
+        # Fuzzy stagnation: near-identical text differing only in timestamps/turn counters
+        store = acp_goal.GoalStore(support_dir=self.support)
+        store.set_goal("scope-fuzzy", "排查网络抖动问题", max_turns=20)
+        g1 = store.record_turn(["scope-fuzzy"], elapsed_delta=1.0, reply_text="2026-12-14 10:00:01 第 1 轮：正在等待服务响应，暂无新增日志。")
+        self.assertEqual(g1["stagnant_streak"], 0)
+        g2 = store.record_turn(["scope-fuzzy"], elapsed_delta=1.0, reply_text="2026-12-14 10:01:02 第 2 轮：正在等待服务响应，暂无新增日志。")
+        self.assertEqual(g2["stagnant_streak"], 1)
+        g3 = store.record_turn(["scope-fuzzy"], elapsed_delta=1.0, reply_text="2026-12-14 10:02:03 第 3 轮：正在等待服务响应，暂无新增日志。")
+        self.assertEqual(g3["stagnant_streak"], 2)
+
+        # Compact continuation prompt on intermediate turns vs full on turn <= 2 / resume / multiple of 10
+        long_obj = "重构整个后端架构并完成端到端回归测试。" * 25
+        g_long = store.set_goal("scope-compact", long_obj, max_turns=50)
+        g_long["iterations"] = 3
+        compact_prompt = acp_goal.build_continuation_prompt(g_long, is_resume=False)
+        resume_prompt = acp_goal.build_continuation_prompt(g_long, is_resume=True)
+        self.assertIn("…", compact_prompt)
+        self.assertNotIn(long_obj, compact_prompt)
+        self.assertLess(len(compact_prompt), len(resume_prompt))
+        self.assertIn(long_obj, resume_prompt)
+
+        g_long["iterations"] = 9
+        tenth_prompt = acp_goal.build_continuation_prompt(g_long, is_resume=False)
+        self.assertIn(long_obj, tenth_prompt)
+
+    def test_restart_notice_auto_resumes_active_goal_and_load_notifies(self):
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.goal_store.set_goal(binding, "跑完长耗时数据迁移", max_turns=50)
+        agent.goal_store.record_turn([binding], elapsed_delta=5.0, reply_text="完成第 1 批")
+
+        # reconcile_on_load emits an interrupted Goal thought chunk
+        agent.reconcile_on_load(binding, binding, replayed=False)
+        thoughts = [
+            f["params"]["update"]["content"]["text"]
+            for f in frames
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "agent_thought_chunk"
+        ]
+        self.assertTrue(any("检测到未完成的 Goal" in t for t in thoughts))
+
+        # RESTART_NOTICE auto-resumes goal_drive without raising even when no T3 task exists
+        turns = {"n": 0}
+
+        def resume_after_restart(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            turns["n"] += 1
+            if turns["n"] == 1:
+                return ("completed", cur_binding, "完成第 2 批。\n[GOAL_STATUS: CONTINUE]")
+            return ("completed", cur_binding, "全部迁移完成。\n[GOAL_STATUS: COMPLETE]")
+
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=resume_after_restart):
+            agent.prompt(
+                "req-restart",
+                binding,
+                [{"type": "text", "text": acp.RESTART_NOTICE + " after server restart."}],
+                threading.Event(),
+            )
+
+        self.assertEqual(turns["n"], 2)
+        self.assertEqual(agent.goal_store.get([binding])["status"], "completed")
+
+    def test_export_and_import_goals_merge_and_pool_disconnect_resume(self):
+        import acp_pool
+
+        dir_a = self.support / "node-a"
+        dir_b = self.support / "node-b"
+        store_a = acp_goal.GoalStore(support_dir=dir_a)
+        store_b = acp_goal.GoalStore(support_dir=dir_b)
+
+        store_a.set_goal("gemini-aaaaaaaaaaaaaaaaaaaaaaaa", "跨机同步目标", max_turns=5000)
+        store_a.record_turn(["gemini-aaaaaaaaaaaaaaaaaaaaaaaa"], elapsed_delta=2.0, reply_text="步 1")
+        exported = acp.export_goals(scope="gemini-aaaaaaaaaaaaaaaaaaaaaaaa", support_dir=dir_a)
+        self.assertEqual(len(exported["goals"]), 1)
+
+        res1 = acp.import_goals(exported, support_dir=dir_b)
+        self.assertEqual(res1["imported"], 1)
+        synced = store_b.get(["gemini-aaaaaaaaaaaaaaaaaaaaaaaa"])
+        self.assertEqual(synced["objective"], "跨机同步目标")
+        self.assertEqual(synced["iterations"], 1)
+
+        # Older record does not overwrite newer record
+        res2 = acp.import_goals(exported, support_dir=dir_b)
+        self.assertEqual(res2["skipped"], 1)
+
+        # Pool disconnect auto-resume triggers for is_goal prompts up to MAX_GOAL_DISCONNECT_RETRIES
+        cfg = acp_pool.PoolConfig(
+            nodes=[acp_pool.NodeConfig(id="win-mac", hosts=["local"], is_local=True)],
+            state_db=self.support / "pool-state.sqlite3",
+        )
+        router = acp_pool.ACPPoolRouter(cfg)
+        router.inflight_prompts["req-g1"] = ("win-mac", "gemini-aaaaaaaaaaaaaaaaaaaaaaaa", "gemini-aaaaaaaaaaaaaaaaaaaaaaaa")
+        router.inflight_goal_meta["req-g1"] = {
+            "session_id": "gemini-aaaaaaaaaaaaaaaaaaaaaaaa",
+            "node_id": "win-mac",
+            "binding_id": "gemini-aaaaaaaaaaaaaaaaaaaaaaaa",
+            "is_goal": True,
+            "retries": 0,
+        }
+        resumed = []
+        errors = []
+        with (
+            mock.patch.object(router, "_auto_resume_goal_after_disconnect", side_effect=lambda *a: resumed.append(a)),
+            mock.patch.object(acp_pool, "_send_error", side_effect=lambda *a: errors.append(a)),
+        ):
+            router._on_worker_exit("win-mac", mock.MagicMock(), orphaned_ids=["req-g1"])
+            # Wait briefly for daemon thread
+            import time as _time
+            _time.sleep(0.05)
+
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0][0], "req-g1")
+        self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

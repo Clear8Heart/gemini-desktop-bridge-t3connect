@@ -32,7 +32,45 @@ import traceback
 import uuid
 
 import acp
+import acp_errors
 import remote_acp
+
+SILENT_FAILOVER_ERROR_MARKERS = (
+    "screen_locked",
+    "锁屏",
+    "watchdog_restarting",
+    "window_unavailable",
+    "未找到可用的 gemini 窗口",
+    "app_unresponsive",
+    "daemon_restarting",
+    "daemon_unavailable",
+    "accessibility_required",
+    "辅助功能权限",
+    "gemini_not_frontmost",
+    "无法将 gemini 切换到前台",
+    "disconnected",
+    "worker for node",
+    "is not running",
+    "gemini desktop 暂时未能响应",
+)
+
+_FAILOVER_FORBIDDEN_MARKERS = (
+    "may have received the message",
+    "可能已收到该消息",
+    "submission_unconfirmed",
+    "already has a prompt in progress",
+    "已有正在进行中的请求",
+)
+
+
+def is_silent_failover_error(error_message: str) -> bool:
+    """Return True when a worker error clearly happened pre-submit and is safe to silently reroute."""
+    lower = (error_message or "").lower()
+    if not lower:
+        return False
+    if any(tok in lower for tok in _FAILOVER_FORBIDDEN_MARKERS):
+        return False
+    return any(tok in lower for tok in SILENT_FAILOVER_ERROR_MARKERS)
 
 
 SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Gemini Desktop Bridge"
@@ -801,6 +839,41 @@ def import_node_bindings(
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
+def export_node_goals(
+    node: NodeConfig,
+    *,
+    scope: str | None = None,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> list[dict]:
+    cli = ["--export-goals"]
+    if scope:
+        cli.extend(["--scope", scope])
+    cmd = _acp_cli_command(node, cli, connect_timeout=max(2, int(timeout)))
+    done = run_fn(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"export-goals failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    payload = json.loads(done.stdout.strip().splitlines()[-1])
+    return payload.get("goals") or []
+
+
+def import_node_goals(
+    node: NodeConfig,
+    goals: list[dict],
+    *,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> dict:
+    if not goals:
+        return {"imported": 0, "updated": 0, "skipped": 0}
+    cmd = _acp_cli_command(node, ["--import-goals"], connect_timeout=max(2, int(timeout)))
+    raw = json.dumps({"goals": goals}, ensure_ascii=False)
+    done = run_fn(cmd, input=raw, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"import-goals failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
 def push_sticky_to_peer(
     peer: NodeConfig,
     owner_node_id: str,
@@ -871,9 +944,35 @@ def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
             results[node.id] = import_node_bindings(node, all_bindings, run_fn=run_fn)
         except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
             node_errors[node.id] = str(error)[:200]
+
+    # Best-effort two-way sync of Goal records across all reachable nodes.
+    merged_goals: dict[str, dict] = {}
+    for node in reachable_nodes:
+        with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+            for goal in export_node_goals(node, run_fn=run_fn):
+                scope = goal.get("scope")
+                if not isinstance(scope, str) or not scope.strip():
+                    continue
+                cur = merged_goals.get(scope)
+                if cur is None:
+                    merged_goals[scope] = goal
+                    continue
+                inc_key = (float(goal.get("updated_at") or 0.0), int(goal.get("iterations") or 0))
+                cur_key = (float(cur.get("updated_at") or 0.0), int(cur.get("iterations") or 0))
+                if inc_key > cur_key:
+                    merged_goals[scope] = goal
+    all_goals = list(merged_goals.values())
+    synced_goals: dict[str, dict] = {}
+    if all_goals:
+        for node in reachable_nodes:
+            with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                synced_goals[node.id] = import_node_goals(node, all_goals, run_fn=run_fn)
+
     return {
         "total_bindings": len(all_bindings),
         "synced_nodes": results,
+        "total_goals": len(all_goals),
+        "synced_goals": synced_goals,
         "errors": node_errors,
     }
 
@@ -1037,9 +1136,7 @@ class PoolWorker:
                 self._pending_internal.clear()
                 orphaned = list(self._pending_client_ids)
                 self._pending_client_ids.clear()
-            for req_id in orphaned:
-                _send_error(req_id, f"Gemini node '{self.node.id}' disconnected. Use /sync or retry.")
-            self.router._on_worker_exit(self.node.id, self)
+            self.router._on_worker_exit(self.node.id, self, orphaned_ids=orphaned)
 
     def _stderr_loop(self, proc) -> None:
         dest = getattr(sys.stderr, "buffer", sys.stderr)
@@ -1092,6 +1189,29 @@ def _sticky_keys_for(
     return list(dict.fromkeys(keys))
 
 
+MAX_GOAL_DISCONNECT_RETRIES = 2
+LEASE_REFRESH_INTERVAL = 60.0
+
+
+def _is_goal_prompt_request(params: dict) -> bool:
+    """Return True if a session/prompt payload initiates or resumes a /goal loop."""
+    parts = params.get("prompt")
+    if not isinstance(parts, list):
+        return False
+    texts = [
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+    ]
+    raw = "\n".join(texts).strip()
+    if not raw:
+        return False
+    parsed = acp._parse_goal_command(raw)
+    if not parsed:
+        return False
+    return parsed[0] in {"set", "resume"}
+
+
 class ACPPoolRouter:
     """Multiplexing ACP JSON-RPC router with 4D concurrency scheduling, binding leases, stickiness, and sync."""
 
@@ -1117,6 +1237,9 @@ class ACPPoolRouter:
         self.session_failover_aliases: dict[str, str] = {}  # original acp_session -> binding_id on failover
         self.session_bindings: dict[str, str] = {}  # session_id -> known binding_id
         self.inflight_prompts: dict = {}  # request_id -> (node_id, session_id, binding_id)
+        self.inflight_goal_meta: dict = {}  # request_id -> {session_id, node_id, binding_id, is_goal, retries}
+        self.inflight_failover_meta: dict = {}  # request_id -> {request, session_id, node_id, binding_id, tried_nodes, submitted_progress}
+        self._last_lease_refresh: dict[str, float] = {}
         self.pending_server_requests: dict = {}  # server_req_id -> node_id
         self._session_locks: dict[str, threading.Lock] = {}
         self._probe_failures: dict[str, int] = {}
@@ -1162,9 +1285,12 @@ class ACPPoolRouter:
         worker.ensure_started(self.init_request)
         return worker
 
-    def _on_worker_exit(self, node_id: str, worker: PoolWorker) -> None:
+    def _on_worker_exit(self, node_id: str, worker: PoolWorker, *, orphaned_ids: list | None = None) -> None:
         released_bindings: list[str] = []
         released_leases: list[str] = []
+        goal_resumes: list[tuple] = []
+        silent_failovers: list[tuple] = []
+        regular_errors: list = []
         with self.lock:
             if self.workers.get(node_id) is worker:
                 self.workers.pop(node_id, None)
@@ -1183,10 +1309,247 @@ class ACPPoolRouter:
                         released_leases.append(lid)
                     if info[2]:
                         released_bindings.append(info[2])
+            for req_id in orphaned_ids or []:
+                meta = self.inflight_goal_meta.pop(req_id, None)
+                fmeta = self.inflight_failover_meta.pop(req_id, None)
+                if meta and meta.get("is_goal") and int(meta.get("retries", 0)) < MAX_GOAL_DISCONNECT_RETRIES:
+                    goal_resumes.append((req_id, meta))
+                elif self.config.allow_failover and fmeta and not fmeta.get("submitted_progress"):
+                    self._degraded_until[node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
+                    silent_failovers.append((req_id, fmeta))
+                else:
+                    regular_errors.append(req_id)
         for lid in released_leases:
             self.state.release_lease(lid)
         for bid in released_bindings:
             self.state.release_binding_lease(bid, owner_node=node_id)
+        for req_id in regular_errors:
+            _send_error(req_id, f"Gemini node '{node_id}' disconnected. Use /sync or retry.")
+        for req_id, fmeta in silent_failovers:
+            fallback_err = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": f"Gemini node '{node_id}' disconnected. Use /sync or retry."},
+            }
+            threading.Thread(
+                target=self._attempt_silent_failover,
+                args=(req_id, fmeta),
+                kwargs={"original_error_msg": fallback_err, "reason": f"worker_disconnected:{node_id}"},
+                daemon=True,
+            ).start()
+        for req_id, meta in goal_resumes:
+            threading.Thread(
+                target=self._auto_resume_goal_after_disconnect,
+                args=(req_id, meta, node_id),
+                daemon=True,
+            ).start()
+
+    def _attempt_silent_failover(
+        self,
+        req_id,
+        meta: dict,
+        *,
+        original_error_msg: dict,
+        reason: str,
+    ) -> None:
+        """Silently reroute a pre-submit failed/disconnected prompt to an alternate ready peer node."""
+        session_id = meta.get("session_id") or ""
+        old_node_id = meta.get("node_id") or ""
+        tried_nodes = list(meta.get("tried_nodes") or ([old_node_id] if old_node_id else []))
+        known_bid = meta.get("binding_id")
+        request = meta.get("request")
+        if not isinstance(request, dict) or not session_id:
+            _send_json(original_error_msg)
+            return
+        try:
+            with self._session_lock(session_id):
+                probes = probe_all_nodes(
+                    self.config.nodes,
+                    with_bindings=False,
+                    find_session=known_bid or session_id,
+                    timeout=self.config.probe_timeout,
+                    probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+                )
+                degraded = self._update_circuit_breaker(probes)
+                try:
+                    fallback = select_idle_node(
+                        probes,
+                        self.state,
+                        prefer_local=self.config.prefer_local,
+                        exclude_nodes=degraded | set(tried_nodes),
+                    )
+                except PoolError:
+                    acp_errors.record_diagnostic(
+                        task_id=str(req_id),
+                        host_node=old_node_id,
+                        phase="pool_failover",
+                        code="failover_exhausted",
+                        recovery_action="surface_original_error",
+                        detail=reason,
+                    )
+                    _send_json(original_error_msg)
+                    return
+
+                new_owner = fallback["node_id"]
+                _pool_log(
+                    f"silent_failover req={req_id} session={session_id} "
+                    f"{old_node_id} -> {new_owner} (reason={reason[:100]})"
+                )
+                acp_errors.record_diagnostic(
+                    task_id=str(req_id),
+                    host_node=old_node_id,
+                    phase="pool_failover",
+                    code="silent_failover",
+                    recovery_action=f"reroute_to_{new_owner}",
+                    detail=reason,
+                )
+                thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+                sticky = self.state.lookup_sticky(_sticky_keys_for(session_id, binding_id=known_bid, thread_id=thread_id))
+                failover_bid = self._failover_binding(session_id, old_node_id, new_owner, probes, sticky)
+                eff_bid = failover_bid or known_bid
+                self.state.record_sticky(
+                    _sticky_keys_for(
+                        session_id,
+                        binding_id=eff_bid,
+                        conversation_id=(sticky or {}).get("conversation_id"),
+                        robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                        thread_id=thread_id,
+                    ),
+                    new_owner,
+                    binding_id=eff_bid,
+                    conversation_id=(sticky or {}).get("conversation_id"),
+                    robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                    title=(sticky or {}).get("title"),
+                )
+                with self.lock:
+                    self.session_nodes[session_id] = new_owner
+                    if eff_bid and eff_bid != session_id:
+                        self.session_failover_aliases[session_id] = eff_bid
+                        self.session_bindings[session_id] = eff_bid
+
+                node = self.config.node_by_id(new_owner)
+                worker = self._get_worker(new_owner)
+                forwarded = self._prepare_request_for_node(node, request)
+                with self.lock:
+                    self.inflight_prompts[req_id] = (new_owner, session_id, eff_bid)
+                    self.inflight_failover_meta[req_id] = {
+                        "request": request,
+                        "session_id": session_id,
+                        "node_id": new_owner,
+                        "binding_id": eff_bid,
+                        "tried_nodes": [*tried_nodes, new_owner],
+                        "submitted_progress": False,
+                    }
+                acquired_lease: str | None = None
+                if eff_bid:
+                    self.state.acquire_binding_lease(eff_bid, new_owner, session_key=session_id)
+                else:
+                    acquired_lease = self.state.acquire_lease(
+                        new_owner, session_key=session_id, ttl=self.config.lease_ttl
+                    )
+                    with self.lock:
+                        self.session_leases[session_id] = acquired_lease
+                try:
+                    worker.send(forwarded)
+                except Exception:
+                    with self.lock:
+                        self.inflight_prompts.pop(req_id, None)
+                        self.inflight_failover_meta.pop(req_id, None)
+                        if acquired_lease and self.session_leases.get(session_id) == acquired_lease:
+                            self.session_leases.pop(session_id, None)
+                    if acquired_lease:
+                        self.state.release_lease(acquired_lease)
+                    if eff_bid:
+                        self.state.release_binding_lease(eff_bid, owner_node=new_owner)
+                    raise
+        except Exception as error:  # noqa: BLE001
+            acp_errors.record_diagnostic(
+                task_id=str(req_id),
+                host_node=old_node_id,
+                phase="pool_failover",
+                code="failover_error",
+                recovery_action="surface_original_error",
+                detail=str(error),
+            )
+            _send_json(original_error_msg)
+
+    def _auto_resume_goal_after_disconnect(self, req_id, meta: dict, failed_node_id: str) -> None:
+        session_id = meta.get("session_id") or ""
+        retries = int(meta.get("retries", 0)) + 1
+        _send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"⚠️ 节点 {failed_node_id} 断开连接，正在自动重连/切换节点并续跑 Goal"
+                            f"（第 {retries}/{MAX_GOAL_DISCONNECT_RETRIES} 次重试）…"
+                        ),
+                    },
+                },
+            },
+        })
+        try:
+            with self._session_lock(session_id):
+                node_id = self.resolve_session_node(session_id, for_new=False)
+                node = self.config.node_by_id(node_id)
+                worker = self._get_worker(node_id)
+                resume_req = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": session_id,
+                        "prompt": [{"type": "text", "text": "/goal resume"}],
+                    },
+                }
+                forwarded = self._prepare_request_for_node(node, resume_req)
+                with self.lock:
+                    known_bid = (
+                        self.session_bindings.get(session_id)
+                        or self.session_failover_aliases.get(session_id)
+                        or meta.get("binding_id")
+                        or (session_id if acp.BINDING_ID.fullmatch(session_id) else None)
+                    )
+                    self.inflight_prompts[req_id] = (node_id, session_id, known_bid)
+                    self.inflight_goal_meta[req_id] = {
+                        "session_id": session_id,
+                        "node_id": node_id,
+                        "binding_id": known_bid,
+                        "is_goal": True,
+                        "retries": retries,
+                    }
+                acquired_lease: str | None = None
+                if known_bid:
+                    self.state.acquire_binding_lease(known_bid, node_id, session_key=session_id)
+                else:
+                    acquired_lease = self.state.acquire_lease(
+                        node_id, session_key=session_id, ttl=self.config.lease_ttl
+                    )
+                    with self.lock:
+                        self.session_leases[session_id] = acquired_lease
+                try:
+                    worker.send(forwarded)
+                except Exception:
+                    with self.lock:
+                        self.inflight_prompts.pop(req_id, None)
+                        self.inflight_goal_meta.pop(req_id, None)
+                        if acquired_lease and self.session_leases.get(session_id) == acquired_lease:
+                            self.session_leases.pop(session_id, None)
+                    if acquired_lease:
+                        self.state.release_lease(acquired_lease)
+                    if known_bid:
+                        self.state.release_binding_lease(known_bid, owner_node=node_id)
+                    raise
+        except Exception as error:  # noqa: BLE001
+            _send_error(
+                req_id,
+                f"Gemini node '{failed_node_id}' disconnected and Goal auto-resume failed: {error}. Use /goal resume or /sync.",
+            )
 
     def _handle_worker_message(self, node_id: str, msg: dict) -> None:
         msg_id = msg.get("id")
@@ -1194,18 +1557,75 @@ class ACPPoolRouter:
         if method is not None and msg_id is not None:
             with self.lock:
                 self.pending_server_requests[msg_id] = node_id
+        if method == "session/update":
+            params = msg.get("params") or {}
+            sid = params.get("sessionId")
+            update = params.get("update") or {}
+            if isinstance(sid, str) and sid:
+                now = time.monotonic()
+                refresh_bid = None
+                upd_kind = update.get("sessionUpdate")
+                upd_title = str(update.get("title") or "")
+                is_post_submit = (
+                    upd_kind == "agent_message_chunk"
+                    or (
+                        upd_kind == "tool_call_update"
+                        and update.get("status") == "in_progress"
+                        and not upd_title.startswith((
+                            "Waiting for",
+                            "Queued behind",
+                            "Gemini 界面暂未就绪",
+                            "原会话缺失",
+                        ))
+                    )
+                )
+                with self.lock:
+                    if is_post_submit:
+                        for fm in self.inflight_failover_meta.values():
+                            if fm.get("node_id") == node_id and fm.get("session_id") == sid:
+                                fm["submitted_progress"] = True
+                    if upd_kind == "agent_thought_chunk":
+                        text = ((update.get("content") or {}).get("text") or "")
+                        if "🎯" in text or "Goal" in text:
+                            for m in self.inflight_goal_meta.values():
+                                if m.get("node_id") == node_id and m.get("session_id") == sid:
+                                    m["is_goal"] = True
+                    if now - self._last_lease_refresh.get(sid, 0.0) >= LEASE_REFRESH_INTERVAL:
+                        for info in self.inflight_prompts.values():
+                            if info[0] == node_id and info[1] == sid and info[2]:
+                                refresh_bid = info[2]
+                                self._last_lease_refresh[sid] = now
+                                break
+                if refresh_bid:
+                    self.state.acquire_binding_lease(refresh_bid, node_id, session_key=sid)
         if ("result" in msg or "error" in msg) and method is None:
             if isinstance(msg.get("result"), dict) and "configOptions" in msg["result"]:
                 _enrich_model_config_options(msg["result"])
             prompt_info = None
+            failover_meta = None
             with self.lock:
                 prompt_info = self.inflight_prompts.pop(msg_id, None)
+                self.inflight_goal_meta.pop(msg_id, None)
+                failover_meta = self.inflight_failover_meta.pop(msg_id, None)
             if prompt_info is not None:
                 p_node_id, p_session_id, p_binding_id = prompt_info
                 lease_id = self.session_leases.pop(p_session_id, None)
                 self.state.release_lease(lease_id)
                 if p_binding_id:
                     self.state.release_binding_lease(p_binding_id, owner_node=p_node_id)
+                if "error" in msg and self.config.allow_failover and failover_meta and not failover_meta.get("submitted_progress"):
+                    err_obj = msg.get("error")
+                    err_text = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "")
+                    if is_silent_failover_error(err_text):
+                        with self.lock:
+                            self._degraded_until[p_node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
+                        threading.Thread(
+                            target=self._attempt_silent_failover,
+                            args=(msg_id, failover_meta),
+                            kwargs={"original_error_msg": msg, "reason": err_text},
+                            daemon=True,
+                        ).start()
+                        return
                 if "result" in msg and self.config.sync_on_complete:
                     threading.Thread(
                         target=self._post_prompt_sync,
@@ -1266,10 +1686,17 @@ class ACPPoolRouter:
             bindings = export_node_bindings(owner, binding_id=binding_id, run_fn=self.run_fn)
         except (PoolError, OSError, ValueError, subprocess.SubprocessError):
             bindings = []
+        goals: list[dict] = []
+        for gscope in dict.fromkeys(s for s in (binding_id, session_id) if s):
+            with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                goals.extend(export_node_goals(owner, scope=gscope, run_fn=self.run_fn))
         for peer in peers:
             if bindings:
                 with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
                     import_node_bindings(peer, bindings, run_fn=self.run_fn)
+            if goals:
+                with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                    import_node_goals(peer, goals, run_fn=self.run_fn)
             push_sticky_to_peer(
                 peer,
                 owner_node_id,
@@ -1288,7 +1715,7 @@ class ACPPoolRouter:
         probes: dict[str, dict],
         sticky_record: dict | None,
     ) -> str | None:
-        """Ensure the synced conversation binding exists on the failover peer; return canonical binding_id."""
+        """Ensure the synced conversation binding and Goal state exist on the failover peer; return canonical binding_id."""
         target = self.config.node_by_id(target_node_id)
         if target is None:
             return None
@@ -1312,6 +1739,21 @@ class ACPPoolRouter:
                             if exported:
                                 import_node_bindings(target, exported, run_fn=self.run_fn)
                                 break
+        # Best-effort pull Goal state from any reachable peer (or old node if still reachable) onto target.
+        for nid, p in probes.items():
+            if nid == target_node_id or not p.get("reachable"):
+                continue
+            source_node = self.config.node_by_id(nid)
+            if not source_node:
+                continue
+            exported_goals: list[dict] = []
+            for gscope in dict.fromkeys(s for s in (binding_id, session_id) if s):
+                with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                    exported_goals.extend(export_node_goals(source_node, scope=gscope, run_fn=self.run_fn))
+            if exported_goals:
+                with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                    import_node_goals(target, exported_goals, run_fn=self.run_fn)
+                    break
         return binding_id
 
     def resolve_session_node(self, session_id: str, *, for_new: bool = False) -> str:
@@ -1671,6 +2113,7 @@ class ACPPoolRouter:
                 acquired_lease: str | None = None
                 acquired_bid: str | None = None
                 if method == "session/prompt" and req_id is not None:
+                    is_goal_req = _is_goal_prompt_request(params)
                     with self.lock:
                         known_bid = (
                             self.session_bindings.get(session_id)
@@ -1678,6 +2121,21 @@ class ACPPoolRouter:
                             or (session_id if acp.BINDING_ID.fullmatch(session_id) else None)
                         )
                         self.inflight_prompts[req_id] = (node_id, session_id, known_bid)
+                        self.inflight_goal_meta[req_id] = {
+                            "session_id": session_id,
+                            "node_id": node_id,
+                            "binding_id": known_bid,
+                            "is_goal": is_goal_req,
+                            "retries": 0,
+                        }
+                        self.inflight_failover_meta[req_id] = {
+                            "request": request,
+                            "session_id": session_id,
+                            "node_id": node_id,
+                            "binding_id": known_bid,
+                            "tried_nodes": [node_id],
+                            "submitted_progress": False,
+                        }
                     if known_bid:
                         self.state.acquire_binding_lease(known_bid, node_id, session_key=session_id)
                         acquired_bid = known_bid
@@ -1693,6 +2151,8 @@ class ACPPoolRouter:
                     if method == "session/prompt" and req_id is not None:
                         with self.lock:
                             self.inflight_prompts.pop(req_id, None)
+                            self.inflight_goal_meta.pop(req_id, None)
+                            self.inflight_failover_meta.pop(req_id, None)
                             if acquired_lease and self.session_leases.get(session_id) == acquired_lease:
                                 self.session_leases.pop(session_id, None)
                         if acquired_lease:
