@@ -94,6 +94,27 @@ class Phase2RegressionTests(unittest.TestCase):
         self.assertEqual(e2["action"], "restart")
         self.assertEqual(e2["reason"], "emergency_fd_exhaustion")
 
+        # Sustained hard deadlock (freeze + app_unresponsive for hard_freeze_override_ticks)
+        # must break out of the protected_window Catch-22 instead of deferring forever.
+        deadlock_ping = dict(wedged_ping, ax_backoff_s=8.0)
+        unresp_health = {"status": "app_unresponsive"}
+        state = {}
+        for tick in range(4):
+            res = wd.evaluate_watchdog(
+                maclator_wedged, deadlock_ping, 2, False, None, state, 50000 + tick * 60,
+                daemon_health=unresp_health,
+            )
+            state = res["state"]
+            if tick >= 1:
+                self.assertEqual(res["action"], "defer")
+                self.assertEqual(res["reason"], "active_task_or_ax_backoff")
+        res5 = wd.evaluate_watchdog(
+            maclator_wedged, deadlock_ping, 2, False, None, state, 50000 + 4 * 60,
+            daemon_health=unresp_health,
+        )
+        self.assertEqual(res5["action"], "restart")
+        self.assertEqual(res5["reason"], "emergency_freeze")
+
     def test_live_running_tracking_uses_watchhub_snapshot_without_ax_read(self):
         binding = "gemini-" + "f" * 24
         with server.journal() as db:

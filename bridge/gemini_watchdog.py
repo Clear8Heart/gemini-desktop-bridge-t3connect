@@ -44,6 +44,7 @@ DEFAULT_POLICY = {
     "frontmost_idle_s": 180.0,
     "freeze_ax_timeouts": 3,
     "freeze_consecutive_ticks": 2,
+    "hard_freeze_override_ticks": 5,
     "stalled_busy_action_ms": 8000,
     "stalled_busy_consecutive_ticks": 3,
     "target_nice": 0,
@@ -64,6 +65,7 @@ def load_policy():
         "GEMINI_WATCHDOG_FD_ROTATE": ("fd_rotate_threshold", int),
         "GEMINI_WATCHDOG_FD_EMERGENCY": ("fd_emergency_threshold", int),
         "GEMINI_WATCHDOG_UNRESPONSIVE_TICKS": ("unresponsive_consecutive_ticks", int),
+        "GEMINI_WATCHDOG_HARD_FREEZE_OVERRIDE_TICKS": ("hard_freeze_override_ticks", int),
         "GEMINI_WATCHDOG_COOLDOWN_S": ("cooldown_s", float),
         "GEMINI_WATCHDOG_TARGET_NICE": ("target_nice", int),
     }
@@ -347,6 +349,12 @@ def evaluate_watchdog(
             "state": next_state,
         }
 
+    hard_freeze_override_ticks = int(cfg["hard_freeze_override_ticks"])
+    sustained_hard_deadlock = (
+        next_state["consecutive_freeze"] >= hard_freeze_override_ticks
+        and next_state["consecutive_unresponsive"] >= hard_freeze_override_ticks
+    )
+
     # Trigger B1: sustained hard UI freeze (overloaded + consecutive AX IPC timeouts)
     if next_state["consecutive_freeze"] >= int(cfg["freeze_consecutive_ticks"]):
         return _emergency_restart(
@@ -355,6 +363,7 @@ def evaluate_watchdog(
                 f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB "
                 f"uptime={proc.get('uptime_hours')}h ax_timeouts={ax_timeouts}"
             ),
+            allow_in_protected=sustained_hard_deadlock,
         )
 
     # Trigger B2: FD exhaustion / EMFILE (only bypasses protected window on active EMFILE crashes)
@@ -376,6 +385,7 @@ def evaluate_watchdog(
                 f"health={health_status} fds={open_fds} "
                 f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB uptime={proc.get('uptime_hours')}h"
             ),
+            allow_in_protected=sustained_hard_deadlock,
         )
 
     # Trigger B4: overloaded Gemini/maclator stuck in stalled busy loop
