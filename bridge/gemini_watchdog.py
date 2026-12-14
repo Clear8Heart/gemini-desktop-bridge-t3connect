@@ -44,6 +44,8 @@ DEFAULT_POLICY = {
     "frontmost_idle_s": 180.0,
     "freeze_ax_timeouts": 3,
     "freeze_consecutive_ticks": 2,
+    "stalled_busy_action_ms": 8000,
+    "stalled_busy_consecutive_ticks": 3,
     "target_nice": 10,
 }
 
@@ -159,6 +161,7 @@ def load_state(path=None):
     default_state = {
         "consecutive_freeze": 0, "consecutive_idle_high_cpu": 0,
         "consecutive_fd_critical": 0, "consecutive_unresponsive": 0,
+        "consecutive_stalled_busy": 0,
         "last_restart_at": 0.0, "last_reason": None,
         "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
     }
@@ -172,6 +175,7 @@ def load_state(path=None):
                 "consecutive_idle_high_cpu": int(data.get("consecutive_idle_high_cpu", 0)),
                 "consecutive_fd_critical": int(data.get("consecutive_fd_critical", 0)),
                 "consecutive_unresponsive": int(data.get("consecutive_unresponsive", 0)),
+                "consecutive_stalled_busy": int(data.get("consecutive_stalled_busy", 0)),
                 "last_restart_at": float(data.get("last_restart_at", 0.0)),
                 "last_reason": data.get("last_reason"),
                 "restart_count": int(data.get("restart_count", 0)),
@@ -285,6 +289,18 @@ def evaluate_watchdog(
     else:
         next_state["consecutive_unresponsive"] = 0
 
+    last_action_status = str((daemon_ping or {}).get("last_action_status") or "")
+    last_action_ms = int((daemon_ping or {}).get("last_action_ms") or 0)
+    is_stalled_busy = bool(proc.get("overloaded")) and (
+        (last_action_status in {"helper_busy", "sidebar_waiting", "helper_timeout"}
+         and last_action_ms >= int(cfg["stalled_busy_action_ms"]))
+        or ax_timeouts >= 2
+    )
+    if is_stalled_busy:
+        next_state["consecutive_stalled_busy"] = int(next_state.get("consecutive_stalled_busy", 0)) + 1
+    else:
+        next_state["consecutive_stalled_busy"] = 0
+
     last_restart_at = float(next_state.get("last_restart_at", 0.0))
     cooldown_remaining = cfg["cooldown_s"] - (now - last_restart_at)
     if last_restart_at > 0 and cooldown_remaining > 0:
@@ -299,6 +315,7 @@ def evaluate_watchdog(
         next_state["consecutive_freeze"] = 0
         next_state["consecutive_fd_critical"] = 0
         next_state["consecutive_unresponsive"] = 0
+        next_state["consecutive_stalled_busy"] = 0
         next_state["consecutive_idle_high_cpu"] = 0
         next_state["attr_graph_cycles"] = 0
         next_state["last_restart_at"] = now
@@ -338,6 +355,16 @@ def evaluate_watchdog(
             (
                 f"health={health_status} fds={open_fds} "
                 f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB uptime={proc.get('uptime_hours')}h"
+            ),
+        )
+
+    # Trigger B4: overloaded Gemini/maclator stuck in stalled busy loop (breaks bridge_busy deadlock)
+    if next_state["consecutive_stalled_busy"] >= int(cfg["stalled_busy_consecutive_ticks"]):
+        return _emergency_restart(
+            "emergency_stalled_ui",
+            (
+                f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB uptime={proc.get('uptime_hours')}h "
+                f"last_action_status={last_action_status} last_action_ms={last_action_ms}"
             ),
         )
 

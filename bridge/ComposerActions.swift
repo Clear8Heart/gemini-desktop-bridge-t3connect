@@ -1060,19 +1060,26 @@ extension Gemini {
                 usedFastBaseline = true
             }
         }
-        let history = (bound && !usedFastBaseline) ? self.items(skipRows: true) : []
+        let baselineDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 12.0 : 8.0))
+        let history = (bound && !usedFastBaseline)
+            ? nodes(main, skipSidebar: true, skipRows: true, deadline: baselineDeadline)
+            : []
         if request.recoverStalledTurn == true {
-            try verifyRecoveryTail(in: history, prompt: matchText, until: countDeadline)
+            try verifyRecoveryTail(in: history, prompt: matchText, until: baselineDeadline)
         }
         if bound && request.recoveryAfter == nil && !usedFastBaseline {
-            let fallbackAnchorDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 15.0 : 12.0))
-            baseline = try submissionAnchor(prompt: matchText, in: history, until: fallbackAnchorDeadline)
+            baseline = try submissionAnchor(prompt: matchText, in: history, until: baselineDeadline)
         }
         if request.recoveryAfter != nil { try verifyNativeRecovery() }
         if bound, !(request.files ?? []).isEmpty {
-            for row in history.reversed() where label(row, "AXRole") == "AXRow" {
-                guard Date().timeIntervalSince1970 < countDeadline else { break }
-                let content = nodes(row, deadline: countDeadline)
+            let replyDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 8.0 : 5.0))
+            let recentRows = recentMessageRowsFast(in: main, until: replyDeadline)
+            let scanRows = recentRows.isEmpty
+                ? Array(history.reversed().filter { label($0, "AXRole") == "AXRow" }.prefix(16))
+                : recentRows
+            for row in scanRows {
+                guard Date().timeIntervalSince1970 < replyDeadline else { break }
+                let content = nodes(row, deadline: replyDeadline)
                 if let copy = content.last(where: { isResponseCopyButton($0) }), let reply = readableReply(content, copy: copy),
                    !isGeminiFailurePlaceholder(reply.text) {
                     baseline["previousReplyHash"] = replyFingerprint(reply.text)
