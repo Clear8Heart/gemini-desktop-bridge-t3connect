@@ -19,9 +19,29 @@ const APP_NAME = 'Gemini Terminal Bridge'
 const WIN_TRAY_EXE = join(DEFAULT_DIR, 'GeminiTerminalBridge.exe')
 let protocolVersion = null
 let triedLaunch = false
+let initialized = false
+let lastEndpointKey = null
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const write = message => process.stdout.write(JSON.stringify(message) + '\n')
+
+function endpointKey(config) {
+  return `${config.pid || ''}:${config.port}:${config.token}`
+}
+
+function notifyIfEndpointChanged(config) {
+  const key = endpointKey(config)
+  if (!lastEndpointKey) {
+    lastEndpointKey = key
+    return
+  }
+  if (key !== lastEndpointKey) {
+    lastEndpointKey = key
+    if (initialized) {
+      write({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+    }
+  }
+}
 
 async function endpoint() {
   const config = JSON.parse(await readFile(ENDPOINT_FILE, 'utf8'))
@@ -67,14 +87,24 @@ function tryLaunchHostApp() {
 
 async function postWithLaunch(body) {
   try {
-    return await post(await endpoint(), body)
+    const cfg = await endpoint()
+    const res = await post(cfg, body)
+    triedLaunch = false
+    notifyIfEndpointChanged(cfg)
+    return res
   } catch (error) {
     if (triedLaunch) throw error
     triedLaunch = true
     tryLaunchHostApp()
     for (let attempt = 0; attempt < 20; attempt++) {
       await sleep(500)
-      try { return await post(await endpoint(), body) } catch {}
+      try {
+        const cfg = await endpoint()
+        const res = await post(cfg, body)
+        triedLaunch = false
+        notifyIfEndpointChanged(cfg)
+        return res
+      } catch {}
     }
     throw error
   }
@@ -98,8 +128,12 @@ async function handle(line) {
     for (const reply of parseMessages(response)) {
       if (message.method === 'initialize' && reply.result?.protocolVersion) {
         protocolVersion = reply.result.protocolVersion
+        initialized = true
       }
       write(reply)
+    }
+    if (message.method === 'notifications/initialized') {
+      initialized = true
     }
   } catch (error) {
     if (message.id === undefined) return
@@ -116,5 +150,12 @@ async function handle(line) {
     })
   }
 }
+
+setInterval(async () => {
+  if (!initialized) return
+  try {
+    notifyIfEndpointChanged(await endpoint())
+  } catch {}
+}, 3000).unref()
 
 createInterface({ input: process.stdin }).on('line', line => { if (line.trim()) handle(line) })
