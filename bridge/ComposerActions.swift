@@ -1194,7 +1194,7 @@ extension Gemini {
                 baseline["previousPromptText"] = prevText
             }
         } else if bound && request.recoverStalledTurn != true && request.recoveryAfter == nil && (request.files ?? []).isEmpty {
-            let fastDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 6.0 : 2.0))
+            let fastDeadline = min(countDeadline, Date().timeIntervalSince1970 + 6.0)
             let recentRows = recentMessageRowsFast(in: main, until: fastDeadline)
             if !recentRows.isEmpty,
                let fastAnchor = try? submissionAnchor(prompt: matchText, in: recentRows, until: fastDeadline, assumeRows: true),
@@ -1208,7 +1208,8 @@ extension Gemini {
             try verifyRecoveryTail(in: history, prompt: matchText, until: countDeadline)
         }
         if bound && request.recoveryAfter == nil && !usedFastBaseline {
-            baseline = try submissionAnchor(prompt: matchText, in: history, until: countDeadline)
+            let fallbackAnchorDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 15.0 : 12.0))
+            baseline = try submissionAnchor(prompt: matchText, in: history, until: fallbackAnchorDeadline)
         }
         if request.recoveryAfter != nil { try verifyNativeRecovery() }
         if bound, !(request.files ?? []).isEmpty {
