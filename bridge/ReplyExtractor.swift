@@ -932,7 +932,9 @@ extension Gemini {
     }
 
     struct TaskInputCard {
-        let submit: AXUIElement
+        let submit: AXUIElement?
+        let nextButton: AXUIElement?
+        let skipButton: AXUIElement?
         let question: String
         let choices: [(text: String, button: AXUIElement)]
         let multiSelect: Bool
@@ -955,6 +957,19 @@ extension Gemini {
         return payload
     }
 
+    private func normalizedActionLabel(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shortcutSuffixes = [
+            "，键盘快捷键为 command return",
+            ", keyboard shortcut command return",
+            ", keyboard shortcut is command return",
+        ]
+        for suffix in shortcutSuffixes where text.hasSuffix(suffix) {
+            text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text
+    }
+
     private func isTaskInputSubmitButton(_ element: AXUIElement, identifier id: String) -> Bool {
         if (attr(element, "AXEnabled") as? Bool) == false { return false }
         let lowerID = id.lowercased()
@@ -965,18 +980,33 @@ extension Gemini {
             return false
         }
         let submitLabels: Set<String> = ["提交", "submit", "下一步", "next"]
-        let shortcutSuffixes = [
-            "，键盘快捷键为 command return",
-            ", keyboard shortcut command return",
-            ", keyboard shortcut is command return",
-        ]
-        return labels(element).contains { raw in
-            var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            for suffix in shortcutSuffixes where text.hasSuffix(suffix) {
-                text = String(text.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            return submitLabels.contains(text)
+        return labels(element).contains { submitLabels.contains(normalizedActionLabel($0)) }
+    }
+
+    private func isTaskInputSkipButton(_ element: AXUIElement, identifier id: String) -> Bool {
+        let lowerID = id.lowercased()
+        if ["tab_stop_跳过", "tab_stop_跳過", "tab_stop_skip"].contains(lowerID) {
+            return true
         }
+        if lowerID.hasPrefix("sidebar.") || ["copy-button", "stop_button", "tab_stop_model_selector"].contains(lowerID) {
+            return false
+        }
+        let skipLabels: Set<String> = ["跳过", "跳過", "skip"]
+        return labels(element).contains { skipLabels.contains(normalizedActionLabel($0)) }
+    }
+
+    private func isTaskInputNextQuestionButton(_ element: AXUIElement, identifier id: String) -> Bool {
+        let lowerID = id.lowercased()
+        if lowerID.hasPrefix("sidebar.") || ["copy-button", "stop_button", "tab_stop_model_selector"].contains(lowerID) {
+            return false
+        }
+        let nextLabels: Set<String> = ["下一个问题", "下一個問題", "next question"]
+        return labels(element).contains { nextLabels.contains(normalizedActionLabel($0)) }
+    }
+
+    private func isClarifyingQuestionsContainer(_ element: AXUIElement) -> Bool {
+        let desc = label(element, "AXDescription").lowercased()
+        return desc.contains("clarifying questions") || desc.contains("澄清问题") || desc.contains("澄清問題")
     }
 
     private func isCardTextField(_ element: AXUIElement, role: String) -> Bool {
@@ -990,8 +1020,7 @@ extension Gemini {
         return (attr(element, "AXEnabled") as? Bool) != false
     }
 
-    private func parseTaskInputContainer(_ container: AXUIElement, submit: AXUIElement,
-                                         deadline: TimeInterval) throws -> TaskInputCard? {
+    private func parseTaskInputContainer(_ container: AXUIElement, deadline: TimeInterval) throws -> TaskInputCard? {
         var headings: [String] = []
         var questionTexts: [String] = []
         var numberedChoices: [(text: String, button: AXUIElement, role: String)] = []
@@ -999,11 +1028,19 @@ extension Gemini {
         var fallbackSeen = Set<String>()
         var numbers = Set<Int>()
         var textField: AXUIElement?
-        let excludedLabels: Set<String> = ["提交", "submit", "下一步", "next", "上一步", "back", "跳过", "skip", "取消", "cancel"]
+        var submitButton: AXUIElement?
+        var nextButton: AXUIElement?
+        var skipButton: AXUIElement?
+        let isClarifyingGroup = isClarifyingQuestionsContainer(container)
+        let excludedLabels: Set<String> = [
+            "提交", "submit", "下一步", "next", "上一步", "back", "跳过", "跳過", "skip",
+            "取消", "cancel", "关闭", "關閉", "close",
+            "上一个问题", "上一個問題", "previous question",
+            "下一个问题", "下一個問題", "next question",
+        ]
         for element in nodes(container, skipRows: false, deadline: deadline, interrupted: shouldYield) {
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < deadline else { return nil }
-            if CFEqual(element, submit) { continue }
             let role = label(element, "AXRole")
             if role == "AXHeading" {
                 if let heading = labels(element).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: {
@@ -1025,6 +1062,21 @@ extension Gemini {
             if textField == nil, isCardTextField(element, role: role) {
                 textField = element
             }
+            if role == "AXButton" {
+                let id = label(element, "AXIdentifier")
+                if submitButton == nil, isTaskInputSubmitButton(element, identifier: id) {
+                    submitButton = element
+                    continue
+                }
+                if skipButton == nil, isTaskInputSkipButton(element, identifier: id) {
+                    skipButton = element
+                    continue
+                }
+                if nextButton == nil, isTaskInputNextQuestionButton(element, identifier: id) {
+                    nextButton = element
+                    continue
+                }
+            }
             if ["AXButton", "AXCheckBox", "AXRadioButton"].contains(role) {
                 let candidateLabels = labels(element).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 if let option = candidateLabels.first(where: {
@@ -1034,7 +1086,7 @@ extension Gemini {
                         numberedChoices.append((option, element, role))
                     }
                 } else if let text = candidateLabels.first,
-                          !excludedLabels.contains(text.lowercased()),
+                          !excludedLabels.contains(normalizedActionLabel(text)),
                           (role == "AXCheckBox" || role == "AXRadioButton" || inputChoiceSelected(element) != nil),
                           fallbackSeen.insert(text).inserted {
                     fallbackChoices.append((text, element, role))
@@ -1042,6 +1094,7 @@ extension Gemini {
             }
         }
         try yieldToSubmission()
+        guard isClarifyingGroup || submitButton != nil || skipButton != nil || nextButton != nil else { return nil }
         let selectedItems: [(text: String, button: AXUIElement, role: String)]
         let useNumbered = numberedChoices.count >= 2 && numbers == Set(1...numberedChoices.count)
         if useNumbered {
@@ -1068,45 +1121,72 @@ extension Gemini {
             question = headings.first ?? questionTexts.first ?? ""
         }
         guard !question.isEmpty else { return nil }
-        let multiHints = ["多选", "可多选", "选择所有适用", "选择适用项", "多選", "可多選",
-                          "select all", "choose all", "multi-select", "multiple choice", "all that apply"]
+        let multiHints = ["多选", "可多选", "选择所有适用", "选择适用项", "多项选择", "多選", "可多選", "多項選擇",
+                          "select all", "choose all", "select multiple", "choose multiple",
+                          "multi-select", "multiple choice", "all that apply"]
         let allText = (headings + questionTexts).joined(separator: " ").lowercased()
         let multiSelect = !selectedItems.isEmpty && (selectedItems.contains(where: { $0.role == "AXCheckBox" })
             || multiHints.contains(where: { allText.contains($0) }))
-        return TaskInputCard(submit: submit, question: question, choices: choices,
+        return TaskInputCard(submit: submitButton, nextButton: nextButton, skipButton: skipButton,
+                             question: question, choices: choices,
                              multiSelect: multiSelect, textField: selectedItems.isEmpty ? textField : nil)
     }
 
     private func findTaskInputCard(roots: [AXUIElement], deadline: TimeInterval) throws -> TaskInputCard? {
         var containers = roots
         var index = 0
-        var submits: [AXUIElement] = []
+        var directGroups: [AXUIElement] = []
+        var anchorButtons: [AXUIElement] = []
         while index < containers.count, Date().timeIntervalSince1970 < deadline {
             try yieldToSubmission()
             let element = containers[index]
             index += 1
             var raw: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(element, ["AXRole", "AXIdentifier", "AXChildren"] as CFArray,
+            guard AXUIElementCopyMultipleAttributeValues(element, ["AXRole", "AXIdentifier", "AXDescription", "AXChildren"] as CFArray,
                                                         [], &raw) == .success,
-                  let fields = raw as? [Any], fields.count == 3, let role = fields[0] as? String else { continue }
+                  let fields = raw as? [Any], fields.count == 4, let role = fields[0] as? String else { continue }
             let id = fields[1] as? String ?? ""
             if role == "AXOutline" || id == "sidebar" { continue }
-            if role == "AXButton", isTaskInputSubmitButton(element, identifier: id) {
-                submits.append(element)
+            if role == "AXGroup" {
+                let desc = (fields[2] as? String ?? "").lowercased()
+                if desc.contains("clarifying questions") || desc.contains("澄清问题") || desc.contains("澄清問題") {
+                    directGroups.append(element)
+                    continue
+                }
+            }
+            if role == "AXButton",
+               (isTaskInputSubmitButton(element, identifier: id)
+                || isTaskInputSkipButton(element, identifier: id)
+                || isTaskInputNextQuestionButton(element, identifier: id)) {
+                anchorButtons.append(element)
                 continue
             }
             if ["AXWindow", "AXGroup", "AXSplitGroup", "AXUnknown", "AXScrollArea", "AXRow", "AXList", "AXTable"].contains(role),
-               let children = fields[2] as? [AXUIElement] {
+               let children = fields[3] as? [AXUIElement] {
                 containers.append(contentsOf: children)
             }
         }
-        for submit in submits.reversed() {
-            var ancestor = asAXElement(attr(submit, "AXParent"))
+        var checked: [AXUIElement] = []
+        func alreadyChecked(_ candidate: AXUIElement) -> Bool {
+            if checked.contains(where: { CFEqual($0, candidate) }) { return true }
+            checked.append(candidate)
+            return false
+        }
+        for group in directGroups.reversed() {
+            guard Date().timeIntervalSince1970 < deadline else { break }
+            if alreadyChecked(group) { continue }
+            if let card = try parseTaskInputContainer(group, deadline: deadline) {
+                return card
+            }
+        }
+        for anchor in anchorButtons.reversed() {
+            var ancestor = asAXElement(attr(anchor, "AXParent"))
             for _ in 0..<6 {
                 guard let container = ancestor, Date().timeIntervalSince1970 < deadline else { break }
                 let role = label(container, "AXRole")
                 if ["AXWindow", "AXScrollArea", "AXSplitGroup", "AXOutline"].contains(role) { break }
-                if let card = try parseTaskInputContainer(container, submit: submit, deadline: deadline) {
+                if !alreadyChecked(container),
+                   let card = try parseTaskInputContainer(container, deadline: deadline) {
                     return card
                 }
                 ancestor = asAXElement(attr(container, "AXParent"))
@@ -1160,12 +1240,13 @@ extension Gemini {
             let setResult = AXUIElementSetAttributeValue(field, "AXValue" as CFString, text as CFTypeRef)
             guard setResult == .success else { throw changed }
             let updated = try verifiedCard()
-            guard (attr(updated.submit, "AXEnabled") as? Bool) == true else { throw changed }
-            try press(updated.submit) {
+            guard let submitButton = updated.submit ?? updated.nextButton,
+                  (attr(submitButton, "AXEnabled") as? Bool) == true else { throw changed }
+            try press(submitButton) {
                 guard self.isSelected(id, in: main) else { throw changed }
                 try self.yieldToSubmission()
             }
-            return ["status": "input_submitted"]
+            return ["status": updated.submit != nil ? "input_submitted" : "input_selected"]
         }
         var targetChoices: [(text: String, button: AXUIElement)] = []
         for answer in answers {
@@ -1181,26 +1262,54 @@ extension Gemini {
                 }
             }
         }
-        let needsSubmit: Bool = try waitFor("task_input_not_ready", "Gemini's question did not acknowledge the option.",
-                                            seconds: 5) {
+        enum ChoiceAck {
+            case advancedOrSubmitted
+            case selectedOnSameCard
+        }
+        let ack: ChoiceAck = try waitFor("task_input_not_ready", "Gemini's question did not acknowledge the option.",
+                                         seconds: 5) {
             guard let current = self.selectedConversation(main),
                   self.isSelected(id, in: main, target: current) else { return nil }
             let status = SidebarTaskStatus(description: label(current, "AXDescription"))
-            if status == .running || status.hasResult { return false }
-            return targetChoices.allSatisfy { self.inputChoiceSelected($0.button) == true } ? true : nil
+            if status == .running || status.hasResult { return .advancedOrSubmitted }
+            if targetChoices.allSatisfy({ self.inputChoiceSelected($0.button) == true }) {
+                if let currentCard = try? self.taskInputCard(in: main) {
+                    if currentCard.question != question || currentCard.options != options {
+                        return .advancedOrSubmitted
+                    }
+                    return .selectedOnSameCard
+                }
+                return .advancedOrSubmitted
+            }
+            if let currentCard = try? self.taskInputCard(in: main) {
+                if currentCard.question != question || currentCard.options != options {
+                    return .advancedOrSubmitted
+                }
+                return nil
+            }
+            return .advancedOrSubmitted
         }
-        if !needsSubmit { return ["status": "input_selected"] }
+        if ack == .advancedOrSubmitted { return ["status": "input_selected"] }
         let updated = try verifiedCard()
-        guard (attr(updated.submit, "AXEnabled") as? Bool) == true else { throw changed }
         for answer in answers {
             guard let selected = updated.choices.first(where: { $0.text == answer }),
                   inputChoiceSelected(selected.button) == true else { throw changed }
         }
-        try press(updated.submit) {
-            guard self.isSelected(id, in: main) else { throw changed }
-            try self.yieldToSubmission()
+        if let submitButton = updated.submit, (attr(submitButton, "AXEnabled") as? Bool) == true {
+            try press(submitButton) {
+                guard self.isSelected(id, in: main) else { throw changed }
+                try self.yieldToSubmission()
+            }
+            return ["status": "input_submitted"]
         }
-        return ["status": "input_submitted"]
+        if let nextButton = updated.nextButton, (attr(nextButton, "AXEnabled") as? Bool) == true {
+            try press(nextButton) {
+                guard self.isSelected(id, in: main) else { throw changed }
+                try self.yieldToSubmission()
+            }
+            return ["status": "input_selected"]
+        }
+        return ["status": "input_selected"]
     }
 
     func stop() throws -> [String: Any] {

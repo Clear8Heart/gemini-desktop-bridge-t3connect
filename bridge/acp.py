@@ -2483,9 +2483,12 @@ class Agent:
                     if use_long_poll:
                         pushed_payload = None
                         skip_query_this_tick = False
+                        waiting_elicitation = input_request is not None
+                        poll_wait = 0.35 if waiting_elicitation else 5.0
+                        lp_ms = 350 if waiting_elicitation else 5000
                         if (watch_stream is not None and not watch_stream.closed
                                 and result.get("status") != "submission_unknown"):
-                            ev = watch_stream.next_event(timeout=5.0, cancelled=cancelled)
+                            ev = watch_stream.next_event(timeout=poll_wait, cancelled=cancelled)
                             if isinstance(ev, dict):
                                 ev_ver = int(ev.get("version") or 0)
                                 if ev_ver > watch_version:
@@ -2500,7 +2503,7 @@ class Agent:
                                     skip_query_this_tick = True
                         if not skip_query_this_tick:
                             result = server.get_result(
-                                task_id, cancelled=cancelled, long_poll_ms=5000,
+                                task_id, cancelled=cancelled, long_poll_ms=lp_ms,
                                 use_watch_snapshot=bool(registered_watch_conv_id) and pushed_payload is None,
                                 watch_version=watch_version,
                                 pre_observed=pushed_payload,
