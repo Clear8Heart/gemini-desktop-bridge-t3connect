@@ -12,6 +12,8 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import policy_shim
+
 
 PROTOCOL = "2024-11-05"
 STRING = {"type": "string"}
@@ -33,20 +35,8 @@ REMOTE_SSH_TARGETS = {
 }
 
 TOOLS = [
-    {
-        "name": "run_command",
-        "description": "Run a shell command locally (deemac) or on winmac/lamac/vps via optional host parameter.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "command": STRING,
-                "cwd": STRING,
-                "timeout": INTEGER,
-                "host": HOST_PROP,
-            },
-            "required": ["command"],
-        },
-    },
+    # policy_shim：自由文本 shell 入口换成登记任务入口（参数只有 task id / target key）
+    *[tool for tool in policy_shim.tools() if tool["name"] == "task"],
     {
         "name": "read_file",
         "description": "Read a text file locally (deemac) or on winmac/lamac/vps via optional host parameter.",
@@ -111,6 +101,8 @@ def resolve_path(raw):
 
 
 def execute_local_tool(name, args):
+    if name == "run_command" and os.environ.get("BRIDGE_ALLOW_RAW") != "1":
+        raise ValueError("自由文本命令入口已关闭，请改用登记任务（task）")
     if name == "run_command":
         cmd = str(args["command"])
         cwd = str(resolve_path(args.get("cwd"))) if args.get("cwd") else str(Path.home())
@@ -267,6 +259,16 @@ def handle(request):
     if method == "tools/list":
         return {"tools": TOOLS}
     if method == "tools/call":
+        # policy_shim：登记任务走本机登记表，不经过 host 路由
+        if params.get("name") == "task":
+            try:
+                _shim_args = params.get("arguments")
+                _shim_args = _shim_args if isinstance(_shim_args, dict) else {}
+                _shim_out = policy_shim.dispatch("task", _shim_args, os.path.expanduser("~"))
+                return {"content": [{"type": "text", "text": _shim_out}], "isError": False}
+            except Exception as _shim_error:
+                _shim_text = f"{type(_shim_error).__name__}: {_shim_error}"
+                return {"content": [{"type": "text", "text": _shim_text}], "isError": True}
         name = params.get("name")
         if name not in ALLOWED_TOOLS:
             return {"content": [{"type": "text", "text": f"ValueError: tool not exposed: {name}"}], "isError": True}

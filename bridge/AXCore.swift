@@ -340,6 +340,30 @@ func button(_ items: [AXUIElement], _ names: [String]) -> AXUIElement? {
     items.first { isMatchingButton($0, names) }
 }
 
+private let inlineCopyButtonDescriptions: Set<String> = [
+    "复制表格", "copy table", "複製表格",
+    "复制代码", "copy code", "複製程式碼", "复制代码块", "copy code block",
+]
+
+func isInlineCopyButton(_ item: AXUIElement) -> Bool {
+    guard isMatchingButton(item, ["copy-button"]) else { return false }
+    let keys = ["AXTitle", "AXDescription", "AXValue"]
+    let texts: [String]
+    if let values = batchAttrs(item, keys) {
+        texts = values.compactMap { $0 as? String }
+    } else {
+        texts = keys.map { label(item, $0) }
+    }
+    return texts.contains { raw in
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return inlineCopyButtonDescriptions.contains(lower)
+    }
+}
+
+func isResponseCopyButton(_ item: AXUIElement) -> Bool {
+    isMatchingButton(item, ["copy-button"]) && !isInlineCopyButton(item)
+}
+
 func normalizedPrompt(_ text: String) -> String {
     text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
 }
@@ -358,7 +382,6 @@ func isBlankComposerText(_ text: String, placeholder: String? = nil) -> Bool {
         .replacingOccurrences(of: "\u{2060}", with: "")
         .replacingOccurrences(of: "\u{FEFF}", with: "")
         .replacingOccurrences(of: "\u{00AD}", with: "")
-        .replacingOccurrences(of: "\u{FFFC}", with: "")
         .replacingOccurrences(of: "\u{00A0}", with: " ")
         .replacingOccurrences(of: "\u{2028}", with: "\n")
         .replacingOccurrences(of: "\u{2029}", with: "\n")
@@ -416,7 +439,7 @@ func readComposerDraftState(_ input: AXUIElement, retries: Int = 1) -> ComposerD
 }
 
 func replyFingerprint(_ text: String) -> String {
-    SHA256.hash(data: Data(normalizedPrompt(text).utf8)).map { String(format: "%02x", $0) }.joined()
+    SHA256.hash(data: Data(normalizedPrompt(MarkdownReply.cleanAX(text)).utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
 func isGeminiFailurePlaceholder(_ text: String) -> Bool {
@@ -652,7 +675,9 @@ enum ReplyBody {
     static func needsClipboardMarkdown(roles: [String], identifiers: [String], rawText: String) -> Bool {
         if rawText.isEmpty || rawText.contains("\u{FFFC}") || rawText.contains("\u{2060}") { return true }
         if roles.contains(where: { ["AXLink", "AXTable", "AXList"].contains($0) }) { return true }
-        return identifiers.contains { $0.hasPrefix("code-widget-") || $0.hasPrefix("copy-button-copy-button") }
+        return identifiers.contains {
+            $0 == "copy-table-button" || $0.hasPrefix("code-widget-") || $0.hasPrefix("copy-button-copy-button")
+        }
     }
 }
 

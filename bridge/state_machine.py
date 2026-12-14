@@ -1,5 +1,10 @@
 """Centralized finite-state convergence rules for Gemini Desktop Bridge."""
 
+import os
+import re
+import time
+from pathlib import Path
+
 TERMINAL = {"completed", "task_failed", "not_submitted", "released"}
 OBSERVED = {
     "running",
@@ -11,6 +16,8 @@ OBSERVED = {
 }
 
 IDLE_WITHOUT_REPLY_MAX_REVEALS = 3
+IDLE_WITHOUT_REPLY_MAX_STREAM_DEFERRALS = 3
+IDLE_WITHOUT_REPLY_STREAM_ACTIVE_SECONDS = 12.0
 RESULT_UNAVAILABLE_MAX_REVEALS = 4
 SUBMISSION_UNKNOWN_MISSING_SECONDS = 90
 SUBMISSION_UNKNOWN_MISSING_CHECKS = 3
@@ -23,9 +30,18 @@ TRANSIENT_REPLY_STUCK_SECONDS = 60
 TRANSIENT_REPLY_MAX_OBSERVATIONS = 6
 NATIVE_RECOVERY_STARVATION_SECONDS = 300
 
+_DIAG_TS_RE = re.compile(r"^(\d{8}-\d{6}\.\d{3})\s")
+_DIAG_STREAM_MARKERS = (
+    "RECV#",
+    "[RemoteControl] Received tool call",
+    "[ClientTools] Executing",
+    "isMessageTreeCompleted=false",
+)
+
 CONVERGENCE_TRACKING_KEYS = (
     "idle_without_reply_since",
     "idle_without_reply_reveals",
+    "idle_without_reply_stream_deferrals",
     "next_scroll_reveal",
     "result_unavailable_since",
     "result_unavailable_reveals",
@@ -39,6 +55,53 @@ CONVERGENCE_TRACKING_KEYS = (
     "transient_reply_text",
     "native_recovery_starved_since",
 )
+
+
+def _has_recent_gemini_stream_activity(max_age_seconds=IDLE_WITHOUT_REPLY_STREAM_ACTIVE_SECONDS, *, now=None, logs_dir=None):
+    """Return True if Gemini's newest diagnostic log shows active streaming/tool execution within max_age_seconds."""
+    check_now = time.time() if now is None else now
+    target_dir = Path(logs_dir) if logs_dir is not None else (Path.home() / "Library/Caches/com.google.GeminiMacOS/Logs")
+    if not target_dir.is_dir():
+        return False
+    latest = None
+    latest_mtime = -1.0
+    try:
+        for entry in target_dir.iterdir():
+            name = entry.name
+            if name.startswith("diagnostic") and name.endswith(".log"):
+                st = entry.stat()
+                if st.st_mtime > latest_mtime:
+                    latest_mtime = st.st_mtime
+                    latest = entry
+    except OSError:
+        return False
+    if latest is None or (check_now - latest_mtime) > max_age_seconds:
+        return False
+    try:
+        with latest.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 32768), os.SEEK_SET)
+            text = fh.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    for line in reversed(text.splitlines()):
+        if not any(marker in line for marker in _DIAG_STREAM_MARKERS):
+            continue
+        m_ts = _DIAG_TS_RE.match(line)
+        if not m_ts:
+            continue
+        ts_raw = m_ts.group(1)
+        try:
+            ts = time.mktime(time.strptime(ts_raw[:15], "%Y%m%d-%H%M%S")) + int(ts_raw[16:19]) / 1000.0
+        except Exception:
+            continue
+        age = check_now - ts
+        if -5.0 <= age <= max_age_seconds:
+            return True
+        if age > max_age_seconds:
+            return False
+    return False
 
 
 def clear_convergence_keys(item, *, include_stop=False):
@@ -111,22 +174,38 @@ def apply_convergence(item, target, observed, *, raw_status, status, now, focus_
             item["idle_without_reply_reveals"] = reveals
             item["next_scroll_reveal"] = now + 20
             if reveals >= IDLE_WITHOUT_REPLY_MAX_REVEALS:
-                for key in ("idle_without_reply_since", "idle_without_reply_reveals", "next_scroll_reveal"):
-                    item.pop(key, None)
-                was_stopped = bool(item.pop("stop_requested", None))
-                observed = {
-                    "status": "task_failed",
-                    "code": "gemini_turn_stopped" if was_stopped else "gemini_idle_without_reply",
-                    "detail": (
-                        "Gemini stopped responding before producing a reply."
-                        if was_stopped
-                        else "Gemini became idle without producing a reply."
-                    ),
-                    **window_meta,
-                }
+                was_stopped = bool(item.get("stop_requested"))
+                stream_deferrals = item.get("idle_without_reply_stream_deferrals", 0)
+                if (
+                    not was_stopped
+                    and stream_deferrals < IDLE_WITHOUT_REPLY_MAX_STREAM_DEFERRALS
+                    and _has_recent_gemini_stream_activity(now=now)
+                ):
+                    item["idle_without_reply_stream_deferrals"] = stream_deferrals + 1
+                    item["last_liveness_at"] = now
+                else:
+                    for key in (
+                        "idle_without_reply_since",
+                        "idle_without_reply_reveals",
+                        "idle_without_reply_stream_deferrals",
+                        "next_scroll_reveal",
+                    ):
+                        item.pop(key, None)
+                    was_stopped = bool(item.pop("stop_requested", None))
+                    observed = {
+                        "status": "task_failed",
+                        "code": "gemini_turn_stopped" if was_stopped else "gemini_idle_without_reply",
+                        "detail": (
+                            "Gemini stopped responding before producing a reply."
+                            if was_stopped
+                            else "Gemini became idle without producing a reply."
+                        ),
+                        **window_meta,
+                    }
     elif not is_sidebar_blind:
         item.pop("idle_without_reply_since", None)
         item.pop("idle_without_reply_reveals", None)
+        item.pop("idle_without_reply_stream_deferrals", None)
         if observed.get("status") != "result_unavailable" and not (item["status"] == "submission_unknown" and status == "conversation_not_found"):
             item.pop("next_scroll_reveal", None)
 

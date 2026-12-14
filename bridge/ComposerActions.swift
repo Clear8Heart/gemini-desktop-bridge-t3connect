@@ -1215,7 +1215,7 @@ extension Gemini {
             for row in history.reversed() where label(row, "AXRole") == "AXRow" {
                 guard Date().timeIntervalSince1970 < countDeadline else { break }
                 let content = nodes(row, deadline: countDeadline)
-                if let copy = button(content, ["copy-button"]), let reply = readableReply(content, copy: copy),
+                if let copy = content.last(where: { isResponseCopyButton($0) }), let reply = readableReply(content, copy: copy),
                    !isGeminiFailurePlaceholder(reply.text) {
                     baseline["previousReplyHash"] = replyFingerprint(reply.text)
                     break

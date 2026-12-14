@@ -26,7 +26,7 @@ struct ConfirmationRules {
     var retrySeconds: TimeInterval = 1.5
     var switchSeconds: TimeInterval = 2.5
     var postSwitchConfirmSeconds: TimeInterval = 1.2
-    var heartbeatTicks = 25
+    var heartbeatTicks = 300
     var virtualDisplayName = ""
     var virtualDisplayWidth: CGFloat = 1440
     var virtualDisplayHeight: CGFloat = 900
@@ -827,6 +827,94 @@ final class AutomaticConfirmation {
         return true
     }
 
+    private var lastRetryDeferLog: TimeInterval = -.infinity
+
+    private static func parseDiagnosticTimestamp(_ line: Substring) -> TimeInterval? {
+        guard line.count >= 19 else { return nil }
+        let idx = line.startIndex
+        guard line[line.index(idx, offsetBy: 8)] == "-",
+              line[line.index(idx, offsetBy: 15)] == "." else { return nil }
+        func digits(_ start: Int, _ len: Int) -> Int? {
+            let s = line.index(idx, offsetBy: start)
+            let e = line.index(s, offsetBy: len)
+            return Int(line[s..<e])
+        }
+        guard let year = digits(0, 4), let month = digits(4, 2), let day = digits(6, 2),
+              let hour = digits(9, 2), let minute = digits(11, 2), let second = digits(13, 2),
+              let ms = digits(16, 3) else { return nil }
+        var comps = DateComponents()
+        comps.calendar = Calendar.current
+        comps.timeZone = TimeZone.current
+        comps.year = year; comps.month = month; comps.day = day
+        comps.hour = hour; comps.minute = minute; comps.second = second
+        guard let date = comps.date else { return nil }
+        return date.timeIntervalSince1970 + Double(ms) / 1000.0
+    }
+
+    private func mcpRetryDeferReason() -> String? {
+        let logsURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Logs", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: logsURL, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
+        ) else { return nil }
+        var newestURL: URL?
+        var newestDate = Date.distantPast
+        for url in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("diagnostic"), name.hasSuffix(".log") else { continue }
+            let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mod > newestDate {
+                newestDate = mod
+                newestURL = url
+            }
+        }
+        guard let logURL = newestURL, let fh = try? FileHandle(forReadingFrom: logURL) else { return nil }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        let tailOffset = fileSize > 65536 ? fileSize - 65536 : 0
+        try? fh.seek(toOffset: tailOffset)
+        guard let data = try? fh.readToEnd(), let text = String(data: data, encoding: .utf8) else { return nil }
+
+        var lastRegStart: TimeInterval = 0
+        var lastRegTools: Int = 0
+        var lastRegOk: TimeInterval = 0
+        var lastErr: TimeInterval = 0
+
+        for line in text.split(separator: "\n") {
+            let isReg = line.contains("[RemoteControl] Registering with ")
+            let isOk = line.contains("[RemoteControl] Device registered successfully")
+            let isErr = line.contains("[RemoteControl] RegisterDevice failed:")
+                || line.contains("com.google.iRPC.Error code=14")
+                || line.contains("ToolMentionServiceError")
+            guard isReg || isOk || isErr else { continue }
+            guard let ts = Self.parseDiagnosticTimestamp(line) else { continue }
+            if isReg {
+                lastRegStart = ts
+                if let range = line.range(of: "[RemoteControl] Registering with ") {
+                    let after = line[range.upperBound...]
+                    let numStr = after.prefix { $0.isNumber }
+                    if let n = Int(numStr) { lastRegTools = n }
+                }
+            } else if isOk {
+                lastRegOk = ts
+            } else if isErr {
+                lastErr = ts
+            }
+        }
+
+        let now = Date().timeIntervalSince1970
+        if lastRegStart > lastRegOk && (now - lastRegStart) < 10.0 {
+            return "register_in_flight"
+        }
+        if lastErr > lastRegOk && (now - lastErr) < 15.0 {
+            return "recent_irpc_or_tool_error"
+        }
+        if lastRegTools > 0 && lastRegTools <= 57 && (now - lastRegStart) < 25.0 {
+            return "cold_start_\(lastRegTools)_tools"
+        }
+        return nil
+    }
+
     private func pressConfirmation(in scan: inout Scan, window: AXUIElement, outline: AXUIElement, until: TimeInterval,
                                    recentOnly: Bool, expectedTitle: String = "", checkSheet: Bool = true) -> Bool {
         let skipRoles: Set<String> = [
@@ -857,6 +945,13 @@ final class AutomaticConfirmation {
                     let now = ProcessInfo.processInfo.systemUptime
                     if now - (lastPress[key] ?? -.infinity) < (retry ? 5 : 0.6) { continue }
                     if retry && trackedSessions(recoveryOnly: true).contains(scan.session) { continue }
+                    if retry, let deferReason = mcpRetryDeferReason() {
+                        if now - lastRetryDeferLog >= 5.0 {
+                            lastRetryDeferLog = now
+                            log("Allow defer_retry \(scan.session) reason=\(deferReason)")
+                        }
+                        continue
+                    }
                     let priority = ConfirmationRules.actionPriority(action)
                     if priority == 4 || priority == 2 {
                         return performConfirmationPress(element: item, action: action, session: scan.session,

@@ -5,12 +5,56 @@ import CryptoKit
 
 extension Gemini {
     func readableReply(_ content: [AXUIElement], copy: AXUIElement) -> ReadableReply? {
-        let body = request.mode == "task"
+        let rawBody = request.mode == "task"
             ? ReplyBody.taskNodes(content, copy: copy, children: { attr($0, "AXChildren") as? [AXUIElement] ?? [] },
                                   matches: { CFEqual($0, $1) })
             : content
+        // Gemini wraps replies containing tables or web-search citations/links in an AXGroup
+        // holding one or more AXTextArea nodes. Unwrap those containers while keeping activity
+        // drawers (which contain AXStaticText, never AXTextArea) excluded.
+        let body: [AXUIElement]
+        var hasInlineTableCopy = false
+        if request.mode == "task" {
+            var expanded: [AXUIElement] = []
+            func collectWrappedReplyNodes(_ container: AXUIElement, depth: Int, into out: inout [AXUIElement]) {
+                guard depth < 4 else { return }
+                for child in attr(container, "AXChildren") as? [AXUIElement] ?? [] {
+                    if CFEqual(child, copy) { continue }
+                    let childRole = label(child, "AXRole")
+                    if childRole == "AXTextArea" || childRole == "AXImage" || childRole == "AXTable" || childRole == "AXList" {
+                        out.append(child)
+                    } else if childRole == "AXButton" {
+                        let cid = label(child, "AXIdentifier")
+                        if cid.hasPrefix("copy-button-copy-button") ||
+                            (cid.hasPrefix("code-widget-") && cid.contains("-code-widget-")) {
+                            out.append(child)
+                        } else if isInlineCopyButton(child) {
+                            hasInlineTableCopy = true
+                        }
+                    } else if childRole == "AXGroup" || childRole == "AXScrollArea" {
+                        collectWrappedReplyNodes(child, depth: depth + 1, into: &out)
+                    }
+                }
+            }
+            for element in rawBody {
+                if label(element, "AXRole") == "AXGroup" {
+                    var nested: [AXUIElement] = []
+                    collectWrappedReplyNodes(element, depth: 0, into: &nested)
+                    if !nested.isEmpty {
+                        expanded.append(contentsOf: nested)
+                    } else {
+                        expanded.append(element)
+                    }
+                } else {
+                    expanded.append(element)
+                }
+            }
+            body = expanded
+        } else {
+            body = rawBody
+        }
         var roles: [String] = []
-        var identifiers: [String] = []
+        var identifiers: [String] = hasInlineTableCopy ? ["copy-table-button"] : []
         var mediaURLs: [String] = []
         let fragments = body.compactMap { element -> (text: String, markdown: String)? in
             let role: String
@@ -80,8 +124,15 @@ extension Gemini {
 
     func copiedReply(_ copy: AXUIElement, matching text: String?) -> (text: String, markdown: String?, mediaURLs: [String])? {
         guard request.deadline - Date().timeIntervalSince1970 >= 5 else { return nil }
+        func alnum(_ text: String) -> String {
+            String(String.UnicodeScalarView(text.unicodeScalars.lazy.filter { CharacterSet.alphanumerics.contains($0) }))
+        }
         func signature(_ text: String) -> String {
-            String(String.UnicodeScalarView(text.unicodeScalars.lazy.filter { CharacterSet.alphanumerics.contains($0) }.prefix(32)))
+            String(alnum(text).prefix(32))
+        }
+        func matchesExpected(_ candidate: String, expected: String) -> Bool {
+            if signature(candidate) == expected { return true }
+            return expected.count >= 16 && alnum(candidate).contains(expected)
         }
         let expected = text.map(signature)
         let board = NSPasteboard.general
@@ -94,10 +145,10 @@ extension Gemini {
               }) else { return nil }
         defer { restoreClipboard(original, change: change) }
         let plain = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard expected.map({ signature(plain) == $0 }) != false,
+        guard expected.map({ matchesExpected(plain, expected: $0) }) != false,
               board.changeCount == change else { return nil }
         let html = board.string(forType: .html).flatMap(MarkdownReply.fromHTML).flatMap { formatted in
-            if let expected, signature(formatted.markdown ?? "") != expected {
+            if let expected, !matchesExpected(formatted.markdown ?? "", expected: expected) {
                 return nil as (markdown: String?, mediaURLs: [String])?
             }
             return formatted
@@ -272,7 +323,7 @@ extension Gemini {
     func completedReply(_ copy: AXUIElement, readable reply: ReadableReply?,
                                 conversationID: String?, in main: AXUIElement, done: Bool,
                                 promptVerified: Bool = true) -> [String: Any]? {
-        let canPressCopy = isMatchingButton(copy, ["copy-button"])
+        let canPressCopy = isResponseCopyButton(copy)
         let shouldCopy = reply == nil || reply!.needsCopy
         let copied: (text: String, markdown: String?, mediaURLs: [String])?
         if canPressCopy && shouldCopy && (reply != nil || (done && label(copy, "AXIdentifier") == "copy-button")),
@@ -304,7 +355,7 @@ extension Gemini {
             guard Date().timeIntervalSince1970 < deadline else { return nil }
             let content = nodes(row, deadline: deadline, interrupted: shouldYield)
             try yieldToSubmission()
-            guard let copy = button(content, ["copy-button"]), let reply = readableReply(content, copy: copy),
+            guard let copy = content.last(where: { isResponseCopyButton($0) }), let reply = readableReply(content, copy: copy),
                   !isGeminiFailurePlaceholder(reply.text) else {
                 if taskPromptHeading(in: row, until: deadline) != nil { return nil }
                 continue
@@ -561,7 +612,8 @@ extension Gemini {
             let content = contentPairs.map { $0.0 }
             let rowButtons = contentPairs.compactMap { ($0.1 == "AXButton" || $0.1.isEmpty) ? $0.0 : nil }
             try yieldToSubmission()
-            if isRowWaitingForInput(in: content) {
+            let copy = rowButtons.last { isResponseCopyButton($0) }
+            if copy == nil && isRowWaitingForInput(in: content) {
                 let failure = turnFailure(in: content, replyText: nil, title: title)
                 try yieldToSubmission()
                 guard Date().timeIntervalSince1970 < deadline else { return waiting }
@@ -572,7 +624,6 @@ extension Gemini {
                 rowMeta.append((sourceRowIndex: index, footer: nil, reply: nil, failure: failure))
                 continue
             }
-            let copy = rowButtons.last { isMatchingButton($0, ["copy-button"]) }
             let stopped = copy == nil ? stoppedResponseFooter(in: content) : nil
             let replyFooter = copy ?? stopped
             let canFastCopy = (sidebarStatus != .running && sidebarStatus != .attention) &&
@@ -670,7 +721,7 @@ extension Gemini {
                 if taskPromptHeading(in: row, until: deadline) != nil { break }
                 let content = nodes(row, deadline: deadline, interrupted: shouldYield)
                 guard !isRowWaitingForInput(in: content), !isRowThinking(in: content),
-                      let replyFooter = content.last(where: { isMatchingButton($0, ["copy-button"]) }) ??
+                      let replyFooter = content.last(where: { isResponseCopyButton($0) }) ??
                         stoppedResponseFooter(in: content),
                       let reply = readableReply(content, copy: replyFooter),
                       turnFailure(in: content, replyText: reply.text, title: title) == nil,
@@ -739,7 +790,7 @@ extension Gemini {
         guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline else { return nil }
         let turnItems = nextPrompt.map { tail[..<$0] } ?? tail
         let copy = turnItems.last { item in
-            guard isMatchingButton(item, ["copy-button"]), let row = ancestorRow(item) else { return false }
+            guard isResponseCopyButton(item), let row = ancestorRow(item) else { return false }
             return promptRow.map { !CFEqual($0, row) } ?? false
         }
         let title = label(main)

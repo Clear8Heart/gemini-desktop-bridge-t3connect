@@ -1031,6 +1031,7 @@ final class BridgeDaemon {
             let ttl = min(max(request.watchTTL ?? 60.0, 10.0), 300.0)
             let now = Date().timeIntervalSince1970
             condition.lock()
+            lastActivityTime = now
             watchedSessions = watchedSessions.filter { $0.value.expiresAt > now }
             if var existing = watchedSessions[convID] {
                 existing.priority = priority
@@ -1760,7 +1761,8 @@ final class BridgeDaemon {
             if state == "running" {
                 let previousActions = allow.actionCount
                 condition.lock()
-                let suppressIdlePark = (Date().timeIntervalSince1970 - lastActivityTime < 15)
+                let suppressIdlePark = (Date().timeIntervalSince1970 - lastActivityTime < 30)
+                    || !highPriorityQueue.isEmpty || !normalQueue.isEmpty || inFlightUI || inFlightQuery != nil
                 condition.unlock()
                 let snap = autoreleasepool { allow.scanCycle(priority: priorityLock, suppressIdlePark: suppressIdlePark) }
                 lastAllowScanAt = ProcessInfo.processInfo.systemUptime

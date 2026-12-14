@@ -101,7 +101,7 @@ extension Gemini {
         guard depth < 4, !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
         let children = preloadedChildren ?? (attr(element, "AXChildren") as? [AXUIElement] ?? [])
         let leafRoles = Self.taskPromptLeafRoles
-        let canDescendAtDepth2 = depth == 2 && children.count == 1
+        let canDescendAtDepth2 = depth == 2 && children.count <= 4
         for child in children {
             guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
             if depth < 2 {
@@ -756,32 +756,41 @@ extension Gemini {
             }
             let content = nodes(row, deadline: request.deadline, interrupted: shouldYield)
             try yieldToSubmission()
-            if isRowWaitingForInput(in: content) {
-                waitingForInput = true
-                latestCopy = nil
-                latestNeedsCopy = false
-                continue
-            }
-            if let copy = content.last(where: { isMatchingButton($0, ["copy-button"]) }) {
+            if let copy = content.last(where: { isResponseCopyButton($0) }) {
                 if let reply = readableReply(content, copy: copy) {
-                    if isGeminiFailurePlaceholder(reply.text) {
+                    let cleanText = MarkdownReply.cleanAX(reply.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if isGeminiFailurePlaceholder(cleanText) {
                         latestCopy = nil
                         latestNeedsCopy = false
                         continue
                     }
-                    var message = ["role": "assistant", "text": reply.text]
-                    if reply.markdown != reply.text { message["markdown"] = reply.markdown }
-                    messages.append(message)
-                    latestCopy = copy
-                    latestNeedsCopy = reply.needsCopy
+                    if !cleanText.isEmpty || !reply.mediaURLs.isEmpty {
+                        var message = ["role": "assistant", "text": cleanText]
+                        if !reply.markdown.isEmpty, reply.markdown != cleanText { message["markdown"] = reply.markdown }
+                        messages.append(message)
+                        latestCopy = copy
+                        latestNeedsCopy = reply.needsCopy
+                    } else {
+                        latestCopy = nil
+                        latestNeedsCopy = false
+                        gaps += 1
+                    }
                 } else {
                     latestCopy = nil
                     latestNeedsCopy = false
                     gaps += 1
                 }
+            } else if isRowWaitingForInput(in: content) {
+                waitingForInput = true
+                latestCopy = nil
+                latestNeedsCopy = false
+                continue
             } else if let heading = taskPromptHeading(in: row, until: request.deadline),
-               let text = labels(heading).first(where: { !$0.isEmpty }) {
-                messages.append(["role": "user", "text": text])
+               let rawText = labels(heading).first(where: { !$0.isEmpty }) {
+                let text = MarkdownReply.cleanAX(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    messages.append(["role": "user", "text": text])
+                }
                 latestCopy = nil
                 latestNeedsCopy = false
             } else if let stopped = stoppedResponseFooter(in: content) {
