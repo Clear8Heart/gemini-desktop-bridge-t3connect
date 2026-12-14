@@ -1987,17 +1987,43 @@ class Agent:
         return result
 
     def run_tool_loop(self, session, task_id, result, binding, cancelled, cwd, tool):
-        # 默认不限轮数，但连续 4 轮给出完全相同的 <tool_call> 就停，防止卡死。
+        # 默认不限轮数，但连续 4 轮给出完全相同的 tool_call 就停，防止卡死。
         last_signature = None
         repeat_count = 0
         iterations = 0
+        malformed_retries = 0
         while MAX_TOOL_ITERATIONS is None or iterations < MAX_TOOL_ITERATIONS:
             if cancelled.is_set():
                 raise ValueError("Gemini tool loop cancelled.")
             reply = result.get("reply_markdown") or result.get("reply") or ""
             calls = local_tools.parse_tool_calls(reply)
             if not calls:
+                detector = getattr(local_tools, "detect_malformed_tool_call", None)
+                malformed = detector(reply) if callable(detector) else None
+                if malformed and malformed_retries < 2:
+                    malformed_retries += 1
+                    follow_message = (
+                        f"<tool_result name=\"tool_call_error\">\n"
+                        f"工具调用解析失败：{malformed}\n"
+                        f"请将工具调用 JSON 包裹在 ```tool_call 代码块中重新输出；"
+                        f"若调用 write_file 写入含引号/反引号的代码文件，请改用 content_b64（UTF-8 base64 编码）参数。"
+                        f"\n</tool_result>"
+                    )
+                    follow_id = "acp-" + uuid.uuid4().hex
+                    args = {
+                        "task_id": follow_id,
+                        "message": follow_message,
+                        "timeout_seconds": server.MAX_TRACKING_SECONDS,
+                        "continue_from_task_id": task_id,
+                    }
+                    result = self.submit_tool_followup(session, args, cancelled, tool)
+                    task_id = follow_id
+                    binding = binding or result.get("binding_id")
+                    if result["status"] != "completed":
+                        raise ValueError(f"Gemini tool follow-up: {result.get('detail') or result['status']}")
+                    continue
                 return result, binding, task_id
+            malformed_retries = 0
             signature = json.dumps(calls, sort_keys=True, ensure_ascii=False)
             if signature == last_signature:
                 repeat_count += 1
@@ -2028,7 +2054,7 @@ class Agent:
                 outputs.append((call["name"], clamp_tool_output(output, budget)))
             follow_message = (
                 local_tools.format_tool_results(outputs)
-                + "\n\n请根据工具结果继续完成任务。如果还需要调用工具，继续输出 <tool_call>；"
+                + "\n\n请根据工具结果继续完成任务。如果还需要调用工具，继续用 ```tool_call 代码块输出 JSON；"
                   "否则给出最终回答。"
             )
             if len(follow_message) > server.MAX_MESSAGE_CHARS:

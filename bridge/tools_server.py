@@ -53,15 +53,16 @@ TOOLS = [
     },
     {
         "name": "write_file",
-        "description": "Write a text file locally (deemac) or on winmac/lamac/vps via optional host parameter.",
+        "description": "Write a text file locally (deemac) or on winmac/lamac/vps via optional host parameter (supports content or content_b64).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": STRING,
                 "content": STRING,
+                "content_b64": STRING,
                 "host": HOST_PROP,
             },
-            "required": ["path", "content"],
+            "required": ["path"],
         },
     },
     {
@@ -123,7 +124,7 @@ def execute_local_tool(name, args):
     if name == "write_file":
         p = resolve_path(args["path"])
         p.parent.mkdir(parents=True, exist_ok=True)
-        content = str(args["content"])
+        content = policy_shim.decode_write_content(args)
         p.write_text(content, encoding="utf-8")
         return f"wrote {len(content)} chars to {p}"
     if name == "list_directory":
@@ -186,9 +187,15 @@ elif name == "read_file":
     limit = int(args.get("limit") or 500)
     print("\n".join(lines[offset:offset + limit]))
 elif name == "write_file":
+    import base64
     p = resolve_path(args["path"])
     p.parent.mkdir(parents=True, exist_ok=True)
-    content = str(args["content"])
+    if args.get("content_b64"):
+        cleaned = re.sub(r"\s+", "", str(args["content_b64"]))
+        padded = cleaned.replace("-", "+").replace("_", "/") + "=" * (-len(cleaned) % 4)
+        content = base64.b64decode(padded).decode("utf-8")
+    else:
+        content = str(args["content"])
     p.write_text(content, encoding="utf-8")
     print(f"wrote {len(content)} chars to {p}")
 elif name == "list_directory":

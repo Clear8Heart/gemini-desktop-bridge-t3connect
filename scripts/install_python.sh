@@ -12,10 +12,10 @@ fi
 mkdir -p "$support/backups"
 stage="$(mktemp -d "$target/.install.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-files=(state_machine.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py)
+files=(state_machine.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json local_tools.py tools_server.py)
 for file in "${files[@]}"; do
   case "$file" in
-    acp.py|remote_acp.py|doctor.py|api_server.py|gemini_watchdog.py) mode=700 ;;
+    acp.py|remote_acp.py|doctor.py|api_server.py|gemini_watchdog.py|tools_server.py) mode=700 ;;
     *) mode=600 ;;
   esac
   /usr/bin/install -m "$mode" "$source_dir/$file" "$stage/$file"
