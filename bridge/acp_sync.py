@@ -1,0 +1,1537 @@
+"""Sync, live-tracking, auto-retry, and status/diagnostic mixin for ACP Agent."""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import random
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+
+
+_ACP_MODULE = None
+
+
+def bind_acp_module(mod):
+    """Bind the live acp module so tests monkeypatching acp.* take effect."""
+    global _ACP_MODULE
+    _ACP_MODULE = mod
+
+
+def _acp():
+    if _ACP_MODULE is not None:
+        return _ACP_MODULE
+    mod = sys.modules.get("acp")
+    if mod is not None:
+        return mod
+    import acp as _mod
+    return _mod
+
+
+class SyncMixin:
+    @staticmethod
+    def _prompt_landed_in_history(item, messages):
+        if not item:
+            return None
+        if item.get("turn_observed"):
+            return True
+        prompt = item.get("prompt_text") or item.get("acp_first_prompt") or ""
+        if not prompt or not isinstance(messages, list):
+            return None
+        prior = item.get("prior_matches")
+        if prior is None:
+            prior = item.get("cached_prior_matches", 0)
+        return _acp().server.prompt_matches(messages, prompt) > int(prior or 0)
+
+    @staticmethod
+    def _is_interrupted_error_turn(item, live_messages=None):
+        if item:
+            if item.get("status") == "task_failed" and item.get("code") in {
+                "gemini_turn_error",
+                "gemini_turn_stopped",
+                "idle_without_reply",
+                "native_recovery_exhausted",
+                "native_recovery_starved",
+            }:
+                return True
+            if item.get("phase") == "idle_without_reply":
+                return True
+        if isinstance(live_messages, list) and live_messages and item:
+            prompt = item.get("prompt_text") or item.get("acp_first_prompt") or ""
+            if prompt and live_messages[-1].get("role") == "user":
+                if _acp().server.message_identity(live_messages[-1]) == _acp().server.message_identity({"role": "user", "text": prompt}):
+                    return True
+        return False
+
+    @staticmethod
+    def _has_reply_after_prompt(item, live_messages):
+        if not item or not isinstance(live_messages, list) or not live_messages:
+            return False
+        if SyncMixin._is_interrupted_error_turn(item, live_messages):
+            return False
+        prompt = item.get("prompt_text") or item.get("acp_first_prompt") or ""
+        if not prompt:
+            return live_messages[-1].get("role") == "assistant" and bool((live_messages[-1].get("text") or "").strip())
+        target_id = _acp().server.message_identity({"role": "user", "text": prompt})
+        last_pos = -1
+        for idx, msg in enumerate(live_messages):
+            if msg.get("role") == "user" and _acp().server.message_identity(msg) == target_id:
+                last_pos = idx
+        if last_pos < 0:
+            return False
+        return any(
+            msg.get("role") == "assistant" and bool((msg.get("markdown") or msg.get("text") or "").strip())
+            for msg in live_messages[last_pos + 1:]
+        )
+
+    @staticmethod
+    def _tail_preview_from_messages(messages, *, max_chars=200):
+        if not isinstance(messages, list) or not messages:
+            return None
+        visible = []
+        for idx, msg in enumerate(messages):
+            nxt = messages[idx + 1] if idx + 1 < len(messages) else None
+            if _acp()._is_internal_tool_message(msg, nxt):
+                continue
+            visible.append(msg)
+        if not visible:
+            return None
+        last = visible[-1]
+        role = "Gemini" if last.get("role") == "assistant" else "用户"
+        body = " ".join(str(last.get("markdown") or last.get("text") or "").split())
+        if not body:
+            return None
+        if len(body) > max_chars:
+            body = body[:max_chars] + "…"
+        return f"[{role}] {body}"
+
+    @staticmethod
+    def _format_sync_diagnostic_zh(
+        *,
+        title=None,
+        task_id=None,
+        live_status=None,
+        landed=None,
+        tail_preview=None,
+        error_detail=None,
+        next_cmd=None,
+        cached_fallback=False,
+    ):
+        header = f"### 同步诊断（{title}）" if title else "### 同步诊断"
+        lines = [header]
+        status_text = _acp()._status_zh(live_status) if live_status else "无法读取（盲态）"
+        if cached_fallback:
+            status_text += "（当前窗口繁忙，展示缓存快照）"
+        lines.append(f"- **实时状态**：{status_text}")
+        if task_id:
+            lines.append(f"- **相关轮次**：`{task_id}`")
+        if landed is True:
+            lines.append("- **上条消息落地**：已落地（Gemini 历史中已出现）")
+        elif landed is False:
+            lines.append("- **上条消息落地**：未落地（Gemini 历史中未出现）")
+        elif landed == "unknown":
+            lines.append("- **上条消息落地**：无法确认（实时读取受阻，已拒绝盲目重发）")
+        if tail_preview:
+            lines.append(f"- **最新可见内容**：{tail_preview}")
+        if error_detail:
+            lines.append(f"- **异常说明**：{_acp().localize_error_zh(str(error_detail))}")
+        if next_cmd:
+            lines.append(f"- **建议操作**：{next_cmd}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _advance_sync_cursor(binding_id):
+        if not binding_id:
+            return
+        try:
+            with _acp().server.journal(wait_seconds=4) as db:
+                stored = _acp().server.binding(db, binding_id)
+                stored["sync_cursor"] = stored["messages"]
+                stored.pop("sync_tail_recovered", None)
+                _acp().server.save_conversation(db, stored)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            pass
+
+    def _probe_native_task_live(
+        self,
+        binding_id,
+        *,
+        budget=2.0,
+        use_watch_first=True,
+        follow_sidebar=False,
+        select_bound=False,
+    ):
+        with _acp().server.read_journal() as db:
+            try:
+                conv = _acp().server.binding(db, binding_id)
+            except ValueError as err:
+                return None, True, str(err)
+        if use_watch_first and conv.get("conversation_id") and _acp().server.daemon_socket_path().exists():
+            snap = _acp().server.daemon_watch_snapshot(
+                conv["conversation_id"],
+                since_version=0,
+                long_poll_ms=int(min(float(budget), 1.5) * 1000),
+            )
+            if isinstance(snap, dict):
+                payload = snap.get("payload")
+                if snap.get("status") == "ready" and isinstance(payload, dict) and payload.get("status") in {"ready", "running"}:
+                    msgs = (
+                        _acp().server.visible_messages(payload)
+                        if isinstance(payload.get("messages"), list)
+                        else conv.get("messages", [])
+                    )
+                    live = {
+                        **_acp().server.expose_conversation(conv, payload["status"]),
+                        "title": payload.get("title") or conv.get("title"),
+                        "messages": msgs,
+                        "unreadable_rows": payload.get("unreadable_rows", 0),
+                    }
+                    return live, False, None
+                if snap.get("sidebar_status") in {"running", "generating"}:
+                    return {**_acp().server.expose_conversation(conv, "running"), "messages": conv.get("messages", [])}, False, None
+        try:
+            live = _acp().server.read_conversation(
+                binding_id,
+                follow_sidebar=follow_sidebar,
+                select_bound=select_bound,
+                budget=budget,
+                wait_seconds=1,
+            )
+        except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+            return None, True, str(err)
+        if isinstance(live, dict) and live.get("status") in {"ready", "running"}:
+            return live, False, None
+        detail = (live.get("detail") or live.get("status")) if isinstance(live, dict) else "helper_timeout"
+        return live, True, detail
+
+    def _poll_task_with_elicitation(self, session, task_id, cancelled, *, emit=None, binding=None, cwd=None):
+        deadline = time.monotonic() + _acp().server.MAX_TRACKING_SECONDS
+        interval = 0
+        yielded_streak = 0
+        input_request = None
+        asked_card = None
+        answer = None
+        target_session = session or binding
+        try:
+            while _acp().wait_to_poll(task_id, deadline, cancelled, interval):
+                use_long_poll = _acp().server.daemon_socket_path().exists()
+                poll_started = time.monotonic()
+                try:
+                    if use_long_poll:
+                        lp_ms = 350 if input_request is not None else 5000
+                        result = _acp().server.get_result(task_id, cancelled=cancelled, long_poll_ms=lp_ms)
+                    else:
+                        result = _acp().server.get_result(task_id, cancelled=cancelled)
+                    binding = binding or result.get("binding_id")
+                    target_session = target_session or binding
+                    result = _acp().recover_after_reopen(os.environ.get("T3CODE_THREAD_ID"), binding, task_id, result, cancelled)
+                except _acp().server.BridgeBusy:
+                    interval = 0.5
+                    continue
+                elapsed = time.monotonic() - poll_started
+                if result.get("code") == "helper_busy" and result.get("phase") == "read_yielded":
+                    yielded_streak += 1
+                    interval = min(5.0, 1.5 * (2 ** min(yielded_streak - 1, 2))) + random.uniform(0.1, 0.6)
+                else:
+                    yielded_streak = 0
+                    if input_request is not None:
+                        interval = 0.2
+                    else:
+                        interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
+                if result.get("phase") == "user_input_required" and result.get("status") == "attention_required":
+                    options = tuple(result.get("input_options", ()))
+                    question = result.get("input_question")
+                    multi_select = bool(result.get("input_multi_select"))
+                    text_mode = bool(result.get("input_text_mode"))
+                    allows_custom_text = bool(result.get("input_allows_custom_text"))
+                    can_skip = bool(result.get("input_can_skip"))
+                    card = (question, options, multi_select, text_mode, allows_custom_text, can_skip)
+                    if self.elicitation_supported and question and (len(options) >= 2 or text_mode) and not cancelled.is_set():
+                        if input_request is None and card != asked_card:
+                            input_request = self.ask_task_input(
+                                target_session,
+                                task_id,
+                                question,
+                                options,
+                                multi_select=multi_select,
+                                text_mode=text_mode,
+                                allows_custom_text=allows_custom_text,
+                                can_skip=can_skip,
+                            )
+                            asked_card = card
+                        if input_request is not None:
+                            with self.state_lock:
+                                response = self.elicitations.get(input_request)
+                                if response is not None:
+                                    del self.elicitations[input_request]
+                                    input_request = None
+                            if response is not None and card == asked_card:
+                                value = response.get("result") or {}
+                                content = value.get("content") or {}
+                                index = content.get("choice")
+                                custom_text = content.get("custom_text")
+                                valid_indices = {str(i) for i in range(len(options))}
+                                if value.get("action") == "accept":
+                                    if allows_custom_text and isinstance(custom_text, str) and custom_text.strip():
+                                        answer = (card, custom_text.strip())
+                                    elif text_mode and not options and isinstance(index, str) and index.strip():
+                                        answer = (card, index.strip())
+                                    elif multi_select and isinstance(index, list):
+                                        picked = [
+                                            options[int(i)]
+                                            for i in dict.fromkeys(index)
+                                            if isinstance(i, str) and i in valid_indices
+                                        ]
+                                        if picked:
+                                            answer = (card, picked)
+                                    elif isinstance(index, str) and index in valid_indices:
+                                        answer = (card, options[int(index)])
+                                elif value.get("action") in {"decline", "cancel"} and can_skip:
+                                    answer = (card, "__skip__")
+                        if answer is not None:
+                            if answer[0] == card:
+                                outcome = _acp().server.answer_task_input(
+                                    task_id, question, options, answer[1], cancelled=cancelled
+                                )
+                                if outcome["status"] in {"submission_pending", "confirmation_pending", "helper_busy"}:
+                                    continue
+                            answer = None
+                    elif not self.elicitation_supported and question:
+                        opt_text = " / ".join(map(str, options[:6])) if options else "（自由文本输入）"
+                        return (
+                            "failed",
+                            {
+                                "status": "attention_required",
+                                "phase": "user_input_required",
+                                "detail": f"Gemini 正在等待交互输入：{question}（选项：{opt_text}）",
+                            },
+                        )
+                elif result.get("status") != "attention_required":
+                    asked_card = None
+                    answer = None
+                    if input_request is not None:
+                        with self.state_lock:
+                            self.elicitations.pop(input_request, None)
+                        input_request = None
+                if result["status"] == "completed" and not cancelled.is_set():
+                    if _acp().CHAT_TOOL_LOOP and _acp().local_tools is not None:
+                        reply_body = result.get("reply_markdown") or result.get("reply") or ""
+                        try:
+                            has_calls = bool(_acp().local_tools.parse_tool_calls(reply_body))
+                        except Exception:  # noqa: BLE001
+                            has_calls = False
+                        if has_calls:
+                            tool = {"toolCallId": f"sync-{task_id}", "kind": "other"}
+                            result, binding, task_id = self.run_tool_loop(
+                                target_session,
+                                task_id,
+                                result,
+                                binding,
+                                cancelled,
+                                cwd or os.getcwd(),
+                                tool,
+                            )
+                    with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+                        item = _acp().server.read_task(db, task_id)
+                        delivered = self.deliver_reply(db, item, result, emit)
+                    self._advance_sync_cursor(binding)
+                    return ("completed", delivered)
+                if cancelled.is_set():
+                    return ("cancelled", None)
+                if result["status"] not in _acp().TRACKING_STATES:
+                    return ("failed", result)
+            return ("cancelled", None)
+        finally:
+            if input_request is not None:
+                with self.state_lock:
+                    self.elicitations.pop(input_request, None)
+
+    def _read_conversation_with_retry(self, session, *, cancelled=None, budget=None, wait_seconds=4, retries=2):
+        """Read live Gemini conversation state with short backoff retries on transient busy/switch states."""
+        last_live = None
+        last_err = None
+        transient_statuses = {
+            "helper_busy",
+            "not_selected",
+            "conversation_not_selected",
+            "submission_pending",
+            "helper_timeout",
+        }
+        for attempt in range(retries + 1):
+            if cancelled and cancelled.is_set():
+                return last_live, last_err
+            try:
+                live = _acp().server.read_conversation(
+                    session,
+                    follow_sidebar=True,
+                    select_bound=True,
+                    budget=budget or _acp().server.BOUND_READ_SECONDS,
+                    wait_seconds=wait_seconds,
+                )
+                last_live = live
+                last_err = None
+                st = live.get("status") if isinstance(live, dict) else None
+                if st not in transient_statuses:
+                    return live, None
+            except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+                last_err = str(err)
+                st = None
+            if attempt < retries:
+                base_delay = 3.0 if st == "submission_pending" else 2.0
+                delay = base_delay * (attempt + 1)
+                if cancelled:
+                    if cancelled.wait(delay):
+                        return last_live, last_err
+                else:
+                    time.sleep(delay)
+        return last_live, last_err
+
+    def _recover_failed_live_turn(
+        self,
+        session,
+        item,
+        live_messages,
+        *,
+        cancelled,
+        emit=None,
+        acp_session=None,
+        title=None,
+        auto_resend_used=False,
+    ):
+        """Automatically recover a conversation whose live Gemini state is task_failed."""
+        rec = item if isinstance(item, dict) else {"task_id": None, "mode": "task"}
+        landed = self._prompt_landed_in_history(rec, live_messages) if item else "unknown"
+        has_payload = bool((rec.get("prompt_text") or rec.get("acp_first_prompt") or "").strip())
+        mode = "resend" if (landed is False and has_payload) else "continue"
+        return self._auto_resend_or_continue(
+            acp_session or session,
+            session,
+            rec,
+            mode=mode,
+            cancelled=cancelled,
+            emit=emit,
+            auto_resend_used=auto_resend_used,
+            title=title,
+            tail_preview=self._tail_preview_from_messages(live_messages),
+        )
+
+    def _auto_resend_or_continue(
+        self,
+        session,
+        binding,
+        item,
+        *,
+        mode,
+        cancelled,
+        emit=None,
+        pending=None,
+        auto_resend_used=False,
+        title=None,
+        tail_preview=None,
+    ):
+        if auto_resend_used:
+            return self._format_sync_diagnostic_zh(
+                title=title,
+                task_id=item.get("task_id"),
+                live_status="task_failed",
+                landed=(mode == "continue"),
+                tail_preview=tail_preview,
+                error_detail="本次 /sync 已执行过 1 次自动补发/续跑，未再重复发送。",
+                next_cmd="请发送 `/sync retry` 手动重试，或发送 `/sync tail` 查看最新输出。",
+            )
+        task_mode = item.get("mode") or "task"
+        submit_args = {
+            "task_id": "acp-" + uuid.uuid4().hex,
+            "timeout_seconds": _acp().server.MAX_TRACKING_SECONDS,
+        }
+        if binding:
+            submit_args["binding_id"] = binding
+        if item.get("model"):
+            submit_args["model"] = item["model"]
+        if item.get("effort"):
+            submit_args["effort"] = item["effort"]
+        if mode == "resend":
+            files = list(item.get("files") or [])
+            missing = [p for p in files if not Path(p).is_file()]
+            if missing:
+                return self._format_sync_diagnostic_zh(
+                    title=title,
+                    task_id=item.get("task_id"),
+                    live_status="not_submitted",
+                    landed=False,
+                    tail_preview=tail_preview,
+                    error_detail=f"附件文件已丢失，已中止补发：{', '.join(missing)}",
+                    next_cmd="请重新上传附件后再发送，或发送 `/sync status` 查看当前状态。",
+                )
+            payload_text = item.get("prompt_text") or item.get("acp_first_prompt") or ""
+            if not payload_text.strip():
+                return self._format_sync_diagnostic_zh(
+                    title=title,
+                    task_id=item.get("task_id"),
+                    live_status="not_submitted",
+                    landed=False,
+                    tail_preview=tail_preview,
+                    error_detail="未找到可补发的原始消息内容。",
+                    next_cmd="请重新发送消息，或发送 `/sync status` 查看会话状态。",
+                )
+            submit_args["message"] = payload_text
+            already_prefixed = item.get("files_via_bridge") and payload_text.startswith(
+                (_acp().server.BRIDGE_FILE_HEADER, _acp().server.BRIDGE_FILE_HEADER_COMPACT)
+            )
+            if files and not already_prefixed:
+                submit_args["files"] = files
+        else:
+            submit_args["message"] = "请继续完成上一轮未完成的任务。如已有部分进展请直接接续，不要重复已完成的操作。"
+        submitted = None
+        last_submit_err = None
+        for submit_attempt in range(2):
+            if cancelled and cancelled.is_set():
+                return None
+            if submit_attempt > 0:
+                submit_args["task_id"] = "acp-" + uuid.uuid4().hex
+            try:
+                submitted = _acp().server.call(
+                    f"gemini_submit_{task_mode}",
+                    submit_args,
+                    cancelled=cancelled,
+                    acp_session=pending if not binding else None,
+                    queue_bound=bool(binding),
+                )
+                last_submit_err = None
+                retryable = (
+                    submitted.get("status") == "busy"
+                    or (
+                        submitted.get("status") == "not_submitted"
+                        and not submitted.get("may_have_submitted")
+                        and submitted.get("code") in _acp().RETRYABLE_NOT_SUBMITTED_CODES
+                    )
+                )
+                if not retryable or submit_attempt == 1:
+                    break
+            except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+                last_submit_err = err
+                submitted = None
+                if submit_attempt == 1:
+                    break
+            if cancelled and cancelled.wait(3.0):
+                return None
+            if not cancelled:
+                time.sleep(3.0)
+        if last_submit_err is not None or not isinstance(submitted, dict):
+            return self._format_sync_diagnostic_zh(
+                title=title,
+                task_id=item.get("task_id"),
+                live_status="not_submitted",
+                landed=(mode == "continue"),
+                tail_preview=tail_preview,
+                error_detail=str(last_submit_err) if last_submit_err is not None else "提交失败",
+                next_cmd="发送 `/sync retry` 手动重试，或 `/sync status` 查看窗口状态。",
+            )
+        new_task_id = submit_args["task_id"]
+        st = submitted.get("status")
+        if st == "completed":
+            with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+                rec = _acp().server.read_task(db, new_task_id)
+                delivered = self.deliver_reply(db, rec, submitted, emit)
+            self._advance_sync_cursor(binding or submitted.get("binding_id"))
+            return delivered
+        if st in {"not_submitted", "busy", "task_failed"}:
+            return self._format_sync_diagnostic_zh(
+                title=title,
+                task_id=new_task_id,
+                live_status=st,
+                landed=(mode == "continue"),
+                tail_preview=tail_preview,
+                error_detail=submitted.get("detail") or submitted.get("code") or st,
+                next_cmd="自动补发未成功。请发送 `/sync retry` 手动重试，或 `/sync status` 检查状态。",
+            )
+        outcome, payload = self._poll_task_with_elicitation(
+            session or binding,
+            new_task_id,
+            cancelled,
+            emit=emit,
+            binding=binding or submitted.get("binding_id"),
+        )
+        if outcome == "completed":
+            return payload
+        if outcome == "cancelled":
+            return None
+        return self._format_sync_diagnostic_zh(
+            title=title,
+            task_id=new_task_id,
+            live_status=payload.get("status") if isinstance(payload, dict) else "task_failed",
+            landed=(mode == "continue"),
+            tail_preview=tail_preview,
+            error_detail=(payload.get("detail") or payload.get("code") or payload.get("status")) if isinstance(payload, dict) else str(payload),
+            next_cmd="自动补发/续跑未能完成。请发送 `/sync retry` 再次重试，或 `/sync tail` 查看最新输出。",
+        )
+
+    def _track_live_running_conversation(self, binding_id, cancelled, *, emit=None, acp_session=None, title=None):
+        """Attach an active T3 turn to an already-running Native Task until it settles or T3 cancels.
+
+        On cancellation in T3 Code, detaches cleanly without stopping the Native Task and ensures
+        background Auto-Sync Watch delivers the final reply once Gemini finishes.
+        """
+        tool = {"toolCallId": f"sync-live-{binding_id}", "kind": "other"}
+        if acp_session:
+            self.update(acp_session, {
+                "sessionUpdate": "tool_call",
+                **tool,
+                "title": f"Gemini 正在运行中（{title or binding_id}），正在同步进度",
+                "status": "in_progress",
+            })
+        conv_id = None
+        with _acp().server.read_journal() as db:
+            if db is not None:
+                with contextlib.suppress(ValueError):
+                    conv_id = _acp().server.binding(db, binding_id).get("conversation_id")
+        canon_conv = conv_id.split("sidebar.conversation.", 1)[-1] if isinstance(conv_id, str) else None
+        deadline = time.monotonic() + _acp().server.MAX_TRACKING_SECONDS
+        last_full_read = time.monotonic()
+        last_preview = ""
+        interval = 3.0
+        watch_version = 0
+        while time.monotonic() < deadline:
+            if cancelled.wait(interval):
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "已退出 T3 追踪（Gemini 后台继续运行）",
+                        "status": "completed",
+                    })
+                self.ensure_background_watch(binding_id)
+                return None
+            need_full_read = (time.monotonic() - last_full_read) >= 15.0
+            if conv_id and _acp().server.daemon_socket_path().exists():
+                snap = _acp().server.daemon_watch_snapshot(conv_id, since_version=watch_version, long_poll_ms=2000)
+                if isinstance(snap, dict) and snap.get("status") in {"ready", "ok"}:
+                    watch_version = max(watch_version, int(snap.get("version") or 0))
+                    payload = (
+                        snap.get("payload")
+                        if isinstance(snap.get("payload"), dict)
+                        else (snap.get("result") if isinstance(snap.get("result"), dict) else None)
+                    )
+                    if payload:
+                        pst = str(payload.get("status") or "")
+                        # WatchHub snapshots are wake-up hints, not sync_cursor authority:
+                        # any non-running status triggers authoritative read_conversation().
+                        if pst and pst not in {"running", "generating"}:
+                            need_full_read = True
+                elif canon_conv:
+                    sb = _acp().server.invoke_daemon("sidebar-status", 2)
+                    if isinstance(sb, dict) and sb.get("status") == "ready":
+                        entries = sb.get("entries") or []
+                        matched = None
+                        for e in entries:
+                            eid = str(e.get("id") or "")
+                            if eid == conv_id or eid.split("sidebar.conversation.", 1)[-1] == canon_conv:
+                                matched = e
+                                break
+                        if matched is not None:
+                            st = str(matched.get("status") or "")
+                            if st not in {"running", "generating"}:
+                                need_full_read = True
+            if not need_full_read:
+                interval = min(5.0, interval + 0.5)
+                continue
+            last_full_read = time.monotonic()
+            try:
+                live = _acp().server.read_conversation(
+                    binding_id,
+                    follow_sidebar=True,
+                    select_bound=True,
+                    budget=_acp().server.BOUND_READ_SECONDS,
+                    wait_seconds=2,
+                )
+            except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error):
+                interval = 5.0
+                continue
+            if cancelled.is_set():
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "已退出 T3 追踪（Gemini 后台继续运行）",
+                        "status": "completed",
+                    })
+                self.ensure_background_watch(binding_id)
+                return None
+            live_status = live.get("status") if isinstance(live, dict) else None
+            if live_status == "running":
+                preview = self._tail_preview_from_messages(live.get("messages") or [])
+                if acp_session and preview and preview != last_preview:
+                    last_preview = preview
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": f"Gemini 正在生成中（{live.get('title') or title or binding_id}）",
+                        "status": "in_progress",
+                        "content": [{"type": "content", "content": {"type": "text", "text": preview[:500]}}],
+                    })
+                interval = 3.5
+                continue
+            if live_status == "ready":
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "Gemini 已完成，正在同步最新回复",
+                        "status": "completed",
+                    })
+                with _acp().server.journal(wait_seconds=4) as db:
+                    stored = _acp().server.binding(db, binding_id)
+                    previous = stored.get("sync_cursor", [])
+                    messages = stored["messages"]
+                    delta = _acp().unsynced_messages(
+                        db,
+                        binding_id,
+                        previous,
+                        messages,
+                        recovered_tail=stored.pop("sync_tail_recovered", False),
+                    )
+                    reply = "\n\n".join(
+                        f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
+                        + m.get("markdown", m["text"])
+                        for m in delta
+                    )
+                    if emit and reply:
+                        emit(reply)
+                    stored["sync_cursor"] = messages
+                    _acp().server.save_conversation(db, stored)
+                if not delta:
+                    return "Gemini 已完成运行，当前没有新的可读消息。"
+                return "" if emit else reply
+            if live_status == "task_failed":
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "Gemini 遇到错误，正在自动续跑恢复",
+                        "status": "completed",
+                    })
+                with _acp().server.read_journal() as db:
+                    latest = _acp().latest_acp_task(db, binding_id) if db is not None else None
+                return self._recover_failed_live_turn(
+                    binding_id,
+                    latest,
+                    (live.get("messages") or []) if isinstance(live, dict) else [],
+                    cancelled=cancelled,
+                    emit=emit,
+                    acp_session=acp_session,
+                    title=(live.get("title") if isinstance(live, dict) else None) or title,
+                )
+            if live_status == "attention_required":
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "Gemini 正在等待人工确认或输入",
+                        "status": "completed",
+                    })
+                return self._format_sync_diagnostic_zh(
+                    title=(live.get("title") if isinstance(live, dict) else None) or title,
+                    live_status=live_status,
+                    landed="unknown",
+                    tail_preview=self._tail_preview_from_messages((live.get("messages") or []) if isinstance(live, dict) else []),
+                    error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
+                    next_cmd="请在 Gemini 窗口完成确认/输入后发送 `/sync`。",
+                )
+            interval = 5.0
+        if acp_session:
+            self.update(acp_session, {
+                "sessionUpdate": "tool_call_update",
+                **tool,
+                "title": "同步追踪已达上限（Gemini 后台继续运行）",
+                "status": "completed",
+            })
+        self.ensure_background_watch(binding_id)
+        return "Gemini 仍在运行中，已转入后台自动同步，完成后会自动推送到当前对话。"
+
+    def sync(self, session, cancelled=None, *, emit=None, acp_session=None):
+        if cancelled is None:
+            with self.state_lock:
+                active = self.active.get(session)
+                cancelled = active[0] if active else threading.Event()
+        with _acp().server.read_journal() as db:
+            latest = _acp().latest_acp_task(db, session)
+            pending_reply = _acp().detached_task(db, session)
+            try:
+                stored_snapshot = _acp().server.binding(db, session)
+            except ValueError:
+                stored_snapshot = None
+            if latest and _acp().server.unconfirmed_bound_failure(latest):
+                pending_reply = latest
+            if not pending_reply and latest and latest["status"] == "completed" and not latest.get("acp_delivered"):
+                claimed_at = latest.get("delivery_claimed_at")
+                if claimed_at and time.time() - claimed_at < _acp().DELIVERY_CLAIM_SECONDS:
+                    return "最新 Gemini 回复正在投递中，请稍后再试 `/sync`。"
+                pending_reply = latest
+        if pending_reply:
+            return self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit, acp_session=acp_session)
+        if latest and latest["status"] == "not_submitted" and not (latest.get("prompt_text") or latest.get("acp_first_prompt")):
+            return self.report_failure(session, latest["task_id"], emit)
+        if latest and latest["status"] in _acp().TRACKING_STATES and not latest.get("acp_track_detached") and _acp()._pid_alive(latest.get("acp_owner_pid")):
+            return f"另一个进程仍在处理 `{latest['task_id']}`，请稍后再试 `/sync`。"
+        title = (stored_snapshot or {}).get("title")
+        cached_msgs = (stored_snapshot or {}).get("messages") or []
+        live, read_err = self._read_conversation_with_retry(
+            session,
+            cancelled=cancelled,
+            budget=_acp().server.BOUND_READ_SECONDS,
+            wait_seconds=4,
+            retries=2,
+        )
+        if cancelled and cancelled.is_set():
+            return None
+        if read_err is not None and not isinstance(live, dict):
+            return self._format_sync_diagnostic_zh(
+                title=title,
+                task_id=latest.get("task_id") if latest else None,
+                live_status="helper_busy",
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(cached_msgs),
+                error_detail=read_err,
+                next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync` 或发送 `/sync status`。",
+                cached_fallback=True,
+            )
+        live_status = live.get("status") if isinstance(live, dict) else None
+        live_messages = (live.get("messages") if isinstance(live, dict) else None) or cached_msgs
+        live_title = (live.get("title") if isinstance(live, dict) else None) or title
+        if live_status == "attention_required":
+            return self._format_sync_diagnostic_zh(
+                title=live_title,
+                task_id=latest.get("task_id") if latest else None,
+                live_status=live_status,
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(live_messages),
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
+                next_cmd="请在 Gemini 窗口处理确认/输入卡片后再发 `/sync`。",
+            )
+        if live_status not in {"ready", "running", "task_failed"}:
+            return self._format_sync_diagnostic_zh(
+                title=live_title,
+                task_id=latest.get("task_id") if latest else None,
+                live_status=live_status,
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(cached_msgs),
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or read_err or "未能读取 Gemini 窗口实时状态。",
+                next_cmd="已自动重试 2 次仍无法读取 Gemini 实时窗口。请确认 Mac 未锁屏且 Gemini 窗口可用后重试 `/sync`。",
+            )
+        if live_status == "running":
+            if latest and latest["status"] in _acp().TRACKING_STATES:
+                return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
+            return self._track_live_running_conversation(
+                session, cancelled, emit=emit, acp_session=acp_session, title=live_title
+            )
+        if live_status == "task_failed":
+            return self._recover_failed_live_turn(
+                session,
+                latest,
+                live_messages,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                title=live_title,
+            )
+        if latest and not latest.get("acp_delivered") and latest.get("status") != "released":
+            landed = self._prompt_landed_in_history(latest, live_messages)
+            has_payload = bool((latest.get("prompt_text") or latest.get("acp_first_prompt") or "").strip())
+            if (latest["status"] == "not_submitted" or (latest["status"] in {"task_failed", "submission_unknown", "timed_out"} and landed is False)) and has_payload:
+                return self._auto_resend_or_continue(
+                    session,
+                    session,
+                    latest,
+                    mode="resend",
+                    cancelled=cancelled,
+                    emit=emit,
+                    title=live_title,
+                    tail_preview=self._tail_preview_from_messages(live_messages),
+                )
+            if landed is True and self._is_interrupted_error_turn(latest, live_messages):
+                return self._auto_resend_or_continue(
+                    session,
+                    session,
+                    latest,
+                    mode="continue",
+                    cancelled=cancelled,
+                    emit=emit,
+                    title=live_title,
+                    tail_preview=self._tail_preview_from_messages(live_messages),
+                )
+        with _acp().server.journal(wait_seconds=4) as db:
+            stored = _acp().server.binding(db, session)
+            previous = stored.get("sync_cursor", [])
+            messages = stored["messages"]
+            delta = _acp().unsynced_messages(
+                db,
+                session,
+                previous,
+                messages,
+                recovered_tail=stored.pop("sync_tail_recovered", False),
+            )
+            reply = "\n\n".join(
+                f"**{'Gemini' if message['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
+                + message.get("markdown", message["text"])
+                for message in delta
+            )
+            if emit and reply:
+                emit(reply)
+            stored["sync_cursor"] = messages
+            _acp().server.save_conversation(db, stored)
+        if not delta:
+            return "当前 Gemini 任务没有新的可读消息。"
+        return "" if emit else reply
+
+    def sync_retry(self, session, cancelled, *, pending=None, emit=None, acp_session=None):
+        with _acp().server.read_journal() as db:
+            latest = _acp().latest_acp_task(db, session if session else pending, pending=not bool(session))
+            try:
+                stored_snapshot = _acp().server.binding(db, session) if session else None
+            except ValueError:
+                stored_snapshot = None
+        if not latest:
+            return "当前会话还没有可重试的 Gemini 任务记录。"
+        title = (stored_snapshot or {}).get("title") or latest.get("window_title")
+        if not session:
+            if latest["status"] in {"not_submitted", "task_failed", "timed_out"}:
+                return self._auto_resend_or_continue(
+                    None,
+                    None,
+                    latest,
+                    mode="resend",
+                    cancelled=cancelled,
+                    emit=emit,
+                    pending=pending,
+                    title=title,
+                )
+            return self.sync_task(None, latest["task_id"], cancelled, pending=pending, emit=emit)
+        cached_msgs = (stored_snapshot or {}).get("messages") or []
+        live, read_err = self._read_conversation_with_retry(
+            session,
+            cancelled=cancelled,
+            budget=30,
+            wait_seconds=4,
+            retries=2,
+        )
+        if cancelled and cancelled.is_set():
+            return None
+        if read_err is not None and not isinstance(live, dict):
+            return self._format_sync_diagnostic_zh(
+                title=title,
+                task_id=latest.get("task_id"),
+                live_status="helper_busy",
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(cached_msgs),
+                error_detail=read_err,
+                next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync retry` 或 `/sync status`。",
+                cached_fallback=True,
+            )
+        live_status = live.get("status") if isinstance(live, dict) else None
+        live_messages = (live.get("messages") if isinstance(live, dict) else None) or cached_msgs
+        live_title = (live.get("title") if isinstance(live, dict) else None) or title
+        if live_status == "attention_required":
+            return self._format_sync_diagnostic_zh(
+                title=live_title,
+                task_id=latest.get("task_id"),
+                live_status=live_status,
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(live_messages),
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
+                next_cmd="请在 Gemini 窗口处理确认/输入卡片后再试 `/sync`。",
+            )
+        if live_status not in {"ready", "running", "task_failed"}:
+            return self._format_sync_diagnostic_zh(
+                title=live_title,
+                task_id=latest.get("task_id"),
+                live_status=live_status,
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(cached_msgs),
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or read_err or "无法读取 Gemini 实时状态。",
+                next_cmd="已自动重试 2 次仍无法读取 Gemini 窗口。请检查 Gemini 窗口后再试 `/sync retry`。",
+            )
+        if live_status == "running":
+            if latest["status"] in _acp().TRACKING_STATES:
+                return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
+            return self._track_live_running_conversation(
+                session, cancelled, emit=emit, acp_session=acp_session, title=live_title
+            )
+        if live_status == "task_failed":
+            return self._recover_failed_live_turn(
+                session,
+                latest,
+                live_messages,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                title=live_title,
+            )
+        landed = self._prompt_landed_in_history(latest, live_messages)
+        if landed is True and self._has_reply_after_prompt(latest, live_messages):
+            if latest["status"] == "completed" and not latest.get("acp_delivered"):
+                with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+                    rec = _acp().server.read_task(db, latest["task_id"])
+                    delivered = self.deliver_reply(db, rec, _acp().server.expose(rec), emit)
+                self._advance_sync_cursor(session)
+                return delivered
+            with _acp().server.journal(wait_seconds=4) as db:
+                stored = _acp().server.binding(db, session)
+                previous = stored.get("sync_cursor", [])
+                messages = stored["messages"]
+                delta = _acp().unsynced_messages(db, session, previous, messages, recovered_tail=stored.pop("sync_tail_recovered", False))
+                if delta:
+                    reply = "\n\n".join(
+                        f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
+                        + m.get("markdown", m["text"])
+                        for m in delta
+                    )
+                    if emit:
+                        emit(reply)
+                    stored["sync_cursor"] = messages
+                    _acp().server.save_conversation(db, stored)
+                    return "" if emit else reply
+            return "Gemini 已经完成了上一轮回复，未重复发送。如需查看最新消息可发 `/sync tail`。"
+        mode = "continue" if landed is True else "resend"
+        return self._auto_resend_or_continue(
+            session,
+            session,
+            latest,
+            mode=mode,
+            cancelled=cancelled,
+            emit=emit,
+            title=live_title,
+            tail_preview=self._tail_preview_from_messages(live_messages),
+        )
+
+    def sync_tail(self, session, *, count=2, raw=False, pending=None):
+        if not session:
+            return "当前会话尚未绑定 Gemini 任务，暂无可查看的历史消息。"
+        live, is_cached, probe_error = self._probe_native_task_live(session, budget=2.0, use_watch_first=True)
+        with _acp().server.read_journal() as db:
+            try:
+                stored = _acp().server.binding(db, session)
+            except ValueError:
+                return f"未找到绑定会话 `{session}` 的历史记录。"
+        messages = (live.get("messages") if isinstance(live, dict) and live.get("messages") else stored.get("messages")) or []
+        title = (live.get("title") if isinstance(live, dict) and live.get("title") else stored.get("title")) or "未命名任务"
+        live_status = live.get("status") if isinstance(live, dict) else None
+        filtered = []
+        for idx, msg in enumerate(messages):
+            nxt = messages[idx + 1] if idx + 1 < len(messages) else None
+            if not raw and _acp()._is_internal_tool_message(msg, nxt):
+                continue
+            filtered.append(msg)
+        tail = filtered[-max(1, int(count)):]
+        mode_note = "原始模式（含内部工具消息）" if raw else "已过滤内部工具消息"
+        lines = [
+            f"### 最新消息预览：{title}（最近 {len(tail)} 条，{mode_note}，仅查看不推进同步游标）",
+            f"- **实时状态**：{_acp()._status_zh(live_status)}" + ("（当前窗口繁忙，展示缓存快照）" if is_cached else ""),
+        ]
+        if is_cached and probe_error:
+            lines.append(f"- **读取提示**：{_acp().localize_error_zh(str(probe_error))}")
+        if not tail:
+            lines.append("\n暂无可读消息。")
+            return "\n".join(lines)
+        for msg in tail:
+            role = "Gemini" if msg.get("role") == "assistant" else "用户"
+            body = msg.get("markdown") or msg.get("text") or ""
+            lines.append(f"\n**{role}**\n\n{body}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _bridge_runtime_summary():
+        daemon_state = "在线" if _acp().server.daemon_ping(timeout=0.8) else "离线"
+        allow_state = "未知"
+        allow_pid = None
+        try:
+            data = json.loads((_acp().server.SUPPORT / "allow-state.json").read_text(encoding="utf-8"))
+            allow_state = data.get("status", "未知")
+            allow_pid = data.get("pid")
+        except (OSError, ValueError):
+            pass
+        pins = 0
+        now = time.time()
+        try:
+            for pin_file in (_acp().server.SUPPORT / "conversation-pins").glob("*.json"):
+                try:
+                    pin = json.loads(pin_file.read_text(encoding="utf-8"))
+                    if pin.get("expires_at", 0) > now:
+                        pins += 1
+                except (OSError, ValueError):
+                    pass
+        except OSError:
+            pass
+        watchdog_paused = (Path.home() / ".gemini-watchdog.STOP").exists()
+        pid_part = f" (pid={allow_pid})" if allow_pid else ""
+        return f"Daemon={daemon_state} | Allow={allow_state}{pid_part} | 活跃固定={pins} | Watchdog={'已暂停' if watchdog_paused else '运行中'}"
+
+    @staticmethod
+    def _format_task_inline(item):
+        parts = [f"状态={_acp()._status_zh(item.get('status'))} (`{item.get('status')}`)"]
+        if item.get("phase"):
+            parts.append(f"阶段=`{item['phase']}`")
+        if item.get("code"):
+            parts.append(f"错误码=`{item['code']}`")
+        if item.get("native_recovery_attempts"):
+            parts.append(f"自动恢复次数={item['native_recovery_attempts']}")
+        if item.get("acp_track_detached"):
+            parts.append("后台追踪=是")
+        lines = ["- " + " | ".join(parts)]
+        if item.get("detail"):
+            lines.append(f"- 说明：{_acp().localize_error_zh(str(item['detail'])[:240])}")
+        if item.get("input_question"):
+            opts = item.get("input_options") or []
+            opt_text = f"（选项：{', '.join(map(str, opts[:5]))}）" if opts else ""
+            lines.append(f"- 等待交互输入：{str(item['input_question'])[:200]}{opt_text}")
+        sample = item.get("stream_sample") or item.get("native_stream_sample")
+        if sample:
+            snippet = " ".join(str(sample).split())[:180]
+            lines.append(f"- 输出片段：{snippet}")
+        return "\n".join(lines)
+
+    def sync_status(self, session, *, pending=None, target=None):
+        now = time.time()
+        with _acp().server.read_journal() as db:
+            resolved_binding = session
+            conv_row = None
+            latest = None
+            if target:
+                if target.startswith("acp-"):
+                    latest = _acp().server.read_task(db, target)
+                    if latest:
+                        resolved_binding = latest.get("binding_id")
+                        if resolved_binding:
+                            try:
+                                conv_row = _acp().server.binding(db, resolved_binding)
+                            except ValueError:
+                                conv_row = None
+                elif _acp().BINDING_ID.fullmatch(target):
+                    resolved_binding = target
+                    try:
+                        conv_row = _acp().server.binding(db, target)
+                    except ValueError:
+                        conv_row = None
+                else:
+                    norm = target if target.startswith("sidebar.conversation.") else f"sidebar.conversation.{target}"
+                    for row in db.execute("SELECT id, item FROM conversation ORDER BY rowid DESC"):
+                        c = json.loads(row[1])
+                        cid = c.get("conversation_id") or ""
+                        if cid in {target, norm} or cid.endswith(target):
+                            resolved_binding = row[0]
+                            conv_row = c
+                            break
+                    if not conv_row:
+                        for row in db.execute("SELECT item FROM task ORDER BY rowid DESC LIMIT 100"):
+                            t = json.loads(row[0])
+                            cid = t.get("conversation_id") or ""
+                            if cid in {target, norm} or cid.endswith(target):
+                                latest = t
+                                resolved_binding = t.get("binding_id")
+                                if resolved_binding:
+                                    try:
+                                        conv_row = _acp().server.binding(db, resolved_binding)
+                                    except ValueError:
+                                        conv_row = None
+                                break
+            elif resolved_binding:
+                try:
+                    conv_row = _acp().server.binding(db, resolved_binding)
+                except ValueError:
+                    conv_row = None
+
+            if latest is None:
+                if resolved_binding:
+                    latest = _acp().latest_acp_task(db, resolved_binding)
+                elif pending:
+                    latest = _acp().latest_acp_task(db, pending, pending=True)
+
+        if not conv_row and not latest:
+            target_desc = target or resolved_binding or pending or "当前会话"
+            return (
+                f"### Bridge 会话状态\n"
+                f"- **目标**：`{target_desc}`（尚未绑定 Gemini 会话或任务记录）\n"
+                f"- **运行环境**：{self._bridge_runtime_summary()}"
+            )
+
+        live_item = None
+        is_cached = False
+        probe_error = None
+        if resolved_binding and conv_row:
+            live_item, is_cached, probe_error = self._probe_native_task_live(
+                resolved_binding, budget=2.0, use_watch_first=True
+            )
+
+        lines = ["### Bridge 会话状态"]
+        if is_cached:
+            lines.append("- **快照来源**：当前窗口繁忙，展示缓存快照")
+        title = (
+            (live_item.get("title") if isinstance(live_item, dict) and live_item.get("title") else None)
+            or (conv_row or {}).get("title")
+            or (latest or {}).get("window_title")
+            or "（未命名）"
+        )
+        conv_id = (conv_row or {}).get("conversation_id") or (latest or {}).get("conversation_id") or "-"
+        live_status = live_item.get("status") if isinstance(live_item, dict) else None
+        lines.append(f"- **标题**：{title}")
+        if live_status:
+            lines.append(f"- **实时状态**：{_acp()._status_zh(live_status)} (`{live_status}`)")
+        elif probe_error:
+            lines.append(f"- **实时探活**：失败（{_acp().localize_error_zh(str(probe_error))}）")
+        lines.append(f"- **绑定 ID**：`{resolved_binding or '-'}` | **原生会话**：`{conv_id}`")
+        if conv_row:
+            msgs = (live_item.get("messages") if isinstance(live_item, dict) and live_item.get("messages") else conv_row.get("messages")) or []
+            cursor = conv_row.get("sync_cursor") or []
+            unsynced = max(0, len(msgs) - len(cursor))
+            auto_sync = "开" if _acp().is_watched(resolved_binding) else "关"
+            lines.append(f"- **历史与游标**：共 {len(msgs)} 条消息（未同步约 {unsynced} 条）| **自动同步**：{auto_sync}")
+            preview = self._tail_preview_from_messages(msgs, max_chars=160)
+            if preview:
+                lines.append(f"- **最新可见内容**：{preview}")
+        if latest:
+            exp = latest.get("expires_at")
+            rem = f"{max(0, int(exp - now))}s" if isinstance(exp, (int, float)) else "-"
+            submitted_at = latest.get("submitted_at")
+            elapsed_str = f"{max(0, int(now - submitted_at))}s" if isinstance(submitted_at, (int, float)) else "-"
+            model = latest.get("model") or latest.get("selected_model") or "-"
+            effort = latest.get("effort") or "-"
+            delivered_zh = "是" if latest.get("acp_delivered") else "否"
+            lines.append(
+                f"- **最近轮次**：`{latest['task_id']}` | **模型**：`{model}` (`{effort}`) | "
+                f"**已投递**：{delivered_zh} | **已耗时**：{elapsed_str} | **剩余 TTL**：{rem}"
+            )
+            lines.append(self._format_task_inline(latest))
+        else:
+            lines.append("- **最近轮次**：无")
+        lines.append(f"- **运行环境**：{self._bridge_runtime_summary()}")
+        return "\n".join(lines)
+
+    def sync_all(self, *, limit=15):
+        with _acp().server.read_journal() as db:
+            convs = {}
+            if db is not None:
+                for row in db.execute("SELECT id, item FROM conversation"):
+                    convs[row[0]] = json.loads(row[1])
+                seen = {}
+                order = []
+                for row in db.execute("SELECT id, active, item FROM task ORDER BY rowid DESC LIMIT 200"):
+                    t = json.loads(row[2])
+                    key = t.get("binding_id") or t.get("conversation_id") or t.get("acp_session") or row[0]
+                    if key in seen:
+                        continue
+                    seen[key] = (bool(row[1]), t)
+                    order.append(key)
+            else:
+                seen = {}
+                order = []
+
+        priority_rank = {
+            "attention_required": 0,
+            "running": 1,
+            "submission_unknown": 2,
+            "result_unavailable": 3,
+            "conversation_not_found": 4,
+            "task_failed": 5,
+            "not_submitted": 6,
+            "timed_out": 7,
+            "completed": 8,
+        }
+        ranked = sorted(
+            order,
+            key=lambda k: (
+                0 if seen[k][0] else 1,
+                priority_rank.get(seen[k][1].get("status", ""), 9),
+                order.index(k),
+            ),
+        )[:limit]
+
+        counts = {}
+        for k in order:
+            st = seen[k][1].get("status", "unknown")
+            counts[st] = counts.get(st, 0) + 1
+        summary_bits = [f"{_acp()._status_zh(k)}={v}" for k, v in sorted(counts.items())]
+
+        lines = [
+            f"### Bridge 全部会话总览（共追踪 {len(order)} 个，展示前 {len(ranked)} 个，只读快照）",
+            f"- **运行环境**：{self._bridge_runtime_summary()}",
+            f"- **状态统计**：{', '.join(summary_bits) if summary_bits else '暂无记录'}",
+            "",
+            "| 会话 | 状态 | 阶段 / 错误码 | 任务 ID | 已投递 |",
+            "|---|---|---|---|---|",
+        ]
+        highlights = []
+        for k in ranked:
+            is_active, t = seen[k]
+            bid = t.get("binding_id")
+            conv = convs.get(bid) if bid else None
+            title = (conv or {}).get("title") or t.get("window_title") or t.get("conversation_id") or k
+            title = " ".join(str(title).split())[:32].replace("|", "/")
+            st_raw = t.get("status", "?")
+            st = f"{_acp()._status_zh(st_raw)}*" if is_active else _acp()._status_zh(st_raw)
+            phase_code = "/".join(x for x in (t.get("phase"), t.get("code")) if x) or "-"
+            delivered = "是" if t.get("acp_delivered") else ("后台追踪" if t.get("acp_track_detached") else "否")
+            lines.append(f"| {title} | `{st}` | `{phase_code}` | `{t.get('task_id', '-')}` | {delivered} |")
+            if st_raw in (_acp().TRACKING_STATES | {"task_failed", "not_submitted"}):
+                detail = t.get("input_question") or t.get("detail") or t.get("stream_sample") or ""
+                if detail:
+                    snippet = " ".join(str(detail).split())[:140]
+                    highlights.append(f"- `{t.get('task_id')}`（{_acp()._status_zh(st_raw)}）：{_acp().localize_error_zh(snippet)}")
+        if highlights:
+            lines.append("")
+            lines.append("**活跃 / 异常详情**")
+            lines.extend(highlights[:6])
+        return "\n".join(lines)
+
+    @staticmethod
+    def failure_message(item):
+        detail = _acp().localize_error_zh(item.get("detail") or item.get("code") or "提交失败。")
+        if item.get("code") == "submission_not_observed" and "press" in (item.get("submission_timings_ms") or {}):
+            return (
+                f"Bridge 已尝试发送 `{item['task_id']}`，但未能确认是否落地。"
+                "请发送 `/sync` 进行实时对账，或发送 `/sync tail` 查看最新对话内容。"
+            )
+        return f"Gemini 未收到任务 `{item['task_id']}`：{detail} 本轮尚未生成回复。可发送 `/sync retry` 重试。"
+
+    @staticmethod
+    def report_failure(session, task_id, emit, *, pending=None):
+        with _acp().server.read_journal() as db:
+            item = _acp().server.read_task(db, task_id)
+            if not item or item["status"] != "not_submitted" or not (
+                (session and item.get("binding_id") == session) or (pending and item.get("acp_session") == pending)
+            ):
+                raise ValueError("该失败任务不属于当前会话。")
+            message = SyncMixin.failure_message(item)
+        if emit:
+            emit(message)
+        return "" if emit else message
+
+    @staticmethod
+    def deliver_reply(db, item, result, emit):
+        if item and item.get("acp_delivered"):
+            return "这条 Gemini 回复已经投递过了。"
+        if item:
+            now = time.time()
+            claimed_at = item.get("delivery_claimed_at")
+            if claimed_at and now - claimed_at < _acp().DELIVERY_CLAIM_SECONDS:
+                return "这条 Gemini 回复正在投递中，请稍候。"
+            item["delivery_claimed_at"] = now
+            item["delivery_claimed_pid"] = os.getpid()
+            _acp().server.save(db, item)
+        try:
+            text = _acp().reply_with_media(result)
+            if emit:
+                emit(text)
+        except BaseException:
+            if item:
+                item.pop("delivery_claimed_at", None)
+                item.pop("delivery_claimed_pid", None)
+                _acp().server.save(db, item)
+            raise
+        if item:
+            item["acp_delivered"] = True
+            item.pop("acp_track_detached", None)
+            item.pop("delivery_claimed_at", None)
+            item.pop("delivery_claimed_pid", None)
+            _acp().server.save(db, item)
+        return "" if emit else text
+
+    def sync_task(self, session, task_id, cancelled, *, pending=None, emit=None, acp_session=None):
+        with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+            item = _acp().server.read_task(db, task_id)
+            if not item or not (
+                (session and item.get("binding_id") == session)
+                or (pending and item.get("acp_session") == pending)
+            ):
+                raise ValueError("该任务 ID 不属于当前 Gemini 会话。")
+            if cancelled.is_set():
+                return None
+            prev_status = item.get("status")
+            _acp().server.normalize_failed_reply(item)
+            if item.get("status") != prev_status:
+                _acp().server.save(db, item)
+            if item.get("acp_delivered"):
+                return "这条 Gemini 回复已经投递过了。"
+            if item["status"] == "completed":
+                delivered = self.deliver_reply(db, item, _acp().server.expose(item), emit)
+                if session:
+                    stored = _acp().server.binding(db, session) if db.execute("SELECT 1 FROM conversation WHERE id=?", (session,)).fetchone() else None
+                    if stored is not None:
+                        stored["sync_cursor"] = stored["messages"]
+                        _acp().server.save_conversation(db, stored)
+                return delivered
+            if item["status"] == "not_submitted":
+                has_payload = bool((item.get("prompt_text") or item.get("acp_first_prompt") or "").strip())
+                if not has_payload:
+                    return self.failure_message(item)
+            elif (
+                item["status"] == "task_failed"
+                and item.get("code") == "submission_unconfirmed"
+                and not item.get("binding_id")
+                and not item.get("conversation_id")
+            ):
+                return self._format_sync_diagnostic_zh(
+                    task_id=task_id,
+                    live_status="conversation_not_found",
+                    landed="unknown",
+                    error_detail="未能确认首轮消息是否落地，且尚未识别出对应会话。",
+                    next_cmd="可发送 `/sync retry` 重新发送首轮消息，或直接发送新的完整请求。",
+                )
+            elif not _acp().server.unconfirmed_bound_failure(item):
+                _acp().server.resume_tracking(db, item, recheck_failure=True)
+
+        if item["status"] == "not_submitted":
+            if session:
+                live, is_cached, probe_error = self._probe_native_task_live(
+                    session, budget=15, use_watch_first=False, follow_sidebar=True, select_bound=True
+                )
+                if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
+                    return self._format_sync_diagnostic_zh(
+                        task_id=task_id,
+                        live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
+                        landed="unknown",
+                        error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法读取 Gemini 实时状态。",
+                        next_cmd="实时读取受阻，已拒绝盲目重发。请稍后重试 `/sync` 或 `/sync retry`。",
+                        cached_fallback=is_cached,
+                    )
+                if live["status"] == "running":
+                    return self._track_live_running_conversation(
+                        session, cancelled, emit=emit, acp_session=acp_session, title=live.get("title")
+                    )
+                if live["status"] == "task_failed":
+                    return self._recover_failed_live_turn(
+                        session,
+                        item,
+                        live.get("messages") or [],
+                        cancelled=cancelled,
+                        emit=emit,
+                        acp_session=acp_session,
+                        title=live.get("title"),
+                    )
+                landed = self._prompt_landed_in_history(item, live.get("messages"))
+                if landed is True:
+                    if self._is_interrupted_error_turn(item, live.get("messages")):
+                        return self._auto_resend_or_continue(
+                            session,
+                            session,
+                            item,
+                            mode="continue",
+                            cancelled=cancelled,
+                            emit=emit,
+                            title=live.get("title"),
+                            tail_preview=self._tail_preview_from_messages(live.get("messages")),
+                        )
+                    return self._format_sync_diagnostic_zh(
+                        title=live.get("title"),
+                        task_id=task_id,
+                        live_status="ready",
+                        landed=True,
+                        tail_preview=self._tail_preview_from_messages(live.get("messages")),
+                        next_cmd="消息已落地，请发送 `/sync` 同步最新回复或 `/sync tail` 查看内容。",
+                    )
+            return self._auto_resend_or_continue(
+                session,
+                session,
+                item,
+                mode="resend",
+                cancelled=cancelled,
+                emit=emit,
+                pending=pending,
+            )
+
+        if _acp().server.unconfirmed_bound_failure(item):
+            result = _acp().server.get_result(task_id, cancelled=cancelled, recheck_delivery=True, budget=30)
+            if cancelled.is_set():
+                return None
+            if result["status"] == "completed":
+                with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+                    delivered = self.deliver_reply(db, _acp().server.read_task(db, task_id), result, emit)
+                self._advance_sync_cursor(session)
+                return delivered
+            live, is_cached, probe_error = self._probe_native_task_live(
+                session, budget=15, use_watch_first=False, follow_sidebar=True, select_bound=True
+            )
+            if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
+                return self._format_sync_diagnostic_zh(
+                    task_id=task_id,
+                    live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
+                    landed="unknown",
+                    error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法核验该轮消息是否落地。",
+                    next_cmd="实时读取受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或发送 `/sync status`。",
+                    cached_fallback=is_cached,
+                )
+            live_messages = live.get("messages") or []
+            if live["status"] == "running":
+                return self._track_live_running_conversation(
+                    session, cancelled, emit=emit, acp_session=acp_session, title=live.get("title")
+                )
+            if live["status"] == "task_failed":
+                return self._recover_failed_live_turn(
+                    session,
+                    item,
+                    live_messages,
+                    cancelled=cancelled,
+                    emit=emit,
+                    acp_session=acp_session,
+                    title=live.get("title"),
+                )
+            landed = self._prompt_landed_in_history(item, live_messages)
+            if landed is False:
+                return self._auto_resend_or_continue(
+                    session,
+                    session,
+                    item,
+                    mode="resend",
+                    cancelled=cancelled,
+                    emit=emit,
+                    title=live.get("title"),
+                    tail_preview=self._tail_preview_from_messages(live_messages),
+                )
+            if landed is True and self._is_interrupted_error_turn(item, live_messages):
+                return self._auto_resend_or_continue(
+                    session,
+                    session,
+                    item,
+                    mode="continue",
+                    cancelled=cancelled,
+                    emit=emit,
+                    title=live.get("title"),
+                    tail_preview=self._tail_preview_from_messages(live_messages),
+                )
+            return self._format_sync_diagnostic_zh(
+                title=live.get("title"),
+                task_id=task_id,
+                live_status="ready",
+                landed=landed,
+                tail_preview=self._tail_preview_from_messages(live_messages),
+                next_cmd="可发送 `/sync tail` 查看最新对话内容，或发送 `/sync retry` 手动重试。",
+            )
+
+        outcome, payload = self._poll_task_with_elicitation(
+            session,
+            task_id,
+            cancelled,
+            emit=emit,
+            binding=session or item.get("binding_id"),
+        )
+        if outcome == "completed":
+            return payload
+        if outcome == "cancelled":
+            return None
+        if isinstance(payload, dict) and payload.get("status") == "task_failed" and session:
+            if self._is_interrupted_error_turn(payload):
+                return self._auto_resend_or_continue(
+                    session,
+                    session,
+                    item,
+                    mode="continue",
+                    cancelled=cancelled,
+                    emit=emit,
+                )
+        return self._format_sync_diagnostic_zh(
+            task_id=task_id,
+            live_status=payload.get("status") if isinstance(payload, dict) else "task_failed",
+            error_detail=(payload.get("detail") or payload.get("code") or payload.get("status")) if isinstance(payload, dict) else str(payload),
+            next_cmd="可发送 `/sync retry` 手动重试，或发送 `/sync tail` 查看最新输出。",
+        )
