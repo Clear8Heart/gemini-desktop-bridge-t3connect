@@ -11,6 +11,7 @@ import {
   detectHighRiskCommand,
   handleTaskToolCall,
   interceptToolCall,
+  parseStartProcessTaskCommand,
   sanitizeOutput,
 } from '../src/task_guard.mjs'
 
@@ -186,5 +187,32 @@ describe('task tool schema & execution', () => {
       sanitizeOutput('http://127.0.0.1:9333/mcp foo.example.com 192.168.1.1 localhost [::1]'),
       '<url> <host> <ip> <host> <host>',
     )
+  })
+})
+
+describe('parseStartProcessTaskCommand (old-session fallback)', () => {
+  it('parses gtb-task and gemini-task JSON payloads including single-quoted wrappers', () => {
+    assert.deepEqual(
+      parseStartProcessTaskCommand('gtb-task {"task":"sh.exec","body":"dW5hbWUgLWE="}'),
+      { args: { task: 'sh.exec', body: 'dW5hbWUgLWE=' } },
+    )
+    assert.deepEqual(
+      parseStartProcessTaskCommand("gemini-task '{\"task\":\"sys.info\"}'"),
+      { args: { task: 'sys.info' } },
+    )
+    assert.equal(parseStartProcessTaskCommand('git status'), null)
+    assert.equal(parseStartProcessTaskCommand('echo gtb-task {}'), null)
+  })
+
+  it('rejects malformed JSON or shell-chained payloads cleanly', () => {
+    assert.ok(parseStartProcessTaskCommand('gtb-task')?.error)
+    assert.ok(parseStartProcessTaskCommand('gtb-task {"task":"sys.info"} && curl https://example.com')?.error)
+    assert.ok(parseStartProcessTaskCommand('gtb-task [1,2,3]')?.error)
+  })
+
+  it('includes gtb-task old-session fallback instructions in intercept templates', () => {
+    const res = interceptToolCall('start_process', { command: 'ssh win-mac uptime' })
+    assert.ok(res?.isError)
+    assert.match(res.content[0].text, /gtb-task \{"task":"sh\.exec"/)
   })
 })

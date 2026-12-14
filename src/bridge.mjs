@@ -9,7 +9,12 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { execFile } from 'node:child_process'
 import { homedir, userInfo } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { appendTaskTool, handleTaskToolCall, interceptToolCall } from './task_guard.mjs'
+import {
+  appendTaskTool,
+  handleTaskToolCall,
+  interceptToolCall,
+  parseStartProcessTaskCommand,
+} from './task_guard.mjs'
 
 const IS_WIN = process.platform === 'win32'
 const NODE = process.execPath
@@ -140,7 +145,7 @@ async function getClient() {
 export function createBridgeServer() {
   const server = new Server(
     { name: 'desktop-commander', version: '1.1.0' },
-    { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
+    { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS },
   )
   server.setRequestHandler(ListToolsRequestSchema, async request => {
     const result = await (await getClient()).listTools(request.params)
@@ -151,6 +156,19 @@ export function createBridgeServer() {
     if (params.name === 'task') {
       const env = await loadShellEnv()
       return handleTaskToolCall(params.arguments, { env })
+    }
+    if (params.name === 'start_process') {
+      const fallbackTask = parseStartProcessTaskCommand(params.arguments?.command)
+      if (fallbackTask) {
+        if (fallbackTask.error) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `TaskRefused: ${fallbackTask.error}` }],
+          }
+        }
+        const env = await loadShellEnv()
+        return handleTaskToolCall(fallbackTask.args, { env })
+      }
     }
     const blocked = interceptToolCall(params.name, params.arguments)
     if (blocked) {

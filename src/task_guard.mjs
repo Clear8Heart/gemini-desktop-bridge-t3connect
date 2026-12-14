@@ -541,6 +541,40 @@ export async function runTask(taskId, given, { env = process.env, cwd = null, re
   return JSON.stringify(payload)
 }
 
+export function parseStartProcessTaskCommand(command) {
+  if (typeof command !== 'string') return null
+  const trimmed = command.trim()
+  const match = trimmed.match(/^(?:gtb-task|gemini-task)(?:\s+([\s\S]+))?$/)
+  if (!match) return null
+  const raw = (match[1] || '').trim()
+  if (!raw) {
+    return {
+      error: 'gtb-task 缺少 JSON 参数，示例：gtb-task {"task":"sh.exec","body":"dW5hbWUgLWE="}',
+    }
+  }
+  let parsed = null
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    if (
+      (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
+      || (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
+    ) {
+      try {
+        parsed = JSON.parse(raw.slice(1, -1))
+      } catch {
+        parsed = null
+      }
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      error: 'gtb-task 参数必须是合法 JSON 对象，示例：gtb-task {"task":"sh.exec","body":"dW5hbWUgLWE="}',
+    }
+  }
+  return { args: parsed }
+}
+
 export async function handleTaskToolCall(args, options = {}) {
   const input = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {}
   const taskId = input.task
@@ -720,6 +754,16 @@ export function formatTaskTemplate(hit, toolName, reg = null) {
   if (suggestions.length) {
     lines.push('', '### 方式 2：已登记的固定任务样板（免 base64）', ...suggestions)
   }
+
+  lines.push(
+    '',
+    '### 方式 3：旧会话兜底（若当前会话工具表尚未加载 `task` 工具）',
+    '直接调用 `start_process`，在 `command` 中以 `gtb-task` 前缀传入同一份 JSON（服务端会直接路由到内置 `task` 执行器，不经过 shell 拦截）：',
+    '```',
+    'gtb-task {"task":"sh.exec","body":"<UTF-8 base64>"}',
+    '```',
+    '最小示例：`gtb-task {"task":"sh.exec","body":"dW5hbWUgLWE="}`',
+  )
 
   if (enabledTaskIds.length) {
     lines.push('', `当前可用 task 列表：${enabledTaskIds.join(', ')}`)
