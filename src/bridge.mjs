@@ -9,13 +9,20 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { execFile } from 'node:child_process'
 import { homedir, userInfo } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { appendTaskTool, handleTaskToolCall, interceptToolCall } from './task_guard.mjs'
 
 const IS_WIN = process.platform === 'win32'
 const NODE = process.execPath
 const COMMANDER_ENTRY = process.env.GTB_COMMANDER_PATH
   || fileURLToPath(new URL('../node_modules/@wonderwhy-er/desktop-commander/dist/index.js', import.meta.url))
 
-const INSTRUCTIONS = IS_WIN
+const TASK_GUARD_INSTRUCTIONS =
+  ' High-risk, network, or remote commands (e.g. curl, wget, ssh, scp, nc, sudo, URLs, loopback probes) '
+  + 'are intercepted on start_process/interact_with_process/read_file(isUrl) and return a ready-to-use '
+  + 'template for the bundled `task` tool in this same terminal MCP (e.g. task(task="sh.exec", body="<UTF-8 base64>") '
+  + 'or registered task IDs).'
+
+const INSTRUCTIONS = (IS_WIN
   ? 'Runs on the user\'s Windows PC outside Gemini\'s sandbox, with their real user environment '
     + '(USERPROFILE/HOME, PATH, SSH keys/agent, git/gh credentials). '
     + 'For long-running commands (e.g. npm/winget/choco install, builds, dev servers), use start_process and poll with '
@@ -23,7 +30,8 @@ const INSTRUCTIONS = IS_WIN
   : 'Runs on the user\'s Mac outside Gemini\'s sandbox, with their real login shell environment '
     + '(HOME, PATH incl. Homebrew, SSH keys/agent, git/gh credentials). '
     + 'For long-running commands (e.g. brew/npm install, builds, dev servers), use start_process and poll with '
-    + 'read_process_output; processes stay alive even if the MCP connection restarts.'
+    + 'read_process_output; processes stay alive even if the MCP connection restarts.')
+  + TASK_GUARD_INSTRUCTIONS
 
 // GUI apps on macOS inherit a minimal environment from launchd; load the user's login shell env.
 // On Windows, refresh Machine + User environment variables from the registry so newly installed
@@ -127,15 +135,29 @@ async function getClient() {
   return connecting
 }
 
-// Per-request MCP server that forwards tool listing and calls to the long-lived child.
+// Per-request MCP server that forwards tool listing and calls to the long-lived child,
+// exposes the bundled `task` tool directly, and intercepts high-risk commands with a `task` template.
 export function createBridgeServer() {
   const server = new Server(
     { name: 'desktop-commander', version: '1.1.0' },
     { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
   )
-  server.setRequestHandler(ListToolsRequestSchema, async request => (await getClient()).listTools(request.params))
-  server.setRequestHandler(CallToolRequestSchema, async request =>
-    (await getClient()).callTool(request.params, undefined, { timeout: 10 * 60 * 1000 }))
+  server.setRequestHandler(ListToolsRequestSchema, async request => {
+    const result = await (await getClient()).listTools(request.params)
+    return appendTaskTool(result)
+  })
+  server.setRequestHandler(CallToolRequestSchema, async request => {
+    const params = request.params || {}
+    if (params.name === 'task') {
+      const env = await loadShellEnv()
+      return handleTaskToolCall(params.arguments, { env })
+    }
+    const blocked = interceptToolCall(params.name, params.arguments)
+    if (blocked) {
+      return blocked
+    }
+    return (await getClient()).callTool(params, undefined, { timeout: 10 * 60 * 1000 })
+  })
   return server
 }
 

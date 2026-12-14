@@ -48,7 +48,7 @@ function post({ port, token }, body) {
       res.on('error', reject)
     })
     req.on('error', reject)
-    req.setTimeout(11 * 60 * 1000, () => req.destroy(new Error('host timed out')))
+    req.setTimeout(16 * 60 * 1000, () => req.destroy(new Error('host timed out')))
     req.end(body)
   })
 }

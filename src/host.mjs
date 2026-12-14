@@ -65,7 +65,7 @@ const http = createServer(async (request, response) => {
     }
   }
 })
-http.requestTimeout = 11 * 60 * 1000 // allow long terminal commands
+http.requestTimeout = 16 * 60 * 1000 // allow long terminal commands and tasks (max 900s)
 
 await mkdir(ENDPOINT_DIR, { recursive: true, mode: 0o700 })
 await new Promise((resolve, reject) => {
