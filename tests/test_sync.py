@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Unit tests for the redesigned /sync live reconciliation, auto-resend, and Chinese diagnostics."""
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BRIDGE_DIR = Path(__file__).resolve().parents[1] / "bridge"
+if str(BRIDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(BRIDGE_DIR))
+
+import acp  # noqa: E402
+import server  # noqa: E402
+
+
+class SyncRedesignTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.support = Path(self.tmp.name) / "support"
+        self.support.mkdir(parents=True, exist_ok=True)
+        self._orig_support = server.SUPPORT
+        self._orig_daemon_sock = server.DAEMON_SOCK
+        server.SUPPORT = self.support
+        server.DAEMON_SOCK = self.support / "bridge.sock"
+        server._INITIALIZED_DBS.clear()
+
+    def tearDown(self):
+        server.SUPPORT = self._orig_support
+        server.DAEMON_SOCK = self._orig_daemon_sock
+        server._INITIALIZED_DBS.clear()
+        self.tmp.cleanup()
+
+    def _seed_binding(self, binding_id="gemini-" + "a" * 24, *, conv_id="sidebar.conversation.c_test1",
+                      title="测试任务", messages=None, sync_cursor=None):
+        item = {
+            "binding_id": binding_id,
+            "conversation_id": conv_id,
+            "title": title,
+            "messages": list(messages or []),
+            "unreadable_rows": 0,
+            "updated_at": time.time(),
+        }
+        if sync_cursor is not None:
+            item["sync_cursor"] = list(sync_cursor)
+        with server.journal() as db:
+            server.save_conversation(db, item)
+        return binding_id
+
+    # 1. Command parser
+    def test_parse_sync_command_variants(self):
+        self.assertEqual(acp._parse_sync_command("/sync"), ("sync", None))
+        self.assertEqual(acp._parse_sync_command("/sync retry"), ("retry", None))
+        self.assertEqual(acp._parse_sync_command("/sync all"), ("all", None))
+        self.assertEqual(acp._parse_sync_command("/sync status"), ("status", None))
+        self.assertEqual(acp._parse_sync_command("/sync status acp-123"), ("status", "acp-123"))
+        self.assertEqual(acp._parse_sync_command("/sync tail"), ("tail", (2, False)))
+        self.assertEqual(acp._parse_sync_command("/sync tail 5"), ("tail", (5, False)))
+        self.assertEqual(acp._parse_sync_command("/sync tail raw"), ("tail", (2, True)))
+        self.assertEqual(acp._parse_sync_command("/sync tail 4 raw"), ("tail", (4, True)))
+        self.assertEqual(acp._parse_sync_command("/sync tail raw 3"), ("tail", (3, True)))
+        self.assertEqual(acp._parse_sync_command("/sync acp-abc_1"), ("task", "acp-abc_1"))
+        self.assertIsNone(acp._parse_sync_command("/sync tail 0"))
+        self.assertIsNone(acp._parse_sync_command("/sync unknown"))
+
+    # 2. Quadrant 1: Confirmed unlanded -> auto-resend once & deliver
+    def test_quadrant1_unlanded_auto_resends_and_delivers(self):
+        binding = self._seed_binding(messages=[{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-lost-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "not_submitted",
+                "code": "window_unavailable",
+                "prompt_text": "请帮我跑一下测试",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        live_snapshot = {
+            "binding_id": binding,
+            "title": "测试任务",
+            "status": "ready",
+            "messages": [{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}],
+        }
+        submitted_calls = []
+
+        def fake_call(name, args, **kwargs):
+            submitted_calls.append((name, args))
+            return {"task_id": args["task_id"], "status": "completed", "reply": "测试全部通过！", "binding_id": binding}
+
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(server, "call", side_effect=fake_call):
+            result = agent.sync(binding, threading.Event())
+
+        self.assertEqual(result, "测试全部通过！")
+        self.assertEqual(len(submitted_calls), 1)
+        self.assertEqual(submitted_calls[0][0], "gemini_submit_task")
+        self.assertEqual(submitted_calls[0][1]["message"], "请帮我跑一下测试")
+
+    # 3. Quadrant 2: Landed & still running -> never resend
+    def test_quadrant2_running_never_resends(self):
+        binding = self._seed_binding(messages=[{"role": "user", "text": "长任务"}])
+        live_snapshot = {
+            "binding_id": binding,
+            "title": "测试任务",
+            "status": "running",
+            "messages": [{"role": "user", "text": "长任务"}],
+        }
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(agent, "_track_live_running_conversation", return_value="Gemini 正在运行中（测试任务），未重复发送。") as track_mock, \
+             mock.patch.object(server, "call") as submit_mock:
+            result = agent.sync(binding, threading.Event())
+
+        submit_mock.assert_not_called()
+        track_mock.assert_called_once()
+        self.assertIn("正在运行", result)
+        self.assertIn("未重复发送", result)
+        self.assertNotIn("Check Gemini before retrying", result)
+
+    # 4. Quadrant 3: Landed but interrupted/errored -> auto-continue
+    def test_quadrant3_landed_interrupted_auto_continues(self):
+        binding = self._seed_binding(messages=[{"role": "user", "text": "分析日志"}])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-err-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "task_failed",
+                "code": "gemini_turn_error",
+                "prompt_text": "分析日志",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        live_snapshot = {
+            "binding_id": binding,
+            "title": "测试任务",
+            "status": "ready",
+            "messages": [{"role": "user", "text": "分析日志"}],
+        }
+        submitted_calls = []
+
+        def fake_call(name, args, **kwargs):
+            submitted_calls.append((name, args))
+            return {"task_id": args["task_id"], "status": "completed", "reply": "日志分析完成。", "binding_id": binding}
+
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(server, "call", side_effect=fake_call):
+            result = agent.sync(binding, threading.Event())
+
+        self.assertEqual(result, "日志分析完成。")
+        self.assertEqual(len(submitted_calls), 1)
+        self.assertIn("继续", submitted_calls[0][1]["message"])
+
+    # 5. Quadrant 4: Blind state -> refuse blind-resend + Chinese diagnostic card
+    def test_quadrant4_blind_state_refuses_resend(self):
+        binding = self._seed_binding(messages=[{"role": "user", "text": "旧消息"}, {"role": "assistant", "text": "旧回复"}])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-blind-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "not_submitted",
+                "prompt_text": "重要操作",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        blind_snapshot = {
+            "binding_id": binding,
+            "title": "测试任务",
+            "status": "window_unavailable",
+            "detail": "Gemini window is locked",
+        }
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=blind_snapshot), \
+             mock.patch.object(server, "call") as submit_mock:
+            result = agent.sync(binding, threading.Event())
+
+        submit_mock.assert_not_called()
+        self.assertIn("同步诊断", result)
+        self.assertIn("已拒绝盲目重发", result)
+        self.assertIn("旧回复", result)
+        self.assertNotIn("Check Gemini before retrying", result)
+
+    # 6. Max 1 auto-resend cap per /sync call
+    def test_max_one_auto_resend_per_sync(self):
+        binding = self._seed_binding(messages=[])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-cap-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "not_submitted",
+                "prompt_text": "只补发一次",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        live_snapshot = {"binding_id": binding, "title": "测试任务", "status": "ready", "messages": []}
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(server, "call", return_value={"status": "not_submitted", "code": "window_unavailable", "detail": "Window missing"}) as submit_mock:
+            result = agent.sync(binding, threading.Event())
+
+        self.assertEqual(submit_mock.call_count, 1)
+        self.assertIn("/sync retry", result)
+
+    # 7. /sync retry guardrails: never resends if already completed; delivers reply instead
+    def test_sync_retry_guardrail_delivers_existing_reply_without_resending(self):
+        binding = self._seed_binding(
+            messages=[
+                {"role": "user", "text": "生成报告"},
+                {"role": "assistant", "text": "这是最终报告内容"},
+            ],
+            sync_cursor=[],
+        )
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-retry-done",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "timed_out",
+                "prompt_text": "生成报告",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() - 10,
+            })
+
+        live_snapshot = {
+            "binding_id": binding,
+            "title": "测试任务",
+            "status": "ready",
+            "messages": [
+                {"role": "user", "text": "生成报告"},
+                {"role": "assistant", "text": "这是最终报告内容"},
+            ],
+        }
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(server, "call") as submit_mock:
+            result = agent.sync_retry(binding, threading.Event())
+
+        submit_mock.assert_not_called()
+        self.assertIn("这是最终报告内容", result)
+        with server.read_journal() as db:
+            stored = server.binding(db, binding)
+            self.assertEqual(len(stored["sync_cursor"]), 2)
+
+    # 8. Attachment retention on failure, cleanup on completion, and missing attachment guard
+    def test_attachment_retention_cleanup_and_missing_guard(self):
+        binding = self._seed_binding(messages=[])
+        attach_root = self.support / "acp-attachments"
+        failed_dir = attach_root / "acp-fail-att"
+        failed_dir.mkdir(parents=True, exist_ok=True)
+        att_file = failed_dir / "note.txt"
+        att_file.write_text("hello", encoding="utf-8")
+
+        expired_dir = attach_root / "acp-expired-old"
+        expired_dir.mkdir(parents=True, exist_ok=True)
+        old_ts = time.time() - server.MAX_TRACKING_SECONDS - 100
+        os.utime(expired_dir, (old_ts, old_ts))
+
+        # Saving not_submitted / task_failed must KEEP acp-fail-att and prune expired_dir
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-fail-att",
+                "binding_id": binding,
+                "mode": "task",
+                "status": "not_submitted",
+                "prompt_text": "看这个文件",
+                "files": [str(att_file)],
+                "expires_at": time.time() + 300,
+            })
+        self.assertTrue(failed_dir.is_dir())
+        self.assertFalse(expired_dir.exists())
+
+        # Remove the file on disk -> resend must fail cleanly in Chinese without calling server.call
+        att_file.unlink()
+        agent = acp.Agent()
+        live_snapshot = {"binding_id": binding, "title": "测试任务", "status": "ready", "messages": []}
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(server, "call") as submit_mock:
+            res = agent.sync(binding, threading.Event())
+        submit_mock.assert_not_called()
+        self.assertIn("附件文件已丢失", res)
+
+        # When a subsequent turn completes for the same binding, older acp-fail-att dir is cleaned up
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-ok-2",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "completed",
+                "reply": "搞定",
+                "expires_at": time.time() + 300,
+            })
+        self.assertFalse(failed_dir.exists())
+
+    # 9. Interactive elicitation forwarding during sync_task
+    def test_sync_task_forwards_elicitation_and_completes(self):
+        binding = self._seed_binding(messages=[])
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-elicit-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "running",
+                "expires_at": time.time() + 300,
+            })
+
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.elicitation_supported = True
+
+        poll_seq = [
+            {
+                "task_id": "acp-elicit-1",
+                "binding_id": binding,
+                "status": "attention_required",
+                "phase": "user_input_required",
+                "input_question": "请选择部署环境",
+                "input_options": ["测试环境", "生产环境"],
+            },
+            {
+                "task_id": "acp-elicit-1",
+                "binding_id": binding,
+                "status": "attention_required",
+                "phase": "user_input_required",
+                "input_question": "请选择部署环境",
+                "input_options": ["测试环境", "生产环境"],
+            },
+            {
+                "task_id": "acp-elicit-1",
+                "binding_id": binding,
+                "status": "completed",
+                "reply": "已部署到测试环境。",
+            },
+        ]
+        idx = {"n": 0}
+
+        def fake_get_result(tid, **kwargs):
+            cur = poll_seq[min(idx["n"], len(poll_seq) - 1)]
+            idx["n"] += 1
+            # Simulate user answering the elicitation right after it's emitted
+            if idx["n"] == 2:
+                elicit_frames = [f for f in frames if f.get("method") == "elicitation/create"]
+                self.assertEqual(len(elicit_frames), 1)
+                req_id = elicit_frames[0]["id"]
+                with agent.state_lock:
+                    agent.elicitations[req_id] = {"result": {"action": "accept", "content": {"choice": "0"}}}
+            return cur
+
+        with mock.patch.object(server, "get_result", side_effect=fake_get_result), \
+             mock.patch.object(server, "answer_task_input", return_value={"status": "input_submitted"}) as answer_mock, \
+             mock.patch.object(acp, "wait_to_poll", return_value=True):
+            reply = agent.sync_task(binding, "acp-elicit-1", threading.Event())
+
+        self.assertEqual(reply, "已部署到测试环境。")
+        answer_mock.assert_called_once()
+        self.assertEqual(answer_mock.call_args.args[3], "测试环境")
+
+    # 10. Local Tool Loop: resend <tool_result> without re-exec & resume run_tool_loop on ```tool_call
+    def test_local_tool_loop_resend_no_reexec_and_resume(self):
+        binding = self._seed_binding(messages=[])
+        tool_result_payload = '<tool_result name="sh.exec">\nexit_code=0\n</tool_result>'
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-tool-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_test1",
+                "mode": "task",
+                "status": "not_submitted",
+                "prompt_text": tool_result_payload,
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        live_snapshot = {"binding_id": binding, "title": "测试任务", "status": "ready", "messages": []}
+        tool_call_reply = '```tool_call\n{"name":"task","arguments":{"task":"sys.info"}}\n```'
+
+        def fake_call(name, args, **kwargs):
+            # Must resend verbatim <tool_result>
+            self.assertEqual(args["message"], tool_result_payload)
+            return {"task_id": args["task_id"], "status": "running", "binding_id": binding}
+
+        agent = acp.Agent()
+        fake_lt = mock.MagicMock()
+        fake_lt.parse_tool_calls.return_value = [{"name": "task", "arguments": {"task": "sys.info"}}]
+
+        with mock.patch.object(acp, "CHAT_TOOL_LOOP", True), \
+             mock.patch.object(acp, "local_tools", fake_lt), \
+             mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(server, "call", side_effect=fake_call), \
+             mock.patch.object(server, "get_result", return_value={"status": "completed", "reply": tool_call_reply, "binding_id": binding}), \
+             mock.patch.object(acp, "wait_to_poll", return_value=True), \
+             mock.patch.object(agent, "run_tool_loop", return_value=({"status": "completed", "reply": "工具循环最终回复"}, binding, "acp-tool-final")) as loop_mock:
+            result = agent.sync(binding, threading.Event())
+
+        self.assertEqual(result, "工具循环最终回复")
+        loop_mock.assert_called_once()
+        fake_lt.execute_tool.assert_not_called()
+
+    # 11. /sync tail [N] [raw]: filters tool messages by default, raw shows all, never advances sync_cursor
+    def test_sync_tail_filtering_raw_and_cursor_invariant(self):
+        msgs = [
+            {"role": "user", "text": "第一个问题"},
+            {"role": "assistant", "text": '```tool_call\n{"name":"task","arguments":{"task":"sys.info"}}\n```'},
+            {"role": "user", "text": '<tool_result name="task">ok</tool_result>'},
+            {"role": "assistant", "text": "最终答复内容"},
+        ]
+        binding = self._seed_binding(messages=msgs, sync_cursor=[msgs[0]])
+        live_snapshot = {"binding_id": binding, "title": "测试任务", "status": "ready", "messages": msgs}
+
+        agent = acp.Agent()
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot):
+            default_tail = agent.sync_tail(binding, count=2, raw=False)
+            raw_tail = agent.sync_tail(binding, count=4, raw=True)
+
+        self.assertIn("第一个问题", default_tail)
+        self.assertIn("最终答复内容", default_tail)
+        self.assertNotIn("<tool_result", default_tail)
+        self.assertNotIn("```tool_call", default_tail)
+
+        self.assertIn("<tool_result", raw_tail)
+        self.assertIn("```tool_call", raw_tail)
+
+        # sync_cursor must remain untouched (still length 1)
+        with server.read_journal() as db:
+            stored = server.binding(db, binding)
+            self.assertEqual(len(stored["sync_cursor"]), 1)
+
+    # 12. /sync status: live probe success vs busy cache fallback
+    def test_sync_status_live_and_busy_fallback(self):
+        binding = self._seed_binding(
+            messages=[{"role": "user", "text": "你好"}, {"role": "assistant", "text": "你好！"}],
+            sync_cursor=[{"role": "user", "text": "你好"}],
+        )
+        agent = acp.Agent()
+
+        # Live probe success
+        live_ok = {
+            "binding_id": binding,
+            "title": "测试任务",
+            "status": "ready",
+            "messages": [{"role": "user", "text": "你好"}, {"role": "assistant", "text": "你好！"}],
+        }
+        with mock.patch.object(server, "daemon_ping", return_value={"status": "ok"}), \
+             mock.patch.object(server, "read_conversation", return_value=live_ok):
+            out_live = agent.sync_status(binding)
+        self.assertIn("Bridge 会话状态", out_live)
+        self.assertIn("空闲就绪", out_live)
+        self.assertIn("未同步约 1 条", out_live)
+        self.assertNotIn("当前窗口繁忙，展示缓存快照", out_live)
+
+        # Busy fallback
+        with mock.patch.object(server, "daemon_ping", return_value=None), \
+             mock.patch.object(server, "read_conversation", side_effect=server.BridgeBusy("busy")):
+            out_cached = agent.sync_status(binding)
+        self.assertIn("当前窗口繁忙，展示缓存快照", out_cached)
+        self.assertIn("Daemon=离线", out_cached)
+
+    # 13. /sync all: strictly read-only & Chinese priority table
+    def test_sync_all_readonly_and_priority_order(self):
+        b1 = self._seed_binding(binding_id="gemini-" + "1" * 24, conv_id="sidebar.conversation.c_1", title="已完成会话")
+        b2 = self._seed_binding(binding_id="gemini-" + "2" * 24, conv_id="sidebar.conversation.c_2", title="等待确认会话")
+        b3 = self._seed_binding(binding_id="gemini-" + "3" * 24, conv_id="sidebar.conversation.c_3", title="运行中会话")
+        with server.journal() as db:
+            server.save(db, {"task_id": "acp-done", "binding_id": b1, "status": "completed", "reply": "ok", "acp_delivered": True})
+            server.save(db, {"task_id": "acp-attn", "binding_id": b2, "status": "attention_required", "input_question": "确认吗？"})
+            server.save(db, {"task_id": "acp-run", "binding_id": b3, "status": "running"})
+
+        agent = acp.Agent()
+        with mock.patch.object(server, "invoke") as invoke_mock, \
+             mock.patch.object(server, "read_conversation") as read_mock, \
+             mock.patch.object(server, "daemon_ping", return_value={"status": "ok"}):
+            table = agent.sync_all()
+
+        invoke_mock.assert_not_called()
+        read_mock.assert_not_called()
+        self.assertIn("Bridge 全部会话总览", table)
+        self.assertIn("只读快照", table)
+        pos_attn = table.index("等待确认会话")
+        pos_run = table.index("运行中会话")
+        pos_done = table.index("已完成会话")
+        self.assertLess(pos_attn, pos_run)
+        self.assertLess(pos_run, pos_done)
+
+
+if __name__ == "__main__":
+    unittest.main()

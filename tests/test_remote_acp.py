@@ -204,7 +204,7 @@ class RemoteACPTest(unittest.TestCase):
                 acp.t3_status(binding),
                 {"binding_id": binding, "t3_status": "remote", "running": False, "auto_sync": False},
             )
-            with self.assertRaisesRegex(ValueError, "unavailable in remote mode"):
+            with self.assertRaisesRegex(ValueError, "remote mode requires GEMINI_BRIDGE_REMOTE_URL"):
                 acp.watch("--watch", binding)
             run.assert_not_called()
 

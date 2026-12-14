@@ -265,6 +265,14 @@ final class BridgeDaemon {
     private let readOnlyFolder: URL
     private let allow: AutomaticConfirmation
     private let condition = NSCondition()
+    static func highPriorityRank(_ action: String) -> Int {
+        switch action {
+        case "stop": return 0
+        case "answer-input": return 1
+        case "submit": return 2
+        default: return 3
+        }
+    }
     private var highPriorityQueue: [ClientRequest] = []
     private var normalQueue: [ClientRequest] = []
     private var pendingSubmits = 0
@@ -355,6 +363,10 @@ final class BridgeDaemon {
         return bestPath
     }
 
+    private static func isWatchPushableStatus(_ status: String) -> Bool {
+        ["running", "attention_required", "completed", "ready"].contains(status)
+    }
+
     private func readChatStoreSummaries(at storePath: String) -> [String: ChatStoreSummary]? {
         var db: OpaquePointer?
         let uri = "file:\(storePath)?mode=ro"
@@ -366,7 +378,7 @@ final class BridgeDaemon {
         defer { sqlite3_close(handle) }
         sqlite3_busy_timeout(handle, 100)
         let sql = """
-            SELECT c.ZROBINCONVERSATIONID, c.ZLASTUPDATEDTIME,
+            SELECT COALESCE(NULLIF(c.ZCHATUUID, ''), c.ZROBINCONVERSATIONID), c.ZLASTUPDATEDTIME,
                    COUNT(m.Z_PK),
                    COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 1 THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 0 THEN 1 ELSE 0 END), 0),
@@ -374,7 +386,8 @@ final class BridgeDaemon {
                    COALESCE(SUM(m.ZBYTESIZE), 0)
             FROM ZCHATINFOSTOREDMODEL c
             LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON m.ZCHATUUID = c.ZCHATUUID
-            WHERE c.ZROBINCONVERSATIONID IS NOT NULL
+            WHERE (c.ZCHATUUID IS NOT NULL AND c.ZCHATUUID != '')
+               OR (c.ZROBINCONVERSATIONID IS NOT NULL AND c.ZROBINCONVERSATIONID != '')
             GROUP BY c.Z_PK
             ORDER BY c.ZLASTUPDATEDTIME DESC
             LIMIT 24;
@@ -1094,7 +1107,8 @@ final class BridgeDaemon {
                 let now = Date().timeIntervalSince1970
                 let entry = watchedSessions[convID]
                 let ver = entry?.snapshotVersion ?? 0
-                let payload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
+                let rawPayload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
+                let payload = rawPayload.flatMap { Self.isWatchPushableStatus($0["status"] as? String ?? "") ? $0 : nil }
                 let sbEntry = sidebarEntry(for: convID)
                 if draining {
                     condition.unlock()
@@ -1191,7 +1205,8 @@ final class BridgeDaemon {
                 }
                 let entry = watchedSessions[convID]
                 let ver = entry?.snapshotVersion ?? 0
-                let payload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
+                let rawPayload = entry?.lastPayload ?? recentQueryResults[convID]?.payload
+                let payload = rawPayload.flatMap { Self.isWatchPushableStatus($0["status"] as? String ?? "") ? $0 : nil }
                 let sbEntry = sidebarEntry(for: convID)
                 let sbStatus = sbEntry.map { "\($0.status)" } ?? ""
                 let sbVer = sidebarVersion
@@ -1484,9 +1499,10 @@ final class BridgeDaemon {
         lastActivityTime = Date().timeIntervalSince1970
         if isHigh {
             if isSubmit { pendingSubmits += 1 }
-            if isStop {
-                pendingStops += 1
-                highPriorityQueue.insert(job, at: 0)
+            if isStop { pendingStops += 1 }
+            let rank = Self.highPriorityRank(request.action)
+            if let insertIdx = highPriorityQueue.firstIndex(where: { Self.highPriorityRank($0.request.action) > rank }) {
+                highPriorityQueue.insert(job, at: insertIdx)
             } else {
                 highPriorityQueue.append(job)
             }
@@ -1565,10 +1581,11 @@ final class BridgeDaemon {
             let yieldCompletedForFairAllow = lastJobWasCompletedRead && allowPreemptsNormal && sinceAllow >= 2.0
             let leaseActive = lastActiveConvID != nil && consecutiveLocalityHits < 3
             if !highPriorityQueue.isEmpty {
-                if let preferredConv = lastActiveConvID, leaseActive,
-                   highPriorityQueue.first?.request.action != "stop",
+                let topRank = Self.highPriorityRank(highPriorityQueue[0].request.action)
+                if let preferredConv = lastActiveConvID, leaseActive, topRank > 0,
                    let localHighIdx = highPriorityQueue.firstIndex(where: {
-                       $0.request.action != "stop" && $0.request.conversationID.map(canonicalKey) == preferredConv
+                       Self.highPriorityRank($0.request.action) == topRank
+                       && $0.request.conversationID.map(canonicalKey) == preferredConv
                    }) {
                     nextJob = highPriorityQueue.remove(at: localHighIdx)
                     consecutiveLocalityHits += 1
@@ -1646,17 +1663,17 @@ final class BridgeDaemon {
                 let allowDeadline: TimeInterval?
                 if job.request.action == "query" {
                     if isCompletedRead {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 45.0 : 10.0)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 10.0 : 8.0)
                     } else if job.request.verifyDelivery == true && !allowNeedsWindow {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 18.0 : 4.5)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 4.5)
                     } else if hasPins && unbound != nil {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 3.5)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 10.0 : 3.5)
                     } else if allowNeedsWindow {
                         allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 4.0 : 1.0)
                     } else if hasPins {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 14.0 : 4.0)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 10.0 : 4.0)
                     } else {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 20.0 : 3.5)
+                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 3.5)
                     }
                 } else {
                     allowDeadline = nil
@@ -1717,18 +1734,19 @@ final class BridgeDaemon {
                     if job.request.action == "query" {
                         let now = Date().timeIntervalSince1970
                         let status = result["status"] as? String ?? ""
-                        let isNonTerminal = ["running", "attention_required", "result_unavailable", "conversation_not_found"].contains(status)
+                        let isWatchPushable = Self.isWatchPushableStatus(status)
+                        let isCacheable = isWatchPushable || status == "result_unavailable"
                         let isTerminal = ["completed", "ready"].contains(status)
                         if var watched = watchedSessions[convID] {
                             watched.lastPolledAt = now
-                            if isNonTerminal || isTerminal {
+                            if isWatchPushable {
                                 watched.lastPayload = result
                                 watchSnapshotSeq &+= 1
                                 watched.snapshotVersion = watchSnapshotSeq
                             }
                             watchedSessions[convID] = watched
                         }
-                        if !piggybackedConfirm, let identity = QueryIdentity(job.request), (isNonTerminal || isTerminal) {
+                        if !piggybackedConfirm, let identity = QueryIdentity(job.request), isCacheable {
                             recentQueryResults = recentQueryResults.filter { now - $0.value.finishedAt < 6.0 }
                             recentQueryResults[convID] = QueryCooldownEntry(
                                 identity: identity,

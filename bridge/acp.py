@@ -28,6 +28,7 @@ except Exception:  # noqa: BLE001 - 缺模块不影响桥本身
     local_tools = None
 from urllib.parse import quote, unquote, urlsplit
 
+import host_adapter
 import server
 
 
@@ -2265,6 +2266,7 @@ class Agent:
         last_full_read = time.monotonic()
         last_preview = ""
         interval = 3.0
+        watch_version = 0
         while time.monotonic() < deadline:
             if cancelled.wait(interval):
                 if acp_session:
@@ -2277,20 +2279,38 @@ class Agent:
                 self.ensure_background_watch(binding_id)
                 return None
             need_full_read = (time.monotonic() - last_full_read) >= 15.0
-            if canon_conv and server.daemon_socket_path().exists():
-                sb = server.invoke_daemon("sidebar-status", 2)
-                if isinstance(sb, dict) and sb.get("status") == "ready":
-                    entries = sb.get("entries") or []
-                    matched = None
-                    for e in entries:
-                        eid = str(e.get("id") or "")
-                        if eid == conv_id or eid.split("sidebar.conversation.", 1)[-1] == canon_conv:
-                            matched = e
-                            break
-                    if matched is not None:
-                        st = str(matched.get("status") or "")
-                        if st not in {"running", "generating"}:
+            if conv_id and server.daemon_socket_path().exists():
+                snap = server.daemon_watch_snapshot(conv_id, since_version=watch_version, long_poll_ms=2000)
+                if isinstance(snap, dict) and snap.get("status") in {"ready", "ok"}:
+                    watch_version = max(watch_version, int(snap.get("version") or 0))
+                    payload = snap.get("result") if isinstance(snap.get("result"), dict) else None
+                    if payload:
+                        pst = str(payload.get("status") or "")
+                        if pst == "completed" and payload.get("reply"):
+                            if acp_session:
+                                self.update(acp_session, {
+                                    "sessionUpdate": "tool_call_update",
+                                    **tool,
+                                    "title": "Gemini 已完成回复",
+                                    "status": "completed",
+                                })
+                            return str(payload.get("reply_markdown") or payload.get("reply"))
+                        if pst and pst not in {"running", "generating"}:
                             need_full_read = True
+                elif canon_conv:
+                    sb = server.invoke_daemon("sidebar-status", 2)
+                    if isinstance(sb, dict) and sb.get("status") == "ready":
+                        entries = sb.get("entries") or []
+                        matched = None
+                        for e in entries:
+                            eid = str(e.get("id") or "")
+                            if eid == conv_id or eid.split("sidebar.conversation.", 1)[-1] == canon_conv:
+                                matched = e
+                                break
+                        if matched is not None:
+                            st = str(matched.get("status") or "")
+                            if st not in {"running", "generating"}:
+                                need_full_read = True
             if not need_full_read:
                 interval = min(5.0, interval + 0.5)
                 continue
@@ -2395,6 +2415,8 @@ class Agent:
             return self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit, acp_session=acp_session)
         if latest and latest["status"] == "not_submitted" and not (latest.get("prompt_text") or latest.get("acp_first_prompt")):
             return self.report_failure(session, latest["task_id"], emit)
+        if latest and latest["status"] in TRACKING_STATES and not latest.get("acp_track_detached") and _pid_alive(latest.get("acp_owner_pid")):
+            return f"另一个进程仍在处理 `{latest['task_id']}`，请稍后再试 `/sync`。"
         title = (stored_snapshot or {}).get("title")
         cached_msgs = (stored_snapshot or {}).get("messages") or []
         try:
@@ -3105,7 +3127,7 @@ class Agent:
             poll_started = time.monotonic()
             try:
                 result = (
-                    server.get_result(task_id, cancelled=cancelled, long_poll_ms=5000)
+                    server.get_result(task_id, cancelled=cancelled, long_poll_ms=5000, use_watch_snapshot=True)
                     if use_long_poll
                     else server.get_result(task_id, cancelled=cancelled)
                 )
@@ -3571,6 +3593,8 @@ class Agent:
                             return
                         task_id = f"acp-{uuid.uuid4().hex}"
                         args["task_id"] = task_id
+                        with self.state_lock:
+                            self.active_task_ids[session] = task_id
                         continue
                     submitted = result["status"] not in {"busy", "not_submitted"}
                     break
@@ -4372,11 +4396,21 @@ def watch(action, session):
     watch_once(session)
 
 
+def get_host_adapter():
+    return host_adapter.select_adapter(
+        remote=remote_mode(),
+        userdata_fn=t3_userdata,
+        resolve_thread_fn=resolve_t3_thread_id,
+        watch_pid_fn=is_watched,
+    )
+
+
 def t3_status(session):
     if not BINDING_ID.fullmatch(session):
         raise ValueError("Use the binding ID printed by --bind.")
-    if remote_mode():
-        return {"binding_id": session, "t3_status": "remote", "running": False, "auto_sync": False}
+    adapter = get_host_adapter()
+    if adapter.is_remote():
+        return adapter.thread_status(session)
     database = t3_userdata() / "statev2.sqlite"
     thread = resolve_t3_thread_id(session)
     if database.is_file():

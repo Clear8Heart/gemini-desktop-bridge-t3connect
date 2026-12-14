@@ -6,13 +6,38 @@ source_dir="$(cd "$(dirname "$0")/../bridge" && pwd)"
 support="$HOME/Library/Application Support/Gemini Desktop Bridge"
 target="$support"
 native="$HOME/src/gemini-desktop-bridge-native/bridge"
+files=(state_machine.py host_adapter.py bridge_gate.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json local_tools.py tools_server.py)
+
+if [[ "${1:-}" == "--rollback" ]]; then
+  backup_dir="${2:-}"
+  if [[ -z "$backup_dir" ]]; then
+    backup_dir="$(ls -1dt "$support/backups/"* 2>/dev/null | head -n 1 || true)"
+  fi
+  if [[ -z "$backup_dir" || ! -d "$backup_dir" ]]; then
+    echo "No backup directory found for rollback." >&2
+    exit 1
+  fi
+  if [[ -d "$native" && -L "$support/acp.py" ]]; then
+    target="$native"
+  fi
+  for file in "${files[@]}"; do
+    if [[ -f "$backup_dir/$file" ]]; then
+      cp -p "$backup_dir/$file" "$target/$file"
+    fi
+    if [[ -f "$backup_dir/support-$file.link" ]]; then
+      ln -sfn "$(<"$backup_dir/support-$file.link")" "$support/$file"
+    fi
+  done
+  printf 'Rolled back bridge modules from %s\n' "$backup_dir"
+  exit 0
+fi
+
 if [[ "${1:-}" == "--native" && -d "$native" ]]; then
   target="$native"
 fi
 mkdir -p "$support/backups"
 stage="$(mktemp -d "$target/.install.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-files=(state_machine.py server.py acp.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json local_tools.py tools_server.py)
 for file in "${files[@]}"; do
   case "$file" in
     acp.py|remote_acp.py|doctor.py|api_server.py|gemini_watchdog.py|tools_server.py) mode=700 ;;

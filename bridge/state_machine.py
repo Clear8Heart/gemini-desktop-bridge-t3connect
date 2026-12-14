@@ -124,13 +124,9 @@ def should_trigger_scroll_reveal(item, now):
 def evaluate_transient_reply(item, observed, now):
     """Rewrite transient status banners into waiting_for_input with a bounded failure cap."""
     reply_text = " ".join(observed.get("reply", "").split())
-    if item.get("transient_reply_text") == reply_text:
-        item["transient_reply_count"] = item.get("transient_reply_count", 0) + 1
-        item.setdefault("transient_reply_since", now)
-    else:
-        item["transient_reply_text"] = reply_text
-        item["transient_reply_since"] = now
-        item["transient_reply_count"] = 1
+    item["transient_reply_text"] = reply_text
+    item["transient_reply_count"] = item.get("transient_reply_count", 0) + 1
+    item.setdefault("transient_reply_since", now)
     window_meta = {"window_title": observed["window_title"]} if observed.get("window_title") else {}
     if (
         item["transient_reply_count"] >= TRANSIENT_REPLY_MAX_OBSERVATIONS
@@ -162,7 +158,6 @@ def apply_convergence(item, target, observed, *, raw_status, status, now, focus_
     if not is_sidebar_blind and (
         observed.get("status") == "completed"
         or (observed.get("status") == "running" and observed.get("phase") not in {"idle_without_reply", "recovery_waiting"})
-        or item.get("native_stream_observed")
     ):
         item["last_liveness_at"] = now
 

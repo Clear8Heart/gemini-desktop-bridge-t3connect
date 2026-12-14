@@ -12,22 +12,6 @@
       "explain": "自检用的本地文件，验证 fetch 通路",
       "url": "file:///tmp/bridge-selftest.txt",
       "dest": "{home}/staging/selftest.txt"
-    },
-    "apk.miui14": {
-      "explain": "小米 14 需要校验的那个安装包",
-      "url": "https://github.com/KonaBess-Next/KonaBess-Next/releases/download/v2026.09.06.01.34.21/KonaBessNext-v2026.09.06.01.34.21-arm64-v8a-release.apk",
-      "dest": "{home}/staging/miui14.apk",
-      "remote": "/data/local/tmp/miui14.apk"
-    },
-    "rom.dtbo": {
-      "explain": "设备树覆盖镜像",
-      "url": "https://github.com/<org>/<repo>/releases/download/<tag>/dtbo.img",
-      "dest": "{home}/staging/dtbo.img",
-      "remote": "/data/local/tmp/dtbo.img"
-    },
-    "backup.userspace": {
-      "explain": "dd 备份落点",
-      "dest": "{home}/staging/userspace.img"
     }
   },
   "tasks": {
@@ -63,9 +47,7 @@
         "{target.url}"
       ],
       "artefacts": [
-        "selftest.local",
-        "apk.miui14",
-        "rom.dtbo"
+        "selftest.local"
       ],
       "timeout": 660,
       "sanitize": true
@@ -95,68 +77,12 @@
       ],
       "sanitize": true
     },
-    "dev.adb_push": {
-      "explain": "把登记过的产物推到设备暂存目录",
-      "args": {
-        "target": {
-          "type": "enum_from",
-          "pool": "targets",
-          "hint": "产物"
-        }
-      },
-      "argv": [
-        "adb",
-        "push",
-        "{target.dest}",
-        "{target.remote}"
-      ],
-      "timeout": 300,
-      "sanitize": true
-    },
-    "dev.adb_install": {
-      "explain": "安装设备暂存目录里的包（-r 覆盖安装，不触碰用户数据）",
-      "args": {
-        "target": {
-          "type": "enum_from",
-          "pool": "targets",
-          "hint": "产物"
-        }
-      },
-      "argv": [
-        "adb",
-        "install",
-        "-r",
-        "{target.remote}"
-      ],
-      "timeout": 600,
-      "sanitize": true
-    },
     "dev.adb_props": {
       "explain": "只读属性快照（型号 / 版本 / 指纹）",
       "argv": [
         "/bin/zsh",
         "-lc",
         "adb shell 'getprop ro.product.device; getprop ro.build.version.release; getprop ro.build.fingerprint'"
-      ],
-      "sanitize": true
-    },
-    "lab.dd_backup": {
-      "explain": "在设备上把数据分区 dd 到 /data/local/tmp 并拉回本机（只读操作）",
-      "args": {
-        "target": {
-          "type": "enum_from",
-          "pool": "targets",
-          "hint": "落点"
-        }
-      },
-      "argv": [
-        "/bin/zsh",
-        "-lc",
-        "adb shell 'dd if=/dev/block/bootdevice/by-name/userdata of=/data/local/tmp/userspace.img bs=1M count=64 2>&1' && adb pull /data/local/tmp/userspace.img '{target.dest}'"
-      ],
-      "timeout": 900,
-      "artefacts": [
-        "backup.userspace"
       ],
       "sanitize": true
     },

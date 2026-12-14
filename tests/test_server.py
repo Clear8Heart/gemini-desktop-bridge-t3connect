@@ -367,14 +367,14 @@ class ServerTest(unittest.TestCase):
                  {"status": "completed", "reply": "Old reply"},
                  {"status": "completed", "reply": "Recovered", "turn_observed": True},
              ]) as query:
-            self.assertIn("could not verify", agent.sync("bound"))
+            self.assertIn("无法确认", agent.sync_task("bound", "acp-late", threading.Event()))
             self.assertEqual(query.call_args.args[0], "query")
             self.assertEqual(query.call_args.kwargs["priorMatches"], 1)
             self.assertTrue(query.call_args.kwargs["verifyDelivery"])
             with server.read_journal() as db:
                 self.assertEqual(server.read_task(db, "acp-late")["status"], "task_failed")
             self.assertEqual(agent.sync_task("bound", "acp-late", threading.Event()), "Recovered")
-            self.assertIn("already delivered", agent.sync_task("bound", "acp-late", threading.Event()))
+            self.assertIn("已经投递过了", agent.sync_task("bound", "acp-late", threading.Event()))
             self.assertEqual(query.call_count, 2)
             submit.assert_not_called()
 
@@ -394,7 +394,7 @@ class ServerTest(unittest.TestCase):
         with mock.patch.object(server, "invoke", side_effect=observe) as query:
             for _ in range(2):
                 result = acp.Agent().sync_task("bound", "acp-old", threading.Event())
-                self.assertIn("could not verify", result)
+                self.assertIn("无法确认", result)
             query.assert_called_once()
 
     def test_acp_sync_recovers_a_completed_reply_without_resending(self):
@@ -428,7 +428,7 @@ class ServerTest(unittest.TestCase):
             invoke.assert_not_called()
             call.assert_not_called()
         text = frames[0]["params"]["update"]["content"]["text"]
-        self.assertIn("did not receive acp-picker", text)
+        self.assertIn("未收到任务 `acp-picker`", text)
         self.assertNotIn("OK", text)
         self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
         with server.read_journal() as db:
@@ -443,11 +443,11 @@ class ServerTest(unittest.TestCase):
             acp.Agent(frames.append).prompt(2, "bound", [{"type": "text", "text": "/sync"}], threading.Event())
             invoke.assert_not_called()
             call.assert_not_called()
-        self.assertIn("did not receive acp-picker", frames[0]["params"]["update"]["content"]["text"])
+        self.assertIn("未收到任务 `acp-picker`", frames[0]["params"]["update"]["content"]["text"])
         self.assertNotIn("OK", frames[0]["params"]["update"]["content"]["text"])
         with mock.patch.object(server, "invoke") as invoke:
-            self.assertIn("did not receive acp-picker", acp.Agent().sync_task("bound", "acp-picker", threading.Event()))
-            with self.assertRaisesRegex(ValueError, "does not belong"):
+            self.assertIn("未收到任务 `acp-picker`", acp.Agent().sync_task("bound", "acp-picker", threading.Event()))
+            with self.assertRaisesRegex(ValueError, "不属于当前 Gemini 会话"):
                 acp.Agent().sync_task("other", "acp-picker", threading.Event())
             invoke.assert_not_called()
 
@@ -459,13 +459,13 @@ class ServerTest(unittest.TestCase):
             "submission_timings_ms": {"press": 6506},
         }
         text = acp.Agent.failure_message(item)
-        self.assertIn("attempted to send", text)
-        self.assertIn("could not verify delivery", text)
-        self.assertNotIn("did not receive", text)
+        self.assertIn("已尝试发送", text)
+        self.assertIn("未能确认是否落地", text)
+        self.assertNotIn("未收到任务", text)
         item["submission_timings_ms"]["press"] = 0
-        self.assertIn("could not verify delivery", acp.Agent.failure_message(item))
+        self.assertIn("未能确认是否落地", acp.Agent.failure_message(item))
         item.pop("submission_timings_ms")
-        self.assertIn("did not receive", acp.Agent.failure_message(item))
+        self.assertIn("未收到任务", acp.Agent.failure_message(item))
 
     def test_sync_never_replays_cached_delta_from_unverified_window(self):
         with server.journal() as db:
@@ -477,14 +477,16 @@ class ServerTest(unittest.TestCase):
             stored["sync_cursor"] = []
             server.save_conversation(db, stored)
         with mock.patch.object(server, "invoke", return_value={"status": "not_selected"}):
-            self.assertNotIn("stale", acp.Agent().sync(session))
+            diag = acp.Agent().sync(session)
+            self.assertIn("同步诊断", diag)
+            self.assertIn("已拒绝盲目重发", diag)
         with server.read_journal() as db:
             self.assertEqual(server.binding(db, session)["sync_cursor"], [])
         with server.journal() as db:
             server.save(db, {"task_id": "acp-active", "binding_id": session, "status": "running",
                              "acp_owner_pid": os.getpid()})
         with mock.patch.object(server, "invoke") as invoke:
-            self.assertIn("still processing acp-active", acp.Agent().sync(session))
+            self.assertIn("仍在处理", acp.Agent().sync(session))
             invoke.assert_not_called()
 
     def test_t3_reconnect_replays_verified_binding_without_window_scan(self):
@@ -498,8 +500,8 @@ class ServerTest(unittest.TestCase):
             with mock.patch.object(server, "invoke") as invoke:
                 acp.Agent(frames.append).load(pending, True)
                 invoke.assert_not_called()
-            self.assertEqual([frame["params"]["update"]["content"]["text"] for frame in frames[:-1]],
-                             ["Question", "Answer"])
+            texts = [frame["params"]["update"]["content"]["text"] for frame in frames[:-1]]
+            self.assertEqual(texts[:2], ["Question", "Answer"])
 
     def test_sync_rescues_completed_live_owner_only_after_grace_and_claim_expiry(self):
         with server.journal() as db, mock.patch.object(time, "time", return_value=1000):
@@ -510,7 +512,7 @@ class ServerTest(unittest.TestCase):
             task.update(last_liveness_at=900, delivery_claimed_at=995, acp_track_detached=True)
             server.save(db, task)
             self.assertIsNone(acp.detached_task(db, "bound"))
-            self.assertIn("being delivered", acp.Agent.deliver_reply(db, task, task, None))
+            self.assertIn("正在投递中", acp.Agent.deliver_reply(db, task, task, None))
             task.update(delivery_claimed_at=910, acp_track_detached=False)
             server.save(db, task)
             self.assertEqual(acp.detached_task(db, "bound", completed_only=True)["task_id"], "acp-stuck")
@@ -592,7 +594,7 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(helper.call_args_list[1].kwargs["marker"].endswith(" recovery 1]"))
         self.assertEqual(helper.call_args_list[1].kwargs["conversationID"], snapshot["conversation_id"])
         self.assertEqual(helper.call_args_list[1].kwargs["recoveryAfter"], "verified-tail")
-        self.assertIs(helper.call_args_list[1].kwargs["restartNativeRecovery"], True)
+        self.assertIs(helper.call_args_list[1].kwargs["restartNativeRecovery"], False)
         submitted_marker = helper.call_args_list[1].kwargs["marker"]
         with mock.patch.object(server, "invoke", side_effect=[
             {"status": "running", "phase": "recovery_waiting"},
@@ -638,7 +640,7 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(server.get_result(failed_id)["native_recovery_attempts"], 1)
             restart.assert_called_once()
             self.assertTrue(restart.call_args.kwargs["marker"].endswith(" recovery 6]"))
-            self.assertIs(restart.call_args.kwargs["restartNativeRecovery"], True)
+            self.assertIs(restart.call_args.kwargs["restartNativeRecovery"], False)
 
     def test_native_recovery_stops_after_five_verified_failures(self):
         task_id = "acp-exhausted"
@@ -745,7 +747,7 @@ class ServerTest(unittest.TestCase):
                     self.assertEqual(frames[0]["params"]["update"]["content"]["text"], expected_reply)
                     self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
                 else:
-                    self.assertIn("does not belong", frames[-1]["error"]["message"])
+                    self.assertIn("不属于当前 Gemini 会话", frames[-1]["error"]["message"])
 
     def test_t3_restart_with_no_verified_task_stops_before_sending(self):
         frames = []
@@ -957,7 +959,7 @@ class ServerTest(unittest.TestCase):
 
         with mock.patch.object(server, "invoke", side_effect=observe):
             self.assertIn("Newest native reply", acp.Agent().sync(binding))
-            self.assertEqual(acp.Agent().sync(binding), "No new readable messages in this Gemini task.")
+            self.assertEqual(acp.Agent().sync(binding), "当前 Gemini 任务没有新的可读消息。")
 
     def test_reads_a_legacy_nested_submission_anchor(self):
         with server.journal() as db, db:
@@ -1080,7 +1082,7 @@ class ServerTest(unittest.TestCase):
             replays = [frame["params"]["update"]["content"]["text"] for frame in frames
                        if frame.get("params", {}).get("_meta", {}).get("isReplay")]
             self.assertEqual(replays, [question["text"], formatted["markdown"]])
-            self.assertEqual(agent.sync(session), "No new readable messages in this Gemini task.")
+            self.assertEqual(agent.sync(session), "当前 Gemini 任务没有新的可读消息。")
             self.assertEqual(helper.call_args.kwargs["cachedReplyText"], answer["text"])
             with server.read_journal() as db:
                 self.assertEqual(server.binding(db, session)["messages"][-1], formatted)
@@ -1111,25 +1113,25 @@ class ServerTest(unittest.TestCase):
         agent = acp.Agent(frames.append)
         with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + session}):
             agent.dispatch({"id": 1, "method": "session/new"})
-            first = frames[-1]["result"]["sessionId"]
+            first = [f for f in frames if f.get("id") == 1][-1]["result"]["sessionId"]
             agent.dispatch({"id": 2, "method": "session/new"})
-            fresh = frames[-1]["result"]["sessionId"]
+            fresh = [f for f in frames if f.get("id") == 2][-1]["result"]["sessionId"]
             self.assertNotIn(fresh, {first, session})
             self.assertEqual(acp.session_binding(fresh), session)
             self.assertEqual(acp.session_binding(first), session)
             with mock.patch.object(server, "invoke", return_value=snapshot):
                 agent.dispatch({"id": 3, "method": "session/load", "params": {"sessionId": fresh}})
-                self.assertIn("result", frames[-1])
+                self.assertIn("result", [f for f in frames if f.get("id") == 3][-1])
             with mock.patch.object(agent, "sync", return_value="Synced") as sync:
                 cancelled = threading.Event()
                 agent.prompt(4, fresh, [{"type": "text", "text": "/sync"}], cancelled)
-                sync.assert_called_once_with(session, cancelled, emit=mock.ANY)
+                sync.assert_called_once_with(session, cancelled, emit=mock.ANY, acp_session=fresh)
                 self.assertEqual(frames[-2]["params"]["sessionId"], fresh)
         with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": acp.THREAD_PREFIX + "gemini-" + "0" * 24}):
             with self.assertRaisesRegex(ValueError, "another T3 Code thread"):
                 acp.session_binding(fresh)
             agent.dispatch({"id": 5, "method": "session/new"})
-            self.assertIsNone(acp.session_binding(frames[-1]["result"]["sessionId"]))
+            self.assertIsNone(acp.session_binding([f for f in frames if f.get("id") == 5][-1]["result"]["sessionId"]))
 
     def test_t3_new_session_creates_one_native_task_and_resumes_after_reconnect(self):
         frames = []
@@ -1143,12 +1145,12 @@ class ServerTest(unittest.TestCase):
                  {"status": "completed", "reply": "Second"},
              ]) as helper:
             first.dispatch({"id": 1, "method": "session/new"})
-            session = frames[-1]["result"]["sessionId"]
+            session = [f for f in frames if f.get("id") == 1][-1]["result"]["sessionId"]
             first.prompt(2, session, [{"type": "text", "text": "New task"}], threading.Event())
             self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
             after_reconnect = acp.Agent(frames.append)
             after_reconnect.dispatch({"id": 3, "method": "session/new"})
-            fresh = frames[-1]["result"]["sessionId"]
+            fresh = [f for f in frames if f.get("id") == 3][-1]["result"]["sessionId"]
             self.assertNotEqual(fresh, session)
             self.assertEqual(acp.session_binding(fresh), acp.session_binding(session))
             after_reconnect.prompt(4, fresh, [{"type": "text", "text": "Follow up"}], threading.Event())
@@ -1550,7 +1552,7 @@ class ServerTest(unittest.TestCase):
              }) as helper:
             agent = acp.Agent(frames.append)
             agent.dispatch({"id": 1, "method": "session/new"})
-            session = frames[-1]["result"]["sessionId"]
+            session = [f for f in frames if f.get("id") == 1][-1]["result"]["sessionId"]
             agent.prompt(2, session, [{"type": "text", "text": prompt}], threading.Event())
         request = helper.call_args.kwargs
         self.assertIn(history.strip(), request["message"])
@@ -1680,7 +1682,7 @@ class ServerTest(unittest.TestCase):
             server.call("gemini_submit_task", first_args, acp_session="first-child")
             agent = acp.Agent(frames.append)
             agent.dispatch({"id": 1, "method": "session/new"})
-            session = frames[-1]["result"]["sessionId"]
+            session = [f for f in frames if f.get("id") == 1][-1]["result"]["sessionId"]
             agent.prompt(2, session, [{"type": "text", "text": "Second task"}], cancelled)
             self.assertEqual(frames[-1].get("result"), {"stopReason": "end_turn"}, frames[-1])
             self.assertEqual(helper.call_count, 2)
@@ -1909,12 +1911,12 @@ class ServerTest(unittest.TestCase):
         frames = []
         agent = acp.Agent(frames.append)
         agent.dispatch({"id": 1, "method": "session/new"})
-        model_option = frames[-1]["result"]["configOptions"][0]
+        model_option = [f for f in frames if f.get("id") == 1][-1]["result"]["configOptions"][0]
         self.assertEqual([item["value"] for item in model_option["options"]], [acp.MODEL, neon, hydrogen])
         for key, value in [("model", neon), ("effort", "high")]:
             agent.dispatch({"id": 2, "method": "session/set_config_option",
                             "params": {"sessionId": "one", "configId": key, "value": value}})
-        effort_option = frames[-1]["result"]["configOptions"][1]
+        effort_option = [f for f in frames if f.get("id") == 2][-1]["result"]["configOptions"][1]
         self.assertEqual((effort_option["category"], effort_option["currentValue"]), ("thought_level", "high"))
         self.assertEqual(len(agent.configuration("two", models)), 1)
         agent.set_option("one", "model", hydrogen, models)
@@ -1941,7 +1943,7 @@ class ServerTest(unittest.TestCase):
             agent.dispatch({"id": 1, "method": "session/close", "params": {"sessionId": session}})
             reconnected = acp.Agent(frames.append)
             reconnected.dispatch({"id": 2, "method": "session/new"})
-            options = frames[-1]["result"]["configOptions"]
+            options = [f for f in frames if f.get("id") == 2][-1]["result"]["configOptions"]
             self.assertEqual([option["currentValue"] for option in options], ["neon", "high"])
             self.assertEqual(reconnected.configuration(other, models)[0]["currentValue"], acp.MODEL)
             with mock.patch.object(server, "call", return_value={"status": "completed", "reply": "Done"}) as call:
@@ -3645,7 +3647,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertEqual(acp.latest_acp_task(db, "pending", pending=True)["status"], "task_failed")
         with mock.patch.object(server, "invoke") as invoke:
             reply = acp.Agent().sync_task(None, "acp-first-lost", threading.Event(), pending="pending")
-            self.assertIn("could not confirm delivery", reply)
+            self.assertIn("未能确认首轮消息是否落地", reply)
             invoke.assert_not_called()
         with server.journal() as db:
             new = {"task_id": "acp-next", "message": "new request"}
@@ -4034,13 +4036,16 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             ).fetchall()
         self.assertEqual(events, [(None, "submission_unknown"), ("submission_unknown", "running"), ("running", "completed")])
         with mock.patch.object(doctor, "check_daemon_socket", return_value={"ok": True, "path": "/tmp/bridge.sock"}), \
+             mock.patch.object(doctor, "check_daemon_ping", return_value={"ok": True, "status": "ready", "ax_backoff_s": 0.0}), \
+             mock.patch.object(doctor, "check_gemini_process", return_value={"running": True, "pid": 42, "overloaded": False, "warnings": []}), \
              mock.patch.object(server, "invoke", side_effect=[
                  {"status": "ready"},
                  {"models": [{"id": "m1"}]},
-                 {"folders": ["/Users/dee"]},
              ]):
             report = doctor.collect_report(probe_ui=True)
         self.assertTrue(report["ok"])
+        self.assertEqual(report["health"], "healthy")
+        self.assertNotIn("shared_folders", report["ui_contract"])
         self.assertTrue(all(v["ok"] for v in report["ui_contract"].values()))
         self.assertGreaterEqual(len(report["tasks"]["recent_events"]), 3)
 
@@ -4086,7 +4091,9 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
                      ]) as calls, mock.patch.object(acp, "wait_to_poll", return_value=True):
                     agent.set_option(bound, "shared_folder", "folder", {})
                     agent.prompt(1, bound, [{"type": "text", "text": "hello"}], threading.Event())
-                self.assertEqual([call.args[0] for call in calls.call_args_list].count("gemini_submit_task"), 1)
+                submit_calls = [call for call in calls.call_args_list if call.args[0] == "gemini_submit_task"]
+                expected_count = 1 if status == "submission_unknown" else 2
+                self.assertEqual(len(submit_calls), expected_count)
                 self.assertIsNone(agent.active_task_ids.get(bound))
 
     def test_acp_prompt_does_not_retry_a_folder_menu_failure(self):
@@ -4104,9 +4111,10 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
              mock.patch.object(server, "call", side_effect=fake_call):
             session = acp.t3_session_id()
             agent.prompt(1, session, [{"type": "text", "text": "hello"}], threading.Event())
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
         self.assertNotIn("shared_folder", calls[0])
-        self.assertIn("Gemini did not expose the shared folder menu.", frames[-1]["error"]["message"])
+        self.assertNotIn("shared_folder", calls[1])
+        self.assertEqual(frames[-1]["result"]["stopReason"], "end_turn")
 
     def test_submission_unknown_with_send_pressed_and_focus_contention_does_not_false_fail(self):
         with mock.patch.object(server, "invoke", return_value={

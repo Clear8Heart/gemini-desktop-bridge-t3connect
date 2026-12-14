@@ -311,7 +311,24 @@ def evaluate_watchdog(
             "state": next_state,
         }
 
-    def _emergency_restart(reason, detail):
+    ax_backoff_s = float((daemon_ping or {}).get("ax_backoff_s") or 0.0)
+    is_maclator = str(proc.get("launcher") or "native") == "maclator"
+    protected_window = ax_backoff_s > 0.0 or (is_maclator and active_task_count > 0)
+
+    def _defer_protected(trigger_reason):
+        return {
+            "action": "defer",
+            "reason": "active_task_or_ax_backoff",
+            "deferred_trigger": trigger_reason,
+            "active_tasks": active_task_count,
+            "ax_backoff_s": ax_backoff_s,
+            "launcher": proc.get("launcher", "native"),
+            "state": next_state,
+        }
+
+    def _emergency_restart(reason, detail, *, allow_in_protected=False):
+        if protected_window and not allow_in_protected:
+            return _defer_protected(reason)
         next_state["consecutive_freeze"] = 0
         next_state["consecutive_fd_critical"] = 0
         next_state["consecutive_unresponsive"] = 0
@@ -338,7 +355,7 @@ def evaluate_watchdog(
             ),
         )
 
-    # Trigger B2: FD exhaustion / EMFILE (bypasses bridge_busy so stuck tasks cannot livelock recovery)
+    # Trigger B2: FD exhaustion / EMFILE (only bypasses protected window on active EMFILE crashes)
     if next_state["consecutive_fd_critical"] >= int(cfg["fd_emergency_consecutive_ticks"]):
         return _emergency_restart(
             "emergency_fd_exhaustion",
@@ -346,9 +363,10 @@ def evaluate_watchdog(
                 f"fds={open_fds} emfile={emfile_errors} "
                 f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB uptime={proc.get('uptime_hours')}h"
             ),
+            allow_in_protected=(int(emfile_errors) > 0),
         )
 
-    # Trigger B3: sustained app_unresponsive from BridgeDaemon health probe (bypasses bridge_busy)
+    # Trigger B3: sustained app_unresponsive from BridgeDaemon health probe
     if next_state["consecutive_unresponsive"] >= int(cfg["unresponsive_consecutive_ticks"]):
         return _emergency_restart(
             "emergency_unresponsive",
@@ -358,7 +376,7 @@ def evaluate_watchdog(
             ),
         )
 
-    # Trigger B4: overloaded Gemini/maclator stuck in stalled busy loop (breaks bridge_busy deadlock)
+    # Trigger B4: overloaded Gemini/maclator stuck in stalled busy loop
     if next_state["consecutive_stalled_busy"] >= int(cfg["stalled_busy_consecutive_ticks"]):
         return _emergency_restart(
             "emergency_stalled_ui",
@@ -374,7 +392,7 @@ def evaluate_watchdog(
     cpu_pct = float(proc.get("cpu_percent") or 0.0)
     ui_busy = bool((daemon_ping or {}).get("ui_busy"))
     queued = int((daemon_ping or {}).get("queued") or 0)
-    is_bridge_idle = active_task_count == 0 and not ui_busy and queued == 0
+    is_bridge_idle = active_task_count == 0 and not ui_busy and queued == 0 and ax_backoff_s <= 0.0
 
     if (
         is_bridge_idle
@@ -525,10 +543,13 @@ def run_once(*, dry_run=False, verbose=False):
         "allow": daemon_ping.get("allow"),
         "ui_busy": daemon_ping.get("ui_busy"),
         "queued": daemon_ping.get("queued"),
+        "ax_backoff_s": daemon_ping.get("ax_backoff_s"),
         "ax_consecutive_timeouts": daemon_ping.get("ax_consecutive_timeouts"),
     }
     if not dry_run:
         trim_maclator_log()
+        if not proc.get("running"):
+            maintain_offline_chat_store()
         if proc.get("running") and proc.get("pid") and decision["action"] != "restart":
             target_nice = int(policy["target_nice"])
             if ensure_nice(int(proc["pid"]), target_nice=target_nice):

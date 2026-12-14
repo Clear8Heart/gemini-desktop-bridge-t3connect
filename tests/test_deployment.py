@@ -39,7 +39,9 @@ class DeploymentTest(unittest.TestCase):
             input="".join(json.dumps(request) + "\n" for request in requests),
             capture_output=True, text=True, check=True, timeout=15,
         )
-        init, session = map(json.loads, response.stdout.splitlines())
+        frames = [json.loads(line) for line in response.stdout.splitlines() if line.strip()]
+        by_id = {frame["id"]: frame for frame in frames if "id" in frame}
+        init, session = by_id[1], by_id[2]
         self.assertEqual(init["result"]["agentInfo"]["name"], "gemini-desktop-bridge")
         self.assertTrue(session["result"]["sessionId"].startswith("gemini-acp-session-"))
         subprocess.run([str(support / "remote_acp.py"), "--help"], cwd=support.parent, env=env,

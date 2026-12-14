@@ -38,6 +38,24 @@ python3 -m py_compile "$REPO_ROOT"/bridge/*.py
 if [[ $SKIP_TESTS -eq 0 ]]; then
   echo "==> Running unit tests..."
   (cd "$REPO_ROOT" && python3 -m unittest discover -s tests)
+  echo "==> Running Swift self-tests (allow, markdown)..."
+  SWIFT_TEST_TMP="$(mktemp -d)"
+  trap 'rm -rf "$SWIFT_TEST_TMP"' EXIT
+  SWIFT_LIB=(
+    "$REPO_ROOT/bridge/AXCore.swift"
+    "$REPO_ROOT/bridge/SidebarNavigator.swift"
+    "$REPO_ROOT/bridge/ComposerActions.swift"
+    "$REPO_ROOT/bridge/ReplyExtractor.swift"
+    "$REPO_ROOT/bridge/AutomaticConfirmation.swift"
+    "$REPO_ROOT/bridge/BridgeDaemon.swift"
+  )
+  for suite in allow markdown; do
+    cat "$REPO_ROOT/bridge/GeminiDesktopBridge.swift" "$REPO_ROOT/tests/$suite/main.swift" > "$SWIFT_TEST_TMP/main.swift"
+    /usr/bin/swiftc -D BRIDGE_PARSER_TEST "$SWIFT_TEST_TMP/main.swift" "${SWIFT_LIB[@]}" -o "$SWIFT_TEST_TMP/test_$suite"
+    "$SWIFT_TEST_TMP/test_$suite"
+  done
+  rm -rf "$SWIFT_TEST_TMP"
+  trap - EXIT
 fi
 
 if [[ $DO_LOCAL -eq 1 ]]; then

@@ -19,7 +19,7 @@ import acp
 import server
 import state_machine
 
-TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "doctor.py", "api_server.py", "gemini_watchdog.py")
+TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "host_adapter.py", "bridge_gate.py", "doctor.py", "api_server.py", "gemini_watchdog.py")
 
 
 def file_hashes(directory):
@@ -150,14 +150,11 @@ def check_ui_contract():
     for name, action, kwargs in (
         ("snapshot", "snapshot", {"mode": "task"}),
         ("models", "models", {"mode": "task"}),
-        ("shared_folders", "shared-folders", {"mode": "task"}),
     ):
         try:
             res = server.invoke(action, 10, **kwargs)
             status = res.get("status")
-            ok = status in {"ready", "running", "completed"} or (name == "models" and bool(res.get("models"))) or (
-                name == "shared_folders" and isinstance(res.get("folders"), list)
-            )
+            ok = status in {"ready", "running", "completed"} or (name == "models" and bool(res.get("models")))
             probes[name] = {
                 "ok": ok,
                 "status": status,
@@ -166,6 +163,46 @@ def check_ui_contract():
         except Exception as error:
             probes[name] = {"ok": False, "error": str(error)}
     return probes
+
+
+def check_daemon_ping():
+    """Query BridgeDaemon ping for WatchHub, ax_backoff, and allow-loop telemetry."""
+    try:
+        res = server.invoke_daemon("ping", 2)
+    except Exception as error:
+        return {"ok": False, "status": "error", "detail": str(error)}
+    if not isinstance(res, dict):
+        return {"ok": False, "status": "daemon_unavailable"}
+    return {
+        "ok": res.get("status") == "ready",
+        "status": res.get("status"),
+        "allow": res.get("allow"),
+        "ui_busy": bool(res.get("ui_busy")),
+        "queued": int(res.get("queued") or 0),
+        "ax_backoff_s": float(res.get("ax_backoff_s") or 0.0),
+        "ax_consecutive_timeouts": int(res.get("ax_consecutive_timeouts") or 0),
+    }
+
+
+def check_local_tools(code_dir=None):
+    """Verify local-tools server, policy shim, and task registry presence."""
+    base = Path(code_dir) if code_dir else Path(__file__).resolve().parent
+    tools_server = base / "tools_server.py"
+    policy_shim = base / "policy_shim.py"
+    tasks_file = base / "tasks.json"
+    missing = [p.name for p in (tools_server, policy_shim, tasks_file) if not p.is_file()]
+    return {"ok": len(missing) == 0, "missing": missing}
+
+
+def check_json_state(filename):
+    path = server.SUPPORT / filename
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def check_t3_cli():
@@ -299,13 +336,52 @@ def check_ui_diagnostics(limit=5, log_path=None):
     return entries
 
 
+def classify_health(report, *, probe_ui=False, remote_host=None):
+    """Classify unified bridge health into healthy / degraded / unhealthy."""
+    unhealthy_reasons = []
+    degraded_reasons = []
+    if not (report.get("daemon") or {}).get("ok"):
+        unhealthy_reasons.append("daemon_socket_down")
+    gp = report.get("gemini_process") or {}
+    if not gp.get("running"):
+        unhealthy_reasons.append("gemini_not_running")
+    elif gp.get("overloaded"):
+        degraded_reasons.append("gemini_overloaded")
+    elif gp.get("warnings"):
+        degraded_reasons.append("gemini_warnings")
+    if probe_ui:
+        ui_contract = report.get("ui_contract") or {}
+        if not all(p.get("ok") for p in ui_contract.values()):
+            unhealthy_reasons.append("ui_contract_failed")
+    if len((report.get("tasks") or {}).get("orphaned_tasks") or []) > 0:
+        degraded_reasons.append("orphaned_tasks")
+    ping = report.get("daemon_ping") or {}
+    if float(ping.get("ax_backoff_s") or 0.0) > 0.0:
+        degraded_reasons.append("ax_backoff_active")
+    local_tools = report.get("local_tools") or {}
+    if local_tools and not local_tools.get("ok"):
+        degraded_reasons.append("local_tools_incomplete")
+    if remote_host and not (report.get("remote_drift") or {}).get("ok"):
+        degraded_reasons.append("remote_drift")
+    if unhealthy_reasons:
+        return "unhealthy", unhealthy_reasons + degraded_reasons
+    if degraded_reasons:
+        return "degraded", degraded_reasons
+    return "healthy", []
+
+
 def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
     base_dir = Path(code_dir) if code_dir else Path(__file__).resolve().parent
+    daemon = check_daemon_socket()
     report = {
         "support_dir": str(server.SUPPORT),
-        "daemon": check_daemon_socket(),
+        "daemon": daemon,
+        "daemon_ping": check_daemon_ping() if daemon.get("ok") else {"ok": False, "status": "daemon_unavailable"},
         "gemini_process": check_gemini_process(),
         "tasks": check_tasks_and_events(),
+        "local_tools": check_local_tools(base_dir),
+        "allow_state": check_json_state("allow-state.json"),
+        "watchdog_state": check_json_state("watchdog-state.json"),
         "t3_cli": check_t3_cli(),
         "hashes": file_hashes(base_dir),
         "ui_diagnostics": check_ui_diagnostics(),
@@ -314,10 +390,14 @@ def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
         report["ui_contract"] = check_ui_contract()
     if remote_host:
         report["remote_drift"] = check_remote_drift(remote_host, base_dir)
+    health, reasons = classify_health(report, probe_ui=probe_ui, remote_host=remote_host)
+    report["health"] = health
+    report["health_reasons"] = reasons
+    gp = report["gemini_process"]
     report["ok"] = (
-        report["daemon"]["ok"]
+        health != "unhealthy"
+        and not gp.get("overloaded")
         and len(report["tasks"]["orphaned_tasks"]) == 0
-        and (not probe_ui or all(p["ok"] for p in report["ui_contract"].values()))
         and (not remote_host or report["remote_drift"]["ok"])
     )
     return report

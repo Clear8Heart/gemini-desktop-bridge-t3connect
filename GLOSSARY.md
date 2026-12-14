@@ -35,3 +35,11 @@ _Avoid_: submit failure, timeout error
 **TCC Signing Identity**:
 The host-specific code-signing certificate leaf SHA-1 and designated requirement (`identifier "local.gemini.desktop.bridge" and certificate leaf = H"..."`) that keeps macOS Accessibility permission intact across binary rebuilds.
 _Avoid_: ad-hoc sign, dev cert
+
+**Sync Cursor**:
+The last message snapshot of a **Native Task** confirmed to have been delivered to its **ACP Thread**, used by `/sync` and **Auto-Sync Watch** to compute incremental replies without replaying history.
+_Avoid_: read offset, history checkpoint
+
+**Local Tool Loop**:
+The emergency fallback text-protocol cycle inside a single **ACP Thread** turn—used only when native MCP (`terminal` / `task`) is unavailable or denied—where the bridge executes local `tool_call` blocks emitted by a **Native Task** and feeds `<tool_result>` back as internal **Bridge Turns** until a user-facing reply is produced.
+_Avoid_: tool follow-up chain, agent loop

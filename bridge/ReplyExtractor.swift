@@ -487,13 +487,13 @@ extension Gemini {
         if promptIndex != nil {
             indices = []
         } else if fromTail {
-            if request.recoverUniquePrompt != true && rows.count > 36 {
-                indices = Array(rows.indices.suffix(36).reversed())
+            if request.recoverUniquePrompt != true && rows.count > 24 {
+                indices = Array(rows.indices.suffix(24).reversed())
             } else {
                 indices = Array(rows.indices.reversed())
             }
-        } else if (priorMatches ?? 0) == 0 && request.recoverUniquePrompt != true && rows.count > 48 {
-            indices = Array(rows.indices.suffix(48))
+        } else if (priorMatches ?? 0) == 0 && request.recoverUniquePrompt != true && rows.count > 32 {
+            indices = Array(rows.indices.suffix(32))
         } else {
             indices = Array(rows.indices)
         }
