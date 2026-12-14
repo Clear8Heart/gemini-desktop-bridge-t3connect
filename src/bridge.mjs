@@ -113,12 +113,15 @@ function loadShellEnv() {
 
 let client = null
 let connecting = null
+let closed = false
 
 async function connect() {
+  if (closed) throw new Error('bridge closed')
   const env = {
     ...(await loadShellEnv()),
     DESKTOP_COMMANDER_DISABLE_TELEMETRY: '1',
   }
+  if (closed) throw new Error('bridge closed')
   const transport = new StdioClientTransport({
     command: NODE,
     args: [COMMANDER_ENTRY, '--no-onboarding'],
@@ -129,6 +132,10 @@ async function connect() {
   const next = new Client({ name: 'gemini-terminal-bridge', version: '1.1.0' })
   transport.onclose = () => { if (client === next) client = null }
   await next.connect(transport)
+  if (closed) {
+    await next.close().catch(() => {})
+    throw new Error('bridge closed')
+  }
   client = next
   console.error('[gemini-terminal-bridge] desktop-commander started')
   return next
@@ -179,7 +186,18 @@ export function createBridgeServer() {
   return server
 }
 
+export function warmBridge() {
+  return getClient().catch(error => {
+    console.error(`[gemini-terminal-bridge] warmup deferred: ${error?.message || error}`)
+  })
+}
+
 export async function closeBridge() {
+  closed = true
+  const inflight = connecting
+  if (inflight) {
+    await inflight.catch(() => {})
+  }
   await client?.close().catch(() => {})
   client = null
 }
