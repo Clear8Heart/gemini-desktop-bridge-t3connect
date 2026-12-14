@@ -1,0 +1,505 @@
+"""Auto-Sync Watch daemon, LaunchAgent management, and sidebar reconciliation."""
+
+from __future__ import annotations
+
+import contextlib
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+import server
+
+WATCH_LABEL = "local.gemini-desktop-bridge.watch"
+AUTO_SYNC_LOG_MAX_BYTES = 2 * 1024 * 1024
+
+
+def watch_daemon_plist():
+    return Path.home() / "Library/LaunchAgents" / f"{WATCH_LABEL}.plist"
+
+
+def watch_path(session):
+    return Path.home() / "Library/LaunchAgents" / f"local.gemini-desktop-bridge.sync.{session}.plist"
+
+
+def is_watched(session, *, acp_mod):
+    if acp_mod.watch_path(session).exists():
+        return True
+    try:
+        with server.read_journal() as db:
+            if db is not None:
+                row = db.execute("SELECT 1 FROM watch WHERE binding_id=?", (session,)).fetchone()
+                return row is not None
+    except sqlite3.Error:
+        pass
+    return False
+
+
+def add_watch(session, mode="manual", *, acp_mod):
+    if not acp_mod.BINDING_ID.fullmatch(session):
+        raise ValueError("Use the binding ID printed by --bind.")
+    if mode not in {"manual", "detached"}:
+        raise ValueError(f"Unsupported watch mode: {mode}")
+    now = time.time()
+    with server.journal(wait_seconds=4) as db, db:
+        db.execute(
+            "INSERT INTO watch (binding_id, mode, created_at, last_checked_at, last_changed_at, next_check_at) "
+            "VALUES (?, ?, ?, 0, ?, 0) "
+            "ON CONFLICT(binding_id) DO UPDATE SET "
+            "mode = CASE WHEN watch.mode = 'manual' THEN 'manual' ELSE excluded.mode END, "
+            "next_check_at = 0",
+            (session, mode, now, now),
+        )
+
+
+def remove_watch(session, *, acp_mod):
+    if not acp_mod.BINDING_ID.fullmatch(session):
+        raise ValueError("Use the binding ID printed by --bind.")
+    removed = False
+    with server.journal(wait_seconds=4) as db, db:
+        cursor = db.execute("DELETE FROM watch WHERE binding_id=?", (session,))
+        removed = cursor.rowcount > 0
+    legacy = acp_mod.watch_path(session)
+    if legacy.exists() or legacy.is_symlink():
+        label = "local.gemini-desktop-bridge.sync." + session
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
+        with contextlib.suppress(OSError):
+            legacy.unlink()
+        removed = True
+    return removed
+
+
+def list_watches():
+    try:
+        with server.read_journal() as db:
+            if db is None:
+                return []
+            rows = db.execute(
+                "SELECT binding_id, mode, created_at, last_checked_at, last_changed_at, next_check_at "
+                "FROM watch ORDER BY next_check_at ASC, created_at ASC"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [
+        {
+            "binding_id": row[0],
+            "mode": row[1],
+            "created_at": row[2],
+            "last_checked_at": row[3],
+            "last_changed_at": row[4],
+            "next_check_at": row[5],
+        }
+        for row in rows
+    ]
+
+
+def manual_backoff_seconds(idle_seconds):
+    if idle_seconds < 60:
+        return 8
+    if idle_seconds < 300:
+        return 15
+    if idle_seconds < 900:
+        return 30
+    return 60
+
+
+def rotate_auto_sync_log(path):
+    try:
+        if path.stat().st_size > AUTO_SYNC_LOG_MAX_BYTES:
+            rotated = path.with_name(path.name + ".1")
+            with contextlib.suppress(OSError):
+                rotated.unlink()
+            path.replace(rotated)
+    except OSError:
+        pass
+
+
+def log_auto_sync(message):
+    server.SUPPORT.mkdir(parents=True, exist_ok=True)
+    log_file = server.SUPPORT / "auto-sync.log"
+    rotate_auto_sync_log(log_file)
+    stamp = datetime.now(timezone.utc).isoformat()
+    try:
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {message}\n")
+    except OSError:
+        print(message, file=sys.stderr)
+
+
+def ensure_watch_daemon(*, acp_mod):
+    plist = acp_mod.watch_daemon_plist()
+    plist.parent.mkdir(parents=True, exist_ok=True)
+    server.SUPPORT.mkdir(parents=True, exist_ok=True)
+    acp_script = str(Path(acp_mod.__file__).resolve())
+    data = plistlib.dumps({
+        "Label": WATCH_LABEL,
+        "ProgramArguments": [sys.executable, acp_script, "--watch-daemon"],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "StandardErrorPath": str(server.SUPPORT / "auto-sync.stderr.log"),
+    })
+    changed = not plist.is_file() or plist.read_bytes() != data
+    if changed:
+        pending = plist.with_suffix(".plist.tmp")
+        pending.write_bytes(data)
+        pending.replace(plist)
+    domain = f"gui/{os.getuid()}"
+    loaded = subprocess.run(["/bin/launchctl", "print", f"{domain}/{WATCH_LABEL}"], capture_output=True).returncode == 0
+    if loaded and changed:
+        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{WATCH_LABEL}"], capture_output=True)
+        loaded = False
+    if not loaded:
+        subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist)], check=True)
+    else:
+        subprocess.run(["/bin/launchctl", "kickstart", f"{domain}/{WATCH_LABEL}"], capture_output=True)
+
+
+def stop_watch_daemon_if_empty(*, acp_mod):
+    if acp_mod.list_watches():
+        return
+    plist = acp_mod.watch_daemon_plist()
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{WATCH_LABEL}"], capture_output=True)
+    with contextlib.suppress(OSError):
+        plist.unlink()
+
+
+def watch(action, session, *, acp_mod):
+    if acp_mod.remote_mode() and not os.environ.get("GEMINI_BRIDGE_REMOTE_URL", "").strip():
+        raise ValueError("Automatic T3 sync in remote mode requires GEMINI_BRIDGE_REMOTE_URL, or use /sync in the ACP session.")
+    if not acp_mod.BINDING_ID.fullmatch(session):
+        raise ValueError("Use the binding ID printed by --bind.")
+    if action == "--unwatch":
+        if not acp_mod.remove_watch(session):
+            raise ValueError(f"Auto-sync is not enabled for {session}.")
+        acp_mod.stop_watch_daemon_if_empty()
+        return
+    if action == "--watch":
+        acp_mod.t3_status(session)
+        acp_mod.add_watch(session, mode="manual")
+        acp_mod.ensure_watch_daemon()
+        return
+    acp_mod.watch_once(session)
+
+
+def watch_once(session, *, acp_mod):
+    if not acp_mod.remote_mode() and acp_mod._bridge_locks_busy():
+        return "busy_yield"
+    with (server.SUPPORT / (session + ".sync.lock")).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy_yield"
+        return acp_mod.sync_if_changed(session)
+
+
+def sync_if_changed(session, *, acp_mod):
+    status_info = acp_mod.t3_status(session)
+    if status_info["running"]:
+        return "busy"
+    thread = acp_mod.resolve_t3_thread_id(session) or (acp_mod.THREAD_PREFIX + session)
+    if acp_mod.remote_mode():
+        import urllib.error
+        try:
+            remote_info = acp_mod._remote_api_get(f"/v1/sessions/{session}")
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                return "idle"
+            raise
+        if remote_info is None:
+            raise ValueError("Automatic T3 sync in remote mode requires GEMINI_BRIDGE_REMOTE_URL, or use /sync in the ACP session.")
+        latest = remote_info.get("latest_task") or {}
+        if latest.get("status") == "completed" and not latest.get("acp_delivered"):
+            if not acp_mod.t3_status(session)["running"]:
+                acp_mod.run_t3_cli("thread", "send", thread, f"/sync {latest['task_id']}")
+                return "detached_dispatched"
+        if latest.get("status") in acp_mod.TRACKING_STATES:
+            return "detached_waiting"
+        if remote_info.get("unsynced_count", 0) > 0 and remote_info.get("last_role") == "assistant":
+            if not acp_mod.t3_status(session)["running"]:
+                acp_mod.run_t3_cli("thread", "send", thread, "/sync")
+                return "changed"
+        return "idle"
+    with server.read_journal() as db:
+        pending_reply = acp_mod.detached_task(db, session) if db is not None else None
+        latest = acp_mod.latest_acp_task(db, session)
+        if latest and latest["status"] == "not_submitted":
+            return "idle"
+    if pending_reply:
+        task_id = pending_reply["task_id"]
+        if server.daemon_socket_path().exists():
+            ping = server.daemon_ping(timeout=1.0)
+            if isinstance(ping, dict) and (
+                (ping.get("queued") or 0) >= 3 or (ping.get("ax_backoff_s") or 0) > 0
+            ):
+                return "detached_waiting"
+        observed = server.get_result(task_id, use_watch_snapshot=True)
+        if observed["status"] == "completed" and not acp_mod.t3_status(session)["running"]:
+            acp_mod.run_t3_cli("thread", "send", thread, f"/sync {task_id}")
+            return "detached_dispatched"
+        if observed["status"] in server.TERMINAL | {"timed_out"}:
+            with server.journal(wait_seconds=4) as db:
+                task = server.read_task(db, task_id)
+                if task and task.get("acp_track_detached"):
+                    task.pop("acp_track_detached", None)
+                    server.save(db, task)
+        else:
+            return "detached_waiting"
+    if server.daemon_socket_path().exists():
+        ping = server.daemon_ping(timeout=1.0)
+        if isinstance(ping, dict) and (
+            (ping.get("queued") or 0) >= 3 or (ping.get("ax_backoff_s") or 0) > 0
+        ):
+            return "busy"
+    item = server.read_conversation(session, follow_sidebar=True, budget=server.BOUND_READ_SECONDS, wait_seconds=4)
+    with server.journal(wait_seconds=4) as db:
+        stored = server.binding(db, session)
+        messages = stored["messages"]
+        changed = (item["status"] == "ready" and "sync_cursor" in stored and messages != stored["sync_cursor"]
+                   and messages and messages[-1]["role"] == "assistant")
+        if changed and not acp_mod.unsynced_messages(db, session, stored["sync_cursor"], messages,
+                                                     recovered_tail=stored.get("sync_tail_recovered", False)):
+            stored["sync_cursor"] = messages
+            stored.pop("sync_tail_recovered", None)
+            server.save_conversation(db, stored)
+            changed = False
+        if not changed and item["status"] in {"accessibility_required", "helper_timeout", "helper_launch_failed"}:
+            raise RuntimeError(item.get("detail") or item["status"])
+    if changed:
+        acp_mod.run_t3_cli("thread", "send", thread, "/sync")
+        return "changed"
+    return "idle"
+
+
+def update_watch_schedule(session, *, checked_at, next_check_at, changed_at=None):
+    with server.journal(wait_seconds=4) as db, db:
+        if changed_at is not None:
+            db.execute(
+                "UPDATE watch SET last_checked_at=?, last_changed_at=?, next_check_at=? WHERE binding_id=?",
+                (checked_at, changed_at, next_check_at, session),
+            )
+        else:
+            db.execute(
+                "UPDATE watch SET last_checked_at=?, next_check_at=? WHERE binding_id=?",
+                (checked_at, next_check_at, session),
+            )
+
+
+def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
+    """Compare Bridge Daemon sidebar-status with T3 Code native thread status for all visible bound conversations."""
+    if acp_mod.remote_mode() or not server.daemon_socket_path().exists():
+        return
+    if acp_mod._bridge_locks_busy():
+        return
+    sb = server.invoke_daemon("sidebar-status", 2)
+    if not isinstance(sb, dict) or sb.get("status") != "ready":
+        return
+    if (sb.get("queued") or 0) >= 3 or (sb.get("ax_backoff_s") or 0) > 0:
+        return
+    entries = sb.get("entries") or []
+    if not entries:
+        return
+    conv_to_binding = {}
+    with server.read_journal() as db:
+        if db is None:
+            return
+        rows = db.execute("SELECT id, item FROM conversation").fetchall()
+        for row in rows:
+            try:
+                data = json.loads(row[1])
+            except (TypeError, ValueError):
+                continue
+            cid = data.get("conversation_id")
+            if isinstance(cid, str) and cid:
+                conv_to_binding[cid] = row[0]
+                conv_to_binding[cid.split("sidebar.conversation.", 1)[-1]] = row[0]
+    active_statuses = {"running", "generating", "attention"}
+    prev_statuses = sidebar_state.setdefault("prev_status", {})
+    dispatched_running = sidebar_state.setdefault("dispatched_running", set())
+    cooldowns = sidebar_state.setdefault("cooldowns", {})
+    for entry in entries:
+        raw_id = str(entry.get("id") or "")
+        canon_id = raw_id.split("sidebar.conversation.", 1)[-1]
+        binding = conv_to_binding.get(raw_id) or conv_to_binding.get(canon_id)
+        if not binding:
+            continue
+        sb_status = str(entry.get("status") or "")
+        prev = prev_statuses.get(binding)
+        prev_statuses[binding] = sb_status
+        is_active = sb_status in active_statuses
+        was_active = prev in active_statuses
+        if not is_active:
+            dispatched_running.discard(binding)
+        if now < cooldowns.get(binding, 0.0):
+            continue
+        try:
+            st = acp_mod.t3_status(binding)
+        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
+            continue
+        if st.get("running"):
+            continue
+        if sb_status == "attention" and st.get("t3_status") in {"failed", "error"}:
+            dispatched_running.add(binding)
+            continue
+        thread = acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
+        if is_active and binding not in dispatched_running:
+            dispatched_running.add(binding)
+            cooldowns[binding] = now + 45.0
+            try:
+                acp_mod.run_t3_cli("thread", "send", thread, "/sync")
+                acp_mod.log_auto_sync(
+                    f"sidebar_reconcile dispatched /sync for active {binding} (gemini={sb_status}, t3={st.get('t3_status')})"
+                )
+            except (OSError, subprocess.SubprocessError) as err:
+                acp_mod.log_auto_sync(f"sidebar_reconcile send failed for {binding}: {err}")
+        elif was_active and not is_active:
+            cooldowns[binding] = now + 20.0
+            try:
+                outcome = acp_mod.watch_once(binding)
+                if outcome in {"changed", "detached_dispatched"}:
+                    acp_mod.log_auto_sync(f"sidebar_reconcile synced settled {binding} ({outcome})")
+            except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
+                acp_mod.log_auto_sync(f"sidebar_reconcile settle check failed for {binding}: {err}")
+
+
+def run_watch_daemon(*, acp_mod):
+    server.SUPPORT.mkdir(parents=True, exist_ok=True)
+    lock_path = server.SUPPORT / "watch-daemon.lock"
+    watch_paths = acp_mod._hot_reload_watch_paths()
+    watch_baseline = acp_mod._hot_reload_snapshot(watch_paths)
+    should_hot_reload = False
+    with lock_path.open("a") as lock:
+        acquired = False
+        for _ in range(15):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                time.sleep(0.2)
+        if not acquired:
+            return 0
+
+        stop_event = threading.Event()
+        previous_term = signal.getsignal(signal.SIGTERM)
+        previous_int = signal.getsignal(signal.SIGINT)
+
+        def request_stop(_signum, _frame):
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
+        previous_errors = {}
+        error_streaks = {}
+        sidebar_state = {}
+        last_sidebar_reconcile = 0.0
+        try:
+            acp_mod.log_auto_sync(f"Watch daemon started pid={os.getpid()}")
+            while not stop_event.is_set():
+                if acp_mod._hot_reload_changed(watch_paths, watch_baseline) and acp_mod._hot_reload_syntax_ok(watch_paths):
+                    acp_mod.log_auto_sync(f"Watch daemon hot-reloading pid={os.getpid()}")
+                    should_hot_reload = True
+                    break
+                now = time.time()
+                if not acp_mod.remote_mode() and now - last_sidebar_reconcile >= 5.0:
+                    last_sidebar_reconcile = now
+                    with contextlib.suppress(Exception):
+                        acp_mod.reconcile_sidebar_bindings(sidebar_state, now)
+                watches = acp_mod.list_watches()
+                if not watches and acp_mod.remote_mode():
+                    acp_mod.log_auto_sync("Watch daemon exiting: no active watches")
+                    return 0
+                now = time.time()
+                earliest_next = now + 5.0
+                for entry in watches:
+                    if stop_event.is_set():
+                        break
+                    binding = entry["binding_id"]
+                    mode = entry["mode"]
+                    if now < entry["next_check_at"]:
+                        earliest_next = min(earliest_next, entry["next_check_at"])
+                        continue
+                    try:
+                        if mode == "detached":
+                            status = acp_mod.t3_status(binding)
+                            with server.read_journal() as db:
+                                pending_reply = acp_mod.detached_task(db, binding) if db is not None else None
+                            if not status["running"] and pending_reply is None:
+                                acp_mod.remove_watch(binding)
+                                previous_errors.pop(binding, None)
+                                error_streaks.pop(binding, None)
+                                continue
+                            outcome = acp_mod.watch_once(binding)
+                            next_at = time.time() + (5.0 if outcome == "busy_yield" else 3.0)
+                            acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
+                            earliest_next = min(earliest_next, next_at)
+                        else:
+                            outcome = acp_mod.watch_once(binding)
+                            now_after = time.time()
+                            if outcome == "busy_yield":
+                                next_at = now_after + 5.0
+                                acp_mod.update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
+                            elif outcome == "changed":
+                                next_at = now_after + 8.0
+                                acp_mod.update_watch_schedule(
+                                    binding, checked_at=now_after, changed_at=now_after, next_check_at=next_at
+                                )
+                            else:
+                                baseline = entry["last_changed_at"] or entry["created_at"]
+                                idle = max(0.0, now_after - baseline)
+                                next_at = now_after + acp_mod.manual_backoff_seconds(idle)
+                                acp_mod.update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
+                            earliest_next = min(earliest_next, next_at)
+                        previous_errors.pop(binding, None)
+                        error_streaks.pop(binding, None)
+                    except ValueError as error:
+                        detail = str(error)
+                        if mode == "detached" and "Import this binding" in detail:
+                            acp_mod.remove_watch(binding)
+                            previous_errors.pop(binding, None)
+                            error_streaks.pop(binding, None)
+                            continue
+                        if previous_errors.get(binding) != detail:
+                            acp_mod.log_auto_sync(f"{binding}: {detail}")
+                            previous_errors[binding] = detail
+                        next_at = time.time() + 60.0
+                        with contextlib.suppress(OSError, RuntimeError, sqlite3.Error):
+                            acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
+                        earliest_next = min(earliest_next, next_at)
+                    except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
+                        detail = str(error)
+                        streak = error_streaks.get(binding, 0) + 1
+                        error_streaks[binding] = streak
+                        if previous_errors.get(binding) != detail:
+                            acp_mod.log_auto_sync(f"{binding}: {detail}")
+                            previous_errors[binding] = detail
+                        if "Accessibility" in detail or "accessibility_required" in detail:
+                            backoff = min(300.0, 60.0 * streak)
+                        elif "bridge is busy" in detail.lower():
+                            backoff = min(60.0, 10.0 * streak)
+                        else:
+                            backoff = min(120.0, 15.0 * streak)
+                        next_at = time.time() + backoff
+                        with contextlib.suppress(OSError, RuntimeError, sqlite3.Error):
+                            acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
+                        earliest_next = min(earliest_next, next_at)
+                sleep_for = max(0.5, min(5.0, earliest_next - time.time()))
+                stop_event.wait(sleep_for)
+            if not should_hot_reload:
+                acp_mod.log_auto_sync("Watch daemon stopped")
+                return 0
+        finally:
+            signal.signal(signal.SIGTERM, previous_term)
+            signal.signal(signal.SIGINT, previous_int)
+    if should_hot_reload:
+        acp_mod._execv_self()
+    return 0

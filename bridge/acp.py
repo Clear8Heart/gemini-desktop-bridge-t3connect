@@ -29,8 +29,10 @@ except Exception:  # noqa: BLE001 - 缺模块不影响桥本身
     local_tools = None
 from urllib.parse import quote, unquote, urlsplit
 
+import acp_context
 import acp_errors
 import acp_skills
+import acp_watch
 import host_adapter
 import server
 import t3_adapter
@@ -226,36 +228,9 @@ def wait_to_poll(task_id, deadline, cancelled, interval=2):
     )
 
 
-def unwrap_t3_prompt(message):
-    if message.startswith(("<t3_code_instructions>", "<t3_code_orchestration_instructions>")):
-        wrapped = re.search(r"\n<user_request>\n(.*)\n</user_request>(?:\n<|$)", message, re.DOTALL)
-        if wrapped:
-            return wrapped[1]
-    return message
-
-
-def user_prompt(message, session=None):
-    _, message = split_handoff(unwrap_t3_prompt(message), session)
-    message = unwrap_t3_prompt(message)
-    return re.sub(
-        r'^\[T3 Code: (?:this message came through T3 Code\'s tools, not from the user typing in this chat'
-        r'|the agent in T3 thread "[^"\n]+" sent this message, not the user)\.\]\n\n',
-        "", message, count=1,
-    )
-
-
-def split_handoff(message, session):
-    if session and message.startswith("Context handoff ("):
-        context, separator, body = message.rpartition("\n\nUser message:\n")
-        threads = {THREAD_PREFIX + session, os.environ.get("T3CODE_THREAD_ID")} - {None, ""}
-        if separator and any(
-            f"Provider context handoff. Thread: {thread}." in context
-            or re.search(rf"(?m)^Provider context handoff\. Thread: {re.escape(thread)}$", context)
-            or f't3_thread_read({{threadId:"{thread}"' in context
-            for thread in threads
-        ):
-            return context, body
-    return "", message
+unwrap_t3_prompt = acp_context.unwrap_t3_prompt
+user_prompt = acp_context.user_prompt
+split_handoff = acp_context.split_handoff
 
 
 def t3_userdata():
@@ -494,437 +469,56 @@ def handoff_diffs(matches, threads):
     )
 
 
-def _is_own_provider_thread(provider_thread, session, threads, has_prior_turns):
-    """Return True if a T3 historical item came from this same Gemini Desktop session."""
-    if not provider_thread:
-        return False
-    thread = THREAD_PREFIX + session
-    own = {
-        thread,
-        "provider-" + thread,
-        f"provider-thread:provider:acpRegistry:native-thread:{session}",
-        f"thread:provider:acpRegistry:native-thread:{session}",
-    }
-    if provider_thread in own:
-        return True
-    if has_prior_turns and provider_thread.startswith("provider-thread:provider:acpRegistry:"):
-        marker = ":native-thread:pending%3Arun%3Athread%3A"
-        idx = provider_thread.find(marker)
-        if idx >= 0:
-            rest = provider_thread[idx + len(marker):]
-            tid = rest.split("%3A", 1)[0]
-            if tid and tid in threads:
-                return True
-    return False
+_is_own_provider_thread = acp_context._is_own_provider_thread
+local_resource = acp_context.local_resource
+prompt_attachments = acp_context.prompt_attachments
+HANDOFF_DIR_NAME = acp_context.HANDOFF_DIR_NAME
+_git_dir_for = acp_context._git_dir_for
+_ensure_git_info_exclude = acp_context._ensure_git_info_exclude
+handoff_pack_path = acp_context.handoff_pack_path
+_is_tool_result_user_message = acp_context._is_tool_result_user_message
+_strip_tool_call_blocks = acp_context._strip_tool_call_blocks
 
 
 def handoff_history(context, session):
-    matches = list(HISTORY_ITEM.finditer(context))
-    if not matches:
-        return [], []
-    has_prior_turns = False
-    with server.read_journal() as db:
-        if db is not None:
-            has_prior_turns = db.execute(
-                "SELECT 1 FROM task WHERE json_extract(item, '$.binding_id')=? AND "
-                "(json_extract(item, '$.status')='completed' OR json_extract(item, '$.turn_observed')=1) LIMIT 1",
-                (session,),
-            ).fetchone() is not None
-        sent = {
-            item_id
-            for (encoded,) in db.execute(
-                "SELECT item FROM task WHERE json_extract(item, '$.binding_id')=? AND "
-                "(json_extract(item, '$.status')='completed' OR json_extract(item, '$.turn_observed')=1) "
-                "AND json_type(item, '$.handoff_items')='array'", (session,)
-            )
-            for item_id in json.loads(encoded)["handoff_items"]
-        } if db is not None else set()
-    items = []
-    paragraphs = []
-    thread = THREAD_PREFIX + session
-    resolved_tid = None if remote_mode() else resolve_t3_thread_id(session, persist=False)
-    threads = {thread, os.environ.get("T3CODE_THREAD_ID"), resolved_tid} - {None, ""}
-    pending = [
-        match for match in matches
-        if match[3] not in sent and not _is_own_provider_thread(match[4], session, threads, has_prior_turns)
-    ]
-    diffs = handoff_diffs(pending, threads)
-    diff_bytes = 0
-    for index, match in enumerate(matches):
-        kind, _, item_id, provider_thread = match.groups()
-        if (item_id in sent
-                or _is_own_provider_thread(provider_thread, session, threads, has_prior_turns)
-                or kind not in HISTORY_LABELS):
-            continue
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(context)
-        content = context[match.end():end].strip()
-        if kind == "user_message":
-            content = user_prompt(content)
-        if kind == "file_change" and (diff := diffs.get(item_id)):
-            length = len(diff.encode("utf-8"))
-            if diff_bytes + length <= HANDOFF_DIFF_BYTES:
-                fence = "`" * max(3, max((len(run) + 1 for run in re.findall(r"`+", diff)), default=3))
-                content += f"\n\n{fence}diff\n{diff.rstrip()}\n{fence}"
-                diff_bytes += length
-        if content:
-            items.append(item_id)
-            paragraphs.append(f"### {HISTORY_LABELS[kind]}\n\n{content}")
-            sent.add(item_id)
-    omitted = re.search(r"(?m)^Selected \d+ intact items; omitted ([1-9]\d*) items\.", context[:matches[0].start()])
-    if omitted and paragraphs:
-        paragraphs.append(f"T3 Code omitted {omitted[1]} historical items from this handoff.")
-    return items, paragraphs
-
-
-def local_resource(uri):
-    if not isinstance(uri, str):
-        raise ValueError("The ACP resource is missing its URI.")
-    parsed = urlsplit(uri)
-    path = Path(unquote(parsed.path))
-    if parsed.scheme == "file" and parsed.netloc in {"", "localhost"} and path.is_absolute():
-        return path
-    return None
-
-
-def prompt_attachments(parts, staging):
-    files = []
-    references = []
-
-    def ensure_staging_directory():
-        staging.mkdir(parents=True, exist_ok=True)
-        if staging.is_symlink() or not staging.is_dir():
-            raise ValueError("The ACP attachment staging path is not a directory.")
-
-    def attachment_name(raw_name, fallback):
-        if not isinstance(raw_name, str) or not raw_name or "\0" in raw_name:
-            return fallback
-        leaf = Path(raw_name).name
-        if not leaf or leaf in {".", ".."} or leaf.startswith("."):
-            return fallback
-        return leaf
-
-    for part in parts:
-        kind = part.get("type")
-        if kind == "text" and isinstance(part.get("text"), str):
-            continue
-        if kind == "resource_link":
-            uri = part.get("uri")
-            if not isinstance(uri, str):
-                raise ValueError("The ACP resource is missing its URI.")
-            path = local_resource(uri)
-            if path is None:
-                references.append(uri)
-                continue
-            if not path.is_file():
-                raise ValueError(f"The ACP attachment is unavailable on this Mac: {path.name}")
-            files.append(str(path.resolve()))
-            continue
-        if kind == "resource" and isinstance(part.get("resource"), dict):
-            resource = part["resource"]
-            uri = resource.get("uri")
-            path = local_resource(uri) if uri is not None else None
-            raw_name = resource.get("name")
-            if not isinstance(raw_name, str) or not raw_name:
-                raw_name = path.name if path else Path(unquote(urlsplit(uri).path)).name if isinstance(uri, str) else ""
-            text = resource.get("text")
-            blob = resource.get("blob")
-            if isinstance(text, str):
-                data = text.encode("utf-8")
-            elif isinstance(blob, str) and len(blob) <= 4 * ((MAX_EMBEDDED_BYTES + 2) // 3):
-                data = base64.b64decode(blob, validate=True)
-            else:
-                raise ValueError("The ACP attachment has no supported embedded content.")
-            if len(data) > MAX_EMBEDDED_BYTES:
-                raise ValueError("The embedded ACP attachment exceeds 10 MiB.")
-            name = attachment_name(
-                raw_name,
-                "resource.txt" if isinstance(text, str) else "resource.bin",
-            )
-            ensure_staging_directory()
-            folder = staging / str(len(files))
-            if folder.exists() or folder.is_symlink():
-                raise ValueError("The ACP attachment staging path is not empty.")
-            folder.mkdir(exist_ok=False)
-            path = folder / name
-            with path.open("xb") as output:
-                output.write(data)
-            files.append(str(path))
-            continue
-        raise ValueError(f"Gemini Desktop ACP does not support the {kind!r} prompt block.")
-    return list(dict.fromkeys(files)), references
+    return acp_context.handoff_history(context, session, acp_mod=sys.modules[__name__])
 
 
 def t3_saved_attachments(message, files):
-    if remote_mode():
-        return message
-    if not T3_ATTACHMENT.search(message):
-        return message
-    def attach(match):
-        path = Path(match["path"]).resolve()
-        if not path.is_file():
-            return match[0]
-        resolved = str(path)
-        if resolved not in files:
-            if len(files) >= server.FILES["maxItems"]:
-                return match[0]
-            files.append(resolved)
-        if path.suffix.lower() == ".zip":
-            return f'ZIP attachment "{match["name"]}" on this Mac: {resolved}'
-        return ""
-
-    return T3_ATTACHMENT.sub(attach, message).rstrip()
-
-
-HANDOFF_DIR_NAME = ".gemini-handoff"
-
-
-def _git_dir_for(directory):
-    """Return the .git metadata directory for a git repo or worktree, or None."""
-    try:
-        current = Path(directory).resolve()
-    except OSError:
-        return None
-    if current.is_file():
-        current = current.parent
-    for candidate in (current, *current.parents):
-        dot_git = candidate / ".git"
-        if dot_git.is_dir():
-            return dot_git
-        if dot_git.is_file():
-            try:
-                first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
-                if first.startswith("gitdir:"):
-                    target = Path(first[len("gitdir:"):].strip())
-                    if not target.is_absolute():
-                        target = (candidate / target).resolve()
-                    if target.is_dir():
-                        commondir_file = target / "commondir"
-                        if commondir_file.is_file():
-                            common_raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
-                            if common_raw:
-                                common = Path(common_raw)
-                                if not common.is_absolute():
-                                    common = (target / common).resolve()
-                                if common.is_dir():
-                                    return common
-                        return target
-            except (OSError, IndexError):
-                return None
-    return None
-
-
-def _ensure_git_info_exclude(git_dir, entry=HANDOFF_DIR_NAME + "/"):
-    """Idempotently add entry to .git/info/exclude without modifying tracked .gitignore."""
-    try:
-        info_dir = Path(git_dir) / "info"
-        info_dir.mkdir(parents=True, exist_ok=True)
-        exclude = info_dir / "exclude"
-        existing = exclude.read_text(encoding="utf-8", errors="replace").splitlines() if exclude.is_file() else []
-        if any(line.strip() in {entry, entry.rstrip("/")} for line in existing):
-            return True
-        prefix = "" if not existing or (exclude.is_file() and exclude.read_text(encoding="utf-8", errors="replace").endswith("\n")) else "\n"
-        with exclude.open("a", encoding="utf-8") as handle:
-            handle.write(f"{prefix}{entry}\n")
-        return True
-    except OSError:
-        return False
-
-
-def handoff_pack_path(staging, *, cwd, path_folder, task_id):
-    """Place handoff inside <cwd>/.gemini-handoff/<task_id>/ (hidden via .git/info/exclude) when inside shared folder."""
-    fallback = Path(staging) / "t3-code-handoff.md"
-    if not cwd or not path_folder:
-        return fallback
-    try:
-        cwd_path = Path(cwd).resolve()
-        shared_path = Path(path_folder).resolve()
-        if not cwd_path.is_dir() or not cwd_path.is_relative_to(shared_path):
-            return fallback
-    except (OSError, ValueError):
-        return fallback
-    git_dir = _git_dir_for(cwd_path)
-    if git_dir is None or not _ensure_git_info_exclude(git_dir):
-        return fallback
-    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(task_id or "handoff")).strip("-") or "handoff"
-    return cwd_path / HANDOFF_DIR_NAME / safe_id / "t3-code-handoff.md"
+    return acp_context.t3_saved_attachments(message, files, remote=remote_mode())
 
 
 def _handoff_source_thread(context, session):
-    """Extract originating T3 Code threadId (and optional environmentId) for MCP fallback."""
-    thread_id = ""
-    env_id = ""
-    if context:
-        m_call = re.search(r"t3_thread_read\(\{([^}]*)\}\)", context)
-        if m_call:
-            m_tid = re.search(r'threadId\s*:\s*"([^"]+)"', m_call.group(1))
-            if m_tid:
-                thread_id = m_tid.group(1).strip()
-            m_env = re.search(r'environmentId\s*:\s*"([^"]+)"', m_call.group(1))
-            if m_env:
-                env_id = m_env.group(1).strip()
-        if not thread_id:
-            m_hdr = re.search(r"(?m)^Provider context handoff\.\s+Thread:\s+(\S+?)\.?\s*$", context)
-            if m_hdr:
-                thread_id = m_hdr.group(1).strip()
-    if not thread_id:
-        thread_id = (os.environ.get("T3CODE_THREAD_ID") or "").strip()
-    if not thread_id and session and not remote_mode():
-        thread_id = (resolve_t3_thread_id(session, persist=False) or "").strip()
-    if not thread_id:
-        return None
-    ref = {"threadId": thread_id}
-    if env_id:
-        ref["environmentId"] = env_id
-    return ref
+    return acp_context._handoff_source_thread(context, session, acp_mod=sys.modules[__name__])
 
 
 def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None):
-    if len(files) > server.FILES["maxItems"]:
-        raise ValueError("An ACP prompt cannot contain more than 10 attachments.")
-    if not message.strip() and not files and not references:
-        raise ValueError("Gemini Desktop ACP requires a text or attachment prompt.")
-    if "\0" in message or len(message) > server.MAX_MESSAGE_CHARS:
-        raise ValueError(f"Gemini request exceeds {server.MAX_MESSAGE_CHARS} characters or contains NUL.")
-    if compact and not files:
-        if cwd:
-            location = "T3 client only" if remote_mode() else "Gemini host"
-            prefix = f"{server.BRIDGE_FILE_HEADER_COMPACT.rstrip()} | cwd ({location}): {json.dumps(cwd, ensure_ascii=False)}\n"
-        else:
-            prefix = server.BRIDGE_FILE_HEADER_COMPACT
-    else:
-        prefix = server.bridge_file_prefix(files)
-        if cwd:
-            location = "T3 client only" if remote_mode() else "Gemini host"
-            prefix += f"cwd ({location}): {json.dumps(cwd, ensure_ascii=False)}\n"
-    if references:
-        prefix += "Referenced resources:\n" + "\n".join(references) + "\n"
-    message = expand_t3_thread_references(
+    return acp_context.bridge_prompt(
         message,
-        reserved_chars=len(prefix) + 1,
-        local_terminal=not remote_mode(),
+        files,
+        references,
+        history,
+        cwd,
+        staging,
+        compact=compact,
+        handoff_thread=handoff_thread,
+        acp_mod=sys.modules[__name__],
     )
-    if not message.strip():
-        message = "Use the provided resources as context."
-
-    def stage_text(name, content):
-        staging.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if staging.is_symlink() or not staging.is_dir():
-            raise ValueError("The ACP attachment staging path is not a directory.")
-        path = staging / name
-        with path.open("x", encoding="utf-8") as output:
-            output.write(content)
-        return json.dumps(str(path), ensure_ascii=False)
-
-    if history:
-        thread_tag = ""
-        if isinstance(handoff_thread, dict) and handoff_thread.get("threadId"):
-            tid = handoff_thread["threadId"]
-            mcp_args = json.dumps(handoff_thread, ensure_ascii=False, separators=(",", ":"))
-            thread_tag = f" [T3 Thread: {tid}; mcp=t3_thread_read({mcp_args})]"
-        handoff = f"Historical context from T3 Code{thread_tag}:\n\n" + "\n\n".join(history)
-        if len(prefix) + len(handoff) + len(message) + len("\n\nCurrent request:\n") + 1 <= server.MAX_MESSAGE_CHARS:
-            prefix += handoff + "\n\nCurrent request:\n"
-        else:
-            pack = stage_text("t3-code-handoff.md", handoff)
-            if thread_tag:
-                prefix += (
-                    f"Read historical context with terminal.read_file from {pack}{thread_tag} "
-                    "(if the file is unreadable, read this thread via T3 MCP).\nCurrent request:\n"
-                )
-            else:
-                prefix += f"Read historical context with terminal.read_file from {pack}.\nCurrent request:\n"
-    if len(prefix) + len(message) + 1 > server.MAX_MESSAGE_CHARS:
-        request = stage_text("t3-request.txt", message)
-        message = f"Read the current user request with terminal.read_file from {request}."
-    if len(prefix) + len(message) + 1 > server.MAX_MESSAGE_CHARS:
-        raise ValueError("The resource paths exceed the Gemini prompt limit.")
-    return prefix.rstrip() + "\n" + message
-
-
-def _is_tool_result_user_message(message):
-    if not isinstance(message, dict) or message.get("role") != "user":
-        return False
-    text = (message.get("markdown") or message.get("text") or "").strip()
-    return text.startswith("<tool_result ") or text.startswith("<tool_result>")
-
-
-def _strip_tool_call_blocks(text: str) -> str:
-    cleaned = re.sub(r"(?s)(`{3,4})tool_call\b.*?\1", "", text, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?s)<tool_call>.*?</tool_call>", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"(?m)^\s*(?:TOOL_CALL|tool_call)\s*:\s*\{.*\}\s*$", "", cleaned)
-    return cleaned.strip()
 
 
 def _is_internal_tool_message(message, next_message=None):
-    """Identify intermediate tool-loop messages (<tool_result> / tool_call) that must not be synced to chat."""
-    if not isinstance(message, dict):
-        return False
-    role = message.get("role")
-    text = (message.get("markdown") or message.get("text") or "").strip()
-    if not text:
-        return False
-    if role == "user":
-        return _is_tool_result_user_message(message)
-    if role == "assistant":
-        has_tool_call = False
-        if local_tools is not None:
-            try:
-                if local_tools.parse_tool_calls(text):
-                    has_tool_call = True
-                else:
-                    detector = getattr(local_tools, "detect_malformed_tool_call", None)
-                    if callable(detector) and detector(text):
-                        has_tool_call = True
-            except Exception:  # noqa: BLE001
-                pass
-        if not has_tool_call and re.search(r"(?m)^\s*(?:`{3,4}tool_call\b|<tool_call>\s*\{)", text, re.IGNORECASE):
-            has_tool_call = True
-        if not has_tool_call:
-            return False
-        if _is_tool_result_user_message(next_message):
-            return True
-        return len(_strip_tool_call_blocks(text)) < 20
-    return False
+    return acp_context._is_internal_tool_message(message, next_message, local_tools_mod=local_tools)
 
 
 def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
-    previous_text = map(server.message_identity, previous)
-    current_text = map(server.message_identity, messages)
-    offset = next((index for index, (old, new) in enumerate(zip(previous_text, current_text)) if old != new), len(previous))
-    delivered_turns = {
-        (task.get("prompt_text") or task.get("acp_first_prompt"), task.get("prior_matches", task.get("cached_prior_matches", 0)),
-         task.get("reply"), task.get("reply_to_native_prompt"))
-        for (encoded,) in db.execute(
-            "SELECT item FROM task WHERE id LIKE 'acp-%' AND json_extract(item, '$.binding_id')=? "
-            "AND json_extract(item, '$.acp_delivered')=1", (session,)
-        )
-        for task in [json.loads(encoded)]
-    }
-    observed = {}
-    skip = set()
-    for index, message in enumerate(messages):
-        if message["role"] != "user":
-            continue
-        text = message["text"]
-        count = observed.get(text, 0)
-        observed[text] = count + 1
-        if index + 1 < len(messages) and messages[index + 1]["role"] == "assistant":
-            if (text, count, messages[index + 1]["text"], None) in delivered_turns:
-                skip.update((index, index + 1))
-        elif (index + 2 < len(messages) and messages[index + 1]["role"] == "user"
-              and messages[index + 2]["role"] == "assistant"):
-            if (text, count, messages[index + 2]["text"], messages[index + 1]["text"]) in delivered_turns:
-                skip.update((index, index + 1, index + 2))
-    if recovered_tail and skip:
-        offset = max(offset, max(skip) + 1)
-    return [
-        message for index, message in enumerate(messages)
-        if index >= offset and index not in skip
-        and not _is_internal_tool_message(
-            message,
-            messages[index + 1] if index + 1 < len(messages) else None,
-        )
-    ]
+    return acp_context.unsynced_messages(
+        db,
+        session,
+        previous,
+        messages,
+        recovered_tail=recovered_tail,
+        local_tools_mod=local_tools,
+    )
 
 
 def _pid_alive(pid):
@@ -4104,171 +3698,51 @@ def run():
 
 
 def watch_daemon_plist():
-    return Path.home() / "Library/LaunchAgents" / f"{WATCH_LABEL}.plist"
+    return acp_watch.watch_daemon_plist()
 
 
 def watch_path(session):
-    return Path.home() / "Library/LaunchAgents" / f"local.gemini-desktop-bridge.sync.{session}.plist"
+    return acp_watch.watch_path(session)
 
 
 def is_watched(session):
-    if watch_path(session).exists():
-        return True
-    try:
-        with server.read_journal() as db:
-            if db is not None:
-                row = db.execute("SELECT 1 FROM watch WHERE binding_id=?", (session,)).fetchone()
-                return row is not None
-    except sqlite3.Error:
-        pass
-    return False
+    return acp_watch.is_watched(session, acp_mod=sys.modules[__name__])
 
 
 def add_watch(session, mode="manual"):
-    if not BINDING_ID.fullmatch(session):
-        raise ValueError("Use the binding ID printed by --bind.")
-    if mode not in {"manual", "detached"}:
-        raise ValueError(f"Unsupported watch mode: {mode}")
-    now = time.time()
-    with server.journal(wait_seconds=4) as db, db:
-        db.execute(
-            "INSERT INTO watch (binding_id, mode, created_at, last_checked_at, last_changed_at, next_check_at) "
-            "VALUES (?, ?, ?, 0, ?, 0) "
-            "ON CONFLICT(binding_id) DO UPDATE SET "
-            "mode = CASE WHEN watch.mode = 'manual' THEN 'manual' ELSE excluded.mode END, "
-            "next_check_at = 0",
-            (session, mode, now, now),
-        )
+    return acp_watch.add_watch(session, mode=mode, acp_mod=sys.modules[__name__])
 
 
 def remove_watch(session):
-    if not BINDING_ID.fullmatch(session):
-        raise ValueError("Use the binding ID printed by --bind.")
-    removed = False
-    with server.journal(wait_seconds=4) as db, db:
-        cursor = db.execute("DELETE FROM watch WHERE binding_id=?", (session,))
-        removed = cursor.rowcount > 0
-    legacy = watch_path(session)
-    if legacy.exists() or legacy.is_symlink():
-        label = "local.gemini-desktop-bridge.sync." + session
-        domain = f"gui/{os.getuid()}"
-        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{label}"], capture_output=True)
-        with contextlib.suppress(OSError):
-            legacy.unlink()
-        removed = True
-    return removed
+    return acp_watch.remove_watch(session, acp_mod=sys.modules[__name__])
 
 
 def list_watches():
-    try:
-        with server.read_journal() as db:
-            if db is None:
-                return []
-            rows = db.execute(
-                "SELECT binding_id, mode, created_at, last_checked_at, last_changed_at, next_check_at "
-                "FROM watch ORDER BY next_check_at ASC, created_at ASC"
-            ).fetchall()
-    except sqlite3.Error:
-        return []
-    return [
-        {
-            "binding_id": row[0],
-            "mode": row[1],
-            "created_at": row[2],
-            "last_checked_at": row[3],
-            "last_changed_at": row[4],
-            "next_check_at": row[5],
-        }
-        for row in rows
-    ]
+    return acp_watch.list_watches()
 
 
 def manual_backoff_seconds(idle_seconds):
-    if idle_seconds < 60:
-        return 8
-    if idle_seconds < 300:
-        return 15
-    if idle_seconds < 900:
-        return 30
-    return 60
+    return acp_watch.manual_backoff_seconds(idle_seconds)
 
 
 def rotate_auto_sync_log(path):
-    try:
-        if path.stat().st_size > AUTO_SYNC_LOG_MAX_BYTES:
-            rotated = path.with_name(path.name + ".1")
-            with contextlib.suppress(OSError):
-                rotated.unlink()
-            path.replace(rotated)
-    except OSError:
-        pass
+    return acp_watch.rotate_auto_sync_log(path)
 
 
 def log_auto_sync(message):
-    server.SUPPORT.mkdir(parents=True, exist_ok=True)
-    log_file = server.SUPPORT / "auto-sync.log"
-    rotate_auto_sync_log(log_file)
-    stamp = datetime.now(timezone.utc).isoformat()
-    try:
-        with log_file.open("a", encoding="utf-8") as fh:
-            fh.write(f"[{stamp}] {message}\n")
-    except OSError:
-        print(message, file=sys.stderr)
+    return acp_watch.log_auto_sync(message)
 
 
 def ensure_watch_daemon():
-    plist = watch_daemon_plist()
-    plist.parent.mkdir(parents=True, exist_ok=True)
-    server.SUPPORT.mkdir(parents=True, exist_ok=True)
-    data = plistlib.dumps({
-        "Label": WATCH_LABEL,
-        "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--watch-daemon"],
-        "RunAtLoad": True,
-        "KeepAlive": {"SuccessfulExit": False},
-        "StandardErrorPath": str(server.SUPPORT / "auto-sync.stderr.log"),
-    })
-    changed = not plist.is_file() or plist.read_bytes() != data
-    if changed:
-        pending = plist.with_suffix(".plist.tmp")
-        pending.write_bytes(data)
-        pending.replace(plist)
-    domain = f"gui/{os.getuid()}"
-    loaded = subprocess.run(["/bin/launchctl", "print", f"{domain}/{WATCH_LABEL}"], capture_output=True).returncode == 0
-    if loaded and changed:
-        subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{WATCH_LABEL}"], capture_output=True)
-        loaded = False
-    if not loaded:
-        subprocess.run(["/bin/launchctl", "bootstrap", domain, str(plist)], check=True)
-    else:
-        subprocess.run(["/bin/launchctl", "kickstart", f"{domain}/{WATCH_LABEL}"], capture_output=True)
+    return acp_watch.ensure_watch_daemon(acp_mod=sys.modules[__name__])
 
 
 def stop_watch_daemon_if_empty():
-    if list_watches():
-        return
-    plist = watch_daemon_plist()
-    domain = f"gui/{os.getuid()}"
-    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{WATCH_LABEL}"], capture_output=True)
-    with contextlib.suppress(OSError):
-        plist.unlink()
+    return acp_watch.stop_watch_daemon_if_empty(acp_mod=sys.modules[__name__])
 
 
 def watch(action, session):
-    if remote_mode() and not os.environ.get("GEMINI_BRIDGE_REMOTE_URL", "").strip():
-        raise ValueError("Automatic T3 sync in remote mode requires GEMINI_BRIDGE_REMOTE_URL, or use /sync in the ACP session.")
-    if not BINDING_ID.fullmatch(session):
-        raise ValueError("Use the binding ID printed by --bind.")
-    if action == "--unwatch":
-        if not remove_watch(session):
-            raise ValueError(f"Auto-sync is not enabled for {session}.")
-        stop_watch_daemon_if_empty()
-        return
-    if action == "--watch":
-        t3_status(session)
-        add_watch(session, mode="manual")
-        ensure_watch_daemon()
-        return
-    watch_once(session)
+    return acp_watch.watch(action, session, acp_mod=sys.modules[__name__])
 
 
 def get_host_adapter():
@@ -4323,14 +3797,7 @@ def t3_status(session):
 
 
 def watch_once(session):
-    if not remote_mode() and _bridge_locks_busy():
-        return "busy_yield"
-    with (server.SUPPORT / (session + ".sync.lock")).open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return "busy_yield"
-        return sync_if_changed(session)
+    return acp_watch.watch_once(session, acp_mod=sys.modules[__name__])
 
 
 def fallback_t3_cli():
@@ -4342,309 +3809,19 @@ def run_t3_cli(*args, timeout=12):
 
 
 def sync_if_changed(session):
-    status_info = t3_status(session)
-    if status_info["running"]:
-        return "busy"
-    thread = resolve_t3_thread_id(session) or (THREAD_PREFIX + session)
-    if remote_mode():
-        import urllib.error
-        try:
-            remote_info = _remote_api_get(f"/v1/sessions/{session}")
-        except urllib.error.HTTPError as error:
-            if error.code == 404:
-                return "idle"
-            raise
-        if remote_info is None:
-            raise ValueError("Automatic T3 sync in remote mode requires GEMINI_BRIDGE_REMOTE_URL, or use /sync in the ACP session.")
-        latest = remote_info.get("latest_task") or {}
-        if latest.get("status") == "completed" and not latest.get("acp_delivered"):
-            if not t3_status(session)["running"]:
-                run_t3_cli("thread", "send", thread, f"/sync {latest['task_id']}")
-                return "detached_dispatched"
-        if latest.get("status") in TRACKING_STATES:
-            return "detached_waiting"
-        if remote_info.get("unsynced_count", 0) > 0 and remote_info.get("last_role") == "assistant":
-            if not t3_status(session)["running"]:
-                run_t3_cli("thread", "send", thread, "/sync")
-                return "changed"
-        return "idle"
-    with server.read_journal() as db:
-        pending_reply = detached_task(db, session) if db is not None else None
-        latest = latest_acp_task(db, session)
-        if latest and latest["status"] == "not_submitted":
-            return "idle"
-    if pending_reply:
-        task_id = pending_reply["task_id"]
-        if server.daemon_socket_path().exists():
-            ping = server.daemon_ping(timeout=1.0)
-            if isinstance(ping, dict) and (
-                (ping.get("queued") or 0) >= 3 or (ping.get("ax_backoff_s") or 0) > 0
-            ):
-                return "detached_waiting"
-        observed = server.get_result(task_id, use_watch_snapshot=True)
-        if observed["status"] == "completed" and not t3_status(session)["running"]:
-            run_t3_cli("thread", "send", thread, f"/sync {task_id}")
-            return "detached_dispatched"
-        if observed["status"] in server.TERMINAL | {"timed_out"}:
-            with server.journal(wait_seconds=4) as db:
-                task = server.read_task(db, task_id)
-                if task and task.get("acp_track_detached"):
-                    task.pop("acp_track_detached", None)
-                    server.save(db, task)
-        else:
-            return "detached_waiting"
-    if server.daemon_socket_path().exists():
-        ping = server.daemon_ping(timeout=1.0)
-        if isinstance(ping, dict) and (
-            (ping.get("queued") or 0) >= 3 or (ping.get("ax_backoff_s") or 0) > 0
-        ):
-            return "busy"
-    item = server.read_conversation(session, follow_sidebar=True, budget=server.BOUND_READ_SECONDS, wait_seconds=4)
-    with server.journal(wait_seconds=4) as db:
-        stored = server.binding(db, session)
-        messages = stored["messages"]
-        changed = (item["status"] == "ready" and "sync_cursor" in stored and messages != stored["sync_cursor"]
-                   and messages and messages[-1]["role"] == "assistant")
-        if changed and not unsynced_messages(db, session, stored["sync_cursor"], messages,
-                                             recovered_tail=stored.get("sync_tail_recovered", False)):
-            stored["sync_cursor"] = messages
-            stored.pop("sync_tail_recovered", None)
-            server.save_conversation(db, stored)
-            changed = False
-        if not changed and item["status"] in {"accessibility_required", "helper_timeout", "helper_launch_failed"}:
-            raise RuntimeError(item.get("detail") or item["status"])
-    if changed:
-        run_t3_cli("thread", "send", thread, "/sync")
-        return "changed"
-    return "idle"
+    return acp_watch.sync_if_changed(session, acp_mod=sys.modules[__name__])
 
 
 def update_watch_schedule(session, *, checked_at, next_check_at, changed_at=None):
-    with server.journal(wait_seconds=4) as db, db:
-        if changed_at is not None:
-            db.execute(
-                "UPDATE watch SET last_checked_at=?, last_changed_at=?, next_check_at=? WHERE binding_id=?",
-                (checked_at, changed_at, next_check_at, session),
-            )
-        else:
-            db.execute(
-                "UPDATE watch SET last_checked_at=?, next_check_at=? WHERE binding_id=?",
-                (checked_at, next_check_at, session),
-            )
+    return acp_watch.update_watch_schedule(session, checked_at=checked_at, next_check_at=next_check_at, changed_at=changed_at)
 
 
 def reconcile_sidebar_bindings(sidebar_state, now):
-    """Compare Bridge Daemon sidebar-status with T3 Code native thread status for all visible bound conversations.
-
-    Dispatches `t3 thread send <thread> /sync` once per Gemini running/attention episode (so T3 enters
-    native in_progress/waiting state) and once upon transitioning from running/attention to settled
-    (so completed replies are delivered even if the user detached earlier).
-    """
-    if remote_mode() or not server.daemon_socket_path().exists():
-        return
-    if _bridge_locks_busy():
-        return
-    sb = server.invoke_daemon("sidebar-status", 2)
-    if not isinstance(sb, dict) or sb.get("status") != "ready":
-        return
-    if (sb.get("queued") or 0) >= 3 or (sb.get("ax_backoff_s") or 0) > 0:
-        return
-    entries = sb.get("entries") or []
-    if not entries:
-        return
-    conv_to_binding = {}
-    with server.read_journal() as db:
-        if db is None:
-            return
-        rows = db.execute("SELECT id, item FROM conversation").fetchall()
-        for row in rows:
-            try:
-                data = json.loads(row[1])
-            except (TypeError, ValueError):
-                continue
-            cid = data.get("conversation_id")
-            if isinstance(cid, str) and cid:
-                conv_to_binding[cid] = row[0]
-                conv_to_binding[cid.split("sidebar.conversation.", 1)[-1]] = row[0]
-    active_statuses = {"running", "generating", "attention"}
-    prev_statuses = sidebar_state.setdefault("prev_status", {})
-    dispatched_running = sidebar_state.setdefault("dispatched_running", set())
-    cooldowns = sidebar_state.setdefault("cooldowns", {})
-    for entry in entries:
-        raw_id = str(entry.get("id") or "")
-        canon_id = raw_id.split("sidebar.conversation.", 1)[-1]
-        binding = conv_to_binding.get(raw_id) or conv_to_binding.get(canon_id)
-        if not binding:
-            continue
-        sb_status = str(entry.get("status") or "")
-        prev = prev_statuses.get(binding)
-        prev_statuses[binding] = sb_status
-        is_active = sb_status in active_statuses
-        was_active = prev in active_statuses
-        if not is_active:
-            dispatched_running.discard(binding)
-        if now < cooldowns.get(binding, 0.0):
-            continue
-        try:
-            st = t3_status(binding)
-        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
-            continue
-        if st.get("running"):
-            continue
-        if sb_status == "attention" and st.get("t3_status") in {"failed", "error"}:
-            dispatched_running.add(binding)
-            continue
-        thread = resolve_t3_thread_id(binding, persist=False) or (THREAD_PREFIX + binding)
-        if is_active and binding not in dispatched_running:
-            dispatched_running.add(binding)
-            cooldowns[binding] = now + 45.0
-            try:
-                run_t3_cli("thread", "send", thread, "/sync")
-                log_auto_sync(f"sidebar_reconcile dispatched /sync for active {binding} (gemini={sb_status}, t3={st.get('t3_status')})")
-            except (OSError, subprocess.SubprocessError) as err:
-                log_auto_sync(f"sidebar_reconcile send failed for {binding}: {err}")
-        elif was_active and not is_active:
-            cooldowns[binding] = now + 20.0
-            try:
-                outcome = watch_once(binding)
-                if outcome in {"changed", "detached_dispatched"}:
-                    log_auto_sync(f"sidebar_reconcile synced settled {binding} ({outcome})")
-            except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
-                log_auto_sync(f"sidebar_reconcile settle check failed for {binding}: {err}")
+    return acp_watch.reconcile_sidebar_bindings(sidebar_state, now, acp_mod=sys.modules[__name__])
 
 
 def run_watch_daemon():
-    server.SUPPORT.mkdir(parents=True, exist_ok=True)
-    lock_path = server.SUPPORT / "watch-daemon.lock"
-    watch_paths = _hot_reload_watch_paths()
-    watch_baseline = _hot_reload_snapshot(watch_paths)
-    should_hot_reload = False
-    with lock_path.open("a") as lock:
-        acquired = False
-        for _ in range(15):
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except BlockingIOError:
-                time.sleep(0.2)
-        if not acquired:
-            return 0
-
-        stop_event = threading.Event()
-        previous_term = signal.getsignal(signal.SIGTERM)
-        previous_int = signal.getsignal(signal.SIGINT)
-
-        def request_stop(_signum, _frame):
-            stop_event.set()
-
-        signal.signal(signal.SIGTERM, request_stop)
-        signal.signal(signal.SIGINT, request_stop)
-        previous_errors = {}
-        error_streaks = {}
-        sidebar_state = {}
-        last_sidebar_reconcile = 0.0
-        try:
-            log_auto_sync(f"Watch daemon started pid={os.getpid()}")
-            while not stop_event.is_set():
-                if _hot_reload_changed(watch_paths, watch_baseline) and _hot_reload_syntax_ok(watch_paths):
-                    log_auto_sync(f"Watch daemon hot-reloading pid={os.getpid()}")
-                    should_hot_reload = True
-                    break
-                now = time.time()
-                if not remote_mode() and now - last_sidebar_reconcile >= 5.0:
-                    last_sidebar_reconcile = now
-                    with contextlib.suppress(Exception):
-                        reconcile_sidebar_bindings(sidebar_state, now)
-                watches = list_watches()
-                if not watches and remote_mode():
-                    log_auto_sync("Watch daemon exiting: no active watches")
-                    return 0
-                now = time.time()
-                earliest_next = now + 5.0
-                for entry in watches:
-                    if stop_event.is_set():
-                        break
-                    binding = entry["binding_id"]
-                    mode = entry["mode"]
-                    if now < entry["next_check_at"]:
-                        earliest_next = min(earliest_next, entry["next_check_at"])
-                        continue
-                    try:
-                        if mode == "detached":
-                            status = t3_status(binding)
-                            with server.read_journal() as db:
-                                pending_reply = detached_task(db, binding) if db is not None else None
-                            if not status["running"] and pending_reply is None:
-                                remove_watch(binding)
-                                previous_errors.pop(binding, None)
-                                error_streaks.pop(binding, None)
-                                continue
-                            outcome = watch_once(binding)
-                            next_at = time.time() + (5.0 if outcome == "busy_yield" else 3.0)
-                            update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
-                            earliest_next = min(earliest_next, next_at)
-                        else:
-                            outcome = watch_once(binding)
-                            now_after = time.time()
-                            if outcome == "busy_yield":
-                                next_at = now_after + 5.0
-                                update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
-                            elif outcome == "changed":
-                                next_at = now_after + 8.0
-                                update_watch_schedule(
-                                    binding, checked_at=now_after, changed_at=now_after, next_check_at=next_at
-                                )
-                            else:
-                                baseline = entry["last_changed_at"] or entry["created_at"]
-                                idle = max(0.0, now_after - baseline)
-                                next_at = now_after + manual_backoff_seconds(idle)
-                                update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
-                            earliest_next = min(earliest_next, next_at)
-                        previous_errors.pop(binding, None)
-                        error_streaks.pop(binding, None)
-                    except ValueError as error:
-                        detail = str(error)
-                        if mode == "detached" and "Import this binding" in detail:
-                            remove_watch(binding)
-                            previous_errors.pop(binding, None)
-                            error_streaks.pop(binding, None)
-                            continue
-                        if previous_errors.get(binding) != detail:
-                            log_auto_sync(f"{binding}: {detail}")
-                            previous_errors[binding] = detail
-                        next_at = time.time() + 60.0
-                        with contextlib.suppress(OSError, RuntimeError, sqlite3.Error):
-                            update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
-                        earliest_next = min(earliest_next, next_at)
-                    except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
-                        detail = str(error)
-                        streak = error_streaks.get(binding, 0) + 1
-                        error_streaks[binding] = streak
-                        if previous_errors.get(binding) != detail:
-                            log_auto_sync(f"{binding}: {detail}")
-                            previous_errors[binding] = detail
-                        if "Accessibility" in detail or "accessibility_required" in detail:
-                            backoff = min(300.0, 60.0 * streak)
-                        elif "bridge is busy" in detail.lower():
-                            backoff = min(60.0, 10.0 * streak)
-                        else:
-                            backoff = min(120.0, 15.0 * streak)
-                        next_at = time.time() + backoff
-                        with contextlib.suppress(OSError, RuntimeError, sqlite3.Error):
-                            update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
-                        earliest_next = min(earliest_next, next_at)
-                sleep_for = max(0.5, min(5.0, earliest_next - time.time()))
-                stop_event.wait(sleep_for)
-            if not should_hot_reload:
-                log_auto_sync("Watch daemon stopped")
-                return 0
-        finally:
-            signal.signal(signal.SIGTERM, previous_term)
-            signal.signal(signal.SIGINT, previous_int)
-    if should_hot_reload:
-        _execv_self()
-    return 0
+    return acp_watch.run_watch_daemon(acp_mod=sys.modules[__name__])
 
 
 if __name__ == "__main__":
