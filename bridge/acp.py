@@ -247,7 +247,7 @@ BUSY_RETRY_SECONDS = 90
 BUSY_DETAIL = "Gemini Desktop is busy with another task."
 MAX_TOOL_ITERATIONS = None
 TOOL_OUTPUT_LIMIT = 12000
-CHAT_TOOL_LOOP = os.environ.get("GEMINI_BRIDGE_CHAT_TOOL_LOOP", "1") != "0"
+CHAT_TOOL_LOOP = os.environ.get("GEMINI_BRIDGE_CHAT_TOOL_LOOP", "0") == "1"
 
 
 def clamp_tool_output(text, limit=TOOL_OUTPUT_LIMIT):
@@ -2392,7 +2392,7 @@ class Agent:
                     return "最新 Gemini 回复正在投递中，请稍后再试 `/sync`。"
                 pending_reply = latest
         if pending_reply:
-            return self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit)
+            return self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit, acp_session=acp_session)
         if latest and latest["status"] == "not_submitted" and not (latest.get("prompt_text") or latest.get("acp_first_prompt")):
             return self.report_failure(session, latest["task_id"], emit)
         title = (stored_snapshot or {}).get("title")
@@ -2431,7 +2431,7 @@ class Agent:
         live_title = live.get("title") or title
         if live_status == "running":
             if latest and latest["status"] in TRACKING_STATES:
-                return self.sync_task(session, latest["task_id"], cancelled, emit=emit)
+                return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
             return self._track_live_running_conversation(
                 session, cancelled, emit=emit, acp_session=acp_session, title=live_title
             )
@@ -2484,7 +2484,7 @@ class Agent:
             return "当前 Gemini 任务没有新的可读消息。"
         return "" if emit else reply
 
-    def sync_retry(self, session, cancelled, *, pending=None, emit=None):
+    def sync_retry(self, session, cancelled, *, pending=None, emit=None, acp_session=None):
         with server.read_journal() as db:
             latest = latest_acp_task(db, session if session else pending, pending=not bool(session))
             try:
@@ -2542,14 +2542,9 @@ class Agent:
         live_title = live.get("title") or title
         if live_status == "running":
             if latest["status"] in TRACKING_STATES:
-                return self.sync_task(session, latest["task_id"], cancelled, emit=emit)
-            return self._format_sync_diagnostic_zh(
-                title=live_title,
-                task_id=latest.get("task_id"),
-                live_status="running",
-                landed=self._prompt_landed_in_history(latest, live_messages),
-                tail_preview=self._tail_preview_from_messages(live_messages),
-                next_cmd="Gemini 正在运行中，已阻止重复发送。请稍后发 `/sync` 拉取结果。",
+                return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
+            return self._track_live_running_conversation(
+                session, cancelled, emit=emit, acp_session=acp_session, title=live_title
             )
         landed = self._prompt_landed_in_history(latest, live_messages)
         if landed is True and self._has_reply_after_prompt(latest, live_messages):
@@ -2919,7 +2914,7 @@ class Agent:
             server.save(db, item)
         return "" if emit else text
 
-    def sync_task(self, session, task_id, cancelled, *, pending=None, emit=None):
+    def sync_task(self, session, task_id, cancelled, *, pending=None, emit=None, acp_session=None):
         with server.journal(wait_seconds=UI_QUEUE_SECONDS) as db:
             item = server.read_task(db, task_id)
             if not item or not (
@@ -2929,6 +2924,10 @@ class Agent:
                 raise ValueError("该任务 ID 不属于当前 Gemini 会话。")
             if cancelled.is_set():
                 return None
+            prev_status = item.get("status")
+            server.normalize_failed_reply(item)
+            if item.get("status") != prev_status:
+                server.save(db, item)
             if item.get("acp_delivered"):
                 return "这条 Gemini 回复已经投递过了。"
             if item["status"] == "completed":
@@ -2975,7 +2974,7 @@ class Agent:
                     )
                 if live["status"] == "running":
                     return self._track_live_running_conversation(
-                        session, cancelled, emit=emit, title=live.get("title")
+                        session, cancelled, emit=emit, acp_session=acp_session, title=live.get("title")
                     )
                 landed = self._prompt_landed_in_history(item, live.get("messages"))
                 if landed is True:
@@ -3031,13 +3030,8 @@ class Agent:
                 )
             live_messages = live.get("messages") or []
             if live["status"] == "running":
-                return self._format_sync_diagnostic_zh(
-                    title=live.get("title"),
-                    task_id=task_id,
-                    live_status="running",
-                    landed=self._prompt_landed_in_history(item, live_messages),
-                    tail_preview=self._tail_preview_from_messages(live_messages),
-                    next_cmd="Gemini 正在运行中，未重复发送。请稍后发 `/sync` 拉取结果。",
+                return self._track_live_running_conversation(
+                    session, cancelled, emit=emit, acp_session=acp_session, title=live.get("title")
                 )
             landed = self._prompt_landed_in_history(item, live_messages)
             if landed is False:
@@ -3439,7 +3433,10 @@ class Agent:
                     self.text(session, "assistant", text)
 
                 if restart_task:
-                    reply = self.sync_task(binding, restart_task, cancelled, pending=None if binding else pending, emit=emit)
+                    reply = self.sync_task(
+                        binding, restart_task, cancelled,
+                        pending=None if binding else pending, emit=emit, acp_session=session,
+                    )
                 else:
                     cmd, payload = sync_parsed
                     if cmd == "status":
@@ -3450,9 +3447,15 @@ class Agent:
                         count, raw = payload
                         reply = self.sync_tail(binding, count=count, raw=raw, pending=pending)
                     elif cmd == "retry":
-                        reply = self.sync_retry(binding, cancelled, pending=None if binding else pending, emit=emit)
+                        reply = self.sync_retry(
+                            binding, cancelled, pending=None if binding else pending,
+                            emit=emit, acp_session=session,
+                        )
                     elif cmd == "task":
-                        reply = self.sync_task(binding, payload, cancelled, pending=None if binding else pending, emit=emit)
+                        reply = self.sync_task(
+                            binding, payload, cancelled, pending=None if binding else pending,
+                            emit=emit, acp_session=session,
+                        )
                     elif binding:
                         reply = self.sync(binding, cancelled, emit=emit, acp_session=session)
                     else:
@@ -3460,7 +3463,10 @@ class Agent:
                             first = latest_acp_task(db, pending, pending=True)
                         if not first:
                             raise ValueError("请先发送首条消息创建 Gemini 任务后再使用 /sync。")
-                        reply = self.sync_task(None, first["task_id"], cancelled, pending=pending, emit=emit)
+                        reply = self.sync_task(
+                            None, first["task_id"], cancelled, pending=pending,
+                            emit=emit, acp_session=session,
+                        )
                 if reply:
                     emit(reply)
                 self.result(request_id, {"stopReason": "cancelled" if reply is None else "end_turn"})
@@ -3484,18 +3490,19 @@ class Agent:
                 message, files, references, history, cwd, staging,
                 compact=is_followup, handoff_thread=handoff_ref,
             )
-            # 文字协议：首轮注入精简规则，续轮仅 1 行提醒，避免每轮刷屏
+            # 本机工具引导：默认走原生 terminal / task MCP；首轮完整提示，续轮 1 行提醒
             tools_cwd = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
             preamble = ""
             if local_tools is not None and cwd:
                 try:
-                    preamble = local_tools.preamble(tools_cwd, compact=is_followup)
+                    preamble = local_tools.preamble(tools_cwd, compact=is_followup, text_protocol=CHAT_TOOL_LOOP)
                 except Exception:  # noqa: BLE001 - 引导失败不该拖垮这一轮
                     preamble = ""
             if preamble:
                 if len(preamble) + len(message) > server.MAX_MESSAGE_CHARS:
-                    keep = max(0, server.MAX_MESSAGE_CHARS - len(preamble))
-                    message = message[len(message) - keep:] if keep else ""
+                    notice = "\n...[消息过长，尾部已截断]"
+                    keep = max(0, server.MAX_MESSAGE_CHARS - len(preamble) - len(notice))
+                    message = (message[:keep].rstrip() + notice) if keep else ""
                 message = preamble + message
             model, effort = self.selection(context_session)
             args = {"task_id": task_id, "message": message, "timeout_seconds": server.MAX_TRACKING_SECONDS}
@@ -4368,9 +4375,9 @@ def watch(action, session):
 def t3_status(session):
     if not BINDING_ID.fullmatch(session):
         raise ValueError("Use the binding ID printed by --bind.")
-    database = t3_userdata() / "statev2.sqlite"
-    if remote_mode() and not database.is_file():
+    if remote_mode():
         return {"binding_id": session, "t3_status": "remote", "running": False, "auto_sync": False}
+    database = t3_userdata() / "statev2.sqlite"
     thread = resolve_t3_thread_id(session)
     if database.is_file():
         try:
