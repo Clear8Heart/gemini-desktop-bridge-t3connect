@@ -316,9 +316,46 @@ def register_executor(fn) -> None:
     _EXECUTOR = fn
 
 TASK_DESCRIPTION = (
-    "执行本机预先登记的任务。只能从清单中选择一个任务（task）与一个目标（target），"
-    "不接受自由文本命令。需要新操作时先在任务登记表中登记，再由本机重载。"
+    "执行本机登记任务（task）。可选常规任务或 sh.exec（通过 body 传入 UTF-8 base64 编码的命令，"
+    "长命令可续片 body2~body4，可选 timeout 秒）。"
 )
+
+
+def _arg_schema(rule: dict, reg: dict) -> dict | None:
+    kind = rule.get("type", "enum_from")
+    hint = str(rule.get("hint") or "")
+    if kind == "enum_from":
+        pool = sorted((reg.get(rule.get("pool") or "targets") or {}).keys())
+        if not pool:
+            return None
+        return {"type": "string", "enum": pool, "description": hint or "登记表中的目标 key"}
+    if kind == "enum":
+        values = list(rule.get("values") or [])
+        if not values:
+            return None
+        return {"type": "string", "enum": values, "description": hint or "枚举值"}
+    if kind == "int":
+        prop: dict = {"type": "integer", "description": hint or "整数"}
+        if "min" in rule:
+            prop["minimum"] = int(rule["min"])
+        if "max" in rule:
+            prop["maximum"] = int(rule["max"])
+        return prop
+    if kind == "b64":
+        return {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9+/=_-]*$",
+            "description": hint or "UTF-8 base64 编码载荷",
+        }
+    if kind == "path":
+        return {"type": "string", "pattern": "^[A-Za-z0-9_@./\\-]{1,400}$", "description": hint or "路径"}
+    if kind == "pkg":
+        return {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+){0,6}$",
+            "description": hint or "包名",
+        }
+    return None
 
 
 def tools() -> list[dict]:
@@ -346,6 +383,15 @@ def tools() -> list[dict]:
         schema["properties"]["target"] = {
             "type": "string", "enum": target_keys, "description": "登记表中的目标 key",
         }
+    # 按登记表声明补齐所有任务参数（如 sh.exec 的 body/body2~4/timeout、dev.adb_shell_ro 的 op、remote.info 的 host）
+    for tid in task_ids:
+        spec = reg["tasks"].get(tid) or {}
+        for arg_name, rule in (spec.get("args") or {}).items():
+            if arg_name in schema["properties"] or not isinstance(rule, dict):
+                continue
+            prop = _arg_schema(rule, reg)
+            if prop is not None:
+                schema["properties"][arg_name] = prop
     entries: list[dict] = []
     # 空 enum 不是合法取值域，宁可不暴露 task，也不要让客户端解析 schema 失败
     if task_ids:
@@ -550,13 +596,14 @@ def audit() -> int:
     print("== tools/list schema 实检 ==")
     for tool in tools():
         for prop, rule in (tool.get("inputSchema", {}).get("properties") or {}).items():
-            if rule.get("type") == "string" and "enum" not in rule:
+            if rule.get("type") == "string" and "enum" not in rule and "pattern" not in rule:
                 if tool["name"] in SAFE_TOOLS:
-                    continue  # 只读文件工具保留（没有执行面）
-                print(f"  ✗ {tool['name']}.{prop} 是无枚举字符串")
+                    continue  # 文件工具保留
+                print(f"  ✗ {tool['name']}.{prop} 是无约束字符串")
                 problems.append(tool["name"] + "." + prop)
         if tool["name"] == "task":
-            print(f"  ✓ task.task enum 数 = {len(tool['inputSchema']['properties']['task']['enum'])}")
+            props = sorted((tool["inputSchema"].get("properties") or {}).keys())
+            print(f"  ✓ task.task enum 数 = {len(tool['inputSchema']['properties']['task']['enum'])}，参数 = {props}")
     return 1 if (problems or banned_hits) else 0
 
 
@@ -795,8 +842,9 @@ def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
                          ensure_ascii=False, separators=(",", ":"))
     if compact:
         return (
-            "[本机工具] 沿用首轮规则：调用工具时请用 ```tool_call 代码块包裹 JSON"
-            "（写代码文件推荐用 write_file 的 content_b64 参数）。\n"
+            "[本机工具] 沿用首轮规则：用 ```tool_call 代码块包裹 JSON；"
+            "执行本机命令用 task(task=\"sh.exec\", body=\"<UTF-8 base64>\")；"
+            "写代码文件优先用 write_file 的 content_b64 参数。\n"
         )
     try:
         registry = load_registry()
@@ -814,6 +862,7 @@ def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
         "```",
         f"task(任务:{'/'.join(task_ids) if task_ids else '无'}; "
         f"目标:{'/'.join(targets) if targets else '无'})",
+        "- 执行本机 shell 命令（如 node --check、测试、CLI）请调用 task：{\"name\":\"task\",\"arguments\":{\"task\":\"sh.exec\",\"body\":\"<命令的UTF-8 base64>\"}}（长命令可拆 body2~body4，可选 timeout 秒）",
         "read_file | write_file(支持 content 或 content_b64，写代码/大文件优先 content_b64) | list_directory | search_files（限主目录与 /tmp）",
     ]
     return "\n".join(lines) + "\n"
