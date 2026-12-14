@@ -195,7 +195,7 @@ class SyncRedesignTests(unittest.TestCase):
         self.assertIn("旧回复", result)
         self.assertNotIn("Check Gemini before retrying", result)
 
-    # 6. Max 1 auto-resend cap per /sync call
+    # 6. Bounded auto-resend cap per /sync call (1 transient retry on retryable codes; 0 retries on non-retryable)
     def test_max_one_auto_resend_per_sync(self):
         binding = self._seed_binding(messages=[])
         with server.journal() as db:
@@ -212,11 +212,19 @@ class SyncRedesignTests(unittest.TestCase):
 
         live_snapshot = {"binding_id": binding, "title": "测试任务", "status": "ready", "messages": []}
         agent = acp.Agent()
+        # Non-retryable code: strictly 1 attempt
         with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
-             mock.patch.object(server, "call", return_value={"status": "not_submitted", "code": "window_unavailable", "detail": "Window missing"}) as submit_mock:
+             mock.patch.object(server, "call", return_value={"status": "not_submitted", "code": "login_required", "detail": "Login required"}) as submit_mock:
             result = agent.sync(binding, threading.Event())
-
         self.assertEqual(submit_mock.call_count, 1)
+        self.assertIn("/sync retry", result)
+
+        # Transient retryable code: bounded at 2 attempts (1 initial + 1 retry)
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+             mock.patch.object(server, "call", return_value={"status": "not_submitted", "code": "window_unavailable", "detail": "Window missing"}) as submit_mock, \
+             mock.patch("threading.Event.wait", return_value=False):
+            result = agent.sync(binding, threading.Event())
+        self.assertEqual(submit_mock.call_count, 2)
         self.assertIn("/sync retry", result)
 
     # 7. /sync retry guardrails: never resends if already completed; delivers reply instead

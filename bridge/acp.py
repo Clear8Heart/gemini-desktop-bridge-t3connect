@@ -2293,7 +2293,15 @@ class Agent:
                     queue_bound=bool(binding),
                 )
                 last_submit_err = None
-                if submitted.get("status") not in {"busy", "not_submitted"} or submit_attempt == 1:
+                retryable = (
+                    submitted.get("status") == "busy"
+                    or (
+                        submitted.get("status") == "not_submitted"
+                        and not submitted.get("may_have_submitted")
+                        and submitted.get("code") in RETRYABLE_NOT_SUBMITTED_CODES
+                    )
+                )
+                if not retryable or submit_attempt == 1:
                     break
             except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
                 last_submit_err = err

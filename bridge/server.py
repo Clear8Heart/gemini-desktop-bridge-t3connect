@@ -1909,15 +1909,22 @@ def _mcp_gate_block_reason(state, now, expect_custom_mcp):
 
 
 def wait_for_mcp_registration_ready(cancelled=None):
-    """Wait briefly before submit if Gemini RemoteControl is mid-registration, recovering from iRPC 14, or in cold start."""
+    """Wait briefly before submit if BridgeDaemon is backing off/restarting or Gemini RemoteControl is in cold start."""
     expect_custom = _has_custom_local_mcp_servers()
-    state = _read_gemini_mcp_gate_state()
-    now = time.time()
-    reason = _mcp_gate_block_reason(state, now, expect_custom)
+
+    def current_reason():
+        if daemon_socket_path().exists():
+            probe = bridge_gate.probe_daemon_readiness(daemon_ping)
+            if probe.get("block_reason"):
+                return probe["block_reason"]
+        state = _read_gemini_mcp_gate_state()
+        return _mcp_gate_block_reason(state, time.time(), expect_custom)
+
+    reason = current_reason()
     if not reason:
         return 0
     started = time.monotonic()
-    if reason == "register_in_flight":
+    if reason in {"register_in_flight", "daemon_restarting", "daemon_ax_backoff"}:
         max_wait = 6.0
     elif reason == "post_relaunch_cooldown" or reason.startswith("cold_start_"):
         max_wait = 20.0
@@ -1929,8 +1936,7 @@ def wait_for_mcp_registration_ready(cancelled=None):
         if cancelled is not None and cancelled.is_set():
             break
         time.sleep(0.4)
-        state = _read_gemini_mcp_gate_state()
-        reason = _mcp_gate_block_reason(state, time.time(), expect_custom)
+        reason = current_reason()
         if not reason:
             break
         last_reason = reason

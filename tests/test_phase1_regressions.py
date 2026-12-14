@@ -100,6 +100,50 @@ class Phase1RegressionTests(unittest.TestCase):
                 "cold_start_50_tools",
             )
 
+    def test_bridge_gate_uds_probe_and_incremental_log_cursor(self):
+        import bridge_gate
+
+        bridge_gate.reset_caches()
+        self.assertEqual(
+            bridge_gate.probe_daemon_readiness(lambda timeout=0.8: {"status": "ready", "ax_backoff_s": 0, "queued": 1}),
+            {"daemon_alive": True, "block_reason": None, "queued": 1},
+        )
+        self.assertEqual(
+            bridge_gate.probe_daemon_readiness(lambda timeout=0.8: {"status": "ready", "ax_backoff_s": 2.5}),
+            {"daemon_alive": True, "block_reason": "daemon_ax_backoff"},
+        )
+        self.assertEqual(
+            bridge_gate.probe_daemon_readiness(lambda timeout=0.8: {"status": "daemon_restarting"}),
+            {"daemon_alive": True, "block_reason": "daemon_restarting"},
+        )
+        self.assertEqual(
+            bridge_gate.probe_daemon_readiness(lambda timeout=0.8: None),
+            {"daemon_alive": False, "block_reason": None},
+        )
+
+        logs_dir = Path(self.tmp.name) / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_file = logs_dir / "diagnostic-test.log"
+        log_file.write_text(
+            "20261214-060000.000 [RemoteControl] Registering with 52 tools\n",
+            encoding="utf-8",
+        )
+        st1 = bridge_gate.read_gemini_mcp_gate_state(self.support, logs_dir=logs_dir)
+        self.assertEqual(st1["last_reg_tools"], 52)
+        self.assertEqual(st1["last_reg_ok"], 0.0)
+        offset1 = bridge_gate._LOG_CURSOR_CACHE[str(logs_dir)]["offset"]
+        self.assertGreater(offset1, 0)
+
+        # Append registration success: incremental cursor should advance and pick it up
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write("20261214-060002.500 [RemoteControl] Device registered successfully\n")
+        st2 = bridge_gate.read_gemini_mcp_gate_state(self.support, logs_dir=logs_dir)
+        self.assertEqual(st2["last_reg_tools"], 52)
+        self.assertGreater(st2["last_reg_ok"], st2["last_reg_start"])
+        offset2 = bridge_gate._LOG_CURSOR_CACHE[str(logs_dir)]["offset"]
+        self.assertGreater(offset2, offset1)
+        bridge_gate.reset_caches()
+
     def test_preamble_defaults_to_native_mcp_without_tool_call_protocol(self):
         full = policy_shim.preamble("/tmp", compact=False, text_protocol=False)
         compact = policy_shim.preamble("/tmp", compact=True, text_protocol=False)

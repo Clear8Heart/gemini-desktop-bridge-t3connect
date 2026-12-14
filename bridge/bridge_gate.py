@@ -1,4 +1,4 @@
-"""BridgeGate readiness module: UDS daemon health check + dynamic MCP tool-ceiling fallback."""
+"""BridgeGate readiness module: UDS daemon health check + incremental diagnostic log cursor."""
 
 from __future__ import annotations
 
@@ -14,6 +14,47 @@ _DIAG_TS_RE = re.compile(r"^(\d{8}-\d{6}\.\d{3})\s")
 _REG_TOOLS_RE = re.compile(r"\[RemoteControl\] Registering with (\d+) tools")
 _MCP_CUSTOM_SERVERS_CACHE = {"checked_at": 0.0, "has_custom": False}
 _OBSERVED_MAX_TOOLS = 0
+_LOG_CURSOR_CACHE: dict[str, dict] = {}
+
+
+def reset_caches():
+    """Reset in-memory caches (intended for tests)."""
+    global _OBSERVED_MAX_TOOLS
+    _MCP_CUSTOM_SERVERS_CACHE["checked_at"] = 0.0
+    _MCP_CUSTOM_SERVERS_CACHE["has_custom"] = False
+    _OBSERVED_MAX_TOOLS = 0
+    _LOG_CURSOR_CACHE.clear()
+
+
+def probe_daemon_readiness(ping_fn) -> dict:
+    """Query BridgeDaemon over UDS as primary liveness/backpressure signal."""
+    if not callable(ping_fn):
+        return {"daemon_alive": False, "block_reason": None}
+    try:
+        ping = ping_fn(timeout=0.8)
+    except TypeError:
+        try:
+            ping = ping_fn()
+        except Exception:
+            return {"daemon_alive": False, "block_reason": None}
+    except Exception:
+        return {"daemon_alive": False, "block_reason": None}
+    if not isinstance(ping, dict):
+        return {"daemon_alive": False, "block_reason": None}
+    status = str(ping.get("status") or "")
+    if status in {"restarting", "daemon_restarting"}:
+        return {"daemon_alive": True, "block_reason": "daemon_restarting"}
+    ax_backoff = ping.get("ax_backoff_s") or 0
+    try:
+        if float(ax_backoff) > 0:
+            return {"daemon_alive": True, "block_reason": "daemon_ax_backoff"}
+    except (TypeError, ValueError):
+        pass
+    return {
+        "daemon_alive": True,
+        "block_reason": None,
+        "queued": int(ping.get("queued") or 0),
+    }
 
 
 def has_custom_local_mcp_servers():
@@ -38,39 +79,7 @@ def has_custom_local_mcp_servers():
     return has_custom
 
 
-def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = None):
-    global _OBSERVED_MAX_TOOLS
-    target_logs = logs_dir if logs_dir is not None else (Path.home() / "Library/Caches/com.google.GeminiMacOS/Logs")
-    if not target_logs.is_dir():
-        return None
-    latest = None
-    latest_mtime = -1.0
-    try:
-        for entry in target_logs.iterdir():
-            name = entry.name
-            if name.startswith("diagnostic") and name.endswith(".log"):
-                st = entry.stat()
-                if st.st_mtime > latest_mtime:
-                    latest_mtime = st.st_mtime
-                    latest = entry
-    except OSError:
-        return None
-    if latest is None:
-        return None
-    try:
-        with latest.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - DIAG_TAIL_BYTES), os.SEEK_SET)
-            text = fh.read().decode("utf-8", errors="ignore")
-    except OSError:
-        return None
-
-    last_reg_start = 0.0
-    last_reg_tools = None
-    max_reg_tools = None
-    last_reg_ok = 0.0
-    last_err = 0.0
+def _parse_diagnostic_lines(text: str, state: dict) -> None:
     for line in text.splitlines():
         if ("RemoteControl" not in line and "iRPC.Error code=14" not in line
                 and "ToolMentionServiceError" not in line):
@@ -85,16 +94,91 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
             continue
         m_reg = _REG_TOOLS_RE.search(line)
         if m_reg:
-            last_reg_start = ts
-            last_reg_tools = int(m_reg.group(1))
-            if max_reg_tools is None or last_reg_tools > max_reg_tools:
-                max_reg_tools = last_reg_tools
+            state["last_reg_start"] = ts
+            tools = int(m_reg.group(1))
+            state["last_reg_tools"] = tools
+            if state["max_reg_tools"] is None or tools > state["max_reg_tools"]:
+                state["max_reg_tools"] = tools
         elif "[RemoteControl] Device registered successfully" in line:
-            last_reg_ok = ts
+            state["last_reg_ok"] = ts
         elif ("[RemoteControl] RegisterDevice failed:" in line
               or "com.google.iRPC.Error code=14" in line
               or "ToolMentionServiceError" in line):
-            last_err = ts
+            state["last_err"] = ts
+
+
+def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = None):
+    global _OBSERVED_MAX_TOOLS
+    target_logs = logs_dir if logs_dir is not None else (Path.home() / "Library/Caches/com.google.GeminiMacOS/Logs")
+    if not target_logs.is_dir():
+        return None
+    latest = None
+    latest_st = None
+    try:
+        for entry in target_logs.iterdir():
+            name = entry.name
+            if name.startswith("diagnostic") and name.endswith(".log"):
+                st = entry.stat()
+                if latest_st is None or st.st_mtime > latest_st.st_mtime:
+                    latest_st = st
+                    latest = entry
+    except OSError:
+        return None
+    if latest is None or latest_st is None:
+        return None
+
+    cache_key = str(target_logs)
+    cached = _LOG_CURSOR_CACHE.get(cache_key)
+    same_file = (
+        cached is not None
+        and cached.get("path") == str(latest)
+        and cached.get("inode") == latest_st.st_ino
+        and latest_st.st_size >= cached.get("offset", 0)
+    )
+
+    if same_file:
+        parsed = dict(cached["state"])
+        prev_offset = cached["offset"]
+        if latest_st.st_size > prev_offset:
+            try:
+                with latest.open("rb") as fh:
+                    read_start = max(prev_offset, latest_st.st_size - DIAG_TAIL_BYTES)
+                    fh.seek(read_start, os.SEEK_SET)
+                    text = fh.read().decode("utf-8", errors="ignore")
+                    new_offset = fh.tell()
+            except OSError:
+                return None
+            _parse_diagnostic_lines(text, parsed)
+            _LOG_CURSOR_CACHE[cache_key] = {
+                "path": str(latest),
+                "inode": latest_st.st_ino,
+                "offset": new_offset,
+                "state": dict(parsed),
+            }
+    else:
+        parsed = {
+            "last_reg_start": 0.0,
+            "last_reg_tools": None,
+            "max_reg_tools": None,
+            "last_reg_ok": 0.0,
+            "last_err": 0.0,
+        }
+        try:
+            with latest.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - DIAG_TAIL_BYTES), os.SEEK_SET)
+                text = fh.read().decode("utf-8", errors="ignore")
+                new_offset = fh.tell()
+        except OSError:
+            return None
+        _parse_diagnostic_lines(text, parsed)
+        _LOG_CURSOR_CACHE[cache_key] = {
+            "path": str(latest),
+            "inode": latest_st.st_ino,
+            "offset": new_offset,
+            "state": dict(parsed),
+        }
 
     last_relaunch_at = 0.0
     wd_state = support_dir / "watchdog-state.json"
@@ -105,16 +189,17 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
         except Exception:
             last_relaunch_at = 0.0
 
+    max_reg_tools = parsed["max_reg_tools"]
     if max_reg_tools is not None and max_reg_tools > _OBSERVED_MAX_TOOLS:
         _OBSERVED_MAX_TOOLS = max_reg_tools
     observed_max = max(_OBSERVED_MAX_TOOLS, max_reg_tools or 0) or None
 
     return {
-        "last_reg_start": last_reg_start,
-        "last_reg_tools": last_reg_tools,
+        "last_reg_start": parsed["last_reg_start"],
+        "last_reg_tools": parsed["last_reg_tools"],
         "max_reg_tools": observed_max,
-        "last_reg_ok": last_reg_ok,
-        "last_err": last_err,
+        "last_reg_ok": parsed["last_reg_ok"],
+        "last_err": parsed["last_err"],
         "last_relaunch_at": last_relaunch_at,
     }
 
