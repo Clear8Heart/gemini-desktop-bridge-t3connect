@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 import json
 import os
 from pathlib import Path
@@ -290,36 +294,143 @@ def handoff_diffs(matches, threads, *, remote=False, userdata=None, max_bytes=HA
     }
 
 
-def save_t3_acp_mcp_context(support_dir: Path, state_path: Path, t3_cli=DEFAULT_T3_CLI):
-    """Persist active T3 Code ACP MCP credentials (0600) so t3-sudo can invoke request_secret."""
-    endpoint = os.environ.get("T3_ACP_MCP_ENDPOINT", "").strip()
-    authorization = os.environ.get("T3_ACP_MCP_AUTHORIZATION", "").strip()
+T3_MCP_SESSION_MAX_AGE_SECONDS = 24 * 3600
+T3_MCP_MAX_SESSIONS = 16
+
+
+def _local_environment_id() -> str:
+    root = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
+    try:
+        return (root / "userdata" / "environment-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def save_t3_acp_mcp_context(
+    support_dir: Path,
+    state_path: Path,
+    t3_cli=DEFAULT_T3_CLI,
+    *,
+    override=None,
+    thread_id=None,
+):
+    """Persist active T3 Code ACP MCP credentials (0600) for t3-sudo and the T3 MCP bridge."""
+    override_dict = override if isinstance(override, dict) else {}
+    endpoint = str(override_dict.get("endpoint") or os.environ.get("T3_ACP_MCP_ENDPOINT") or "").strip()
+    authorization = str(override_dict.get("authorization") or os.environ.get("T3_ACP_MCP_AUTHORIZATION") or "").strip()
     if not endpoint or not authorization:
         return
-    payload = {
+
+    now = time.time()
+    source = str(override_dict.get("source") or ("remote_meta" if override_dict.get("endpoint") else "local"))
+    resolved_thread = str(
+        thread_id or override_dict.get("thread_id") or os.environ.get("T3CODE_THREAD_ID") or ""
+    ).strip()
+    resolved_env = str(
+        override_dict.get("environment_id") or ("" if source == "remote_meta" else _local_environment_id())
+    ).strip()
+
+    entry = {
         "endpoint": endpoint,
         "authorization": authorization,
-        "cli_path": os.environ.get("T3CODE_CLI_PATH") or str(t3_cli),
-        "node_path": os.environ.get("T3_ACP_MCP_NODE") or "",
-        "entrypoint": os.environ.get("T3_ACP_MCP_ENTRYPOINT") or "",
         "pid": os.getpid(),
-        "updated_at": time.time(),
+        "thread_id": resolved_thread,
+        "environment_id": resolved_env,
+        "source": source,
+        "updated_at": now,
     }
+
     try:
         support_dir.mkdir(parents=True, exist_ok=True)
-        tmp = state_path.with_name(f".t3-acp-mcp.{os.getpid()}.tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        lock_path = state_path.with_name(".t3-acp-mcp.lock")
+        lock_fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh)
-        except Exception:
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            existing_sessions = []
             try:
-                tmp.unlink()
-            except OSError:
+                prev = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(prev, dict):
+                    raw_sessions = prev.get("sessions")
+                    if isinstance(raw_sessions, list):
+                        existing_sessions.extend(s for s in raw_sessions if isinstance(s, dict))
+                    if prev.get("endpoint") and prev.get("authorization"):
+                        existing_sessions.append({
+                            "endpoint": prev.get("endpoint"),
+                            "authorization": prev.get("authorization"),
+                            "pid": prev.get("pid"),
+                            "thread_id": prev.get("thread_id") or "",
+                            "environment_id": prev.get("environment_id") or "",
+                            "source": prev.get("source") or "local",
+                            "updated_at": prev.get("updated_at") or 0,
+                        })
+            except (OSError, ValueError):
                 pass
-            raise
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, state_path)
+
+            deduped = {}
+            for item in [*existing_sessions, entry]:
+                ep = str(item.get("endpoint") or "").strip()
+                auth = str(item.get("authorization") or "").strip()
+                if not ep or not auth:
+                    continue
+                ts = float(item.get("updated_at") or 0)
+                if ts and now - ts > T3_MCP_SESSION_MAX_AGE_SECONDS:
+                    continue
+                key = (ep, auth)
+                prev_item = deduped.get(key)
+                if prev_item is None or ts >= float(prev_item.get("updated_at") or 0):
+                    deduped[key] = {
+                        "endpoint": ep,
+                        "authorization": auth,
+                        "pid": item.get("pid"),
+                        "thread_id": str(item.get("thread_id") or (prev_item or {}).get("thread_id") or "").strip(),
+                        "environment_id": str(
+                            item.get("environment_id") or (prev_item or {}).get("environment_id") or ""
+                        ).strip(),
+                        "source": str(item.get("source") or (prev_item or {}).get("source") or "local"),
+                        "updated_at": ts or now,
+                    }
+
+            merged = sorted(
+                deduped.values(),
+                key=lambda item: float(item.get("updated_at") or 0),
+                reverse=True,
+            )[:T3_MCP_MAX_SESSIONS]
+
+            payload = {
+                "endpoint": endpoint,
+                "authorization": authorization,
+                "cli_path": os.environ.get("T3CODE_CLI_PATH") or str(t3_cli),
+                "node_path": os.environ.get("T3_ACP_MCP_NODE") or "",
+                "entrypoint": os.environ.get("T3_ACP_MCP_ENTRYPOINT") or "",
+                "pid": os.getpid(),
+                "thread_id": resolved_thread,
+                "environment_id": resolved_env,
+                "source": source,
+                "updated_at": now,
+                "sessions": merged,
+            }
+
+            tmp = state_path.with_name(f".t3-acp-mcp.{os.getpid()}.tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+            except Exception:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, state_path)
+        finally:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(lock_fd)
     except OSError:
         pass
 

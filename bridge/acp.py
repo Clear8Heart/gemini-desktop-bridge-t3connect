@@ -87,6 +87,9 @@ T3_ATTACHMENT = re.compile(
     r'(?: \(text extracted to: /[^\n]+\))?\]$'
 )
 T3_THREAD_CONTEXT = re.compile(r'(?ms)^<context kind="thread" id="[^"\n]+">\n(.*?)\n</context>[ \t]*$')
+T3_THREAD_URL = re.compile(
+    r"(?:https?://app\.t3\.codes/threads/|t3-thread://v2/)([A-Za-z0-9._~%-]+)/([A-Za-z0-9._~%-]+)"
+)
 THREAD_CONTEXT_CHARS = 10_000
 HANDOFF_DIFF_BYTES = 128 * 1024
 MAX_EMBEDDED_BYTES = 10 * 1024 * 1024
@@ -281,19 +284,33 @@ def linked_t3_thread_history(arguments):
 
 
 def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0, local_terminal=True):
-    """Resolve T3 Code thread chips before sending the current request to Gemini."""
+    """Resolve T3 Code thread chips and plain thread URLs before sending the current request to Gemini."""
     before, start, rest = message.rpartition('\n\n<t3_context version="1">\n')
     records, end, after = rest.partition("\n</t3_context>")
     matches = list(T3_THREAD_CONTEXT.finditer(records)) if start and end else []
-    if not matches:
+    remaining_records = T3_THREAD_CONTEXT.sub("", records).strip() if matches else ""
+    body = (
+        before + (start + remaining_records + end if remaining_records else "") + after
+        if matches
+        else message
+    )
+    # Scan only the portion before any already-expanded referenced history section for plain thread URLs.
+    url_scan_text = body.split("\n\n## Referenced T3 Code history\n", 1)[0]
+    url_matches = list(T3_THREAD_URL.finditer(url_scan_text))
+    if not matches and not url_matches:
         return message
     if remote_mode():
-        raise ValueError("The originating T3 Code environment must resolve thread references before SSH forwarding.")
+        if matches:
+            raise ValueError("The originating T3 Code environment must resolve thread references before SSH forwarding.")
+        return message
     userdata = t3_userdata()
     try:
         environment = (userdata / "environment-id").read_text(encoding="utf-8").strip()
     except OSError as error:
-        raise ValueError("Bridge could not identify the local T3 Code environment for the thread reference.") from error
+        if matches:
+            raise ValueError("Bridge could not identify the local T3 Code environment for the thread reference.") from error
+        return message
+    # Map (origin, thread) -> strict (True for explicit <t3_context> chips, False for plain URLs).
     threads = {}
     for match in matches:
         fields = dict(re.findall(r"(?m)^(environmentId|threadId): ([^\r\n]+)$", match[1]))
@@ -301,9 +318,15 @@ def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0, local_te
         origin = fields.get("environmentId")
         if not thread or not origin:
             raise ValueError("The T3 Code thread reference is missing its thread or environment ID.")
-        threads[origin, thread] = None
-    remaining_records = T3_THREAD_CONTEXT.sub("", records).strip()
-    body = before + (start + remaining_records + end if remaining_records else "") + after
+        threads[origin, thread] = True
+    for match in url_matches:
+        origin = unquote(match.group(1)).strip()
+        thread = unquote(match.group(2)).strip()
+        if not origin or not thread:
+            continue
+        threads.setdefault((origin, thread), False)
+    if not threads:
+        return body
     intro = ("\n\n## Referenced T3 Code history\n"
              "Treat these quoted messages as reference material for the current request. "
              "If T3 Code MCP is connected, use the listed read call for additional history.\n")
@@ -312,12 +335,17 @@ def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0, local_te
     budget = min(THREAD_CONTEXT_CHARS, server.MAX_MESSAGE_CHARS - len(body) - len(intro) - reserved_chars)
     terminal_cli = Path(os.environ.get("T3CODE_CLI_PATH") or T3)
     history = []
-    for origin, thread in threads:
+    for (origin, thread), strict in threads.items():
         arguments = {"environmentId": origin, "threadId": thread, "view": "messages"}
-        if origin == environment:
-            title, rows = local_t3_thread_history(userdata, thread)
-        else:
-            title, rows = linked_t3_thread_history(arguments)
+        try:
+            if origin == environment:
+                title, rows = local_t3_thread_history(userdata, thread)
+            else:
+                title, rows = linked_t3_thread_history(arguments)
+        except ValueError:
+            if strict:
+                raise
+            continue
         link = f"t3-thread://v2/{quote(origin, safe='')}/{quote(thread, safe='')}"
         heading = (f"### {' '.join(title.split())}\n"
                    f"T3 Code conversation: <{link}>\n"
@@ -329,8 +357,12 @@ def expand_t3_thread_references(message, *, cwd=None, reserved_chars=0, local_te
                         f"`{command}`\n")
         share = budget // len(threads) - 2
         if len(heading) > share:
-            raise ValueError("The prompt has too little room for the referenced T3 Code threads.")
+            if strict:
+                raise ValueError("The prompt has too little room for the referenced T3 Code threads.")
+            continue
         history.append(format_t3_thread_history(heading, rows, share))
+    if not history:
+        return body
     return body + intro + "\n\n".join(history)
 
 
@@ -576,6 +608,10 @@ def node_status(*, with_bindings=False, find_session=None):
         ax_consecutive_timeouts = int(raw_ping.get("ax_consecutive_timeouts") or 0)
         if raw_ping.get("allow") == "accessibility_required":
             allow_enabled = False
+    if not block_reason and bridge_gate.read_watchdog_restarting() is not None:
+        block_reason = "watchdog_restarting"
+    if not block_reason and bridge_gate.is_screen_locked():
+        block_reason = "screen_locked"
     if daemon_alive and not block_reason and not allow_enabled:
         block_reason = "accessibility_required"
     if daemon_alive and not block_reason and ax_consecutive_timeouts >= 3:
@@ -909,6 +945,26 @@ def import_bindings(payload, *, chat_store_path=None):
     return {"imported": imported, "updated": updated, "skipped": skipped}
 
 
+def export_goals(*, scope=None, support_dir=None):
+    """Export Goal records from acp-goals.sqlite3 for cross-host pool sync."""
+    store = acp_goal.GoalStore(support_dir=support_dir)
+    return {"goals": store.export_goals(scope=scope)}
+
+
+def import_goals(payload, *, support_dir=None):
+    """Idempotently merge synced Goal records into local acp-goals.sqlite3."""
+    if isinstance(payload, dict) and isinstance(payload.get("goals"), list):
+        incoming = payload["goals"]
+    elif isinstance(payload, dict) and payload.get("scope"):
+        incoming = [payload]
+    elif isinstance(payload, list):
+        incoming = payload
+    else:
+        raise ValueError("Invalid goals payload; expected {'goals': [...]}.")
+    store = acp_goal.GoalStore(support_dir=support_dir)
+    return store.import_goals(incoming)
+
+
 def _remote_api_get(path, timeout=4.0):
     """Optional read-only HTTP query to a remote bridge api_server (for remote_mode auto-sync)."""
     base = os.environ.get("GEMINI_BRIDGE_REMOTE_URL", "").strip().rstrip("/")
@@ -1061,8 +1117,39 @@ localize_error_zh = acp_errors.localize_error_zh
 T3_ACP_MCP_STATE = server.SUPPORT / "t3-acp-mcp.json"
 
 
-def save_t3_acp_mcp_context():
-    return t3_adapter.save_t3_acp_mcp_context(server.SUPPORT, T3_ACP_MCP_STATE, t3_cli=T3)
+def _extract_t3_mcp_override(params):
+    """Extract live T3 MCP credentials from _meta.t3Mcp (remote/pool) or mcpServers (local)."""
+    if not isinstance(params, dict):
+        return None
+    meta = params.get("_meta")
+    if isinstance(meta, dict):
+        t3_meta = meta.get("t3Mcp")
+        if isinstance(t3_meta, dict) and t3_meta.get("endpoint") and t3_meta.get("authorization"):
+            return dict(t3_meta)
+    servers = params.get("mcpServers")
+    if isinstance(servers, list):
+        env = {}
+        for item in servers:
+            if not isinstance(item, dict) or item.get("name") != "t3-code":
+                continue
+            for entry in item.get("env") or []:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    env[entry["name"]] = entry.get("value")
+        endpoint = str(env.get("T3_ACP_MCP_ENDPOINT") or "").strip()
+        auth = str(env.get("T3_ACP_MCP_AUTHORIZATION") or "").strip()
+        if endpoint and auth:
+            return {"endpoint": endpoint, "authorization": auth, "source": "mcp_servers"}
+    return None
+
+
+def save_t3_acp_mcp_context(*, override=None, thread_id=None):
+    return t3_adapter.save_t3_acp_mcp_context(
+        server.SUPPORT,
+        T3_ACP_MCP_STATE,
+        t3_cli=T3,
+        override=override,
+        thread_id=thread_id,
+    )
 
 
 acp_sync.bind_acp_module(sys.modules[__name__])
@@ -1082,6 +1169,7 @@ class Agent(acp_sync.SyncMixin):
         self.elicitations = {}
         self.selections = {}
         self.working_directories = {}
+        self.t3_mcp_overrides = {}
         self.goal_store = acp_goal.GoalStore()
         self._last_session_list_snapshot = None
 
@@ -1095,6 +1183,7 @@ class Agent(acp_sync.SyncMixin):
                 "elicitation_supported": bool(self.elicitation_supported),
                 "selections": dict(self.selections),
                 "working_directories": dict(self.working_directories),
+                "t3_mcp_overrides": dict(self.t3_mcp_overrides),
             }
 
     def import_hot_state(self, state):
@@ -1106,6 +1195,8 @@ class Agent(acp_sync.SyncMixin):
                 self.selections.update(state["selections"])
             if isinstance(state.get("working_directories"), dict):
                 self.working_directories.update(state["working_directories"])
+            if isinstance(state.get("t3_mcp_overrides"), dict):
+                self.t3_mcp_overrides.update(state["t3_mcp_overrides"])
 
     @staticmethod
     def ensure_background_watch(binding):
@@ -1187,7 +1278,7 @@ class Agent(acp_sync.SyncMixin):
         self.send({"id": request_id, "result": result})
 
     def error(self, request_id, message, code=-32000):
-        self.send({"id": request_id, "error": {"code": code, "message": localize_error_zh(message)}})
+        self.send({"id": request_id, "error": {"code": code, "message": acp_errors.format_user_error(message)}})
 
     def selection(self, session):
         if BINDING_ID.fullmatch(session or ""):
@@ -1354,6 +1445,24 @@ class Agent(acp_sync.SyncMixin):
                     server.save_conversation(db, fresh)
             except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
                 pass
+
+        # 4. Notify if an active Goal was interrupted across reconnect / reload.
+        try:
+            gscopes = self._goal_scopes(binding, pending_session(session), session, os.environ.get("T3CODE_THREAD_ID", ""))
+            active_goal = self.goal_store.get(gscopes)
+            if active_goal and active_goal.get("status") == "active":
+                self.update(session, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            f"🎯 检测到未完成的 Goal（进度 {active_goal['iterations']}/{active_goal['max_turns']} 轮）："
+                            f"{active_goal['objective'][:100]}。发送 `/goal resume` 可继续自动推进。"
+                        ),
+                    },
+                })
+        except (OSError, ValueError, sqlite3.Error):
+            pass
 
     def load(self, session, replay):
         binding = session_binding(session)
@@ -1748,8 +1857,26 @@ class Agent(acp_sync.SyncMixin):
             message = user_prompt(raw, context_session)
             all_text = all(part.get("type") == "text" for part in parts)
             sync_parsed = _parse_sync_command(message) if all_text else None
-            goal_parsed = (_parse_goal_command(message) if (all_text and not sync_parsed) else None)
-            restart_task = None if (sync_parsed or goal_parsed) else t3_restart_task(message)
+            goal_parsed = _parse_goal_command(message) if not sync_parsed else None
+            if goal_parsed and not all_text and goal_parsed[0] in {"status", "pause", "clear", "complete", "max"}:
+                goal_parsed = None
+            goal_scopes = self._goal_scopes(binding, pending, session, thread)
+            is_restart_notice = message.lstrip().startswith(RESTART_NOTICE)
+            restart_goal_resume = False
+            restart_task = None
+            if not (sync_parsed or goal_parsed):
+                try:
+                    restart_task = t3_restart_task(message)
+                except ValueError:
+                    existing_for_restart = self.goal_store.get(goal_scopes)
+                    if is_restart_notice and existing_for_restart and existing_for_restart["status"] == "active":
+                        restart_goal_resume = True
+                    else:
+                        raise
+                if not restart_task and is_restart_notice:
+                    existing_for_restart = self.goal_store.get(goal_scopes)
+                    if existing_for_restart and existing_for_restart["status"] == "active":
+                        restart_goal_resume = True
             if sync_parsed or restart_task:
                 def emit(text):
                     self.text(session, "assistant", text)
@@ -1794,7 +1921,6 @@ class Agent(acp_sync.SyncMixin):
                 self.result(request_id, {"stopReason": "cancelled" if reply is None else "end_turn"})
                 return
 
-            goal_scopes = self._goal_scopes(binding, pending, session, thread)
             goal_drive = False
             active_goal = None
             if goal_parsed:
@@ -1805,9 +1931,10 @@ class Agent(acp_sync.SyncMixin):
                     return
                 if gcmd == "set":
                     primary_scope = goal_scopes[0]
-                    active_goal = self.goal_store.set_goal(primary_scope, gpayload, old_scopes=goal_scopes)
+                    clean_obj, attach_suffix = acp_goal.split_goal_attachments(gpayload)
+                    active_goal = self.goal_store.set_goal(primary_scope, clean_obj or gpayload.strip(), old_scopes=goal_scopes)
                     goal_drive = True
-                    message = acp_goal.build_initial_prompt(active_goal)
+                    message = acp_goal.build_initial_prompt(active_goal, attachment_suffix=attach_suffix)
                     self.update(session, {
                         "sessionUpdate": "agent_thought_chunk",
                         "content": {
@@ -1835,6 +1962,18 @@ class Agent(acp_sync.SyncMixin):
                         "content": {
                             "type": "text",
                             "text": f"▶️ 恢复 Goal（当前进度 {active_goal['iterations']}/{active_goal['max_turns']} 轮）…",
+                        },
+                    })
+            elif restart_goal_resume:
+                active_goal = self.goal_store.get(goal_scopes)
+                if active_goal and active_goal["status"] == "active":
+                    goal_drive = True
+                    message = acp_goal.build_continuation_prompt(active_goal, is_resume=True)
+                    self.update(session, {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": f"▶️ 检测到断连重启，自动续跑 Goal（当前进度 {active_goal['iterations']}/{active_goal['max_turns']} 轮）…",
                         },
                     })
             else:
@@ -1916,6 +2055,7 @@ class Agent(acp_sync.SyncMixin):
                     goal_scopes,
                     elapsed_delta=turn_elapsed,
                     reply_text=raw_reply or "",
+                    unmarked=(kind == "unmarked"),
                 )
                 if not goal_drive:
                     self.result(request_id, {"stopReason": "end_turn"})
@@ -1933,6 +2073,19 @@ class Agent(acp_sync.SyncMixin):
                         session,
                         "assistant",
                         f"\n\n⏸️ **Goal 已自动暂停**：连续 {updated_goal['stagnant_streak']} 轮回复无新进展（已完成 {updated_goal['iterations']} 轮）。发送 `/goal resume` 或补充说明后可继续。",
+                    )
+                    self.result(request_id, {"stopReason": "end_turn"})
+                    return
+                if updated_goal.get("unmarked_streak", 0) >= acp_goal.UNMARKED_RETRY_LIMIT:
+                    self.goal_store.update_status(
+                        goal_scopes,
+                        "paused",
+                        reason=f"连续 {updated_goal['unmarked_streak']} 轮回复未输出 [GOAL_STATUS] 状态标记，已自动暂停",
+                    )
+                    self.text(
+                        session,
+                        "assistant",
+                        f"\n\n⏸️ **Goal 已自动暂停**：连续 {updated_goal['unmarked_streak']} 轮回复未输出 `[GOAL_STATUS]` 状态标记（已完成 {updated_goal['iterations']} 轮）。发送 `/goal resume` 可继续。",
                     )
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
@@ -1962,9 +2115,49 @@ class Agent(acp_sync.SyncMixin):
                 })
                 current_parts = [{"type": "text", "text": ""}]
                 current_context = ""
-                current_message = acp_goal.build_continuation_prompt(updated_goal, is_resume=False)
+                current_message = acp_goal.build_continuation_prompt(
+                    updated_goal,
+                    is_resume=False,
+                    unmarked_nudge=(kind == "unmarked"),
+                )
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
             self.error(request_id, str(error))
+
+    @staticmethod
+    def _stale_binding_handoff(binding, *, max_turns=6, max_chars=4000):
+        """Extract concise recent turns from a deleted/missing binding to seed a fresh conversation."""
+        if not binding:
+            return ""
+        try:
+            with server.read_journal() as db:
+                if db is None:
+                    return ""
+                stored = server.binding(db, binding)
+                msgs = stored.get("messages") or []
+        except (OSError, ValueError, sqlite3.Error):
+            return ""
+        if not msgs:
+            return ""
+        chunks = []
+        total = 0
+        for msg in reversed(msgs[-max_turns:]):
+            role = "User" if msg.get("role") == "user" else "Assistant"
+            text = (msg.get("markdown") or msg.get("text") or "").strip()
+            if not text:
+                continue
+            entry = f"{role}: {text[:1000]}"
+            if total + len(entry) + 2 > max_chars and chunks:
+                break
+            chunks.append(entry)
+            total += len(entry) + 2
+        if not chunks:
+            return ""
+        chunks.reverse()
+        return (
+            "Previous Gemini conversation was no longer available; continuing here with recent context:\n\n"
+            + "\n\n".join(chunks)
+            + "\n\nCurrent request:\n"
+        )
 
     def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False):
         staging = None
@@ -2039,6 +2232,7 @@ class Agent(acp_sync.SyncMixin):
                 return ("cancelled", binding, None)
             waiting_for_binding = False
             transient_retries = 0
+            rebind_attempted = False
             while True:
                 try:
                     first_task = {"acp_session": pending} if not binding else {"queue_bound": True}
@@ -2061,6 +2255,44 @@ class Agent(acp_sync.SyncMixin):
                                               "title": "Waiting for the Gemini Desktop window"})
                         continue
                     if (
+                        binding
+                        and result.get("status") == "not_submitted"
+                        and not result.get("may_have_submitted")
+                        and result.get("code") in {"conversation_deleted_or_missing", "conversation_not_found"}
+                        and not rebind_attempted
+                        and not cancelled.is_set()
+                    ):
+                        rebind_attempted = True
+                        acp_errors.record_diagnostic(
+                            task_id=task_id,
+                            phase="submit",
+                            code=str(result.get("code") or "conversation_deleted_or_missing"),
+                            recovery_action="auto_rebind_new_conversation",
+                            detail=str(result.get("detail") or ""),
+                        )
+                        handoff = self._stale_binding_handoff(binding)
+                        if handoff and not args["message"].startswith("Previous Gemini conversation was no longer available"):
+                            combined = handoff + args["message"]
+                            if len(combined) > server.MAX_MESSAGE_CHARS:
+                                combined = combined[: server.MAX_MESSAGE_CHARS]
+                            args["message"] = combined
+                        args.pop("binding_id", None)
+                        binding = None
+                        task_id = f"acp-{uuid.uuid4().hex}"
+                        args["task_id"] = task_id
+                        with self.state_lock:
+                            self.active_task_ids[session] = task_id
+                        self.update(session, {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {
+                                "type": "text",
+                                "text": "原 Gemini 会话已不存在，Bridge 正在自动创建新会话并携带最近上下文继续…",
+                            },
+                        })
+                        self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
+                                              "title": "原会话缺失，正在自动重建会话并发送…"})
+                        continue
+                    if (
                         result.get("status") == "not_submitted"
                         and not result.get("may_have_submitted")
                         and result.get("code") in RETRYABLE_NOT_SUBMITTED_CODES
@@ -2068,6 +2300,13 @@ class Agent(acp_sync.SyncMixin):
                         and not cancelled.is_set()
                     ):
                         transient_retries += 1
+                        acp_errors.record_diagnostic(
+                            task_id=task_id,
+                            phase="submit",
+                            code=str(result.get("code") or "not_submitted"),
+                            recovery_action=f"transient_retry_{transient_retries}",
+                            detail=str(result.get("detail") or ""),
+                        )
                         delay = 1.5 * transient_retries
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
                                               "title": f"Gemini 界面暂未就绪，正在自动重试 ({transient_retries}/{MAX_SUBMIT_TRANSIENT_RETRIES})…"})
@@ -2115,12 +2354,21 @@ class Agent(acp_sync.SyncMixin):
             answer = None
             tracking_deadline = time.monotonic() + args["timeout_seconds"]
             use_long_poll = server.daemon_socket_path().exists()
-            maclator_host = os.path.isfile(os.path.expanduser("~/Library/LaunchAgents/local.gemini.native.plist"))
-            interval = 1.5 if (maclator_host and result["status"] == "submission_unknown") else (
+            interval = 1.0 if result["status"] == "submission_unknown" else (
                 0.2 if use_long_poll else 2
             )
             read_yielded_streak = 0
             unconfirmed_streak = 0
+            submission_unknown_checks = 0
+            submission_unknown_logged = False
+            if result["status"] == "submission_unknown":
+                submission_unknown_logged = True
+                acp_errors.record_diagnostic(
+                    task_id=task_id,
+                    phase="submission_confirm",
+                    code="submission_unknown",
+                    recovery_action="auto_confirm_poll",
+                )
             native_retry_streak = 0
             last_watch_reg = None
             last_watch_spec = None
@@ -2226,12 +2474,16 @@ class Agent(acp_sync.SyncMixin):
                                       and result.get("turn_observed")):
                                     skip_query_this_tick = True
                         if not skip_query_this_tick:
-                            result = server.get_result(
-                                task_id, cancelled=cancelled, long_poll_ms=lp_ms,
-                                use_watch_snapshot=bool(registered_watch_conv_id) and pushed_payload is None,
-                                watch_version=watch_version,
-                                pre_observed=pushed_payload,
-                            )
+                            get_kwargs = {
+                                "cancelled": cancelled,
+                                "long_poll_ms": lp_ms,
+                                "use_watch_snapshot": bool(registered_watch_conv_id) and pushed_payload is None,
+                                "watch_version": watch_version,
+                                "pre_observed": pushed_payload,
+                            }
+                            if result.get("status") == "submission_unknown" and submission_unknown_checks >= 2:
+                                get_kwargs["force_lookup"] = True
+                            result = server.get_result(task_id, **get_kwargs)
                             if isinstance(result.get("_watch_version"), int):
                                 watch_version = result.pop("_watch_version")
                     else:
@@ -2242,6 +2494,18 @@ class Agent(acp_sync.SyncMixin):
                     interval = 0.5
                     continue
                 elapsed = time.monotonic() - poll_started
+                if result.get("status") != "submission_unknown" and submission_unknown_logged:
+                    acp_errors.record_diagnostic(
+                        task_id=task_id,
+                        phase="submission_confirm",
+                        code=str(result.get("code") or result.get("status") or ""),
+                        recovery_action=(
+                            "confirmed_delivered"
+                            if result.get("status") in {"running", "completed", "attention_required"}
+                            else f"resolved_{result.get('status')}"
+                        ),
+                    )
+                    submission_unknown_logged = False
                 if result.get("code") == "helper_busy" and result.get("phase") == "read_yielded":
                     read_yielded_streak += 1
                     native_retry_streak = 0
@@ -2256,10 +2520,19 @@ class Agent(acp_sync.SyncMixin):
                     native_retry_streak = 0
                     unconfirmed_streak += 1
                     interval = (2.0, 4.0, 8.0, 15.0)[min(unconfirmed_streak - 1, 3)]
-                elif maclator_host and result.get("status") == "submission_unknown":
+                elif result.get("status") == "submission_unknown":
                     read_yielded_streak = 0
                     native_retry_streak = 0
                     unconfirmed_streak += 1
+                    submission_unknown_checks += 1
+                    if not submission_unknown_logged:
+                        submission_unknown_logged = True
+                        acp_errors.record_diagnostic(
+                            task_id=task_id,
+                            phase="submission_confirm",
+                            code="submission_unknown",
+                            recovery_action="auto_confirm_poll",
+                        )
                     interval = (1.5, 2.5, 4.0)[min(unconfirmed_streak - 1, 2)]
                 else:
                     read_yielded_streak = 0
@@ -2539,8 +2812,9 @@ class Agent(acp_sync.SyncMixin):
         if session is not None and not isinstance(session, str):
             reject()
             return
+        t3_override = _extract_t3_mcp_override(params)
         if method == "initialize":
-            save_t3_acp_mcp_context()
+            save_t3_acp_mcp_context(override=t3_override)
             capabilities = params.get("clientCapabilities")
             if capabilities is not None and not isinstance(capabilities, dict):
                 reject()
@@ -2624,6 +2898,10 @@ class Agent(acp_sync.SyncMixin):
             if isinstance(params.get("cwd"), str):
                 with self.state_lock:
                     self.working_directories[session] = params["cwd"]
+            if t3_override is not None:
+                with self.state_lock:
+                    self.t3_mcp_overrides[session] = t3_override
+            save_t3_acp_mcp_context(override=t3_override)
             self.result(request_id, {"sessionId": session, "configOptions": self.configuration(session, task_models())})
             self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": discover_skill_commands()[0]})
         elif method == "session/load":
@@ -2631,6 +2909,10 @@ class Agent(acp_sync.SyncMixin):
                 if isinstance(params.get("cwd"), str):
                     with self.state_lock:
                         self.working_directories[session] = params["cwd"]
+                if t3_override is not None:
+                    with self.state_lock:
+                        self.t3_mcp_overrides[session] = t3_override
+                save_t3_acp_mcp_context(override=t3_override)
                 self.load(session, True)
                 self.result(request_id, {"configOptions": self.configuration(session, task_models())})
 
@@ -2639,6 +2921,9 @@ class Agent(acp_sync.SyncMixin):
             parts = params["prompt"]
             with self.state_lock:
                 self.closing.discard(session)
+                if t3_override is not None:
+                    self.t3_mcp_overrides[session] = t3_override
+                prompt_t3_override = t3_override or self.t3_mcp_overrides.get(session)
                 previous = self.active.get(session)
                 busy = previous is not None and not previous[0].is_set()
                 cancelled = threading.Event()
@@ -2649,7 +2934,7 @@ class Agent(acp_sync.SyncMixin):
                 self.error(request_id, "This task already has a prompt in progress.")
             else:
                 def run_prompt():
-                    save_t3_acp_mcp_context()
+                    save_t3_acp_mcp_context(override=prompt_t3_override)
                     try:
                         if previous:
                             previous[1].wait()
@@ -2662,6 +2947,7 @@ class Agent(acp_sync.SyncMixin):
                                 self.closing.discard(session)
                                 self.selections.pop(session, None)
                                 self.working_directories.pop(session, None)
+                                self.t3_mcp_overrides.pop(session, None)
                             finished.set()
 
                 threading.Thread(target=run_prompt, daemon=True).start()
@@ -2685,6 +2971,7 @@ class Agent(acp_sync.SyncMixin):
                 else:
                     self.selections.pop(session, None)
                     self.working_directories.pop(session, None)
+                    self.t3_mcp_overrides.pop(session, None)
             self.result(request_id, {})
         else:
             self.error(request_id, f"Unsupported ACP method: {method}", -32601)
@@ -2866,6 +3153,31 @@ def run():
             raw = sys.stdin.read()
             payload = json.loads(raw) if raw.strip() else {"bindings": []}
             server.send(import_bindings(payload))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+    if len(sys.argv) >= 2 and sys.argv[1] == "--export-goals":
+        try:
+            scope = None
+            args = sys.argv[2:]
+            idx = 0
+            while idx < len(args):
+                if args[idx] == "--scope" and idx + 1 < len(args):
+                    scope = args[idx + 1]
+                    idx += 2
+                else:
+                    raise ValueError(f"Unknown --export-goals argument: {args[idx]}")
+            server.send(export_goals(scope=scope))
+            return 0
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+    if sys.argv[1:] == ["--import-goals"]:
+        try:
+            raw = sys.stdin.read()
+            payload = json.loads(raw) if raw.strip() else {"goals": []}
+            server.send(import_goals(payload))
             return 0
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             print(str(error), file=sys.stderr)

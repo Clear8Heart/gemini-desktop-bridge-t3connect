@@ -849,7 +849,8 @@ def preamble(cwd=None, compact: bool = False, text_protocol: bool = False, **_ig
             return (
                 "[本机工具] 使用原生 terminal MCP 执行日常命令与文件操作；"
                 "高风险/网络/远程命令（curl/ssh/URL 等）改用 terminal MCP 内置的 task 工具："
-                "task(task=\"sh.exec\", body=\"<UTF-8 base64>\")（若旧会话工具表无 task，可用 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）。\n"
+                "task(task=\"sh.exec\", body=\"<UTF-8 base64>\")（若旧会话工具表无 task，可用 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）；"
+                "跨 T3 Code 线程读写/协作直接使用原生 T3 Code MCP（t3_thread_read/t3_thread_send/t3_thread_list/t3_thread_wait/t3_environment_links/t3_tool_search/t3_tool_call）。\n"
             )
         try:
             registry = load_registry()
@@ -865,6 +866,7 @@ def preamble(cwd=None, compact: bool = False, text_protocol: bool = False, **_ig
             "- 需要执行登记任务或高风险/网络/远程命令（如 curl、wget、ssh、URL、本地地址等，start_process 会拦截）时，必须通过原生工具调用 terminal MCP 内置的 task 工具（禁止在回复正文输出 JSON）：task=\"sh.exec\", body=\"<命令的UTF-8 base64>\"（只接受 base64 编码的 body，不接受明文 cmd；长命令可拆 body2~body4，可选 timeout 秒；若当前旧会话工具表尚未加载 task，可直接通过 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）。",
             f"- 可用 task(任务:{'/'.join(task_ids) if task_ids else '无'}; "
             f"目标:{'/'.join(targets) if targets else '无'})",
+            "- 跨 T3 Code 线程读写/协作或调用 T3 Code 能力时，直接使用原生 T3 Code MCP（t3_thread_read / t3_thread_send / t3_thread_list / t3_thread_wait / t3_environment_links；其余工具先调 t3_tool_search 再调 t3_tool_call）。",
         ]
         return "\n".join(lines) + "\n"
 

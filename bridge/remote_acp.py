@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import traceback
+from urllib.parse import urlsplit, urlunsplit
 import uuid
 
 import acp
@@ -347,30 +348,81 @@ def write_line(stream, line):
 
 
 
+_TAILSCALE_IPV4_CACHE = None
+_TAILSCALE_INET_RE = re.compile(r"\binet\s+(100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b")
+
+
+def _local_t3_mcp_external_host():
+    """Return a remote-reachable IP/host (Tailscale IPv4) for loopback T3 MCP endpoints."""
+    explicit = os.environ.get("GEMINI_BRIDGE_T3_MCP_HOST", "").strip()
+    if explicit:
+        return explicit
+    global _TAILSCALE_IPV4_CACHE
+    if _TAILSCALE_IPV4_CACHE is not None:
+        return _TAILSCALE_IPV4_CACHE
+    detected = ""
+    try:
+        out = subprocess.check_output(["/sbin/ifconfig"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        match = _TAILSCALE_INET_RE.search(out)
+        if match:
+            detected = match.group(1)
+    except (OSError, subprocess.SubprocessError):
+        detected = ""
+    _TAILSCALE_IPV4_CACHE = detected
+    return detected
+
+
+def _rewrite_loopback_endpoint(endpoint: str, external_host: str) -> str:
+    if not endpoint or not external_host:
+        return endpoint
+    try:
+        parts = urlsplit(endpoint)
+    except ValueError:
+        return endpoint
+    host = (parts.hostname or "").lower()
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return endpoint
+    netloc = f"[{external_host}]" if ":" in external_host and not external_host.startswith("[") else external_host
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
 def expose_t3_mcp(request):
-    """Forward T3 Code MCP endpoint metadata on session/new, session/load, and session/prompt."""
-    if not isinstance(request, dict) or request.get("method") not in {"session/new", "session/load", "session/prompt"}:
+    """Forward T3 Code MCP endpoint metadata on initialize, session/new, session/load, and session/prompt."""
+    if not isinstance(request, dict) or request.get("method") not in {
+        "initialize", "session/new", "session/load", "session/prompt",
+    }:
         return request
     params = request.get("params")
     if not isinstance(params, dict):
         return request
-    servers = params.get("mcpServers")
-    if not isinstance(servers, list):
-        return request
     env = {}
-    for item in servers:
-        if not isinstance(item, dict) or item.get("name") != "t3-code":
-            continue
-        for entry in item.get("env") or []:
-            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-                env[entry["name"]] = entry.get("value")
-    endpoint = env.get("T3_ACP_MCP_ENDPOINT")
+    servers = params.get("mcpServers")
+    if isinstance(servers, list):
+        for item in servers:
+            if not isinstance(item, dict) or item.get("name") != "t3-code":
+                continue
+            for entry in item.get("env") or []:
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                    env[entry["name"]] = entry.get("value")
+    endpoint = env.get("T3_ACP_MCP_ENDPOINT") or os.environ.get("T3_ACP_MCP_ENDPOINT")
     if not isinstance(endpoint, str) or not endpoint.strip():
         return request
-    config = {"endpoint": endpoint.strip()}
-    auth = env.get("T3_ACP_MCP_AUTHORIZATION")
-    if isinstance(auth, str) and auth:
-        config["authorization"] = auth
+    endpoint = _rewrite_loopback_endpoint(endpoint.strip(), _local_t3_mcp_external_host())
+    config = {"endpoint": endpoint, "source": "remote_meta"}
+    auth = env.get("T3_ACP_MCP_AUTHORIZATION") or os.environ.get("T3_ACP_MCP_AUTHORIZATION")
+    if isinstance(auth, str) and auth.strip():
+        config["authorization"] = auth.strip()
+    thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    if thread_id:
+        config["thread_id"] = thread_id
+    try:
+        env_id = (acp.t3_userdata() / "environment-id").read_text(encoding="utf-8").strip()
+        if env_id:
+            config["environment_id"] = env_id
+    except OSError:
+        pass
     meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
     return {
         **request,
