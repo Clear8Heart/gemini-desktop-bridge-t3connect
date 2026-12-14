@@ -1061,7 +1061,7 @@ final class AutomaticConfirmation {
                   let values = result as? [Any], values.count == 2, let role = values.first as? String else { continue }
             if ["AXSheet", "AXDialog", "AXMenu", "AXPopover"].contains(role) { return true }
             if role == "AXTextArea", (attr(item, "AXEnabled") as? Bool) != false {
-                if readComposerDraftState(item, retries: 0).isDraft { return true }
+                if readComposerDraftState(item, retries: 0).isUserDraft { return true }
             }
             if !["AXOutline", "AXRow", "AXColumn", "AXTable", "AXToolbar", "AXMenuBar"].contains(role),
                let children = values[1] as? [AXUIElement] {

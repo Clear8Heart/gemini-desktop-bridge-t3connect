@@ -634,9 +634,9 @@ extension Gemini {
         if controls.contains(where: { ["AXSheet", "AXDialog", "AXPopover", "AXMenu"].contains($0.1) }) {
             throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
         }
-        if controls.contains(where: {
+        if request.action != "submit", controls.contains(where: {
             $0.1 == "AXTextArea" && (attr($0.0, "AXEnabled") as? Bool) != false &&
-                readComposerDraftState($0.0, retries: 0).isDraft
+                readComposerDraftState($0.0, retries: 0).isUserDraft
         }) {
             throw BridgeError("draft_present", "Gemini has an unsent draft in the selected task.")
         }

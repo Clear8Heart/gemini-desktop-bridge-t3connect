@@ -382,6 +382,7 @@ func isBlankComposerText(_ text: String, placeholder: String? = nil) -> Bool {
         .replacingOccurrences(of: "\u{2060}", with: "")
         .replacingOccurrences(of: "\u{FEFF}", with: "")
         .replacingOccurrences(of: "\u{00AD}", with: "")
+        .replacingOccurrences(of: "\u{FFFC}", with: "")
         .replacingOccurrences(of: "\u{00A0}", with: " ")
         .replacingOccurrences(of: "\u{2028}", with: "\n")
         .replacingOccurrences(of: "\u{2029}", with: "\n")
@@ -392,6 +393,20 @@ func isBlankComposerText(_ text: String, placeholder: String? = nil) -> Bool {
         if !cleanedPlaceholder.isEmpty && cleaned == cleanedPlaceholder { return true }
     }
     return composerKnownPlaceholders.contains(cleaned.lowercased())
+}
+
+private let bridgeGeneratedDraftPrefixes: [String] = [
+    "[本机工具]",
+    "[Bridge file access]",
+    "[Gemini Bridge ",
+    "<tool_result ",
+    "<tool_result>",
+]
+
+func isBridgeGeneratedDraft(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    return bridgeGeneratedDraftPrefixes.contains { trimmed.hasPrefix($0) }
 }
 
 enum ComposerDraftState {
@@ -406,6 +421,11 @@ enum ComposerDraftState {
 
     var isDraft: Bool {
         if case .draft = self { return true }
+        return false
+    }
+
+    var isUserDraft: Bool {
+        if case .draft(let text) = self { return !isBridgeGeneratedDraft(text) }
         return false
     }
 }
