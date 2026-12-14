@@ -2118,6 +2118,67 @@ class Agent:
                 with self.state_lock:
                     self.elicitations.pop(input_request, None)
 
+    def _read_conversation_with_retry(self, session, *, cancelled=None, budget=None, wait_seconds=4, retries=2):
+        """Read live Gemini conversation state with short backoff retries on transient busy/switch states."""
+        last_live = None
+        last_err = None
+        transient_statuses = {"helper_busy", "not_selected", "helper_timeout"}
+        for attempt in range(retries + 1):
+            if cancelled and cancelled.is_set():
+                return last_live, last_err
+            try:
+                live = server.read_conversation(
+                    session,
+                    follow_sidebar=True,
+                    select_bound=True,
+                    budget=budget or server.BOUND_READ_SECONDS,
+                    wait_seconds=wait_seconds,
+                )
+                last_live = live
+                last_err = None
+                st = live.get("status") if isinstance(live, dict) else None
+                if st not in transient_statuses:
+                    return live, None
+            except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+                last_err = str(err)
+            if attempt < retries:
+                delay = 2.0 * (attempt + 1)
+                if cancelled:
+                    if cancelled.wait(delay):
+                        return last_live, last_err
+                else:
+                    time.sleep(delay)
+        return last_live, last_err
+
+    def _recover_failed_live_turn(
+        self,
+        session,
+        item,
+        live_messages,
+        *,
+        cancelled,
+        emit=None,
+        acp_session=None,
+        title=None,
+        auto_resend_used=False,
+    ):
+        """Automatically recover a conversation whose live Gemini state is task_failed."""
+        rec = item if isinstance(item, dict) else {"task_id": None, "mode": "task"}
+        landed = self._prompt_landed_in_history(rec, live_messages) if item else "unknown"
+        has_payload = bool((rec.get("prompt_text") or rec.get("acp_first_prompt") or "").strip())
+        mode = "resend" if (landed is False and has_payload) else "continue"
+        return self._auto_resend_or_continue(
+            acp_session or session,
+            session,
+            rec,
+            mode=mode,
+            cancelled=cancelled,
+            emit=emit,
+            auto_resend_used=auto_resend_used,
+            title=title,
+            tail_preview=self._tail_preview_from_messages(live_messages),
+        )
+
     def _auto_resend_or_continue(
         self,
         session,
@@ -2185,22 +2246,41 @@ class Agent:
                 submit_args["files"] = files
         else:
             submit_args["message"] = "请继续完成上一轮未完成的任务。如已有部分进展请直接接续，不要重复已完成的操作。"
-        try:
-            submitted = server.call(
-                f"gemini_submit_{task_mode}",
-                submit_args,
-                cancelled=cancelled,
-                acp_session=pending if not binding else None,
-                queue_bound=bool(binding),
-            )
-        except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+        submitted = None
+        last_submit_err = None
+        for submit_attempt in range(2):
+            if cancelled and cancelled.is_set():
+                return None
+            if submit_attempt > 0:
+                submit_args["task_id"] = "acp-" + uuid.uuid4().hex
+            try:
+                submitted = server.call(
+                    f"gemini_submit_{task_mode}",
+                    submit_args,
+                    cancelled=cancelled,
+                    acp_session=pending if not binding else None,
+                    queue_bound=bool(binding),
+                )
+                last_submit_err = None
+                if submitted.get("status") not in {"busy", "not_submitted"} or submit_attempt == 1:
+                    break
+            except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+                last_submit_err = err
+                submitted = None
+                if submit_attempt == 1:
+                    break
+            if cancelled and cancelled.wait(3.0):
+                return None
+            if not cancelled:
+                time.sleep(3.0)
+        if last_submit_err is not None or not isinstance(submitted, dict):
             return self._format_sync_diagnostic_zh(
                 title=title,
                 task_id=item.get("task_id"),
                 live_status="not_submitted",
                 landed=(mode == "continue"),
                 tail_preview=tail_preview,
-                error_detail=str(err),
+                error_detail=str(last_submit_err) if last_submit_err is not None else "提交失败",
                 next_cmd="发送 `/sync retry` 手动重试，或 `/sync status` 查看窗口状态。",
             )
         new_task_id = submit_args["task_id"]
@@ -2378,26 +2458,40 @@ class Agent:
                 if not delta:
                     return "Gemini 已完成运行，当前没有新的可读消息。"
                 return "" if emit else reply
-            if live_status in {"task_failed", "attention_required"}:
+            if live_status == "task_failed":
                 if acp_session:
                     self.update(acp_session, {
                         "sessionUpdate": "tool_call_update",
                         **tool,
-                        "title": "Gemini 已停止运行（需要处理或重试）",
+                        "title": "Gemini 遇到错误，正在自动续跑恢复",
                         "status": "completed",
                     })
-                next_cmd = (
-                    "Gemini 当前处于失败/报错状态，请发送 `/sync retry` 重试，或发送 `/sync tail` 查看最新输出。"
-                    if live_status == "task_failed"
-                    else "Gemini 当前正在等待人工确认或输入，请在 Gemini 窗口处理后发送 `/sync`。"
+                with server.read_journal() as db:
+                    latest = latest_acp_task(db, binding_id) if db is not None else None
+                return self._recover_failed_live_turn(
+                    binding_id,
+                    latest,
+                    (live.get("messages") or []) if isinstance(live, dict) else [],
+                    cancelled=cancelled,
+                    emit=emit,
+                    acp_session=acp_session,
+                    title=(live.get("title") if isinstance(live, dict) else None) or title,
                 )
+            if live_status == "attention_required":
+                if acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": "Gemini 正在等待人工确认或输入",
+                        "status": "completed",
+                    })
                 return self._format_sync_diagnostic_zh(
                     title=(live.get("title") if isinstance(live, dict) else None) or title,
                     live_status=live_status,
                     landed="unknown",
                     tail_preview=self._tail_preview_from_messages((live.get("messages") or []) if isinstance(live, dict) else []),
-                    error_detail=(live.get("detail") if isinstance(live, dict) else None) or f"Gemini 状态已变更为 {live_status}",
-                    next_cmd=next_cmd,
+                    error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
+                    next_cmd="请在 Gemini 窗口完成确认/输入后发送 `/sync`。",
                 )
             interval = 5.0
         if acp_session:
@@ -2437,43 +2531,64 @@ class Agent:
             return f"另一个进程仍在处理 `{latest['task_id']}`，请稍后再试 `/sync`。"
         title = (stored_snapshot or {}).get("title")
         cached_msgs = (stored_snapshot or {}).get("messages") or []
-        try:
-            live = server.read_conversation(
-                session,
-                follow_sidebar=True,
-                select_bound=True,
-                budget=server.BOUND_READ_SECONDS,
-                wait_seconds=4,
-            )
-        except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+        live, read_err = self._read_conversation_with_retry(
+            session,
+            cancelled=cancelled,
+            budget=server.BOUND_READ_SECONDS,
+            wait_seconds=4,
+            retries=2,
+        )
+        if cancelled and cancelled.is_set():
+            return None
+        if read_err is not None and not isinstance(live, dict):
             return self._format_sync_diagnostic_zh(
                 title=title,
                 task_id=latest.get("task_id") if latest else None,
                 live_status="helper_busy",
                 landed="unknown",
                 tail_preview=self._tail_preview_from_messages(cached_msgs),
-                error_detail=str(err),
-                next_cmd="无法确认 Gemini 当前状态，已拒绝盲目重发。请稍后重试 `/sync` 或发送 `/sync status`。",
+                error_detail=read_err,
+                next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync` 或发送 `/sync status`。",
                 cached_fallback=True,
             )
         live_status = live.get("status") if isinstance(live, dict) else None
-        if live_status not in {"ready", "running"}:
+        live_messages = (live.get("messages") if isinstance(live, dict) else None) or cached_msgs
+        live_title = (live.get("title") if isinstance(live, dict) else None) or title
+        if live_status == "attention_required":
             return self._format_sync_diagnostic_zh(
-                title=(live.get("title") if isinstance(live, dict) else None) or title,
+                title=live_title,
+                task_id=latest.get("task_id") if latest else None,
+                live_status=live_status,
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(live_messages),
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
+                next_cmd="请在 Gemini 窗口处理确认/输入卡片后再发 `/sync`。",
+            )
+        if live_status not in {"ready", "running", "task_failed"}:
+            return self._format_sync_diagnostic_zh(
+                title=live_title,
                 task_id=latest.get("task_id") if latest else None,
                 live_status=live_status,
                 landed="unknown",
                 tail_preview=self._tail_preview_from_messages(cached_msgs),
-                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "未能读取 Gemini 窗口实时状态。",
-                next_cmd="实时读取受阻，已拒绝盲目重发。请确认 Mac 未锁屏且 Gemini 窗口可用后重试 `/sync`，或先发 `/sync status`。",
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or read_err or "未能读取 Gemini 窗口实时状态。",
+                next_cmd="已自动重试 2 次仍无法读取 Gemini 实时窗口。请确认 Mac 未锁屏且 Gemini 窗口可用后重试 `/sync`。",
             )
-        live_messages = live.get("messages") or cached_msgs
-        live_title = live.get("title") or title
         if live_status == "running":
             if latest and latest["status"] in TRACKING_STATES:
                 return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
             return self._track_live_running_conversation(
                 session, cancelled, emit=emit, acp_session=acp_session, title=live_title
+            )
+        if live_status == "task_failed":
+            return self._recover_failed_live_turn(
+                session,
+                latest,
+                live_messages,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                title=live_title,
             )
         if latest and not latest.get("acp_delivered") and latest.get("status") != "released":
             landed = self._prompt_landed_in_history(latest, live_messages)
@@ -2548,43 +2663,64 @@ class Agent:
                 )
             return self.sync_task(None, latest["task_id"], cancelled, pending=pending, emit=emit)
         cached_msgs = (stored_snapshot or {}).get("messages") or []
-        try:
-            live = server.read_conversation(
-                session,
-                follow_sidebar=True,
-                select_bound=True,
-                budget=30,
-                wait_seconds=4,
-            )
-        except (server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+        live, read_err = self._read_conversation_with_retry(
+            session,
+            cancelled=cancelled,
+            budget=30,
+            wait_seconds=4,
+            retries=2,
+        )
+        if cancelled and cancelled.is_set():
+            return None
+        if read_err is not None and not isinstance(live, dict):
             return self._format_sync_diagnostic_zh(
                 title=title,
                 task_id=latest.get("task_id"),
                 live_status="helper_busy",
                 landed="unknown",
                 tail_preview=self._tail_preview_from_messages(cached_msgs),
-                error_detail=str(err),
-                next_cmd="实时读取受阻，已拒绝盲目重发。请稍后再试 `/sync retry` 或 `/sync status`。",
+                error_detail=read_err,
+                next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync retry` 或 `/sync status`。",
                 cached_fallback=True,
             )
         live_status = live.get("status") if isinstance(live, dict) else None
-        if live_status not in {"ready", "running"}:
+        live_messages = (live.get("messages") if isinstance(live, dict) else None) or cached_msgs
+        live_title = (live.get("title") if isinstance(live, dict) else None) or title
+        if live_status == "attention_required":
             return self._format_sync_diagnostic_zh(
-                title=(live.get("title") if isinstance(live, dict) else None) or title,
+                title=live_title,
+                task_id=latest.get("task_id"),
+                live_status=live_status,
+                landed="unknown",
+                tail_preview=self._tail_preview_from_messages(live_messages),
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
+                next_cmd="请在 Gemini 窗口处理确认/输入卡片后再试 `/sync`。",
+            )
+        if live_status not in {"ready", "running", "task_failed"}:
+            return self._format_sync_diagnostic_zh(
+                title=live_title,
                 task_id=latest.get("task_id"),
                 live_status=live_status,
                 landed="unknown",
                 tail_preview=self._tail_preview_from_messages(cached_msgs),
-                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "无法读取 Gemini 实时状态。",
-                next_cmd="实时读取受阻，已拒绝盲目重发。请检查 Gemini 窗口后再试 `/sync retry`。",
+                error_detail=(live.get("detail") if isinstance(live, dict) else None) or read_err or "无法读取 Gemini 实时状态。",
+                next_cmd="已自动重试 2 次仍无法读取 Gemini 窗口。请检查 Gemini 窗口后再试 `/sync retry`。",
             )
-        live_messages = live.get("messages") or cached_msgs
-        live_title = live.get("title") or title
         if live_status == "running":
             if latest["status"] in TRACKING_STATES:
                 return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
             return self._track_live_running_conversation(
                 session, cancelled, emit=emit, acp_session=acp_session, title=live_title
+            )
+        if live_status == "task_failed":
+            return self._recover_failed_live_turn(
+                session,
+                latest,
+                live_messages,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                title=live_title,
             )
         landed = self._prompt_landed_in_history(latest, live_messages)
         if landed is True and self._has_reply_after_prompt(latest, live_messages):
@@ -3003,18 +3139,28 @@ class Agent:
                 live, is_cached, probe_error = self._probe_native_task_live(
                     session, budget=15, use_watch_first=False, follow_sidebar=True, select_bound=True
                 )
-                if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running"}:
+                if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
                     return self._format_sync_diagnostic_zh(
                         task_id=task_id,
                         live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
                         landed="unknown",
-                        error_detail=probe_error or "无法读取 Gemini 实时状态。",
+                        error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法读取 Gemini 实时状态。",
                         next_cmd="实时读取受阻，已拒绝盲目重发。请稍后重试 `/sync` 或 `/sync retry`。",
                         cached_fallback=is_cached,
                     )
                 if live["status"] == "running":
                     return self._track_live_running_conversation(
                         session, cancelled, emit=emit, acp_session=acp_session, title=live.get("title")
+                    )
+                if live["status"] == "task_failed":
+                    return self._recover_failed_live_turn(
+                        session,
+                        item,
+                        live.get("messages") or [],
+                        cancelled=cancelled,
+                        emit=emit,
+                        acp_session=acp_session,
+                        title=live.get("title"),
                     )
                 landed = self._prompt_landed_in_history(item, live.get("messages"))
                 if landed is True:
@@ -3059,12 +3205,12 @@ class Agent:
             live, is_cached, probe_error = self._probe_native_task_live(
                 session, budget=15, use_watch_first=False, follow_sidebar=True, select_bound=True
             )
-            if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running"}:
+            if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
                 return self._format_sync_diagnostic_zh(
                     task_id=task_id,
                     live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
                     landed="unknown",
-                    error_detail=probe_error or "无法核验该轮消息是否落地。",
+                    error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法核验该轮消息是否落地。",
                     next_cmd="实时读取受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或发送 `/sync status`。",
                     cached_fallback=is_cached,
                 )
@@ -3072,6 +3218,16 @@ class Agent:
             if live["status"] == "running":
                 return self._track_live_running_conversation(
                     session, cancelled, emit=emit, acp_session=acp_session, title=live.get("title")
+                )
+            if live["status"] == "task_failed":
+                return self._recover_failed_live_turn(
+                    session,
+                    item,
+                    live_messages,
+                    cancelled=cancelled,
+                    emit=emit,
+                    acp_session=acp_session,
+                    title=live.get("title"),
                 )
             landed = self._prompt_landed_in_history(item, live_messages)
             if landed is False:
