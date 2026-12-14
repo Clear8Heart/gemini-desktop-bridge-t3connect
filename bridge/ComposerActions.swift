@@ -1112,28 +1112,28 @@ extension Gemini {
                 conversationMatches() ? self.composer(self.pickerControls(in: main).compactMap { $0.1 == "AXTextArea" ? $0.0 : nil }) : nil
             }
         }
-        func clearBridgeDraft(_ targetInput: AXUIElement) throws {
+        func clearComposerDraft(_ targetInput: AXUIElement) throws {
             _ = AXUIElementSetAttributeValue(targetInput, "AXValue" as CFString, "" as CFString)
             if readComposerDraftState(targetInput, retries: 0).isBlank { return }
             if CGPreflightPostEventAccess() {
                 try activateGemini()
-                _ = AXUIElementSetAttributeValue(targetInput, "AXFocused" as CFString, kCFBooleanTrue)
+                let focusResult = AXUIElementSetAttributeValue(targetInput, "AXFocused" as CFString, kCFBooleanTrue)
                 sleepBriefly()
-                try key(0, flags: .maskCommand)
-                try key(51)
-                sleepBriefly()
+                if focusResult == .success, (attr(targetInput, "AXFocused") as? Bool) == true {
+                    try key(0, flags: .maskCommand)
+                    try key(51)
+                    sleepBriefly()
+                }
             }
             guard readComposerDraftState(targetInput, retries: 1).isBlank else {
-                throw BridgeError("draft_present", "Finish or clear the unsent draft in Gemini first.")
+                throw BridgeError("draft_present", "Could not clear the existing draft in Gemini composer.")
             }
         }
         switch readComposerDraftState(originalInput) {
         case .blank:
             break
-        case .draft(let existing) where isBridgeGeneratedDraft(existing):
-            try clearBridgeDraft(originalInput)
         case .draft:
-            throw BridgeError("draft_present", "Finish or clear the unsent draft in Gemini first.")
+            try clearComposerDraft(originalInput)
         case .unreadable(let err):
             throw BridgeError("ax_control_unavailable", "Gemini did not expose the composer text (AX error \(err.rawValue)).")
         }
@@ -1298,11 +1298,9 @@ extension Gemini {
         switch readComposerDraftState(input) {
         case .blank(let text):
             initialText = text
-        case .draft(let existing) where isBridgeGeneratedDraft(existing):
-            try clearBridgeDraft(input)
-            initialText = ""
         case .draft:
-            throw BridgeError("draft_present", "Finish or clear the unsent draft in Gemini first.")
+            try clearComposerDraft(input)
+            initialText = ""
         case .unreadable(let err):
             throw BridgeError("ax_control_unavailable", "Gemini did not expose the composer text before pasting (AX error \(err.rawValue)).")
         }

@@ -87,29 +87,30 @@ def _parse_skill_frontmatter(skill_md: Path):
 def discover_skill_commands():
     commands = []
     skill_map = {}
-    root = next((d for d in SKILL_DIRS if d.is_dir()), None)
-    if root is None:
+    roots = [d for d in SKILL_DIRS if d.is_dir()]
+    if not roots:
         return [SYNC_COMMAND], skill_map
-    try:
-        entries = sorted(root.iterdir(), key=lambda x: x.name)
-    except OSError:
-        return [SYNC_COMMAND], skill_map
-    for entry in entries:
-        skill_md = entry / "SKILL.md"
-        if not skill_md.is_file():
+    for root in roots:
+        try:
+            entries = sorted(root.iterdir(), key=lambda x: x.name)
+        except OSError:
             continue
-        parsed = _parse_skill_frontmatter(skill_md)
-        if not parsed:
-            continue
-        name, desc = parsed
-        if name == "sync" or name in skill_map:
-            continue
-        skill_map[name] = skill_md.resolve()
-        commands.append({
-            "name": name,
-            "description": desc,
-            "input": {"hint": "Optional prompt or context for this skill"},
-        })
+        for entry in entries:
+            skill_md = entry / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            parsed = _parse_skill_frontmatter(skill_md)
+            if not parsed:
+                continue
+            name, desc = parsed
+            if name == "sync" or name in skill_map:
+                continue
+            skill_map[name] = skill_md.resolve()
+            commands.append({
+                "name": name,
+                "description": desc,
+                "input": {"hint": "Optional prompt or context for this skill"},
+            })
     commands.sort(key=lambda c: c["name"])
     return [SYNC_COMMAND] + commands, skill_map
 
@@ -1087,7 +1088,21 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
     return prefix.rstrip() + "\n" + message
 
 
-def _is_internal_tool_message(message):
+def _is_tool_result_user_message(message):
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return False
+    text = (message.get("markdown") or message.get("text") or "").strip()
+    return text.startswith("<tool_result ") or text.startswith("<tool_result>")
+
+
+def _strip_tool_call_blocks(text: str) -> str:
+    cleaned = re.sub(r"(?s)(`{3,4})tool_call\b.*?\1", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?s)<tool_call>.*?</tool_call>", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"(?m)^\s*(?:TOOL_CALL|tool_call)\s*:\s*\{.*\}\s*$", "", cleaned)
+    return cleaned.strip()
+
+
+def _is_internal_tool_message(message, next_message=None):
     """Identify intermediate tool-loop messages (<tool_result> / tool_call) that must not be synced to chat."""
     if not isinstance(message, dict):
         return False
@@ -1096,19 +1111,26 @@ def _is_internal_tool_message(message):
     if not text:
         return False
     if role == "user":
-        return text.startswith("<tool_result ") or text.startswith("<tool_result>")
+        return _is_tool_result_user_message(message)
     if role == "assistant":
+        has_tool_call = False
         if local_tools is not None:
             try:
                 if local_tools.parse_tool_calls(text):
-                    return True
-                detector = getattr(local_tools, "detect_malformed_tool_call", None)
-                if callable(detector) and detector(text):
-                    return True
+                    has_tool_call = True
+                else:
+                    detector = getattr(local_tools, "detect_malformed_tool_call", None)
+                    if callable(detector) and detector(text):
+                        has_tool_call = True
             except Exception:  # noqa: BLE001
                 pass
-        if re.search(r"(?m)^\s*(?:`{3,4}tool_call\b|<tool_call>\s*\{)", text, re.IGNORECASE):
+        if not has_tool_call and re.search(r"(?m)^\s*(?:`{3,4}tool_call\b|<tool_call>\s*\{)", text, re.IGNORECASE):
+            has_tool_call = True
+        if not has_tool_call:
+            return False
+        if _is_tool_result_user_message(next_message):
             return True
+        return len(_strip_tool_call_blocks(text)) < 20
     return False
 
 
@@ -1144,7 +1166,11 @@ def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
         offset = max(offset, max(skip) + 1)
     return [
         message for index, message in enumerate(messages)
-        if index >= offset and index not in skip and not _is_internal_tool_message(message)
+        if index >= offset and index not in skip
+        and not _is_internal_tool_message(
+            message,
+            messages[index + 1] if index + 1 < len(messages) else None,
+        )
     ]
 
 

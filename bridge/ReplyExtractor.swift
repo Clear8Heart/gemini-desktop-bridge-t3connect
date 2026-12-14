@@ -1266,29 +1266,42 @@ extension Gemini {
             case advancedOrSubmitted
             case selectedOnSameCard
         }
+        var consecutiveMissingCard = 0
+        var yieldError: Error?
         let ack: ChoiceAck = try waitFor("task_input_not_ready", "Gemini's question did not acknowledge the option.",
                                          seconds: 5) {
+            do {
+                try self.yieldToSubmission()
+            } catch {
+                yieldError = error
+                return .advancedOrSubmitted
+            }
             guard let current = self.selectedConversation(main),
                   self.isSelected(id, in: main, target: current) else { return nil }
             let status = SidebarTaskStatus(description: label(current, "AXDescription"))
             if status == .running || status.hasResult { return .advancedOrSubmitted }
-            if targetChoices.allSatisfy({ self.inputChoiceSelected($0.button) == true }) {
-                if let currentCard = try? self.taskInputCard(in: main) {
-                    if currentCard.question != question || currentCard.options != options {
-                        return .advancedOrSubmitted
-                    }
-                    return .selectedOnSameCard
-                }
+            let allSelected = targetChoices.allSatisfy { self.inputChoiceSelected($0.button) == true }
+            let currentCard: TaskInputCard?
+            do {
+                currentCard = try self.taskInputCard(in: main)
+            } catch {
+                yieldError = error
                 return .advancedOrSubmitted
             }
-            if let currentCard = try? self.taskInputCard(in: main) {
+            if let currentCard {
+                consecutiveMissingCard = 0
                 if currentCard.question != question || currentCard.options != options {
                     return .advancedOrSubmitted
                 }
-                return nil
+                return allSelected ? .selectedOnSameCard : nil
             }
-            return .advancedOrSubmitted
+            consecutiveMissingCard += 1
+            if allSelected || consecutiveMissingCard >= 2 {
+                return .advancedOrSubmitted
+            }
+            return nil
         }
+        if let yieldError { throw yieldError }
         if ack == .advancedOrSubmitted { return ["status": "input_selected"] }
         let updated = try verifiedCard()
         for answer in answers {
