@@ -43,3 +43,11 @@ _Avoid_: read offset, history checkpoint
 **Local Tool Loop**:
 The emergency fallback text-protocol cycle inside a single **ACP Thread** turn—used only when native MCP (`terminal` / `task`) is unavailable or denied—where the bridge executes local `tool_call` blocks emitted by a **Native Task** and feeds `<tool_result>` back as internal **Bridge Turns** until a user-facing reply is produced.
 _Avoid_: tool follow-up chain, agent loop
+
+**Self-Healing Fallback**:
+An internal recovery path executed automatically by the bridge—transparent to the user—to resolve a transient UI, scheduling, synchronization, or process fault without surfacing an error or asking the user to intervene.
+_Avoid_: user fallback, error prompt, manual workaround
+
+**Hard Blocker**:
+An unrecoverable external boundary (such as expired login, missing macOS Accessibility permission, locked screen, or a system security/keychain dialog) where the bridge must not auto-override and may surface at most one concise, plain-language action sentence to the **ACP Thread**.
+_Avoid_: fatal error, verbose error message, troubleshooting guide
