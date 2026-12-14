@@ -1960,9 +1960,12 @@ class Agent(acp_sync.SyncMixin):
                 return
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
+            ran_tool_loop = False
             if CHAT_TOOL_LOOP and local_tools is not None:
+                prev_tid = task_id
                 result, binding, task_id = self.run_tool_loop(
                     session, task_id, result, binding, cancelled, tools_cwd, tool)
+                ran_tool_loop = (task_id != prev_tid)
             with server.journal(wait_seconds=8) as db:
                 self.deliver_reply(db, server.read_task(db, task_id), result,
                                    lambda text: self.text(session, "assistant", text))
@@ -1977,10 +1980,17 @@ class Agent(acp_sync.SyncMixin):
                         stored = server.binding(db, binding)
                         cursor = stored.get("sync_cursor", [])
                         own_turn = [{"role": "user", "text": message}, {"role": "assistant", "text": result["reply"]}]
-                        if list(map(server.message_identity, stored["messages"])) == list(
-                            map(server.message_identity, cursor + own_turn)
+                        msgs = stored["messages"]
+                        tail_matches_reply = bool(
+                            msgs
+                            and msgs[-1].get("role") == "assistant"
+                            and server.message_identity(msgs[-1]) == server.message_identity({"role": "assistant", "text": result["reply"]})
+                        )
+                        if (
+                            list(map(server.message_identity, msgs)) == list(map(server.message_identity, cursor + own_turn))
+                            or (ran_tool_loop and tail_matches_reply)
                         ):
-                            stored["sync_cursor"] = stored["messages"]
+                            stored["sync_cursor"] = msgs
                         if pending_selection is not None:
                             stored.setdefault("acp_selection", pending_selection)
                         server.save_conversation(db, stored)

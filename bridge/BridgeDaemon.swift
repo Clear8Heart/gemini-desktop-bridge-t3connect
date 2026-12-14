@@ -1984,10 +1984,18 @@ final class BridgeDaemon {
         let maxSliceSeconds: TimeInterval?
         switch effectiveRequest.action {
         case "query", "snapshot", "select":
-            maxSliceSeconds = otherSessionWaiting ? 6.0 : 10.0
+            if usesNativeLauncher {
+                maxSliceSeconds = otherSessionWaiting ? 12.0 : 20.0
+            } else {
+                maxSliceSeconds = otherSessionWaiting ? 6.0 : 10.0
+            }
         case "submit":
             if (effectiveRequest.files ?? []).isEmpty {
-                maxSliceSeconds = otherSessionWaiting ? 12.0 : 18.0
+                if usesNativeLauncher {
+                    maxSliceSeconds = otherSessionWaiting ? 18.0 : 25.0
+                } else {
+                    maxSliceSeconds = otherSessionWaiting ? 12.0 : 18.0
+                }
             } else {
                 maxSliceSeconds = 45.0
             }

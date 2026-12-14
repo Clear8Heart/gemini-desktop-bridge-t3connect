@@ -90,10 +90,17 @@ class DaemonWatchStream:
             except OSError:
                 pass
 
+    def _max_buffer_bytes(self):
+        return MAX_WATCH_BUFFER_BYTES
+
+    def _max_burst_events(self):
+        return MAX_WATCH_BURST_EVENTS
+
     def _drain_available(self, max_bytes=262144):
         """Read immediately available bytes from the non-blocking socket without waiting."""
         if self.closed or self._eof or self._sock is None:
             return False
+        max_buf = self._max_buffer_bytes()
         total = 0
         got_any = False
         while total < max_bytes:
@@ -112,7 +119,7 @@ class DaemonWatchStream:
             self._buf.extend(chunk)
             got_any = True
             total += len(chunk)
-            if len(self._buf) > MAX_WATCH_BUFFER_BYTES:
+            if len(self._buf) > max_buf:
                 self.close()
                 return False
         return got_any
@@ -131,21 +138,23 @@ class DaemonWatchStream:
                 continue
             if isinstance(ev, dict):
                 events.append(ev)
-        if len(self._buf) > MAX_WATCH_BUFFER_BYTES:
+        if len(self._buf) > self._max_buffer_bytes():
             self.close()
         return events
 
     def _drain_burst_events(self):
         """Drain all currently queued events across potentially >256KB socket bursts."""
         events = []
-        while not self.closed and len(events) < MAX_WATCH_BURST_EVENTS:
+        max_buf = self._max_buffer_bytes()
+        max_burst = self._max_burst_events()
+        while not self.closed and len(events) < max_burst:
             got_more = self._drain_available()
             batch = self._pop_all_events()
             if batch:
                 events.extend(batch)
             if not got_more or self._eof or self.closed:
                 break
-            if not batch and len(self._buf) >= MAX_WATCH_BUFFER_BYTES:
+            if not batch and len(self._buf) >= max_buf:
                 self.close()
                 break
         return events
@@ -289,12 +298,26 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, socket_path
             cancel_sent = False
             buf = bytearray()
             wait_until = payload_dict["deadline"] + 2
+            def _send_cancel_nonblocking():
+                payload = memoryview(b'{"cancel":true}\n')
+                end_at = time.monotonic() + 0.15
+                while payload and time.monotonic() < end_at:
+                    try:
+                        _, wr, _ = select.select([], [sock], [], 0.05)
+                        if not wr:
+                            continue
+                        n = sock.send(payload)
+                        if n <= 0:
+                            break
+                        payload = payload[n:]
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+
             while time.time() < wait_until:
                 if cancelled is not None and cancelled.is_set() and not cancel_sent:
-                    try:
-                        sock.sendall(b'{"cancel":true}\n')
-                    except OSError:
-                        pass
+                    _send_cancel_nonblocking()
                     cancel_sent = True
                 remaining = max(0.01, min(0.05, wait_until - time.time()))
                 readable, _, _ = select.select([sock], [], [], remaining)
@@ -308,10 +331,7 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, socket_path
                     break
             else:
                 if changes_turn and not cancel_sent:
-                    try:
-                        sock.sendall(b'{"cancel":true}\n')
-                    except OSError:
-                        pass
+                    _send_cancel_nonblocking()
                 if changes_turn:
                     return uncertain_outcome()
                 return {

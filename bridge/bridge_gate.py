@@ -144,17 +144,20 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
                 with latest.open("rb") as fh:
                     read_start = max(prev_offset, latest_st.st_size - DIAG_TAIL_BYTES)
                     fh.seek(read_start, os.SEEK_SET)
-                    text = fh.read().decode("utf-8", errors="ignore")
-                    new_offset = fh.tell()
+                    raw = fh.read()
             except OSError:
                 return None
-            _parse_diagnostic_lines(text, parsed)
-            _LOG_CURSOR_CACHE[cache_key] = {
-                "path": str(latest),
-                "inode": latest_st.st_ino,
-                "offset": new_offset,
-                "state": dict(parsed),
-            }
+            last_nl = raw.rfind(b"\n")
+            if last_nl >= 0:
+                text = raw[:last_nl + 1].decode("utf-8", errors="ignore")
+                new_offset = read_start + last_nl + 1
+                _parse_diagnostic_lines(text, parsed)
+                _LOG_CURSOR_CACHE[cache_key] = {
+                    "path": str(latest),
+                    "inode": latest_st.st_ino,
+                    "offset": new_offset,
+                    "state": dict(parsed),
+                }
     else:
         parsed = {
             "last_reg_start": 0.0,
@@ -167,11 +170,18 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
             with latest.open("rb") as fh:
                 fh.seek(0, os.SEEK_END)
                 size = fh.tell()
-                fh.seek(max(0, size - DIAG_TAIL_BYTES), os.SEEK_SET)
-                text = fh.read().decode("utf-8", errors="ignore")
-                new_offset = fh.tell()
+                read_start = max(0, size - DIAG_TAIL_BYTES)
+                fh.seek(read_start, os.SEEK_SET)
+                raw = fh.read()
         except OSError:
             return None
+        last_nl = raw.rfind(b"\n")
+        if last_nl >= 0:
+            text = raw[:last_nl + 1].decode("utf-8", errors="ignore")
+            new_offset = read_start + last_nl + 1
+        else:
+            text = ""
+            new_offset = read_start
         _parse_diagnostic_lines(text, parsed)
         _LOG_CURSOR_CACHE[cache_key] = {
             "path": str(latest),

@@ -21,6 +21,7 @@ TRANSIENT_SYNC_STATUSES = frozenset({
     "helper_timeout",
     "read_yielded",
     "ui_deadline",
+    "history_changed",
 })
 SYNC_QUEUE_WAIT_SECONDS = 120.0
 
@@ -55,7 +56,7 @@ class SyncMixin:
         return st, (live.get("messages") or cached_msgs), False
 
     @staticmethod
-    def _unmatched_visible_tail(cached_msgs, visible_msgs):
+    def _unmatched_visible_tail(cached_msgs, visible_msgs, delivered_keys=None):
         if not isinstance(visible_msgs, list) or not visible_msgs:
             return []
         known_ids = {
@@ -63,11 +64,13 @@ class SyncMixin:
             for m in (cached_msgs or [])
             if isinstance(m, dict) and m.get("text")
         }
+        delivered_set = {tuple(k) for k in (delivered_keys or []) if isinstance(k, (list, tuple)) and len(k) == 2}
         new_tail = []
         for msg in reversed(visible_msgs):
             if not isinstance(msg, dict) or not msg.get("text"):
                 continue
-            if _acp().server.message_identity(msg) in known_ids:
+            ident = _acp().server.message_identity(msg)
+            if ident in known_ids or ident in delivered_set:
                 break
             new_tail.append(msg)
         new_tail.reverse()
@@ -863,8 +866,10 @@ class SyncMixin:
                         messages,
                         recovered_tail=stored.pop("sync_tail_recovered", False),
                     )
+                    used_gap_tail = False
                     if not delta and is_history_gap:
-                        delta = self._unmatched_visible_tail(messages, live_msgs)
+                        delta = self._unmatched_visible_tail(messages, live_msgs, stored.get("sync_gap_delivered"))
+                        used_gap_tail = bool(delta)
                     reply = "\n\n".join(
                         f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
                         + m.get("markdown", m["text"])
@@ -872,6 +877,13 @@ class SyncMixin:
                     )
                     if emit and reply:
                         emit(reply)
+                    if used_gap_tail:
+                        delivered = list(stored.get("sync_gap_delivered") or [])
+                        for m in delta:
+                            key = list(_acp().server.message_identity(m))
+                            if key not in delivered:
+                                delivered.append(key)
+                        stored["sync_gap_delivered"] = delivered[-20:]
                     stored["sync_cursor"] = messages
                     _acp().server.save_conversation(db, stored)
                 if not delta:
@@ -1046,8 +1058,10 @@ class SyncMixin:
                 messages,
                 recovered_tail=stored.pop("sync_tail_recovered", False),
             )
+            used_gap_tail = False
             if not delta and is_history_gap:
-                delta = self._unmatched_visible_tail(messages, live_messages)
+                delta = self._unmatched_visible_tail(messages, live_messages, stored.get("sync_gap_delivered"))
+                used_gap_tail = bool(delta)
             reply = "\n\n".join(
                 f"**{'Gemini' if message['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
                 + message.get("markdown", message["text"])
@@ -1055,6 +1069,13 @@ class SyncMixin:
             )
             if emit and reply:
                 emit(reply)
+            if used_gap_tail:
+                delivered = list(stored.get("sync_gap_delivered") or [])
+                for message in delta:
+                    key = list(_acp().server.message_identity(message))
+                    if key not in delivered:
+                        delivered.append(key)
+                stored["sync_gap_delivered"] = delivered[-20:]
             stored["sync_cursor"] = messages
             _acp().server.save_conversation(db, stored)
         if not delta:

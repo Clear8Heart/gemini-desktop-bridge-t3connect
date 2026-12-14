@@ -396,6 +396,10 @@ def evaluate_watchdog(
                 f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB uptime={proc.get('uptime_hours')}h "
                 f"last_action_status={last_action_status} last_action_ms={last_action_ms}"
             ),
+            allow_in_protected=(
+                sustained_hard_deadlock
+                or next_state["consecutive_stalled_busy"] >= hard_freeze_override_ticks
+            ),
         )
 
     # Trigger A: preventive idle rotation before memory/FD/XPC/AttributeGraph accumulation degrades UI
@@ -580,6 +584,8 @@ def run_once(*, dry_run=False, verbose=False):
                 f"reason={decision['reason']} {decision.get('detail', '')}"
             )
             restart_gemini(int(proc["pid"]), launcher=proc.get("launcher", "native"))
+            decision["state"]["last_relaunch_at"] = time.time()
+            save_state(decision["state"])
             log_line(f"RELAUNCHED reason={decision['reason']}")
         elif (
             verbose

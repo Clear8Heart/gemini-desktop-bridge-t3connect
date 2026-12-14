@@ -312,6 +312,12 @@ class DaemonWatchStream(daemon_client.DaemonWatchStream):
             socket_path_fn=daemon_socket_path,
         )
 
+    def _max_buffer_bytes(self):
+        return MAX_WATCH_BUFFER_BYTES
+
+    def _max_burst_events(self):
+        return MAX_WATCH_BURST_EVENTS
+
 
 def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
     return daemon_client.invoke_daemon(

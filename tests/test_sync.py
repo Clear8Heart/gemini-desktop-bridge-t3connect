@@ -682,7 +682,7 @@ class SyncRedesignTests(unittest.TestCase):
         track_mock.assert_called_once()
         self.assertEqual(out_run, "已接管运行中会话")
 
-        # Case B: history_gap with live_status=ready & new visible tail -> delivers new tail (no 同步诊断)
+        # Case B: history_gap with live_status=ready & new visible tail -> delivers new tail once (idempotent on repeat /sync)
         gap_ready_new = {
             "binding_id": binding,
             "title": "长对话",
@@ -697,8 +697,11 @@ class SyncRedesignTests(unittest.TestCase):
         }
         with mock.patch.object(server, "read_conversation", return_value=gap_ready_new):
             out_new = agent.sync(binding, threading.Event())
+            out_repeat = agent.sync(binding, threading.Event())
         self.assertIn("局部尾部新回复", out_new)
         self.assertNotIn("同步诊断", out_new)
+        self.assertIn("窗口已对齐", out_repeat)
+        self.assertNotIn("局部尾部新回复", out_repeat)
 
         # Case C: history_gap with live_status=ready & no unseen tail -> clean aligned message (no 同步诊断)
         gap_ready_same = {
@@ -713,6 +716,17 @@ class SyncRedesignTests(unittest.TestCase):
             out_same = agent.sync(binding, threading.Event())
         self.assertIn("窗口已对齐", out_same)
         self.assertNotIn("同步诊断", out_same)
+
+        # Case D: history_changed is retried as transient instead of returning blind diagnostic
+        read_seq = [
+            {"binding_id": binding, "title": "长对话", "status": "history_changed", "messages": msgs},
+            {"binding_id": binding, "title": "长对话", "status": "ready", "messages": msgs},
+        ]
+        with mock.patch.object(server, "read_conversation", side_effect=read_seq), \
+             mock.patch("threading.Event.wait", return_value=False):
+            out_retry = agent.sync(binding, threading.Event())
+        self.assertIn("没有新的可读消息", out_retry)
+        self.assertNotIn("同步诊断", out_retry)
 
     # 18. Periodic reconciliation skips when ui_busy/queued and caps /sync dispatch to 1 per tick
     def test_reconcile_bound_sessions_skips_when_busy_and_caps_one_per_tick(self):

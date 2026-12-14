@@ -445,7 +445,8 @@ def update_conversation(db, item, snapshot):
         "unreadable_rows": snapshot["unreadable_rows"],
         "conversation_id": native_id,
     }
-    if any(item[key] != value for key, value in changes.items()):
+    cleared_gap = bool(item.pop("sync_gap_delivered", None))
+    if cleared_gap or any(item[key] != value for key, value in changes.items()):
         item.update(changes, updated_at=time.time())
         save_conversation(db, item)
     return expose_conversation(item, status)
