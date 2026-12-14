@@ -175,7 +175,7 @@ extension Gemini {
             guard label(row, "AXRole") == "AXRow",
                   let heading = taskPromptHeading(in: row, until: deadline) else { continue }
             let samePreviousTurn = request.previousPromptID.map { label(heading, "AXIdentifier") == $0 }
-                ?? request.previousPromptText.map { previous in labels(heading).contains { normalizedPrompt($0) == previous } }
+                ?? request.previousPromptText.map { previous in labels(heading).contains { matchesBoundPromptText($0, prompt: previous) } }
                 ?? false
             guard samePreviousTurn, !matchesBoundPrompt(heading, prompt: prompt),
                   Date().timeIntervalSince1970 < deadline else { throw changed }
@@ -517,7 +517,7 @@ extension Gemini {
             if anchored {
                 let matchesID = request.previousPromptID.map { heading.identifier == $0 } ?? false
                 let matchesText = request.previousPromptText.map { text in
-                    heading.texts.contains { normalizedPrompt($0) == text }
+                    heading.texts.contains { matchesBoundPromptText($0, prompt: text) }
                 } ?? false
                 if matchesID || matchesText {
                     sawAnchor = true

@@ -4237,6 +4237,77 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertEqual(f2["reason"], "emergency_freeze")
         self.assertEqual(f2["state"]["consecutive_freeze"], 0)
 
+        # Preventive FD leak rotation when idle (open_fds >= 2000)
+        busy_ping = {"ui_busy": True, "queued": 2, "ax_consecutive_timeouts": 0}
+        fd_defer = wd.evaluate_watchdog(healthy, busy_ping, 3, False, None, {}, 30000, open_fds=2200)
+        self.assertEqual(fd_defer["action"], "defer")
+        self.assertEqual(fd_defer["reason"], "bridge_busy")
+        fd_idle = wd.evaluate_watchdog(healthy, idle_ping, 0, False, None, {}, 30000, open_fds=2200)
+        self.assertEqual(fd_idle["action"], "restart")
+        self.assertEqual(fd_idle["reason"], "idle_rotation_fd_leak")
+
+        # Emergency FD exhaustion / EMFILE bypasses bridge_busy after 2 consecutive ticks
+        e1 = wd.evaluate_watchdog(wedged, busy_ping, 3, False, None, {}, 40000, open_fds=4200, emfile_errors=5)
+        self.assertEqual(e1["action"], "defer")
+        self.assertEqual(e1["state"]["consecutive_fd_critical"], 1)
+        e2 = wd.evaluate_watchdog(wedged, busy_ping, 3, False, None, e1["state"], 40060, open_fds=4300, emfile_errors=0)
+        self.assertEqual(e2["action"], "restart")
+        self.assertEqual(e2["reason"], "emergency_fd_exhaustion")
+        self.assertEqual(e2["state"]["consecutive_fd_critical"], 0)
+
+        # Sustained app_unresponsive from BridgeDaemon health probe bypasses bridge_busy after 3 ticks
+        unresp_health = {"status": "app_unresponsive"}
+        u1 = wd.evaluate_watchdog(wedged, busy_ping, 3, False, None, {}, 50000, daemon_health=unresp_health)
+        self.assertEqual(u1["state"]["consecutive_unresponsive"], 1)
+        u2 = wd.evaluate_watchdog(wedged, busy_ping, 3, False, None, u1["state"], 50060, daemon_health=unresp_health)
+        self.assertEqual(u2["state"]["consecutive_unresponsive"], 2)
+        u3 = wd.evaluate_watchdog(wedged, busy_ping, 3, False, None, u2["state"], 50120, daemon_health=unresp_health)
+        self.assertEqual(u3["action"], "restart")
+        self.assertEqual(u3["reason"], "emergency_unresponsive")
+        self.assertEqual(u3["state"]["consecutive_unresponsive"], 0)
+
+    def test_cached_previous_prompt_normalizes_newlines_and_skips_identical_prompt(self):
+        snapshot = {
+            "status": "ready",
+            "conversation_id": "sidebar.conversation.example",
+            "title": "Task",
+            "unreadable_rows": 0,
+            "messages": [
+                {"role": "user", "text": "[本机工具] 第一行\n[Bridge file access] 第二行\n上一轮问题"},
+                {"role": "assistant", "text": "上一轮回复"},
+            ],
+        }
+        with mock.patch.object(server, "invoke", return_value=snapshot):
+            binding_id = server.bind_conversation()["binding_id"]
+
+        # Distinct multi-line follow-up: previousPromptText must collapse newlines to single spaces
+        with server.journal() as db, db:
+            item1, req = server.prepare_submission(
+                db, "task",
+                {"task_id": "acp-norm-1", "binding_id": binding_id, "message": "[本机工具] 第一行\n下一轮问题"},
+                handoff_items=(),
+            )
+            item1["status"] = "released"
+            server.save(db, item1)
+        self.assertEqual(req["previousPromptText"], "[本机工具] 第一行 [Bridge file access] 第二行 上一轮问题")
+        self.assertNotIn("\n", req["previousPromptText"])
+
+        # Identical consecutive prompt: must NOT pass previousPromptText so AX scan captures ID/priorMatches
+        with server.journal() as db, db:
+            _, req_dup = server.prepare_submission(
+                db, "task",
+                {"task_id": "acp-norm-2", "binding_id": binding_id,
+                 "message": "[本机工具] 第一行\n[Bridge file access] 第二行\n上一轮问题"},
+                handoff_items=(),
+            )
+        self.assertIsNotNone(req_dup)
+        self.assertNotIn("previousPromptText", req_dup)
+
+        # Stored task with legacy multi-line previous_prompt_text is normalized on read
+        item = {"previous_prompt_text": "line1\n  line2\r\nline3"}
+        server.normalize_task_anchor(item)
+        self.assertEqual(item["previous_prompt_text"], "line1 line2 line3")
+
 
 if __name__ == "__main__":
     unittest.main()

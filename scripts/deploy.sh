@@ -46,7 +46,7 @@ fi
 
 for host in ${HOSTS[@]+"${HOSTS[@]}"}; do
   echo "==> Deploying remotely to $host"
-  (cd "$REPO_ROOT" && COPYFILE_DISABLE=1 tar -cf - scripts/install_python.sh bridge/*.py) |
+  (cd "$REPO_ROOT" && COPYFILE_DISABLE=1 tar -cf - scripts/install_python.sh bridge/*.py bridge/tasks.json) |
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "
     set -euo pipefail
     stage=\$(mktemp -d)

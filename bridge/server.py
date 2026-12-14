@@ -659,6 +659,12 @@ def normalize_task_anchor(item):
             item.setdefault(key, value)
     if item.get("previous_prompt_id") in EXPAND_CONTROL_IDS:
         item.pop("previous_prompt_id")
+    if isinstance(item.get("previous_prompt_text"), str):
+        normalized = " ".join(item["previous_prompt_text"].split())
+        if normalized:
+            item["previous_prompt_text"] = normalized
+        else:
+            item.pop("previous_prompt_text", None)
 
 
 @contextlib.contextmanager
@@ -1669,11 +1675,13 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
         item["prompt_text"] = message.replace("\r\n", "\n").replace("\r", "\n")
         item["cached_prior_matches"] = prompt_matches(native["messages"], item["prompt_text"])
         item["next_sidebar_lookup"] = time.time() + SIDEBAR_FALLBACK_SECONDS
+        normalized_current = " ".join(item["prompt_text"].split())
         for msg in reversed(native.get("messages") or ()):
             if isinstance(msg, dict) and msg.get("role") == "user":
-                text = (msg.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+                text = " ".join((msg.get("text") or "").split())
                 if text:
-                    cached_prev_prompt = text
+                    if text != normalized_current:
+                        cached_prev_prompt = text
                     break
     if handoff_items:
         item["handoff_items"] = handoff_items

@@ -1037,14 +1037,20 @@ extension Gemini {
             && request.recoverStalledTurn != true
             && request.recoveryAfter == nil
             && (request.files ?? []).isEmpty {
-            usedFastBaseline = true
-            if let prevID = request.previousPromptID, !prevID.isEmpty {
-                baseline["previousPromptID"] = prevID
+            let hasUsablePrevID = !(request.previousPromptID ?? "").isEmpty
+            let normalizedPrev = request.previousPromptText.map(normalizedPrompt) ?? ""
+            let hasUsablePrevText = !normalizedPrev.isEmpty && !matchesBoundPromptText(normalizedPrev, prompt: matchText)
+            if hasUsablePrevID || hasUsablePrevText {
+                usedFastBaseline = true
+                if let prevID = request.previousPromptID, !prevID.isEmpty {
+                    baseline["previousPromptID"] = prevID
+                }
+                if hasUsablePrevText {
+                    baseline["previousPromptText"] = normalizedPrev
+                }
             }
-            if let prevText = request.previousPromptText, !prevText.isEmpty {
-                baseline["previousPromptText"] = prevText
-            }
-        } else if bound && request.recoverStalledTurn != true && request.recoveryAfter == nil && (request.files ?? []).isEmpty {
+        }
+        if !usedFastBaseline && bound && request.recoverStalledTurn != true && request.recoveryAfter == nil && (request.files ?? []).isEmpty {
             let fastDeadline = min(countDeadline, Date().timeIntervalSince1970 + 6.0)
             let recentRows = recentMessageRowsFast(in: main, until: fastDeadline)
             if !recentRows.isEmpty,
