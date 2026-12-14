@@ -23,3 +23,15 @@ _Avoid_: helper, allow daemon, background script
 **Auto-Sync Watch**:
 A background subscription that detects completed replies in a **Native Task** and delivers them to its **ACP Thread** when no prompt is actively waiting.
 _Avoid_: sync agent, poller
+
+**BridgeGate**:
+The readiness gate in `bridge/server.py` that holds submissions while Gemini Desktop is re-registering MCP tools (`register_in_flight`) or genuinely cold-starting after a relaunch, calibrated per-host against observed steady-state tool counts.
+_Avoid_: startup delay, tool lock
+
+**Submission Unknown**:
+The intentional `verifying_delivery` status returned on a bound submit when the press succeeded but post-submit AX readback has not yet confirmed the new turn; callers poll rather than blindly resubmitting.
+_Avoid_: submit failure, timeout error
+
+**TCC Signing Identity**:
+The host-specific code-signing certificate leaf SHA-1 and designated requirement (`identifier "local.gemini.desktop.bridge" and certificate leaf = H"..."`) that keeps macOS Accessibility permission intact across binary rebuilds.
+_Avoid_: ad-hoc sign, dev cert
