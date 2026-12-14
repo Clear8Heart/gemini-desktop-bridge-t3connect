@@ -877,6 +877,7 @@ final class AutomaticConfirmation {
 
     private var lastRetryDeferLog: TimeInterval = -.infinity
     private var lastSkipAllowOnceLog: [String: TimeInterval] = [:]
+    private var observedMaxRegTools: Int = 0
 
     private static func parseDiagnosticTimestamp(_ line: Substring) -> TimeInterval? {
         guard line.count >= 19 else { return nil }
@@ -903,6 +904,13 @@ final class AutomaticConfirmation {
     private func mcpRetryDeferReason() -> String? {
         let logsURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Logs", isDirectory: true)
+        let envExpected = ProcessInfo.processInfo.environment["GEMINI_BRIDGE_EXPECTED_MCP_TOOLS"]
+            .flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            .flatMap { $0 > 0 ? $0 : nil }
+        return mcpRetryDeferReason(logsURL: logsURL, now: Date().timeIntervalSince1970, envExpected: envExpected)
+    }
+
+    func mcpRetryDeferReason(logsURL: URL, now: TimeInterval, envExpected: Int? = nil) -> String? {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: logsURL, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
         ) else { return nil }
@@ -920,12 +928,17 @@ final class AutomaticConfirmation {
         guard let logURL = newestURL, let fh = try? FileHandle(forReadingFrom: logURL) else { return nil }
         defer { try? fh.close() }
         let fileSize = (try? fh.seekToEnd()) ?? 0
-        let tailOffset = fileSize > 65536 ? fileSize - 65536 : 0
+        let tailOffset = fileSize > 524288 ? fileSize - 524288 : 0
         try? fh.seek(toOffset: tailOffset)
-        guard let data = try? fh.readToEnd(), let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let data = try? fh.readToEnd() else { return nil }
+        var text = String(decoding: data, as: UTF8.self)[...]
+        if tailOffset > 0, let firstNL = text.firstIndex(of: "\n") {
+            text = text[text.index(after: firstNL)...]
+        }
 
         var lastRegStart: TimeInterval = 0
         var lastRegTools: Int = 0
+        var maxRegTools: Int = 0
         var lastRegOk: TimeInterval = 0
         var lastErr: TimeInterval = 0
 
@@ -942,7 +955,10 @@ final class AutomaticConfirmation {
                 if let range = line.range(of: "[RemoteControl] Registering with ") {
                     let after = line[range.upperBound...]
                     let numStr = after.prefix { $0.isNumber }
-                    if let n = Int(numStr) { lastRegTools = n }
+                    if let n = Int(numStr) {
+                        lastRegTools = n
+                        if n > maxRegTools { maxRegTools = n }
+                    }
                 }
             } else if isOk {
                 lastRegOk = ts
@@ -950,15 +966,18 @@ final class AutomaticConfirmation {
                 lastErr = ts
             }
         }
+        if maxRegTools > observedMaxRegTools {
+            observedMaxRegTools = maxRegTools
+        }
 
-        let now = Date().timeIntervalSince1970
-        if lastRegStart > lastRegOk && (now - lastRegStart) < 10.0 {
+        if lastRegStart > lastRegOk && (now - lastRegStart) < 6.0 {
             return "register_in_flight"
         }
-        if lastErr > lastRegOk && (now - lastErr) < 15.0 {
+        if lastErr > lastRegOk && (now - lastErr) < 6.0 {
             return "recent_irpc_or_tool_error"
         }
-        if lastRegTools > 0 && lastRegTools <= 57 && (now - lastRegStart) < 25.0 {
+        let expectedCeiling = envExpected ?? (observedMaxRegTools > 0 ? observedMaxRegTools : nil)
+        if let ceiling = expectedCeiling, lastRegTools > 0, lastRegTools < ceiling, (now - lastRegStart) < 15.0 {
             return "cold_start_\(lastRegTools)_tools"
         }
         return nil

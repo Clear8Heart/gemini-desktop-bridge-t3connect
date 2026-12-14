@@ -223,3 +223,52 @@ precondition(!isBridgeGeneratedDraft("帮我查一下这个报错"))
 precondition(!ComposerDraftState.draft("[本机工具]\ncwd=/tmp").isUserDraft)
 precondition(ComposerDraftState.draft("帮我查一下这个报错").isUserDraft)
 precondition(!ComposerDraftState.blank("").isUserDraft)
+
+// MCP retry readiness gate: dynamic ceiling, 6s/15s windows, and mid-UTF-8 512KB tail seek safety
+do {
+    let gateLogsDir = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-gate-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: gateLogsDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: gateLogsDir) }
+    let logFile = gateLogsDir.appendingPathComponent("diagnostic20261215-010000-0001.log")
+    let gate = AutomaticConfirmation(support: gateLogsDir)
+
+    let fmt = DateFormatter()
+    fmt.dateFormat = "yyyyMMdd-HHmmss.SSS"
+    let baseDate = fmt.date(from: "20261215-010000.000")!
+    let baseTS = baseDate.timeIntervalSince1970
+
+    // 1. Single 57-tool registration must NOT falsely stall as cold_start_57_tools
+    let steadyLog = """
+    20261215-010000.000 [RemoteControl] Registering with 57 tools, 0 folders
+    20261215-010000.500 [RemoteControl] Device registered successfully
+    """
+    try steadyLog.write(to: logFile, atomically: true, encoding: .utf8)
+    precondition(gate.mcpRetryDeferReason(logsURL: gateLogsDir, now: baseTS + 2.0) == nil)
+    // With explicit env override > 57, it SHOULD defer within 15s and clear after 15s
+    precondition(gate.mcpRetryDeferReason(logsURL: gateLogsDir, now: baseTS + 2.0, envExpected: 68) == "cold_start_57_tools")
+    precondition(gate.mcpRetryDeferReason(logsURL: gateLogsDir, now: baseTS + 16.0, envExpected: 68) == nil)
+
+    // 2. Subsequent lower tool count (40 < observed 57) defers within 15s and clears after 15s
+    let partialLog = """
+    20261215-010020.000 [RemoteControl] Registering with 40 tools, 0 folders
+    20261215-010020.200 [RemoteControl] Device registered successfully
+    """
+    try partialLog.write(to: logFile, atomically: true, encoding: .utf8)
+    precondition(gate.mcpRetryDeferReason(logsURL: gateLogsDir, now: baseTS + 25.0) == "cold_start_40_tools")
+    precondition(gate.mcpRetryDeferReason(logsURL: gateLogsDir, now: baseTS + 36.0) == nil)
+
+    // 3. Tail seek landing mid-UTF-8 multi-byte character (>512KB file) must NOT fail UTF-8 decoding
+    var bigData = Data()
+    let utf8Pad = Data("中文日志填充行用于测试边界截断\n".utf8)
+    // Add 1 byte offset so tailOffset lands inside a 3-byte Chinese UTF-8 sequence
+    bigData.append(Data("X".utf8))
+    while bigData.count < 540_000 {
+        bigData.append(utf8Pad)
+    }
+    bigData.append(Data("20261215-010100.000 [RemoteControl] Registering with 57 tools, 0 folders\n".utf8))
+    try bigData.write(to: logFile)
+    precondition(gate.mcpRetryDeferReason(logsURL: gateLogsDir, now: baseTS + 62.0) == "register_in_flight")
+    precondition(gate.mcpRetryDeferReason(logsURL: gateLogsDir, now: baseTS + 67.0) == nil)
+} catch {
+    fatalError("MCP gate test failed: \(error)")
+}
