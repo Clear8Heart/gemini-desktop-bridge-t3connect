@@ -504,32 +504,86 @@ extension Gemini {
 
     func prepareComposer() throws {
         let main = try focusMainWindow()
-        let initial = nodes(main, skipSidebar: false, skipRows: true, deadline: request.deadline)
         let newChatNames = ["发起新对话", "New chat", "Start a new chat"]
-        let newChat = button(initial, ["newChat_button"]) ??
-            button(initial.filter { label($0, "AXIdentifier").isEmpty }, newChatNames) ??
+        let modeButton = request.mode == "chat" ? "chat-input-mode-ask" : "chat-input-mode-assign"
+
+        func findNewChatButton(in elements: [AXUIElement]) -> AXUIElement? {
+            button(elements, ["newChat_button"]) ??
+                button(elements.filter { label($0, "AXIdentifier").isEmpty }, newChatNames)
+        }
+
+        func findMenuBarNewChat() -> AXUIElement? {
             asAXElement(attr(root, "AXMenuBar")).flatMap { menuBar in
                 button(nodes(menuBar, skipSidebar: false, deadline: request.deadline), newChatNames)
             }
-        guard let newChat else {
-            if button(initial, ["登录", "Sign in", "Sign In", "登录 Google 账号"]) != nil {
-                throw BridgeError("login_required", "Sign in to Gemini Desktop and retry with a new task ID.")
-            }
-            throw BridgeError("new_chat_missing", "Gemini did not expose New chat. Check whether you are signed in.")
         }
-        try press(newChat, verifyEffect: true)
-        let modeButton = request.mode == "chat" ? "chat-input-mode-ask" : "chat-input-mode-assign"
-        let newComposer = try waitFor("mode_missing", "Gemini did not open the new conversation composer.", seconds: 12) {
+
+        func inspectComposerState() -> (control: AXUIElement, hasMode: Bool)? {
             let visible = self.pickerElements
-            return button(visible, [modeButton]).map { (control: $0, hasMode: self.composer(visible) != nil) }
+            if let control = button(visible, [modeButton]) {
+                return (control: control, hasMode: self.composer(visible) != nil)
+            }
+            let deepDeadline = min(request.deadline, Date().timeIntervalSince1970 + 1.5)
+            let deep = nodes(main, skipSidebar: true, skipRows: true, deadline: deepDeadline)
+            if let control = button(deep, [modeButton]) {
+                return (control: control, hasMode: self.composer(deep) != nil)
+            }
+            return nil
+        }
+
+        let initial = nodes(main, skipSidebar: false, skipRows: true, deadline: request.deadline)
+        let alreadyOnNewChat = selectedConversation(main, until: min(request.deadline, Date().timeIntervalSince1970 + 1.5)) == nil
+        let newComposer: (control: AXUIElement, hasMode: Bool)
+        if alreadyOnNewChat, let existing = button(initial, [modeButton]) {
+            newComposer = (control: existing, hasMode: self.composer(initial) != nil)
+        } else {
+            let newChat = findNewChatButton(in: initial) ?? findMenuBarNewChat()
+            guard let newChat else {
+                if button(initial, ["登录", "Sign in", "Sign In", "登录 Google 账号"]) != nil {
+                    throw BridgeError("login_required", "Sign in to Gemini Desktop and retry with a new task ID.")
+                }
+                throw BridgeError("new_chat_missing", "Gemini did not expose New chat. Check whether you are signed in.")
+            }
+            try press(newChat, verifyEffect: true)
+            let waitStart = Date().timeIntervalSince1970
+            let totalWait: TimeInterval = usesNativeLauncher ? 16 : 12
+            var retryStage = 0
+            newComposer = try waitFor("mode_missing", "Gemini did not open the new conversation composer.", seconds: totalWait) {
+                if let ready = inspectComposerState() {
+                    return ready
+                }
+                let elapsed = Date().timeIntervalSince1970 - waitStart
+                if retryStage == 0 && elapsed >= 3.5 {
+                    retryStage = 1
+                    let refreshed = nodes(main, skipSidebar: false, skipRows: true,
+                                          deadline: min(self.request.deadline, Date().timeIntervalSince1970 + 2.0))
+                    if let btn = findNewChatButton(in: refreshed) {
+                        _ = try? self.press(btn, verifyEffect: false)
+                    }
+                } else if retryStage == 1 && elapsed >= 7.5 {
+                    retryStage = 2
+                    if let menuBtn = findMenuBarNewChat() {
+                        _ = try? self.press(menuBtn, verifyEffect: false)
+                    } else if CGPreflightPostEventAccess() {
+                        try? self.activateGemini()
+                        try? self.key(45, flags: .maskCommand)
+                    }
+                }
+                return nil
+            }
         }
         if !newComposer.hasMode {
             try press(newComposer.control, verifyEffect: true)
         }
-        _ = try waitFor("mode_missing", "Gemini did not enter the requested mode.", seconds: 12) {
+        _ = try waitFor("mode_missing", "Gemini did not enter the requested mode.", seconds: usesNativeLauncher ? 14 : 12) {
             let visible = self.pickerElements
-            guard button(visible, [modeButton]) != nil else { return nil as AXUIElement? }
-            return self.composer(visible)
+            if button(visible, [modeButton]) != nil, let box = self.composer(visible) {
+                return box
+            }
+            let deep = nodes(main, skipSidebar: true, skipRows: true,
+                             deadline: min(self.request.deadline, Date().timeIntervalSince1970 + 1.5))
+            guard button(deep, [modeButton]) != nil else { return nil as AXUIElement? }
+            return self.composer(deep)
         }
     }
 

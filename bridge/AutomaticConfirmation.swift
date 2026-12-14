@@ -69,17 +69,25 @@ struct ConfirmationRules {
     }
 
     private static func matchesLabeledButton(name: String, identifier: String, labels: [String],
-                                             requireShortcut: Bool = false) -> Bool {
+                                             requireShortcut: Bool = false,
+                                             allowPrefix: Bool = false) -> Bool {
         let lowerID = identifier.lowercased()
         let lowerName = name.lowercased()
         let idAllowed = lowerID.isEmpty ||
             lowerID.contains("allow") ||
             lowerID.contains("always") ||
-            labels.contains { lowerID == "tab_stop_" + $0.lowercased() }
+            lowerID.contains("confirm") ||
+            lowerID.contains("permission") ||
+            lowerID.hasPrefix("tab_stop_") && (
+                labels.contains { lowerID == "tab_stop_" + $0.lowercased() || lowerID.hasPrefix("tab_stop_" + $0.lowercased()) }
+            )
         guard idAllowed else { return false }
         for label in labels {
             let lowerLabel = label.lowercased()
-            if !requireShortcut, lowerName == lowerLabel { return true }
+            if !requireShortcut {
+                if lowerName == lowerLabel { return true }
+                if allowPrefix && lowerName.hasPrefix(lowerLabel) { return true }
+            }
             if allowShortcuts.contains(where: { lowerName == lowerLabel + $0.lowercased() }) {
                 return true
             }
@@ -103,13 +111,15 @@ struct ConfirmationRules {
         let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
         let denied = ["拒绝", "拒絕", "不允许", "不允許", "取消", "删除", "安装", "Don't Allow", "Don’t Allow",
                       "Deny", "Cancel", "Delete", "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
-        let isDenied = denied.contains { name.localizedCaseInsensitiveContains($0) }
+        let isDenied = denied.contains { name.localizedCaseInsensitiveContains($0) || detail.localizedCaseInsensitiveContains($0) }
         if allow == Self.defaultAllow, enabled == true, !isDenied,
-           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.alwaysAllowLabels) {
+           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.alwaysAllowLabels, allowPrefix: true) ||
+           (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.alwaysAllowLabels, allowPrefix: true)) {
             return "始终允许"
         }
         if allow == Self.defaultAllow, enabled == true, !isDenied,
-           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowForChatLabels) {
+           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowForChatLabels, allowPrefix: true) ||
+           (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowForChatLabels, allowPrefix: true)) {
             return "允许在此对话中使用"
         }
         let standardAllow = allow == Self.defaultAllow && enabled == true &&
@@ -998,21 +1008,32 @@ final class AutomaticConfirmation {
                                                         window: window, outline: outline,
                                                         expectedTitle: expectedTitle, checkSheet: checkSheet)
                     }
-                    // For "允许一次" (1) or "允许在此对话中使用" (3), immediately inspect the
-                    // confirmation card (up to grandparent, depth <= 3) so nested SwiftUI AXGroup
-                    // wrappers never hide "始终允许" (4) behind "允许一次" (1).
-                    var cardRoots: [AXUIElement] = []
-                    if let parent = asAXElement(attr(item, "AXParent")) {
-                        cardRoots.append(parent)
-                        if let grandparent = asAXElement(attr(parent, "AXParent")) {
-                            cardRoots.append(grandparent)
-                        }
+                    // For "允许一次" (1) or "允许在此对话中使用" (3), climb up to the enclosing
+                    // confirmation card / AXRow (up to 6 levels, stopping before window/scroll/list)
+                    // and scan with a dedicated budget so nested SwiftUI AXGroups or a tight outer
+                    // scanUntil never hide "始终允许" (4) behind "允许一次" (1).
+                    var searchRoot: AXUIElement?
+                    var cursor: AXUIElement = item
+                    let stopContainerRoles: Set<String> = [
+                        "AXWindow", "AXScrollArea", "AXList", "AXTable", "AXOutline", "AXSplitGroup"
+                    ]
+                    for _ in 0..<6 {
+                        guard let parent = asAXElement(attr(cursor, "AXParent")) else { break }
+                        let parentRole = label(parent, "AXRole")
+                        if stopContainerRoles.contains(parentRole) { break }
+                        searchRoot = parent
+                        cursor = parent
+                        if parentRole == "AXRow" { break }
                     }
-                    if let searchRoot = cardRoots.last {
-                        var bfs: [(AXUIElement, Int)] = [(searchRoot, 0)]
+                    var siblingButtons: [String] = []
+                    if let rootNode = searchRoot {
+                        let cardDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 1.2 : 0.45)
+                        var bfs: [(AXUIElement, Int)] = [(rootNode, 0)]
                         var bfsIdx = 0
                         var visitedCard = 0
-                        while bfsIdx < bfs.count && visitedCard < 28 && !interrupted() {
+                        while bfsIdx < bfs.count && visitedCard < 120
+                                && ProcessInfo.processInfo.systemUptime < cardDeadline
+                                && !interrupted() {
                             let (node, depth) = bfs[bfsIdx]
                             bfsIdx += 1
                             visitedCard += 1
@@ -1021,12 +1042,17 @@ final class AutomaticConfirmation {
                             guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &sibRaw) == .success,
                                   let sibFields = sibRaw as? [Any], sibFields.count == 6,
                                   let sibRole = sibFields[0] as? String else { continue }
-                            if sibRole == "AXButton" {
+                            if sibRole == "AXButton" || sibRole == "AXMenuButton" || sibRole == "AXPopUpButton" {
                                 let sibID = sibFields[1] as? String ?? ""
                                 let sibTitle = sibFields[2] as? String ?? ""
                                 let sibDesc = sibFields[3] as? String ?? ""
                                 let sibEnabled = sibFields[4] as? Bool
-                                if let sibAction = rules.action(title: sibTitle, description: sibDesc,
+                                if siblingButtons.count < 8 {
+                                    let summary = "\(sibRole)(id=\(sibID),t=\(sibTitle),d=\(sibDesc))"
+                                    siblingButtons.append(summary)
+                                }
+                                if sibRole == "AXButton",
+                                   let sibAction = rules.action(title: sibTitle, description: sibDesc,
                                                                 identifier: sibID, enabled: sibEnabled) {
                                     let sibKey = "\(scan.session)|\(sibAction)"
                                     if now - (lastPress[sibKey] ?? -.infinity) < 0.6 { continue }
@@ -1040,9 +1066,9 @@ final class AutomaticConfirmation {
                                         bestCandidate = (node, sibAction, sibPriority)
                                     }
                                 }
-                            } else if depth < 3, !skipRoles.contains(sibRole),
+                            } else if depth < 6, !skipRoles.contains(sibRole),
                                       let sibChildren = sibFields[5] as? [AXUIElement], !sibChildren.isEmpty {
-                                for child in sibChildren.prefix(12) {
+                                for child in sibChildren.prefix(20) {
                                     bfs.append((child, depth + 1))
                                 }
                             }
@@ -1053,7 +1079,10 @@ final class AutomaticConfirmation {
                         let grace: TimeInterval = priority == 1
                             ? (usesNativeLauncher ? 0.90 : 0.35)
                             : (usesNativeLauncher ? 0.45 : 0.20)
-                        scanUntil = min(scanUntil, now + grace)
+                        scanUntil = max(scanUntil, now + grace)
+                        if priority == 1 && !siblingButtons.isEmpty {
+                            log("Allow card_siblings \(scan.session) buttons=\(siblingButtons.joined(separator: "; "))")
+                        }
                     }
                 }
                 continue

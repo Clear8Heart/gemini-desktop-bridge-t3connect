@@ -12,6 +12,8 @@ RETRYABLE_NOT_SUBMITTED_CODES = frozenset({
     "composer_changed",
     "composer_missing",
     "composer_not_ready",
+    "mode_missing",
+    "new_chat_missing",
     "draft_present",
     "ax_control_unavailable",
     "control_missing",
@@ -89,6 +91,8 @@ _ERROR_ZH_EXACT = {
     "Gemini did not select the requested effort level.": "Gemini 未能切换到指定思考强度，请重试。",
     "Gemini did not expose the message history in time.": "读取 Gemini 历史消息超时，请重试。",
     "Could not capture the submission baseline before sending.": "发送前未能获取会话基线状态，已暂停发送，请重试。",
+    "Gemini did not open the new conversation composer.": "Gemini 未能打开新对话输入框，请重试。",
+    "Gemini did not enter the requested mode.": "Gemini 未能切换到目标对话模式，请重试。",
 }
 
 _ERROR_ZH_SUBSTRINGS = [
