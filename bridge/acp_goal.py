@@ -17,8 +17,11 @@ GOAL_COMMAND = {
 }
 
 MAX_OBJECTIVE_CHARS = 4000
-DEFAULT_MAX_TURNS = max(1, min(100, int(os.environ.get("GEMINI_BRIDGE_GOAL_MAX_TURNS", "12") or "12")))
-HARD_MAX_TURNS = 100
+HARD_MAX_TURNS = 5000
+DEFAULT_MAX_TURNS = max(
+    1,
+    min(HARD_MAX_TURNS, int(os.environ.get("GEMINI_BRIDGE_GOAL_MAX_TURNS", "5000") or "5000")),
+)
 STAGNANT_LIMIT = 2
 
 _GOAL_STATUS_ZH = {
@@ -221,7 +224,7 @@ class GoalStore:
                     objective TEXT NOT NULL,
                     status TEXT NOT NULL,
                     iterations INTEGER NOT NULL DEFAULT 0,
-                    max_turns INTEGER NOT NULL DEFAULT 12,
+                    max_turns INTEGER NOT NULL DEFAULT 5000,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     elapsed_seconds REAL NOT NULL DEFAULT 0.0,

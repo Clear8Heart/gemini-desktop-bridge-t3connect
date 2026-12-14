@@ -73,10 +73,11 @@ class AcpGoalTests(unittest.TestCase):
         self.assertIsNone(acp_goal.parse_goal_command("/goal-helper test"))
         self.assertIsNone(acp_goal.parse_goal_command("hello /goal"))
 
+        self.assertEqual(acp_goal.parse_goal_command("/goal max 5000"), ("max", 5000))
         with self.assertRaises(ValueError):
             acp_goal.parse_goal_command("/goal max 0")
         with self.assertRaises(ValueError):
-            acp_goal.parse_goal_command("/goal max 999")
+            acp_goal.parse_goal_command("/goal max 5001")
         with self.assertRaises(ValueError):
             acp_goal.parse_goal_command("/goal " + "x" * (acp_goal.MAX_OBJECTIVE_CHARS + 1))
 
@@ -119,6 +120,10 @@ class AcpGoalTests(unittest.TestCase):
 
     def test_goal_store_lifecycle_and_scope_migration(self):
         store = acp_goal.GoalStore(self.support)
+        default_goal = store.set_goal("gemini-t3-default", "默认轮次检查")
+        self.assertEqual(default_goal["max_turns"], 5000)
+        store.clear(["gemini-t3-default"])
+
         g = store.set_goal("gemini-t3-pending", "跑通全量测试", max_turns=3)
         self.assertEqual(g["status"], "active")
         self.assertEqual(g["iterations"], 0)
