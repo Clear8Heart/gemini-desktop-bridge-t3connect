@@ -39,6 +39,101 @@ SYNC_COMMAND = {
     "description": "Read new Gemini messages, recover a task by ID, or inspect session status (/sync status | /sync all)",
     "input": {"hint": "Optional: status | all | acp-<task_id> | <session_id>"},
 }
+SKILL_DIRS = (
+    Path.home() / ".gemini" / "config" / "skills",
+    Path.home() / ".config" / "magpie" / "library" / "skills",
+)
+
+
+def _parse_skill_frontmatter(skill_md: Path):
+    try:
+        text = skill_md.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if not text.startswith("---"):
+        return None
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return None
+    name = ""
+    desc = ""
+    lines = parts[1].splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("name:"):
+            name = line.split(":", 1)[1].strip().strip('"').strip("'")
+        elif line.startswith("description:"):
+            val = line.split(":", 1)[1].strip()
+            if val in ("|", ">", "|-", ">-"):
+                buf = []
+                i += 1
+                while i < len(lines) and (lines[i].startswith(" ") or lines[i].startswith("\t") or not lines[i].strip()):
+                    if lines[i].strip():
+                        buf.append(lines[i].strip())
+                    i += 1
+                desc = " ".join(buf)
+                continue
+            desc = val.strip('"').strip("'")
+        i += 1
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+        return None
+    desc = " ".join(desc.split())
+    if len(desc) > 160:
+        desc = desc[:157].rstrip() + "..."
+    return name, (desc or f"Run skill {name}")
+
+
+def discover_skill_commands():
+    commands = []
+    skill_map = {}
+    root = next((d for d in SKILL_DIRS if d.is_dir()), None)
+    if root is None:
+        return [SYNC_COMMAND], skill_map
+    try:
+        entries = sorted(root.iterdir(), key=lambda x: x.name)
+    except OSError:
+        return [SYNC_COMMAND], skill_map
+    for entry in entries:
+        skill_md = entry / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        parsed = _parse_skill_frontmatter(skill_md)
+        if not parsed:
+            continue
+        name, desc = parsed
+        if name == "sync" or name in skill_map:
+            continue
+        skill_map[name] = skill_md.resolve()
+        commands.append({
+            "name": name,
+            "description": desc,
+            "input": {"hint": "Optional prompt or context for this skill"},
+        })
+    commands.sort(key=lambda c: c["name"])
+    return [SYNC_COMMAND] + commands, skill_map
+
+
+def expand_skill_slash_command(message: str):
+    stripped = message.lstrip()
+    if not stripped.startswith("/"):
+        return message
+    m = re.match(r"^/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+(.*))?$", stripped, re.DOTALL)
+    if not m:
+        return message
+    cmd = m.group(1)
+    rest = (m.group(2) or "").strip()
+    if cmd == "sync":
+        return message
+    _, skill_map = discover_skill_commands()
+    skill_md = skill_map.get(cmd)
+    if skill_md is None:
+        return message
+    header = (
+        f"[ACP Skill: /{cmd}] Read and follow the skill instructions in `{skill_md}` "
+        f"(skill directory: `{skill_md.parent}`)."
+    )
+    return f"{header}\n\n{rest}" if rest else header
 T3 = Path.home() / ".local/bin/t3"
 THREAD_PREFIX = "thread:provider:acpRegistry:provider-instance:gemini-desktop-bridge:native-thread:"
 PROBE_SESSION = "gemini-acp-probe"
@@ -1106,6 +1201,7 @@ RETRYABLE_NOT_SUBMITTED_CODES = frozenset({
     "composer_changed",
     "composer_missing",
     "composer_not_ready",
+    "draft_present",
     "ax_control_unavailable",
     "control_missing",
     "folder_menu_missing",
@@ -1526,7 +1622,7 @@ class Agent:
         binding = session_binding(session)
         if not binding:
             if pending_session(session):
-                self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": [SYNC_COMMAND]})
+                self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": discover_skill_commands()[0]})
                 return
             raise ValueError("Unknown Gemini conversation binding.")
         if pending_session(session):
@@ -1553,7 +1649,7 @@ class Agent:
             for message in item["messages"]:
                 self.text(session, message["role"], message.get("markdown", message["text"]), replay=True)
         self.reconcile_on_load(session, binding, replayed=bool(replay))
-        self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": [SYNC_COMMAND]})
+        self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": discover_skill_commands()[0]})
 
     def sync(self, session, cancelled=None, *, emit=None):
         with server.read_journal() as db:
@@ -2295,6 +2391,7 @@ class Agent:
             if cancelled.is_set():
                 self.result(request_id, {"stopReason": "cancelled"})
                 return
+            message = expand_skill_slash_command(message)
             task_id = "acp-" + uuid.uuid4().hex
             with self.state_lock:
                 self.active_task_ids[session] = task_id
@@ -2847,6 +2944,7 @@ class Agent:
                 with self.state_lock:
                     self.working_directories[session] = params["cwd"]
             self.result(request_id, {"sessionId": session, "configOptions": self.configuration(session, task_models())})
+            self.update(session, {"sessionUpdate": "available_commands_update", "availableCommands": discover_skill_commands()[0]})
         elif method == "session/load":
             def work():
                 if isinstance(params.get("cwd"), str):
