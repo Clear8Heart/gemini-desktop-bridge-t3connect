@@ -660,17 +660,9 @@ extension Gemini {
         }
         let visible = pickerElements(in: main)
         try checkForSheet(visible)
-        let inputGroup = modelSelector.flatMap { asAXElement(attr($0, "AXParent")) }
-        let draft = inputGroup.flatMap { group in
-            (attr(group, "AXChildren") as? [AXUIElement])?.first { label($0, "AXRole") == "AXScrollArea" }
-        }.map { nodes($0, skipRows: true, deadline: request.deadline) }
         guard let original = selectedConversation(main),
-              button(visible, ["stop_button"]) == nil,
-              !((draft ?? []).contains(where: {
-                  label($0, "AXRole") == "AXTextArea" &&
-                  readComposerDraftState($0, retries: 0).isDraft
-              })) else {
-            throw BridgeError("composer_busy", "Open an idle Gemini conversation with an empty composer before scanning the sidebar.")
+              button(visible, ["stop_button"]) == nil else {
+            throw BridgeError("composer_busy", "Open an idle Gemini conversation before scanning the sidebar.")
         }
         let originalID = label(original, "AXIdentifier")
         let candidates = conversationButtons(main).map { label($0, "AXIdentifier") }

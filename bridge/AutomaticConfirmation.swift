@@ -473,6 +473,12 @@ final class AutomaticConfirmation {
         delays: usesNativeLauncher ? [1.5, 2.5, 4.0, 6.0, 8.0] : [0.5, 1.0, 2.0, 4.0, 6.0]
     )
 
+    private var _axBackoffCount: UInt64 = 0
+    private var _axPressFailCount: UInt64 = 0
+    private var _allowPressOkCount: UInt64 = 0
+    private var _lastAxErrorCode: Int32 = 0
+    private var _lastAxErrorAt: TimeInterval = 0
+
     var axBackoffRemaining: TimeInterval {
         axBackoffLock.lock()
         defer { axBackoffLock.unlock() }
@@ -485,11 +491,44 @@ final class AutomaticConfirmation {
         return axBackoff.consecutiveTimeouts
     }
 
+    func observabilityMetrics() -> [String: Any] {
+        axBackoffLock.lock()
+        defer { axBackoffLock.unlock() }
+        var metrics: [String: Any] = [
+            "ax_backoff_count": _axBackoffCount,
+            "ax_press_fail_count": _axPressFailCount,
+            "allow_press_ok_count": _allowPressOkCount,
+            "last_ax_error_code": _lastAxErrorCode,
+        ]
+        if _lastAxErrorAt > 0 {
+            metrics["last_ax_error_at"] = (_lastAxErrorAt * 10).rounded() / 10
+        }
+        return metrics
+    }
+
+    private func recordPressOutcome(_ outcome: AXError, isAllowConfirm: Bool) {
+        axBackoffLock.lock()
+        defer { axBackoffLock.unlock() }
+        if outcome == .success {
+            if isAllowConfirm {
+                _allowPressOkCount &+= 1
+            }
+        } else if isAllowConfirm || outcome != .attributeUnsupported {
+            _axPressFailCount &+= 1
+            _lastAxErrorCode = outcome.rawValue
+            _lastAxErrorAt = Date().timeIntervalSince1970
+        }
+    }
+
     private func recordAXTimeout(reason: String) {
         let now = ProcessInfo.processInfo.systemUptime
+        let wallNow = Date().timeIntervalSince1970
         axBackoffLock.lock()
         let delay = axBackoff.recordTimeout(at: now)
         let count = axBackoff.consecutiveTimeouts
+        _axBackoffCount &+= 1
+        _lastAxErrorCode = AXError.cannotComplete.rawValue
+        _lastAxErrorAt = wallNow
         axBackoffLock.unlock()
         log("Allow ax_backoff reason=\(reason) consecutive=\(count) delay_ms=\(Int(delay * 1000))")
     }
@@ -819,6 +858,7 @@ final class AutomaticConfirmation {
         AXUIElementSetMessagingTimeout(element, usesNativeLauncher ? 4.0 : 2.5)
         let outcome = AXUIElementPerformAction(element, "AXPress" as CFString)
         lastVisit[session] = ProcessInfo.processInfo.systemUptime
+        recordPressOutcome(outcome, isAllowConfirm: true)
         if outcome == .success { emptyVisitCount.removeValue(forKey: session) }
         if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_confirm=-25204") }
         actionCount &+= 1
@@ -1060,9 +1100,6 @@ final class AutomaticConfirmation {
             guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXChildren"] as CFArray, [], &result) == .success,
                   let values = result as? [Any], values.count == 2, let role = values.first as? String else { continue }
             if ["AXSheet", "AXDialog", "AXMenu", "AXPopover"].contains(role) { return true }
-            if role == "AXTextArea", (attr(item, "AXEnabled") as? Bool) != false {
-                if readComposerDraftState(item, retries: 0).isUserDraft { return true }
-            }
             if !["AXOutline", "AXRow", "AXColumn", "AXTable", "AXToolbar", "AXMenuBar"].contains(role),
                let children = values[1] as? [AXUIElement] {
                 pending.append(contentsOf: children)
@@ -1145,6 +1182,7 @@ final class AutomaticConfirmation {
         let started = ProcessInfo.processInfo.systemUptime
         let outcome = AXUIElementPerformAction(candidate.element, "AXPress" as CFString)
         let afterPress = ProcessInfo.processInfo.systemUptime
+        recordPressOutcome(outcome, isAllowConfirm: false)
         let switchProtection = usesNativeLauncher ? max(rules.switchSeconds, 8.0) : rules.switchSeconds
         pendingSwitch = (window, candidate.id, expectedTitle, started, afterPress + switchProtection)
         log("Allow switch \(candidate.id) AXPress=\(outcome.rawValue)")
@@ -1428,6 +1466,7 @@ final class AutomaticConfirmation {
                 !hasUnsentDraftOrDialog(window), !interrupted() {
                     let outcome = AXUIElementPerformAction(targetButton.element, "AXPress" as CFString)
                     lastIdleParkAt = ProcessInfo.processInfo.systemUptime
+                    recordPressOutcome(outcome, isAllowConfirm: false)
                     log("Allow idle_park from=\(session ?? "none") to=\(targetID) AXPress=\(outcome.rawValue)")
                     if outcome == .cannotComplete {
                         recordAXTimeout(reason: "AXPress_park=-25204")

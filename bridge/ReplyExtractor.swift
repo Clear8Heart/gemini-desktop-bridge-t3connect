@@ -954,6 +954,7 @@ extension Gemini {
         let textField: AXUIElement?
         var options: [String] { choices.map(\.text) }
         var isTextMode: Bool { choices.isEmpty && textField != nil }
+        var allowsCustomText: Bool { !choices.isEmpty && textField != nil }
     }
 
     func taskInputPayload(_ card: TaskInputCard) -> [String: Any] {
@@ -966,6 +967,12 @@ extension Gemini {
         ]
         if card.isTextMode {
             payload["input_text_mode"] = true
+        }
+        if card.allowsCustomText {
+            payload["input_allows_custom_text"] = true
+        }
+        if card.skipButton != nil {
+            payload["input_can_skip"] = true
         }
         return payload
     }
@@ -1142,7 +1149,7 @@ extension Gemini {
             || multiHints.contains(where: { allText.contains($0) }))
         return TaskInputCard(submit: submitButton, nextButton: nextButton, skipButton: skipButton,
                              question: question, choices: choices,
-                             multiSelect: multiSelect, textField: selectedItems.isEmpty ? textField : nil)
+                             multiSelect: multiSelect, textField: textField)
     }
 
     private func findTaskInputCard(roots: [AXUIElement], deadline: TimeInterval) throws -> TaskInputCard? {
@@ -1247,7 +1254,18 @@ extension Gemini {
             return card
         }
         let card = try verifiedCard()
-        if card.isTextMode, let field = card.textField {
+        if answers.count == 1 && answers[0] == "__skip__" {
+            guard let skipButton = card.skipButton,
+                  (attr(skipButton, "AXEnabled") as? Bool) != false else { throw changed }
+            try press(skipButton) {
+                guard self.isSelected(id, in: main) else { throw changed }
+                try self.yieldToSubmission()
+            }
+            return ["status": "input_skipped"]
+        }
+        let isCustomTextAnswer = card.isTextMode
+            || (answers.count == 1 && card.textField != nil && !card.choices.contains(where: { $0.text == answers[0] }))
+        if isCustomTextAnswer, let field = card.textField {
             let text = answers[0]
             _ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanTrue)
             let setResult = AXUIElementSetAttributeValue(field, "AXValue" as CFString, text as CFTypeRef)

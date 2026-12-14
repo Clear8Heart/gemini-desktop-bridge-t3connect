@@ -297,6 +297,10 @@ final class BridgeDaemon {
     private var allowActionVersion: UInt64 = 0
     private var lastScrollRevealAt: [String: TimeInterval] = [:]
     private var lastActivityTime: TimeInterval = 0
+    private var lastAction: String = ""
+    private var lastActionStatus: String = ""
+    private var lastActionMs: Int = 0
+    private var lastActionAt: TimeInterval = 0
     private var listenFD: Int32 = -1
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
@@ -1289,9 +1293,21 @@ final class BridgeDaemon {
             if let leaseConv = lastActiveConvID {
                 result["window_lease_conv"] = leaseConv
             }
+            if let selectedConv = latestSidebar.selectedID ?? lastActiveConvID {
+                result["last_selected_conversation_id"] = selectedConv
+            }
+            if !lastAction.isEmpty {
+                result["last_action"] = lastAction
+                result["last_action_status"] = lastActionStatus
+                result["last_action_ms"] = lastActionMs
+                result["last_action_at"] = (lastActionAt * 10).rounded() / 10
+            }
             condition.unlock()
             result["ax_backoff_s"] = (allow.axBackoffRemaining * 10).rounded() / 10
             result["ax_consecutive_timeouts"] = allow.axConsecutiveTimeouts
+            for (k, v) in allow.observabilityMetrics() {
+                result[k] = v
+            }
             return sendJSON(result, to: fd)
         }
         if request.action == "sidebar-status" {
@@ -1645,7 +1661,9 @@ final class BridgeDaemon {
                 } else {
                     allowDeadline = nil
                 }
+                let jobStarted = ProcessInfo.processInfo.systemUptime
                 let result = runQueuedJob(job, allowDeadline: allowDeadline)
+                let jobElapsedMs = Int((ProcessInfo.processInfo.systemUptime - jobStarted) * 1000)
                 var piggybackedConfirm = false
                 if job.request.action == "query", let rawConvID = job.request.conversationID {
                     let st = result["status"] as? String ?? ""
@@ -1661,6 +1679,10 @@ final class BridgeDaemon {
                 }
                 condition.lock()
                 inFlightQuery = nil
+                lastAction = job.request.action
+                lastActionStatus = result["status"] as? String ?? ""
+                lastActionMs = jobElapsedMs
+                lastActionAt = Date().timeIntervalSince1970
                 if piggybackedConfirm {
                     allowActionVersion = allow.actionCount
                 }

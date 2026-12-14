@@ -1241,7 +1241,8 @@ def resume_tracking(db, item, *, recheck_failure=False):
     item.update(status="result_unavailable" if recheck else "submission_unknown",
                 expires_at=now + MAX_TRACKING_SECONDS)
     for key in ("code", "detail", "phase", "next_sidebar_lookup", "input_question", "input_options",
-                "input_multi_select", "input_text_mode", *CONVERGENCE_TRACKING_KEYS):
+                "input_multi_select", "input_text_mode", "input_can_skip", "input_allows_custom_text",
+                *CONVERGENCE_TRACKING_KEYS):
         item.pop(key, None)
     save(db, item)
     pin_conversation(item)
@@ -2296,13 +2297,21 @@ def answer_task_input(task_id, question, options, choice, *, cancelled):
     choices = list(choice) if isinstance(choice, (list, tuple)) else [choice]
     with read_journal() as db:
         item = read_task(db, task_id)
+        is_skip = len(choices) == 1 and choices[0] == "__skip__"
+        can_skip = bool(item and item.get("input_can_skip"))
         text_mode = bool(item and item.get("input_text_mode") and not options)
+        allows_custom = bool(item and item.get("input_allows_custom_text"))
+        valid_choice = (
+            (is_skip and can_skip)
+            or (text_mode and isinstance(choices[0], str) and bool(choices[0].strip()))
+            or (allows_custom and len(choices) == 1 and isinstance(choices[0], str) and bool(choices[0].strip()))
+            or (not text_mode and all(entry in options for entry in choices))
+        )
         if (not item or item.get("status") != "attention_required"
                 or item.get("phase") != "user_input_required" or not item.get("conversation_id")
                 or item.get("input_question") != question or item.get("input_options") != list(options)
                 or not choices
-                or (text_mode and not (isinstance(choices[0], str) and choices[0].strip()))
-                or (not text_mode and any(entry not in options for entry in choices))
+                or not valid_choice
                 or time.time() >= item["expires_at"]):
             return {"status": "task_input_changed"}
     extra = {"inputChoices": choices} if len(choices) > 1 else {}
@@ -2375,7 +2384,8 @@ def recover_bound_turn(task_id, binding_id, owns_turn, *, cancelled=None, retry_
                 current["prompt_text"] = request["message"]
                 current["cached_prior_matches"] = prompt_matches(native["messages"], request["message"])
                 current["files_via_bridge"] = True
-            for key in ("phase", "code", "detail", "next_sidebar_lookup", "input_question", "input_options", "input_multi_select", "input_text_mode"):
+            for key in ("phase", "code", "detail", "next_sidebar_lookup", "input_question", "input_options",
+                        "input_multi_select", "input_text_mode", "input_can_skip", "input_allows_custom_text"):
                 current.pop(key, None)
             if any(key in result for key in ("prior_matches", "previous_prompt_id", "previous_prompt_text")):
                 for key in ("prior_matches", "previous_prompt_id", "previous_prompt_text", "previous_reply_hash"):
@@ -2444,10 +2454,16 @@ def record_observation(db, item, target, observed):
             observed["input_multi_select"] = True
         if item.get("input_text_mode"):
             observed["input_text_mode"] = True
+        if item.get("input_can_skip"):
+            observed["input_can_skip"] = True
+        if item.get("input_allows_custom_text"):
+            observed["input_allows_custom_text"] = True
     item.pop("input_question", None)
     item.pop("input_options", None)
     item.pop("input_multi_select", None)
     item.pop("input_text_mode", None)
+    item.pop("input_can_skip", None)
+    item.pop("input_allows_custom_text", None)
     item.pop("detail", None)
     item.pop("phase", None)
     item.pop("code", None)

@@ -58,16 +58,6 @@ extension Gemini {
         return siblings[index + 1]
     }
 
-    func sharedFolderMenu(in main: AXUIElement, preloadedControls: [(AXUIElement, String)]? = nil) -> AXUIElement? {
-        let controls = preloadedControls ?? pickerControls(in: main)
-        return controls.first { element, role in
-            role == "AXMenu" && nodes(element).contains {
-                label($0, "AXIdentifier") == "performAction" &&
-                !Set(labels($0)).isDisjoint(with: ["添加新文件夹…", "Add new folder…", "Add New Folder…", "Add new folder..."])
-            }
-        }?.0
-    }
-
     func recoverSubmissionMenu<T>(_ codes: Set<String>, canRetry: () -> Bool = { true },
                                           restore: () throws -> Void, _ action: () throws -> T) throws -> T {
         do {
@@ -77,158 +67,6 @@ extension Gemini {
             try restore()
             return try action()
         }
-    }
-
-    @discardableResult
-    func closeSharedFolderMenu(in main: AXUIElement, preloadedControls: [(AXUIElement, String)]? = nil) throws -> Bool {
-        guard let menu = sharedFolderMenu(in: main, preloadedControls: preloadedControls) else { return false }
-        let code = "folder_menu_still_open"
-        let detail = "Gemini did not close the shared folder menu."
-        try checkCancellation()
-        _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
-        func closed() -> Bool? {
-            sharedFolderMenu(in: main) == nil ? true : nil
-        }
-        do {
-            _ = try waitFor(code, detail, seconds: 0.6, closed)
-        } catch let error as BridgeError where error.code == code {
-            try activateGemini()
-            guard let remaining = sharedFolderMenu(in: main) else { return true }
-            guard CFEqual(remaining, menu), window().map({ CFEqual($0, main) }) == true,
-                  openPanel() == nil else { throw error }
-            try checkForSheet(pickerElements(in: main))
-            try key(53)
-            _ = try waitFor(code, detail, seconds: 2, closed)
-        }
-        return true
-    }
-
-    func openSharedFolderMenu(in main: AXUIElement) throws -> AXUIElement {
-        try closeSharedFolderMenu(in: main)
-        func control() throws -> AXUIElement {
-            try waitFor("folder_control_missing", "Gemini did not expose the task folder button.", seconds: 6) {
-                self.folderButton(self.pickerElements(in: main))
-            }
-        }
-        let code = "folder_menu_missing"
-        let detail = "Gemini did not expose the shared folder menu."
-        try press(control(), verifyEffect: true)
-        do {
-            return try waitFor(code, detail, seconds: 2) { self.sharedFolderMenu(in: main) }
-        } catch let error as BridgeError where error.code == code {
-            if let menu = sharedFolderMenu(in: main) { return menu }
-            let freshControl = try control()
-            if let menu = sharedFolderMenu(in: main) { return menu }
-            try press(freshControl, verifyEffect: true)
-        }
-        return try waitFor(code, detail, seconds: 6) {
-            self.sharedFolderMenu(in: main)
-        }
-    }
-
-    func sharedFolders(in menu: AXUIElement) -> [(element: AXUIElement, path: String, name: String)] {
-        nodes(menu).compactMap { element in
-            guard label(element, "AXRole") == "AXMenuItem", (attr(element, "AXEnabled") as? Bool) != false else { return nil }
-            let value = label(element, "AXValue")
-            let name = label(element)
-            guard !name.isEmpty, value == "~" || value.hasPrefix("~/") || value.hasPrefix("/") else { return nil }
-            let path = NSString(string: NSString(string: value).expandingTildeInPath).standardizingPath
-            guard path.hasPrefix("/"), path != "/" else { return nil }
-            return (element, path, name)
-        }
-    }
-
-    func listSharedFolders() throws -> [String: Any] {
-        guard let main = mainWindow() else {
-            throw BridgeError("window_unavailable", "Open Gemini's main window before refreshing folders.")
-        }
-        let visible = pickerElements(in: main)
-        try checkForSheet(visible)
-        if folderButton(visible) == nil {
-            throw BridgeError("folder_control_missing", "Open an idle Gemini task (or the new Task composer) before refreshing folders.")
-        }
-        let menu = try openSharedFolderMenu(in: main)
-        let folders = sharedFolders(in: menu).map { ["path": $0.path, "name": $0.name] }
-        try closeSharedFolderMenu(in: main)
-        return ["status": "ready", "folders": folders]
-    }
-
-    func currentSharedFolderChip(in main: AXUIElement) -> String? {
-        let controls = pickerElements(in: main)
-        guard !controls.contains(where: {
-            label($0, "AXRole") == "AXMenu" && nodes($0, deadline: request.deadline, interrupted: shouldYield).contains {
-                label($0, "AXIdentifier") == "performAction" &&
-                !Set(labels($0)).isDisjoint(with: ["添加新文件夹…", "Add new folder…", "Add New Folder…", "Add new folder..."])
-            }
-        }),
-              removeFolderSelection(controls) != nil,
-              let folderBtn = folderButton(controls) else { return nil }
-        let help = label(folderBtn, "AXHelp")
-        return help.isEmpty ? labels(folderBtn).first(where: { !$0.isEmpty }) : help
-    }
-
-    func selectSharedFolder(_ path: String, in main: AXUIElement,
-                                    checkTarget: () throws -> Void) throws {
-        if let expectedLabel = request.sharedFolderLabel, currentSharedFolderChip(in: main) == expectedLabel {
-            return
-        }
-        var menu = try openSharedFolderMenu(in: main)
-        var needsCleanup = true
-        defer {
-            if needsCleanup, sharedFolderMenu(in: main).map({ CFEqual($0, menu) }) == true {
-                _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
-            }
-        }
-        var folders = sharedFolders(in: menu)
-        guard folders.filter({ $0.path == path }).count == 1 else {
-            throw BridgeError("shared_folder_unavailable", "This exact folder is no longer in Gemini's shared folder menu.")
-        }
-        func selectedPaths() -> Set<String> {
-            Set(folders.filter { (attr($0.element, "AXSelected") as? Bool) == true }.map(\.path))
-        }
-        let existing = selectedPaths()
-        if existing == [path] {
-            try closeSharedFolderMenu(in: main)
-            needsCleanup = false
-            return
-        }
-        if !existing.isEmpty {
-            try closeSharedFolderMenu(in: main)
-            try checkTarget()
-            guard let remove = removeFolderSelection(pickerElements(in: main)) else {
-                throw BridgeError("shared_folder_not_selected", "Gemini did not expose a way to clear the previous folder selection.")
-            }
-            try press(remove, verifyEffect: true)
-            _ = try waitFor("shared_folder_not_selected", "Gemini did not clear the previous folder selection.", seconds: 3) {
-                self.removeFolderSelection(self.pickerElements(in: main)) == nil ? true : nil
-            } as Bool
-            menu = try openSharedFolderMenu(in: main)
-            folders = sharedFolders(in: menu)
-            guard selectedPaths().isEmpty else {
-                throw BridgeError("shared_folder_not_selected", "Gemini kept the previous folder selection.")
-            }
-        }
-        guard let target = folders.first(where: { $0.path == path }) else {
-            throw BridgeError("shared_folder_unavailable", "This exact folder is no longer in Gemini's shared folder menu.")
-        }
-        try press(target.element, verifyEffect: true, beforeAction: checkTarget)
-        _ = try waitFor("folder_menu_still_open", "Gemini did not close the shared folder menu.", seconds: 3) {
-            self.sharedFolderMenu(in: main) == nil ? true : nil
-        } as Bool
-        if let expectedLabel = request.sharedFolderLabel {
-            _ = try waitFor("shared_folder_not_selected", "Gemini did not select the exact shared folder.", seconds: 3) {
-                self.currentSharedFolderChip(in: main) == expectedLabel ? true : nil
-            } as Bool
-        } else {
-            sleepBriefly()
-            menu = try openSharedFolderMenu(in: main)
-            folders = sharedFolders(in: menu)
-            guard selectedPaths() == [path] else {
-                throw BridgeError("shared_folder_not_selected", "Gemini did not select the exact shared folder.")
-            }
-            try closeSharedFolderMenu(in: main)
-        }
-        needsCleanup = false
     }
 
     func selectFolder(_ path: String) throws {
@@ -666,7 +504,6 @@ extension Gemini {
 
     func prepareComposer() throws {
         let main = try focusMainWindow()
-        try closeSharedFolderMenu(in: main)
         let initial = nodes(main, skipSidebar: false, skipRows: true, deadline: request.deadline)
         let newChatNames = ["发起新对话", "New chat", "Start a new chat"]
         let newChat = button(initial, ["newChat_button"]) ??
@@ -1006,7 +843,7 @@ extension Gemini {
         let visible = items()
         let previous = mainWindow().flatMap { selectedConversation($0) }.map { label($0, "AXIdentifier") }
         let inBoundTask = request.mode == "task" && previous != nil && composer(visible) != nil
-        if button(visible, ["stop_button"]) != nil || composer(visible).map({ readComposerDraftState($0, retries: 0).isDraft }) == true {
+        if button(visible, ["stop_button"]) != nil {
             throw BridgeError("composer_busy", "Finish the current Gemini turn or draft before refreshing the model list.")
         }
         defer {
@@ -1060,9 +897,6 @@ extension Gemini {
         recordSubmissionStage("window_and_selection")
         let main = try focusedMain ?? focusMainWindow()
         var beforeControls = pickerControls(in: main)
-        if try closeSharedFolderMenu(in: main, preloadedControls: beforeControls) {
-            beforeControls = pickerControls(in: main)
-        }
         let bound = request.conversationID != nil
         func sidebarSelection(until: TimeInterval?) -> String? {
             sidebarOutline(main, until: until).flatMap { selectedSidebarRow($0, until: until) }
@@ -1242,20 +1076,12 @@ extension Gemini {
         }
         recordSubmissionStage("previous_turn")
         try checkTarget()
-        if let sharedFolder = request.sharedFolder {
-            try recoverSubmissionMenu(
-                ["folder_control_missing", "folder_menu_missing", "folder_menu_still_open", "ax_control_unavailable"],
-                restore: restoreComposer
-            ) {
-                try selectSharedFolder(sharedFolder, in: main, checkTarget: checkTarget)
-            }
-        } else if !continuing, let directory = request.directory {
+        if !continuing, let directory = request.directory {
             try selectFolder(directory)
         }
         try checkTarget()
         let model = request.model != nil ? try chooseModel(request.model!) : nil
         var applied: [String: Any] = [:]
-        if let folder = request.sharedFolder { applied["selected_shared_folder"] = folder }
         if let model { applied["selected_model"] = model }
         if let effort = request.effort {
             let (menu, options) = try modelMenu()

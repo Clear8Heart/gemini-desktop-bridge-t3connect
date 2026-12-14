@@ -498,7 +498,7 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
                 case "snapshot": result = try gemini.snapshot()
                 case "select": result = try gemini.selectTask()
                 case "discover": result = try gemini.discoverTasks()
-                case "shared-folders": result = try gemini.listSharedFolders()
+                case "shared-folders": result = ["status": "ready", "folders": [String]()]
                 default: throw BridgeError("invalid_request", "Unknown helper action.")
                 }
             } catch let bridgeError as BridgeError {
