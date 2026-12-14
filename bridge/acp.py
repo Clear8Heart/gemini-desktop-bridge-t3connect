@@ -601,7 +601,21 @@ def node_status(*, with_bindings=False, find_session=None):
     matched_session = None
 
     uuid_to_robin, _ = _chat_store_id_maps() if (with_bindings or find_session is not None) else ({}, {})
-    find_raw = _strip_sidebar_prefix(find_session) if find_session else None
+    lookup_keys: list[str] = []
+    if find_session:
+        lookup_keys.append(find_session)
+        find_raw = _strip_sidebar_prefix(find_session)
+        if find_raw and find_raw not in lookup_keys:
+            lookup_keys.append(find_raw)
+        acp_sid_match = re.fullmatch(
+            rf"{re.escape(ACP_SESSION_PREFIX)}([0-9a-f]{{24}})-[0-9a-f]+",
+            find_session,
+        )
+        if acp_sid_match:
+            t3_key = f"{NEW_SESSION_PREFIX}{acp_sid_match.group(1)}"
+            if t3_key not in lookup_keys:
+                lookup_keys.append(t3_key)
+    lookup_key_set = set(lookup_keys)
 
     with server.read_journal() as db:
         if db is not None:
@@ -661,10 +675,13 @@ def node_status(*, with_bindings=False, find_session=None):
                             "t3_thread_id": conv.get("t3_thread_id"),
                         })
                     if find_session and matched_session is None:
-                        match_set = {bid, cid, raw_cid, robin_id}
+                        match_set = {bid, cid, raw_cid, robin_id, conv.get("t3_thread_id")}
+                        t3_ids = conv.get("t3_thread_ids")
+                        if isinstance(t3_ids, list):
+                            match_set.update(x for x in t3_ids if isinstance(x, str))
                         if robin_id:
                             match_set.add(_add_sidebar_prefix(robin_id))
-                        if find_session in match_set or (find_raw and find_raw in match_set):
+                        if lookup_key_set & match_set:
                             matched_session = {
                                 "found": True,
                                 "binding_id": bid,
@@ -674,13 +691,14 @@ def node_status(*, with_bindings=False, find_session=None):
                                 "updated_at": float(conv.get("updated_at") or 0.0),
                                 "acp_session": None,
                             }
-            if find_session and matched_session is None and "task" in tables:
+            if find_session and matched_session is None and "task" in tables and lookup_keys:
+                placeholders = ",".join("?" for _ in lookup_keys)
                 row = db.execute(
-                    "SELECT item FROM task WHERE json_extract(item, '$.acp_session')=? "
-                    "OR json_extract(item, '$.binding_id')=? "
-                    "OR json_extract(item, '$.conversation_id')=? "
-                    "ORDER BY json_extract(item, '$.updated_at') DESC LIMIT 1",
-                    (find_session, find_session, find_session),
+                    f"SELECT item FROM task WHERE json_extract(item, '$.acp_session') IN ({placeholders}) "
+                    f"OR json_extract(item, '$.binding_id') IN ({placeholders}) "
+                    f"OR json_extract(item, '$.conversation_id') IN ({placeholders}) "
+                    "ORDER BY COALESCE(json_extract(item, '$.updated_at'), json_extract(item, '$.created_at'), 0) DESC, rowid DESC LIMIT 1",
+                    (*lookup_keys, *lookup_keys, *lookup_keys),
                 ).fetchone()
                 if row is not None:
                     try:
@@ -690,19 +708,26 @@ def node_status(*, with_bindings=False, find_session=None):
                         raw_cid = _strip_sidebar_prefix(cid)
                         robin_id = uuid_to_robin.get(raw_cid) or raw_cid or None
                         title = ""
+                        conv_updated = 0.0
                         if bid and "conversation" in tables:
                             crow = db.execute("SELECT item FROM conversation WHERE id=?", (bid,)).fetchone()
                             if crow:
                                 cdata = json.loads(crow[0])
                                 title = cdata.get("title") or ""
                                 robin_id = cdata.get("robin_conversation_id") or robin_id
+                                conv_updated = float(cdata.get("updated_at") or 0.0)
                         matched_session = {
                             "found": True,
                             "binding_id": bid,
                             "conversation_id": cid,
                             "robin_conversation_id": robin_id,
                             "title": title,
-                            "updated_at": float(task_item.get("updated_at") or 0.0),
+                            "updated_at": float(
+                                task_item.get("updated_at")
+                                or task_item.get("created_at")
+                                or conv_updated
+                                or 0.0
+                            ),
                             "acp_session": task_item.get("acp_session"),
                             "task_status": task_item.get("status"),
                         }

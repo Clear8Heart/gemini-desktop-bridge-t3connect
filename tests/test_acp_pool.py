@@ -503,6 +503,154 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
             ["gemini-desktop", "gemini-8b0ee5cabd04d5ba", "gemini-5fd0a487730c84de"],
         )
 
+    def test_node_status_finds_acp_session_prefix_mismatch_and_null_updated_at(self):
+        with tempfile.TemporaryDirectory() as folder:
+            support = Path(folder)
+            with mock.patch.object(server, "SUPPORT", support), \
+                 mock.patch.object(server, "daemon_ping", return_value={"status": "ok", "queued": 0}), \
+                 mock.patch.object(server, "_read_gemini_mcp_gate_state", return_value=None), \
+                 mock.patch.object(acp, "_chat_store_id_maps", return_value=({}, {})):
+                bid = "gemini-8bd171e933de887983d56462"
+                with server.journal() as db:
+                    server.journal_store.save_conversation(db, {
+                        "binding_id": bid,
+                        "conversation_id": "c_3e5a655bc878a53d",
+                        "title": "Prefix Match Test",
+                        "messages": [],
+                        "unreadable_rows": 0,
+                        "updated_at": 1700000100.0,
+                    })
+                    # Two tasks with NULL updated_at; second row has the newer binding_id
+                    db.execute(
+                        "INSERT INTO task(id, item, active) VALUES (?, ?, 0)",
+                        ("acp-old", json.dumps({
+                            "task_id": "acp-old",
+                            "acp_session": "gemini-t3-1e0445e6b5e0ec3968b21202",
+                            "binding_id": "gemini-000000000000000000000000",
+                            "conversation_id": "c_old",
+                            "status": "completed",
+                            "updated_at": None,
+                        })),
+                    )
+                    db.execute(
+                        "INSERT INTO task(id, item, active) VALUES (?, ?, 0)",
+                        ("acp-new", json.dumps({
+                            "task_id": "acp-new",
+                            "acp_session": "gemini-t3-1e0445e6b5e0ec3968b21202",
+                            "binding_id": bid,
+                            "conversation_id": "c_3e5a655bc878a53d",
+                            "status": "completed",
+                            "updated_at": None,
+                        })),
+                    )
+                    db.commit()
+                st = acp.node_status(
+                    find_session="gemini-acp-session-1e0445e6b5e0ec3968b21202-d0919dc9b24244acaa2312fd6b3226a1"
+                )
+                matched = st["matched_session"]
+                self.assertIsNotNone(matched)
+                self.assertTrue(matched["found"])
+                self.assertEqual(matched["binding_id"], bid)
+                self.assertEqual(matched["conversation_id"], "c_3e5a655bc878a53d")
+                self.assertEqual(matched["acp_session"], "gemini-t3-1e0445e6b5e0ec3968b21202")
+                self.assertEqual(matched["updated_at"], 1700000100.0)
+
+    def test_probe_session_new_does_not_leak_lease_or_pollute_sticky_and_purges_old_probes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            # Pre-seed stale probe sticky row and expired lease
+            store.record_sticky([f"session:{acp_pool.EMPTY_PROBE_SESSION_PREFIX}stale"], "win-mac")
+            store.acquire_lease("win-mac", session_key="stale", ttl=-10.0)
+            # Re-init should purge both
+            store2 = acp_pool.PoolStateStore(cfg.state_db)
+            self.assertEqual(store2.list_sticky(), [])
+            self.assertEqual(store2.active_lease_counts(), {})
+
+            probe_sid = f"{acp_pool.EMPTY_PROBE_SESSION_PREFIX}11112222333344445555666677778888"
+            fake_worker = mock.MagicMock()
+            fake_worker.alive = True
+            fake_worker.call_sync.return_value = {"jsonrpc": "2.0", "id": 1, "result": {"sessionId": probe_sid}}
+
+            probes = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "runtime_kind": "maclator", "one_active_busy": False},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "runtime_kind": "native", "one_active_busy": False},
+            }
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store2, probe_fn=lambda node, **kw: dict(probes[node.id]))
+            router.workers["lamac"] = fake_worker
+
+            sent = []
+            done = threading.Event()
+
+            def _capture(payload):
+                sent.append(payload)
+                done.set()
+
+            with mock.patch.object(acp_pool, "_send_json", side_effect=_capture), \
+                 mock.patch.object(acp_pool, "_enrich_model_config_options"):
+                router.handle_request({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+                self.assertTrue(done.wait(timeout=3.0))
+
+            self.assertEqual(sent[0]["result"]["sessionId"], probe_sid)
+            self.assertEqual(store2.active_lease_counts(), {})
+            self.assertEqual(store2.list_sticky(), [])
+            self.assertEqual(router.session_leases, {})
+
+    def test_real_session_prompt_acquires_and_releases_lease_and_mirrors_thread_sticky(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            cfg.sync_on_complete = True
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            real_sid = "gemini-acp-session-1e0445e6b5e0ec3968b21202-abcdef0123456789abcdef0123456789"
+            fake_worker = mock.MagicMock()
+            fake_worker.alive = True
+            fake_worker.call_sync.return_value = {"jsonrpc": "2.0", "id": 1, "result": {"sessionId": real_sid}}
+
+            probes = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "runtime_kind": "maclator", "one_active_busy": False},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "runtime_kind": "native", "one_active_busy": False},
+            }
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=lambda node, **kw: dict(probes[node.id]))
+            router.workers["lamac"] = fake_worker
+
+            mirror_called = threading.Event()
+            mirrored = []
+
+            def _fake_push(peer, owner_node_id, keys, **kw):
+                mirrored.append((peer.id, owner_node_id, list(keys)))
+                mirror_called.set()
+                return True
+
+            done_new = threading.Event()
+            prompt_sent = threading.Event()
+            fake_worker.send.side_effect = lambda msg, **kw: prompt_sent.set()
+
+            with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "thread-mirror-1"}), \
+                 mock.patch.object(acp_pool, "_send_json", side_effect=lambda p: done_new.set()), \
+                 mock.patch.object(acp_pool, "_enrich_model_config_options"), \
+                 mock.patch.object(acp_pool, "push_sticky_to_peer", side_effect=_fake_push):
+                router.handle_request({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+                self.assertTrue(done_new.wait(timeout=3.0))
+                self.assertTrue(mirror_called.wait(timeout=3.0))
+                # No lease acquired on session/new
+                self.assertEqual(store.active_lease_counts(), {})
+                self.assertEqual(mirrored[0][0], "win-mac")
+                self.assertEqual(mirrored[0][1], "lamac")
+                self.assertIn("thread:thread-mirror-1", mirrored[0][2])
+
+                # Sending session/prompt acquires lease; worker response releases it
+                router.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/prompt",
+                    "params": {"sessionId": real_sid, "prompt": [{"type": "text", "text": "hi"}]},
+                })
+                self.assertTrue(prompt_sent.wait(timeout=3.0))
+                self.assertEqual(store.active_lease_counts(), {"lamac": 1})
+
+                router._handle_worker_message("lamac", {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}})
+                self.assertEqual(store.active_lease_counts(), {})
+
 
 if __name__ == "__main__":
     unittest.main()
