@@ -8,6 +8,7 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { closeBridge, createBridgeServer, warmBridge } from './bridge.mjs'
+import { createT3McpServer } from './t3_mcp_bridge.mjs'
 
 const IS_WIN = process.platform === 'win32'
 const DEFAULT_ENDPOINT_DIR = IS_WIN
@@ -91,15 +92,26 @@ const http = createServer(async (request, response) => {
     return void response.writeHead(400).end()
   }
   if (pathname === '/health') {
-    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true}')
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true,"routes":["/mcp/terminal","/mcp/t3"]}')
     return
   }
+  let route = null
   let authed = false
   if (pathname === '/mcp' || pathname === '/mcp/terminal') {
+    route = 'terminal'
     authed = authorizedHeader(request)
   } else if (pathname.startsWith('/mcp/terminal/')) {
     const pathToken = pathname.slice('/mcp/terminal/'.length)
     if (pathToken.includes('/')) return void response.writeHead(404).end()
+    route = 'terminal'
+    authed = authorizedPathToken(request, pathToken)
+  } else if (pathname === '/mcp/t3') {
+    route = 't3'
+    authed = authorizedHeader(request)
+  } else if (pathname.startsWith('/mcp/t3/')) {
+    const pathToken = pathname.slice('/mcp/t3/'.length)
+    if (pathToken.includes('/')) return void response.writeHead(404).end()
+    route = 't3'
     authed = authorizedPathToken(request, pathToken)
   } else {
     return void response.writeHead(404).end()
@@ -110,8 +122,9 @@ const http = createServer(async (request, response) => {
     return void response.writeHead(405, { Allow: 'POST, DELETE' }).end()
   }
 
-  // Stateless HTTP wrapper around the single long-lived Desktop Commander child.
-  const server = createBridgeServer()
+  // Stateless HTTP wrapper around either the long-lived Desktop Commander child
+  // or the dynamic T3 Code MCP bridge (reading t3-acp-mcp.json on each call).
+  const server = route === 't3' ? createT3McpServer() : createBridgeServer()
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
   response.on('close', () => { transport.close(); server.close() })
   try {
