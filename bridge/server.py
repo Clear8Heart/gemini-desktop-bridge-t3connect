@@ -20,6 +20,7 @@ import time
 
 import bridge_gate
 import daemon_client
+import journal_store
 import media_store
 import state_machine
 from state_machine import (
@@ -41,14 +42,14 @@ _DEFAULT_SUPPORT = Path.home() / "Library/Application Support/Gemini Desktop Bri
 SUPPORT = _DEFAULT_SUPPORT
 DAEMON_SOCK = SUPPORT / "bridge.sock"
 HELPER = Path.home() / "Applications/Gemini Desktop Bridge.app"
-NATIVE_TURN_ERROR = "gemini_turn_error"
+NATIVE_TURN_ERROR = journal_store.NATIVE_TURN_ERROR
 NATIVE_RECOVERY_LIMIT = 5
 NATIVE_RECOVERY_SECONDS = 90
 NATIVE_BINDING_PENDING = "native_binding_pending"
 BOUND_TASK_PENDING = "bound_task_pending"
 SIDEBAR_FALLBACK_SECONDS = 30
-TASK_EVENTS_MAX_ROWS = 2000
-_INITIALIZED_DBS = set()
+TASK_EVENTS_MAX_ROWS = journal_store.TASK_EVENTS_MAX_ROWS
+_INITIALIZED_DBS = journal_store._INITIALIZED_DBS
 EXPAND_CONTROL_IDS = {"userMessage.expandButton", "userMessage.expandButton-userMessage.expandButton"}
 MAX_TRACKING_SECONDS = 24 * 60 * 60
 MAX_MESSAGE_CHARS = 16_000
@@ -574,148 +575,40 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
     return result
 
 
-class BridgeBusy(RuntimeError):
-    pass
+BridgeBusy = journal_store.BridgeBusy
+TRANSIENT_STATUS_REPLIES = journal_store.TRANSIENT_STATUS_REPLIES
+model_catalog = journal_store.model_catalog
+model_selector_label = journal_store.model_selector_label
+failure_placeholder = journal_store.failure_placeholder
+transient_status_reply = journal_store.transient_status_reply
 
 
-@contextlib.contextmanager
 def journal(*, wait_seconds=0):
-    SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    deadline = time.monotonic() + wait_seconds
-    with (SUPPORT / "server.lock").open("a") as lock:
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as error:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise BridgeBusy("The bridge is busy. Retry the same operation and task ID shortly.") from error
-                time.sleep(min(0.12, remaining))
-        db_path = SUPPORT / "tasks.sqlite3"
-        with contextlib.closing(sqlite3.connect(db_path, timeout=5.0)) as db:
-            db.execute("PRAGMA busy_timeout=5000")
-            try:
-                st = db_path.stat()
-                db_key = (str(db_path), st.st_dev, st.st_ino)
-            except OSError:
-                db_key = None
-            if db_key is None or db_key not in _INITIALIZED_DBS:
-                db.execute("PRAGMA journal_mode=WAL")
-                db.execute("PRAGMA synchronous=NORMAL")
-                db.execute("CREATE TABLE IF NOT EXISTS task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
-                db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_active ON task(active) WHERE active = 1")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_task_binding ON task(json_extract(item, '$.binding_id'))")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_task_conv ON task(json_extract(item, '$.conversation_id'))")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_task_acp_session ON task(json_extract(item, '$.acp_session'))")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_task_status ON task(json_extract(item, '$.status'))")
-                db.execute("CREATE TABLE IF NOT EXISTS conversation (id TEXT PRIMARY KEY, item TEXT NOT NULL)")
-                db.execute("CREATE TABLE IF NOT EXISTS model_catalog (mode TEXT PRIMARY KEY, item TEXT NOT NULL)")
-                db.execute("CREATE TABLE IF NOT EXISTS shared_folder (path TEXT PRIMARY KEY, name TEXT NOT NULL)")
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS watch ("
-                    "binding_id TEXT PRIMARY KEY, mode TEXT NOT NULL, created_at REAL NOT NULL, "
-                    "last_checked_at REAL NOT NULL DEFAULT 0, last_changed_at REAL NOT NULL DEFAULT 0, "
-                    "next_check_at REAL NOT NULL DEFAULT 0)"
-                )
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS task_events ("
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, ts REAL NOT NULL, "
-                    "actor TEXT NOT NULL, from_status TEXT, to_status TEXT NOT NULL, "
-                    "phase TEXT, code TEXT, detail TEXT)"
-                )
-                db.execute("CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id)")
-                try:
-                    st = db_path.stat()
-                    _INITIALIZED_DBS.add((str(db_path), st.st_dev, st.st_ino))
-                except OSError:
-                    pass
-            yield db
+    return journal_store.journal(SUPPORT, wait_seconds=wait_seconds)
 
 
-def model_catalog(db, mode):
-    row = db.execute("SELECT item FROM model_catalog WHERE mode=?", (mode,)).fetchone()
-    return json.loads(row[0])["models"] if row else []
-
-
-def model_selector_label(db, mode, requested):
-    labels = {option["label"] for option in model_catalog(db, mode)}
-    if requested not in labels:
-        return None
-    def short_label(label):
-        return re.split(r"[\s、，,]+", label.strip())[-1]
-    short = short_label(requested)
-    return short if short and sum(short_label(label) == short for label in labels) == 1 else None
-
-
-@contextlib.contextmanager
 def read_journal():
-    path = SUPPORT / "tasks.sqlite3"
-    if not path.is_file():
-        yield None
-        return
-    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=5.0, uri=True)) as db:
-        db.execute("PRAGMA busy_timeout=5000")
-        yield db
+    return journal_store.read_journal(SUPPORT)
 
 
 def read_model_catalog(mode):
-    with read_journal() as db:
-        if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_catalog'").fetchone():
-            return []
-        return model_catalog(db, mode)
+    return journal_store.read_model_catalog(SUPPORT, mode)
 
 
 def read_shared_folders():
-    with read_journal() as db:
-        if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_folder'").fetchone():
-            return {}
-        return dict(db.execute("SELECT path, name FROM shared_folder ORDER BY name COLLATE NOCASE, path"))
+    return journal_store.read_shared_folders(SUPPORT)
 
 
 def read_bindings():
-    with read_journal() as db:
-        if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").fetchone():
-            return []
-        return [json.loads(row[0]) for row in db.execute("SELECT item FROM conversation")]
+    return journal_store.read_bindings(SUPPORT)
 
 
 def default_shared_folder():
-    try:
-        return (SUPPORT / "default-shared-folder").read_text(encoding="utf-8").rstrip("\n")
-    except FileNotFoundError:
-        return None
+    return journal_store.default_shared_folder(SUPPORT)
 
 
 def set_default_shared_folder(path):
-    path = os.path.normpath(str(Path(path).expanduser()))
-    if path not in read_shared_folders():
-        raise ValueError("Choose an exact path returned by --folders before setting a default.")
-    with tempfile.NamedTemporaryFile(dir=SUPPORT, mode="w", encoding="utf-8", delete=False) as file:
-        file.write(path + "\n")
-    Path(file.name).replace(SUPPORT / "default-shared-folder")
-    return path
-
-
-def failure_placeholder(text):
-    normalized = " ".join(text.replace("\ufffc", "").replace("\u2060", "").split())
-    compact = re.sub(r"[，。！？,.!?]", "", normalized)
-    return (compact == "Something went wrong Please try again later"
-            or compact.replace(" ", "") == "出了点问题请稍后重试")
-
-
-TRANSIENT_STATUS_REPLIES = {
-    "正在等待输入", "等待输入", "正在深入思考", "正在思考", "思考中", "正在运行", "正在启动",
-    "waiting for input", "waiting for your input", "thinking", "deep thinking", "running", "starting",
-}
-
-
-def transient_status_reply(text):
-    if not isinstance(text, str) or len(text.encode("utf-8")) >= 128:
-        return False
-    normalized = " ".join(text.replace("\ufffc", "").replace("\u2060", "").split())
-    compact = re.sub(r"[，。！？,.!?…]", "", normalized)
-    return compact.lower() in TRANSIENT_STATUS_REPLIES or compact.replace(" ", "") in TRANSIENT_STATUS_REPLIES
+    return journal_store.set_default_shared_folder(SUPPORT, path)
 
 
 GEMINI_CACHE = media_store.GEMINI_CACHE
@@ -747,13 +640,7 @@ def collect_generated_media(task_id, reply_urls, *, cache=None, output=None):
     )
 
 
-def normalize_failed_reply(item):
-    if item["status"] == "completed" and failure_placeholder(item.get("reply", "")):
-        item.update(status="task_failed", code=NATIVE_TURN_ERROR, detail=item.pop("reply"))
-        item.pop("reply_markdown", None)
-        item.pop("acp_delivered", None)
-    if item.get("code") == NATIVE_TURN_ERROR:
-        item["native_failure_observed"] = True
+normalize_failed_reply = journal_store.normalize_failed_reply
 
 
 def owned_reply_media_urls(item):
@@ -908,28 +795,7 @@ def save(db, item):
 
 
 def pin_conversation(item):
-    if not item.get("conversation_id"):
-        return
-    pins = SUPPORT / "conversation-pins"
-    pins.mkdir(exist_ok=True)
-    now = time.time()
-    conv_id = item["conversation_id"]
-    task_id = item["task_id"]
-    for existing in pins.glob("*.json"):
-        try:
-            data = json.loads(existing.read_text(encoding="utf-8"))
-            if (data.get("expires_at", 0) <= now
-                    or (data.get("conversation_id") == conv_id and data.get("task_id") != task_id)):
-                existing.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass
-    pin = pins / (task_id + ".json")
-    pending = pin.with_suffix(".tmp")
-    fields = {key: item[key] for key in ("task_id", "conversation_id", "expires_at")}
-    if item.get("native_recovery_attempts"):
-        fields["bridge_handles_retry"] = True
-    pending.write_text(json.dumps(fields), encoding="utf-8")
-    pending.replace(pin)
+    return journal_store.pin_conversation(SUPPORT, item)
 
 
 def resume_tracking(db, item, *, recheck_failure=False):
@@ -987,238 +853,27 @@ def expose(item):
     }}
 
 
-def binding(db, binding_id):
-    row = db.execute("SELECT item FROM conversation WHERE id=?", (binding_id,)).fetchone()
-    if row is None:
-        raise ValueError("Unknown Gemini conversation binding. Bind a selected task on the Mac first.")
-    item = json.loads(row[0])
-    for key in ("messages", "sync_cursor"):
-        if key in item:
-            item[key] = [message for message in item[key]
-                         if message["role"] != "assistant" or not failure_placeholder(message["text"])]
-    return item
-
-
-def save_conversation(db, item):
-    with db:
-        db.execute(
-            "INSERT INTO conversation VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET item=excluded.item",
-            (item["binding_id"], json.dumps(item, ensure_ascii=False)),
-        )
+binding = journal_store.binding
+save_conversation = journal_store.save_conversation
+conversation_binding_id = journal_store.conversation_binding_id
+remember_conversation = journal_store.remember_conversation
+visible_messages = journal_store.visible_messages
+message_identity = journal_store.message_identity
+_normalized_lines = journal_store._normalized_lines
+assistant_text_subset_match = journal_store.assistant_text_subset_match
+_messages_equivalent = journal_store._messages_equivalent
+_sequences_equivalent = journal_store._sequences_equivalent
+prompt_matches = journal_store.prompt_matches
+merge_messages = journal_store.merge_messages
+recover_visible_tail = journal_store.recover_visible_tail
+expose_conversation = journal_store.expose_conversation
+update_conversation = journal_store.update_conversation
 
 
 def bind_conversation():
     snapshot = invoke("snapshot", 12, mode="task")
     with journal(wait_seconds=4) as db:
         return remember_conversation(db, snapshot)
-
-
-def conversation_binding_id(native_id):
-    return "gemini-" + hashlib.sha256(native_id.encode()).hexdigest()[:24]
-
-
-def remember_conversation(db, snapshot):
-    if snapshot.get("status") not in {"ready", "running"}:
-        return snapshot
-    native_id = snapshot["conversation_id"]
-    binding_id = conversation_binding_id(native_id)
-    existing = db.execute("SELECT 1 FROM conversation WHERE id=?", (binding_id,)).fetchone()
-    if existing:
-        return update_conversation(db, binding(db, binding_id), snapshot)
-    if isinstance(native_id, str) and native_id.startswith("sidebar.conversation.c_"):
-        raw_hex = native_id[len("sidebar.conversation.c_"):]
-        legacy = db.execute(
-            "SELECT id FROM conversation WHERE json_extract(item, '$.conversation_id') IN (?, ?) LIMIT 1",
-            (raw_hex, native_id),
-        ).fetchone()
-        if legacy:
-            return update_conversation(db, binding(db, legacy[0]), snapshot)
-    item = {
-        "binding_id": binding_id, "conversation_id": native_id,
-        "title": snapshot["title"], "messages": visible_messages(snapshot),
-        "unreadable_rows": snapshot["unreadable_rows"], "updated_at": time.time(),
-    }
-    save_conversation(db, item)
-    return expose_conversation(item, snapshot["status"])
-
-
-def visible_messages(snapshot):
-    messages = []
-    for message in snapshot["messages"]:
-        text = message["text"]
-        if message["role"] == "user":
-            text = re.sub(r"^\[Gemini Bridge [a-f0-9]{20}\]\s*", "", text)
-        elif message["role"] == "assistant" and failure_placeholder(text):
-            continue
-        if text:
-            item = {"role": message["role"], "text": text}
-            if item["role"] == "assistant" and message.get("markdown"):
-                item["markdown"] = message["markdown"]
-                if message.get("markdown_source") == "copy":
-                    item["markdown_source"] = "copy"
-            messages.append(item)
-    return messages
-
-
-def message_identity(message):
-    cleaned = re.sub(r"[\ufffc\u2060\u200b]", "", message["text"])
-    return message["role"], " ".join(cleaned.split())
-
-
-def _normalized_lines(text):
-    cleaned = re.sub(r"[\ufffc\u2060\u200b]", "", text or "")
-    return [
-        " ".join(line.split())
-        for line in cleaned.splitlines()
-        if line.strip()
-    ]
-
-
-def assistant_text_subset_match(previous, current):
-    """Return True when one assistant text is a passive-AX subset of the other.
-
-    Gemini Desktop's SwiftUI AX tree can drop virtualized AXTable or rich blocks
-    from older assistant rows while keeping the surrounding paragraphs intact.
-    Require same role ('assistant'), substantial remaining text (>= 40 chars),
-    matching start or end paragraph, and every non-empty line of the shorter
-    text appearing in order inside the longer text.
-    """
-    if previous.get("role") != "assistant" or current.get("role") != "assistant":
-        return False
-    prev_lines = _normalized_lines(previous.get("text"))
-    curr_lines = _normalized_lines(current.get("text"))
-    if not prev_lines or not curr_lines or len(prev_lines) == len(curr_lines):
-        return False
-    shorter, longer = (prev_lines, curr_lines) if len(prev_lines) < len(curr_lines) else (curr_lines, prev_lines)
-    if sum(len(line) for line in shorter) < 40:
-        return False
-    if shorter[0] != longer[0] and shorter[-1] != longer[-1]:
-        return False
-    if len(shorter) == 1 and not (shorter[0] == longer[0] and shorter[-1] == longer[-1]):
-        return False
-    pos = 0
-    for line in shorter:
-        try:
-            pos = longer.index(line, pos) + 1
-        except ValueError:
-            return False
-    return True
-
-
-def _messages_equivalent(previous, current, *, allow_assistant_subset=False):
-    if message_identity(previous) == message_identity(current):
-        return True
-    return allow_assistant_subset and assistant_text_subset_match(previous, current)
-
-
-def _sequences_equivalent(old_slice, new_slice, *, allow_assistant_subset=False):
-    if len(old_slice) != len(new_slice):
-        return False
-    exact_hits = 0
-    for previous, current in zip(old_slice, new_slice):
-        if message_identity(previous) == message_identity(current):
-            exact_hits += 1
-        elif not (allow_assistant_subset and assistant_text_subset_match(previous, current)):
-            return False
-    if allow_assistant_subset and len(old_slice) > 1 and exact_hits == 0:
-        return False
-    return True
-
-
-def prompt_matches(messages, prompt):
-    normalized = " ".join(re.sub(r"[\ufffc\u2060\u200b]", "", prompt).split())
-    return sum(
-        message["role"] == "user"
-        and " ".join(re.sub(r"[\ufffc\u2060\u200b]", "", message["text"]).split()) == normalized
-        for message in messages
-    )
-
-
-def merge_messages(existing, visible, running):
-    if not visible:
-        return existing
-    if not existing:
-        return visible
-
-    def _merge_pair(previous, current):
-        if previous.get("markdown_source") == "copy" and current.get("markdown_source") != "copy":
-            return previous
-        if (previous.get("role") == current.get("role") == "assistant"
-                and current.get("markdown_source") != "copy"
-                and len(previous.get("text") or "") > len(current.get("text") or "")
-                and assistant_text_subset_match(previous, current)):
-            return previous
-        return {**previous, **current}
-
-    def overlay(offset, overlap):
-        updated = [
-            _merge_pair(previous, current)
-            for previous, current in zip(existing[offset:], visible[:overlap])
-        ]
-        remaining = existing[offset + overlap:] if overlap == len(visible) else visible[overlap:]
-        return existing[:offset] + updated + remaining
-
-    for allow_subset in (False, True):
-        if len(visible) >= len(existing) and _sequences_equivalent(
-            existing, visible[:len(existing)], allow_assistant_subset=allow_subset
-        ):
-            return overlay(0, len(existing))
-        if len(existing) >= len(visible) and _sequences_equivalent(
-            existing[-len(visible):], visible, allow_assistant_subset=allow_subset
-        ):
-            return overlay(len(existing) - len(visible), len(visible))
-        for offset in range(len(existing) - len(visible)):
-            if _sequences_equivalent(
-                existing[offset:offset + len(visible)], visible, allow_assistant_subset=allow_subset
-            ):
-                return overlay(offset, len(visible))
-        for overlap in range(min(len(existing), len(visible)), 0, -1):
-            if allow_subset and overlap == 1 and len(existing) > 1 and len(visible) > 1:
-                continue
-            if _sequences_equivalent(
-                existing[-overlap:], visible[:overlap], allow_assistant_subset=allow_subset
-            ):
-                return overlay(len(existing) - overlap, overlap)
-        if (not running and len(visible) == len(existing) and len(visible) > 1
-                and _sequences_equivalent(existing[:-1], visible[:-1], allow_assistant_subset=allow_subset)
-                and visible[-1]["role"] == existing[-1]["role"] == "assistant"):
-            return overlay(0, len(visible) - 1)
-    return None
-
-
-def recover_visible_tail(existing, visible):
-    """Append content exposed after a verified suffix of the stored history.
-
-    Gemini can expose a virtualized history with inserted rows and gaps.
-    A unique recent suffix is enough to anchor the unread tail without accepting
-    an unrelated partial snapshot.
-    """
-    if len(existing) < 2 or len(visible) < 2:
-        return None
-    maximum = min(12, len(existing))
-    for allow_subset in (False, True):
-        for size in range(maximum, 1, -1):
-            suffix = existing[-size:]
-            if any(
-                _sequences_equivalent(existing[index:index + size], suffix, allow_assistant_subset=allow_subset)
-                for index in range(len(existing) - size)
-            ):
-                continue
-            positions = [
-                index for index in range(len(visible) - size + 1)
-                if _sequences_equivalent(suffix, visible[index:index + size], allow_assistant_subset=allow_subset)
-            ]
-            if len(positions) == 1:
-                end = positions[0] + size
-                return existing + visible[end:]
-    return None
-
-
-def expose_conversation(item, status):
-    public = {key: value for key, value in item.items()
-              if key not in {"conversation_id", "sync_cursor", "sync_tail_recovered", "acp_selection"}}
-    public["status"] = status
-    return public
 
 
 def read_conversation(binding_id, *, follow_sidebar=False, select_bound=False, budget=12, wait_seconds=0):
@@ -1235,33 +890,6 @@ def read_conversation(binding_id, *, follow_sidebar=False, select_bound=False, b
         if current["updated_at"] != item["updated_at"]:
             return expose_conversation(current, "history_changed")
         return update_conversation(db, current, snapshot)
-
-
-def update_conversation(db, item, snapshot):
-    status = snapshot.get("status")
-    if status not in {"ready", "running"}:
-        return {**expose_conversation(item, status), "detail": snapshot.get("detail")}
-    native_id = snapshot.get("conversation_id")
-    if native_id != item["conversation_id"] and not (
-        isinstance(native_id, str) and native_id.startswith("sidebar.conversation.c_")
-        and item["conversation_id"] in {native_id.removeprefix("sidebar.conversation."), native_id.removeprefix("sidebar.conversation.c_")}
-    ):
-        return expose_conversation(item, "not_selected")
-    visible = visible_messages(snapshot)
-    messages = merge_messages(item["messages"], visible, status == "running")
-    if messages is None:
-        messages = recover_visible_tail(item["messages"], visible)
-        if messages is not None and len(messages) > len(item["messages"]):
-            item["sync_tail_recovered"] = True
-    if messages is None:
-        return {**expose_conversation(item, "history_gap"),
-                "detail": "Gemini exposed only part of the conversation. Bridge kept the last verified history."}
-    changes = {"messages": messages, "title": snapshot["title"], "unreadable_rows": snapshot["unreadable_rows"],
-               "conversation_id": native_id}
-    if any(item[key] != value for key, value in changes.items()):
-        item.update(changes, updated_at=time.time())
-        save_conversation(db, item)
-    return expose_conversation(item, status)
 
 
 def validate(tool, args):
@@ -1731,37 +1359,10 @@ def stop_task(task_id, *, cancelled=None):
     return expose(current)
 
 
-def read_task(db, task_id):
-    row = db.execute("SELECT item FROM task WHERE id=?", (task_id,)).fetchone() if db is not None else None
-    return json.loads(row[0]) if row else None
-
-
-def acp_first_task(db, session):
-    row = db.execute(
-        "SELECT item FROM task WHERE json_extract(item, '$.acp_session')=? "
-        "AND json_extract(item, '$.status') NOT IN ('not_submitted', 'released') ORDER BY rowid DESC LIMIT 1",
-        (session,),
-    ).fetchone() if db is not None else None
-    item = json.loads(row[0]) if row else None
-    if (item and item["status"] == "task_failed" and item.get("code") == "submission_unconfirmed"
-            and not item.get("binding_id") and not item.get("conversation_id")):
-        return None
-    return item
-
-
-def unconfirmed_bound_failure(item):
-    return (item["status"] == "task_failed" and item.get("binding_id") and item.get("conversation_id")
-            and item.get("prompt_text") and not item.get("turn_observed")
-            and item.get("code") in {"submission_unconfirmed", "conversation_not_found"})
-
-
-def newer_bound_turn(db, item):
-    return db.execute(
-        "SELECT 1 FROM task WHERE rowid > (SELECT rowid FROM task WHERE id=?) "
-        "AND json_extract(item, '$.binding_id')=? "
-        "AND json_extract(item, '$.status') NOT IN ('not_submitted', 'released') LIMIT 1",
-        (item["task_id"], item["binding_id"]),
-    ).fetchone() is not None
+read_task = journal_store.read_task
+acp_first_task = journal_store.acp_first_task
+unconfirmed_bound_failure = journal_store.unconfirmed_bound_failure
+newer_bound_turn = journal_store.newer_bound_turn
 
 
 def populate_query_anchor(db, item, target, *, binding_id=None):
