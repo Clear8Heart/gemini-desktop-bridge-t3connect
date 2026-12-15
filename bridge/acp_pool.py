@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
@@ -1297,20 +1298,29 @@ _GOAL_THOUGHT_PREFIXES = (
 _GOAL_TURN_COMPLETE_PREFIX = "🎯 Goal 第 "
 
 
+_GOAL_BADGE_PREFIX_RE = re.compile(r"^\[Goal [^\]]+\]\s*")
+
+
 def _is_goal_prompt_request(params: dict) -> bool:
     """Return True if a session/prompt payload initiates, steers, or resumes a /goal loop."""
     parts = params.get("prompt")
     if not isinstance(parts, list):
         return False
     texts = [
-        p.get("text", "")
+        acp.unwrap_t3_prompt(p.get("text", ""))
         for p in parts
-        if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
+        if isinstance(p, dict)
+        and p.get("type") == "text"
+        and isinstance(p.get("text"), str)
+        and not p["text"].startswith("<runtime_info>In case you're asked: you are running in T3 Code")
     ]
-    raw = "\n".join(texts).strip()
+    raw = acp.user_prompt("\n".join(texts)).strip()
     if not raw:
         return False
-    parsed = acp._parse_goal_command(raw)
+    try:
+        parsed = acp._parse_goal_command(raw)
+    except ValueError:
+        return False
     if not parsed:
         return False
     return parsed[0] in {"set", "resume", "steer"}
@@ -2250,7 +2260,7 @@ class ACPPoolRouter:
                 now = time.monotonic()
                 refresh_bid = None
                 upd_kind = update.get("sessionUpdate")
-                upd_title = str(update.get("title") or "")
+                upd_title = _GOAL_BADGE_PREFIX_RE.sub("", str(update.get("title") or ""))
                 is_post_submit = (
                     upd_kind == "agent_message_chunk"
                     or (
@@ -3322,7 +3332,19 @@ class ACPPoolRouter:
 
 def _pool_hot_reload_watch_paths() -> list[Path]:
     here = Path(__file__).resolve()
-    candidates = [here, here.parent / "remote_acp.py", here.parent / "pool.json"]
+    parent = here.parent
+    candidates = [
+        here,
+        parent / "remote_acp.py",
+        parent / "pool.json",
+        parent / "acp.py",
+        parent / "acp_goal.py",
+        parent / "acp_sync.py",
+        parent / "acp_context.py",
+        parent / "acp_errors.py",
+        parent / "policy_shim.py",
+        parent / "server.py",
+    ]
     seen: set[str] = set()
     paths: list[Path] = []
     for p in candidates:

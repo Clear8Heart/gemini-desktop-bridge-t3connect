@@ -34,7 +34,7 @@ HANDOFF_DIR_NAME = ".gemini-handoff"
 
 def unwrap_t3_prompt(message):
     if message.startswith(("<t3_code_instructions>", "<t3_code_orchestration_instructions>")):
-        wrapped = re.search(r"\n<user_request>\n(.*)\n</user_request>(?:\n<|$)", message, re.DOTALL)
+        wrapped = re.search(r"\n<user_request>\n(.*)\n</user_request>(?:\s*<|\s*$)", message, re.DOTALL)
         if wrapped:
             return wrapped[1]
     return message

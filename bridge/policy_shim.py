@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -842,13 +843,72 @@ def format_tool_results(results, limit: int = 12000) -> str:
     return "\n\n".join(blocks)
 
 
+_LOCAL_TERMINAL_MCP_CACHE: dict[str, object] = {"key": None, "zid": ""}
+_GEMINI_MCP_STORE = (
+    HOME / "Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store"
+)
+
+
+def _discover_local_terminal_mcp_id() -> str:
+    """Return this host's local `terminal-<6hex>` MCP server ID from Gemini.app's store, cached by mtime."""
+    override = os.environ.get("GEMINI_LOCAL_TERMINAL_MCP_ID", "").strip()
+    if override:
+        return override
+    store = _GEMINI_MCP_STORE
+    try:
+        st = store.stat()
+        key = (str(store), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return ""
+    if _LOCAL_TERMINAL_MCP_CACHE.get("key") == key:
+        return str(_LOCAL_TERMINAL_MCP_CACHE.get("zid") or "")
+    zid = ""
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{store}?mode=ro", uri=True, timeout=0.5)
+        rows = con.execute(
+            "SELECT ZID, ZNAME, ZCOMMAND FROM ZPERSISTENTCUSTOMLOCALMCPSERVER"
+        ).fetchall()
+        for row_zid, row_name, row_cmd in rows:
+            cand = str(row_zid or "").strip()
+            name = str(row_name or "").strip().lower()
+            cmd = str(row_cmd or "").strip()
+            if cand.startswith("terminal-") and ("/mcp/terminal" in cmd or name == "terminal"):
+                zid = cand
+                break
+        if not zid:
+            for row_zid, _, _ in rows:
+                cand = str(row_zid or "").strip()
+                if cand.startswith("terminal-"):
+                    zid = cand
+                    break
+    except (OSError, sqlite3.Error):
+        zid = ""
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    _LOCAL_TERMINAL_MCP_CACHE["key"] = key
+    _LOCAL_TERMINAL_MCP_CACHE["zid"] = zid
+    return zid
+
+
 def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
     """每轮注入的引导文本（统一走原生 terminal / task MCP；已彻底停用文字协议）。"""
+    local_terminal_id = _discover_local_terminal_mcp_id()
+    terminal_hint_compact = (
+        f"本机 terminal MCP 为 `{local_terminal_id}`（务必调用本机 `{local_terminal_id}`，切勿跨机调用历史对话里其他节点的旧 `terminal-*`）；"
+        if local_terminal_id
+        else ""
+    )
     if compact:
         return (
-            "[本机工具] 使用原生 terminal MCP 执行日常命令与文件操作；"
+            f"[本机工具] {terminal_hint_compact}使用原生 terminal MCP 执行日常命令与文件操作；"
             "高风险/网络/远程命令（curl/ssh/URL 等）改用 terminal MCP 内置的 task 工具："
             "task(task=\"sh.exec\", body=\"<UTF-8 base64>\")（若旧会话工具表无 task，可用 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）；"
+            "单次命令超过 15 秒（SSH/构建/E2E）请加 `ConnectTimeout=8` 或后台落盘（`> /tmp/job.log 2>&1 </dev/null &`）防止 MCP 超时断联；"
             "跨 T3 Code 线程读写/协作直接使用同一 terminal MCP 内置的 T3 Code MCP 工具（t3_thread_read/t3_thread_send/t3_thread_list/t3_thread_wait/t3_environment_links/t3_tool_search/t3_tool_call）。\n"
         )
     try:
@@ -861,12 +921,19 @@ def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
     lines = [
         "[本机工具]",
         f"cwd={cwd or HOME}",
+    ]
+    if local_terminal_id:
+        lines.append(
+            f"- 本机 terminal MCP ID 为 `{local_terminal_id}`：必须优先调用本机 `{local_terminal_id}`，切勿跨机调用历史上下文中其他主机的旧 `terminal-*`（避免跨机 RemoteTool 断联或超时）。"
+        )
+    lines.extend([
         "- 日常文件读写、搜索和普通本机命令（git、构建、测试、CLI 等）一律使用原生 terminal MCP 静默执行。",
         "- 需要执行登记任务或高风险/网络/远程命令（如 curl、wget、ssh、URL、本地地址等，start_process 会拦截）时，必须通过原生工具调用 terminal MCP 内置的 task 工具（禁止在回复正文输出 JSON）：task=\"sh.exec\", body=\"<命令的UTF-8 base64>\"（只接受 base64 编码的 body，不接受明文 cmd；长命令可拆 body2~body4，可选 timeout 秒；若当前旧会话工具表尚未加载 task，可直接通过 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）。",
+        "- 防止 MCP 超时断联：SSH 命令务必带 `-o ConnectTimeout=8`，预计超过 15 秒的测试/构建/E2E 命令请用 `start_process` 或后台重定向落盘（`> /tmp/job.log 2>&1 </dev/null &`）再轮询日志。",
         f"- 可用 task(任务:{'/'.join(task_ids) if task_ids else '无'}; "
         f"目标:{'/'.join(targets) if targets else '无'})",
         "- 跨 T3 Code 线程读写/协作或调用 T3 Code 能力时，直接调用同一 terminal MCP 内置的 T3 Code MCP 工具（t3_thread_read / t3_thread_send / t3_thread_list / t3_thread_wait / t3_environment_links；其余工具先调 t3_tool_search 再调 t3_tool_call）。",
-    ]
+    ])
     return "\n".join(lines) + "\n"
 
 

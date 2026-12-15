@@ -688,6 +688,118 @@ class AcpGoalTests(unittest.TestCase):
             self.assertEqual(len(sync_calls), 1)
             self.assertEqual(sync_calls[0], ("win-mac", "gemini-aaaaaaaaaaaaaaaaaaaaaaaa"))
 
+    def test_goal_live_badge_turn1_header_and_acp_plan_updates(self):
+        self.assertEqual(acp_goal.format_goal_turn_badge(1, 20, 0.0), "[Goal 第 1/20 轮]")
+        self.assertIn("2m 5s", acp_goal.format_goal_turn_badge(3, 20, 125.0))
+        self.assertTrue(
+            acp_goal.format_goal_turn_header(1, 20, 0.0, first_in_request=True).startswith("**🎯 Goal 第 1/20 轮**")
+        )
+        self.assertIn("累计耗时", acp_goal.format_goal_turn_header(2, 20, 75.0, first_in_request=False))
+
+        emitted = []
+        stages = []
+        tracker = acp.LiveProgressTracker(
+            "acp-live-1",
+            emitted.append,
+            title_prefix="[Goal 第 2/20 轮 · 01m10s]",
+            on_stage=stages.append,
+        )
+        t1 = tracker.consume({"stage": "thinking"})
+        t2 = tracker.consume({"stage": "thinking", "tool": "task", "tool_phase": "running", "tool_detail": "sh.exec", "tool_seq": 1})
+        t3 = tracker.consume({"stage": "responding", "bytes": 4096})
+        self.assertEqual(t1, "[Goal 第 2/20 轮 · 01m10s] Gemini is thinking...")
+        self.assertEqual(t2, "[Goal 第 2/20 轮 · 01m10s] Gemini running task (sh.exec)")
+        self.assertEqual(t3, "[Goal 第 2/20 轮 · 01m10s] Gemini is writing response (4.0 KB)")
+        self.assertGreaterEqual(len(stages), 3)
+        self.assertEqual(stages[0], "思考中")
+
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        seen_prefixes = []
+        seen_badges = []
+        replies = [
+            "第 1 轮已定位根因。\n[GOAL_STATUS: CONTINUE]",
+            "第 2 轮已修复并验证。\n[GOAL_STATUS: COMPLETE]",
+        ]
+
+        def fake_turn(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            seen_prefixes.append(agent._pending_goal_turn_prefix.get(session, ""))
+            seen_badges.append((agent._active_goal_turn_meta.get(session) or {}).get("badge", ""))
+            prefix = agent._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""
+            raw = replies.pop(0)
+            agent.text(session, "assistant", prefix + (acp_goal.strip_goal_status_tag(raw) if goal_mode else raw))
+            return ("completed", cur_binding or binding, raw)
+
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=fake_turn):
+            agent.prompt("req-plan", binding, [{"type": "text", "text": "/goal 补齐实时进度"}], threading.Event())
+
+        self.assertEqual(len(seen_prefixes), 2)
+        self.assertIn("Goal 第 1/20 轮", seen_prefixes[0])
+        self.assertIn("Goal 第 2/20 轮", seen_prefixes[1])
+        self.assertTrue(seen_badges[0].startswith("[Goal 第 1/20 轮"))
+        self.assertTrue(seen_badges[1].startswith("[Goal 第 2/20 轮"))
+
+        plan_updates = [
+            f["params"]["update"]
+            for f in frames
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "plan"
+        ]
+        self.assertGreaterEqual(len(plan_updates), 3)
+        self.assertEqual(plan_updates[0]["entries"][0]["status"], "in_progress")
+        self.assertEqual(plan_updates[-1]["entries"][0]["status"], "completed")
+        self.assertIn("2/20", plan_updates[-1]["entries"][1]["content"])
+
+    def test_remote_tool_timeout_transient_retry_and_pool_t3_unwrap_and_preamble(self):
+        import acp_context
+        import acp_pool
+        import os
+        import policy_shim
+
+        self.assertTrue(
+            acp_goal.is_transient_tool_disconnect_reply(
+                "现在 terminal-7f4e91 的 task 工具连本地 echo ok 也触发了 1m 超时（REMOTE_TOOL_TIMEOUT）。"
+            )
+        )
+        self.assertTrue(
+            acp_goal.is_transient_tool_disconnect_reply("调用 terminal-a1b2c3 断连了，请稍后重试")
+        )
+
+        # T3-wrapped /goal prompt must be recognized by acp_pool._is_goal_prompt_request
+        wrapped = (
+            "<t3_code_instructions>\n## T3 Code interaction mode: Default\n</t3_code_instructions>\n\n"
+            "<user_request>\n/goal 修复投递工作台链路\n</user_request>"
+            "<runtime_info>In case you're asked: you are running in T3 Code</runtime_info>"
+        )
+        self.assertTrue(acp_pool._is_goal_prompt_request({"prompt": [{"type": "text", "text": wrapped}]}))
+        wrapped_resume = (
+            "<t3_code_instructions>\n## Mode\n</t3_code_instructions>\n"
+            "<user_request>\n/goal resume 继续修\n</user_request>"
+        )
+        self.assertTrue(acp_pool._is_goal_prompt_request({"prompt": [{"type": "text", "text": wrapped_resume}]}))
+        wrapped_status = (
+            "<t3_code_instructions>\n## Mode\n</t3_code_instructions>\n"
+            "<user_request>\n/goal status\n</user_request>"
+        )
+        self.assertFalse(acp_pool._is_goal_prompt_request({"prompt": [{"type": "text", "text": wrapped_status}]}))
+
+        # Pool hot-reload watch paths must include acp.py and acp_goal.py
+        watch_names = {p.name for p in acp_pool._pool_hot_reload_watch_paths()}
+        self.assertIn("acp.py", watch_names)
+        self.assertIn("acp_goal.py", watch_names)
+        self.assertIn("policy_shim.py", watch_names)
+
+        # policy_shim.preamble injects local terminal MCP ID cleanly and remains single-line strippable in compact mode
+        with mock.patch.dict(os.environ, {"GEMINI_LOCAL_TERMINAL_MCP_ID": "terminal-a1b2c3"}):
+            compact = policy_shim.preamble(cwd="/tmp", compact=True)
+            full = policy_shim.preamble(cwd="/tmp", compact=False)
+        self.assertIn("terminal-a1b2c3", compact)
+        self.assertEqual(compact.strip().count("\n"), 0)
+        self.assertEqual(acp_context.sanitize_conversation_text(compact + "真实用户消息"), "真实用户消息")
+        self.assertIn("terminal-a1b2c3", full)
+        self.assertIn("ConnectTimeout=8", full)
+
 
 if __name__ == "__main__":
     unittest.main()

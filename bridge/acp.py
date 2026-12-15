@@ -1277,17 +1277,46 @@ def _tool_kind_for_name(tool_name):
 class LiveProgressTracker:
     """Translates BridgeDaemon zero-AX progress events into deduplicated ACP thoughts & tool calls."""
 
-    def __init__(self, task_id, emit):
+    def __init__(self, task_id, emit, *, title_prefix="", on_stage=None):
         self.task_id = str(task_id)
         self.emit = emit
+        self.title_prefix = str(title_prefix or "").strip()
+        self.on_stage = on_stage
         self.last_stage = ""
         self.last_app_flow = ""
         self.last_thought_bytes = 0
+        self.last_plan_stage = ""
+        self.last_plan_bytes = 0
         self.active_tool_seq = None
         self.active_tool_id = None
         self.active_tool_title = ""
         self.completed_tool_seqs = set()
         self.latest_title = None
+
+    def _format_title(self, raw_title):
+        if not raw_title:
+            return raw_title
+        if not self.title_prefix or raw_title.startswith(self.title_prefix):
+            return raw_title
+        return f"{self.title_prefix} {raw_title}"
+
+    def _notify_stage(self, stage_label, *, stage_kind="", bytes_val=0):
+        if self.on_stage is None or not stage_label:
+            return
+        if stage_kind == "responding":
+            if self.last_plan_stage == "responding" and (bytes_val - self.last_plan_bytes) < 16384:
+                return
+            self.last_plan_stage = "responding"
+            self.last_plan_bytes = bytes_val
+        else:
+            if stage_label == self.last_plan_stage:
+                return
+            self.last_plan_stage = stage_label
+            self.last_plan_bytes = 0
+        try:
+            self.on_stage(stage_label)
+        except Exception:
+            pass
 
     def _emit_thought(self, text):
         self.emit({
@@ -1387,21 +1416,28 @@ class LiveProgressTracker:
                     })
 
         if tool_phase == "running" and tool_name:
-            title = f"Gemini running {tool_name} ({tool_detail})" if tool_detail else f"Gemini running {tool_name}"
+            raw_title = f"Gemini running {tool_name} ({tool_detail})" if tool_detail else f"Gemini running {tool_name}"
+            self._notify_stage(raw_title, stage_kind="tool")
         elif stage == "thinking":
-            title = "Gemini is thinking..."
+            raw_title = "Gemini is thinking..."
+            self._notify_stage("思考中", stage_kind="thinking")
         elif stage == "responding":
-            title = (
+            raw_title = (
                 f"Gemini is writing response ({bytes_val / 1024:.1f} KB)"
                 if bytes_val >= 1024
                 else "Gemini is writing response..."
             )
+            stage_text = f"正在输出回复 ({bytes_val / 1024:.1f} KB)" if bytes_val >= 1024 else "正在输出回复"
+            self._notify_stage(stage_text, stage_kind="responding", bytes_val=bytes_val)
         elif app_flow == "plan_received":
-            title = "Gemini received execution plan"
+            raw_title = "Gemini received execution plan"
+            self._notify_stage("已生成执行计划", stage_kind="plan")
         elif stage == "submitted":
-            title = "Gemini received message, starting..."
+            raw_title = "Gemini received message, starting..."
+            self._notify_stage("已送达 Gemini，等待响应", stage_kind="submitted")
         else:
-            title = self.latest_title
+            raw_title = None
+        title = self._format_title(raw_title) if raw_title else self.latest_title
         self.latest_title = title
         return title
 
@@ -1435,6 +1471,8 @@ class Agent(acp_sync.SyncMixin):
         self.t3_mcp_overrides = {}
         self.goal_store = acp_goal.GoalStore()
         self._pending_goal_turn_prefix = {}
+        self._active_goal_turn_meta = {}
+        self._last_goal_plan_entries = {}
         self._last_session_list_snapshot = None
 
     def is_idle(self):
@@ -1725,6 +1763,12 @@ class Agent(acp_sync.SyncMixin):
                         ),
                     },
                 })
+                self._emit_goal_plan(
+                    session,
+                    active_goal,
+                    status_override="paused",
+                    reason="会话重连后待续跑，发送 /goal resume 可继续推进",
+                )
         except (OSError, ValueError, sqlite3.Error):
             pass
 
@@ -2022,6 +2066,32 @@ class Agent(acp_sync.SyncMixin):
             )
         )
 
+    def _emit_goal_plan(
+        self,
+        session,
+        goal,
+        *,
+        current_turn=None,
+        stage_text="",
+        status_override=None,
+        reason="",
+    ):
+        if not session or not isinstance(goal, dict):
+            return
+        entries = acp_goal.build_goal_plan_entries(
+            goal,
+            current_turn=current_turn,
+            stage_text=stage_text,
+            status_override=status_override,
+            reason=reason,
+        )
+        key = tuple((e.get("content"), e.get("priority"), e.get("status")) for e in entries)
+        with self.state_lock:
+            if self._last_goal_plan_entries.get(session) == key:
+                return
+            self._last_goal_plan_entries[session] = key
+        self.update(session, {"sessionUpdate": "plan", "entries": entries})
+
     def _handle_goal_control(self, cmd, payload, *, scopes):
         if cmd == "status":
             return acp_goal.format_goal_status(self.goal_store.get(scopes))
@@ -2146,6 +2216,13 @@ class Agent(acp_sync.SyncMixin):
                 gcmd, gpayload = goal_parsed
                 if gcmd in {"status", "list", "pause", "clear", "complete", "max"}:
                     self.text(session, "assistant", self._handle_goal_control(gcmd, gpayload, scopes=goal_scopes))
+                    if gcmd in {"pause", "complete", "max"}:
+                        refreshed = self.goal_store.get(goal_scopes)
+                        if refreshed:
+                            self._emit_goal_plan(session, refreshed)
+                    elif gcmd == "clear":
+                        with self.state_lock:
+                            self._last_goal_plan_entries.pop(session, None)
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
                 if gcmd == "set":
@@ -2161,6 +2238,7 @@ class Agent(acp_sync.SyncMixin):
                             "text": f"🎯 已启动 Goal（最多自动推进 {active_goal['max_turns']} 轮）：{active_goal['objective'][:120]}",
                         },
                     })
+                    self._emit_goal_plan(session, active_goal, current_turn=1, stage_text="已启动，准备执行第 1 轮")
                 elif gcmd in {"resume", "steer"}:
                     existing = self.goal_store.get(goal_scopes)
                     if not existing:
@@ -2193,6 +2271,12 @@ class Agent(acp_sync.SyncMixin):
                         "sessionUpdate": "agent_thought_chunk",
                         "content": {"type": "text", "text": thought_msg},
                     })
+                    self._emit_goal_plan(
+                        session,
+                        active_goal,
+                        current_turn=int(active_goal["iterations"]) + 1,
+                        stage_text="已注入补充指令，准备续跑" if steer_text else "恢复推进中",
+                    )
             elif restart_goal_resume:
                 active_goal = self.goal_store.get(goal_scopes)
                 if active_goal and active_goal["status"] == "active":
@@ -2209,6 +2293,12 @@ class Agent(acp_sync.SyncMixin):
                             "text": f"▶️ 检测到断连重启，自动续跑 Goal（当前进度 {active_goal['iterations']}/{active_goal['max_turns']} 轮）…",
                         },
                     })
+                    self._emit_goal_plan(
+                        session,
+                        active_goal,
+                        current_turn=int(active_goal["iterations"]) + 1,
+                        stage_text="断连重启后自动续跑",
+                    )
             else:
                 existing = self.goal_store.get(goal_scopes)
                 if existing and existing["status"] == "active":
@@ -2232,9 +2322,31 @@ class Agent(acp_sync.SyncMixin):
             while True:
                 cur_goal_snapshot = self.goal_store.get(goal_scopes) if (goal_drive or active_goal) else None
                 next_turn_num = (int(cur_goal_snapshot["iterations"]) + 1) if cur_goal_snapshot else (loop_turn_index + 1)
-                if goal_drive and loop_turn_index >= 1:
+                cur_max_turns = int(cur_goal_snapshot["max_turns"]) if cur_goal_snapshot else acp_goal.DEFAULT_MAX_TURNS
+                cur_elapsed = float(cur_goal_snapshot.get("elapsed_seconds") or 0.0) if cur_goal_snapshot else 0.0
+                if goal_drive or active_goal:
+                    goal_badge = acp_goal.format_goal_turn_badge(next_turn_num, cur_max_turns, cur_elapsed)
                     with self.state_lock:
-                        self._pending_goal_turn_prefix[session] = f"\n\n**🎯 Goal 第 {next_turn_num} 轮**\n\n"
+                        self._active_goal_turn_meta[session] = {
+                            "badge": goal_badge,
+                            "goal": dict(cur_goal_snapshot) if cur_goal_snapshot else None,
+                            "turn_num": next_turn_num,
+                            "max_turns": cur_max_turns,
+                        }
+                        if goal_drive:
+                            self._pending_goal_turn_prefix[session] = acp_goal.format_goal_turn_header(
+                                next_turn_num,
+                                cur_max_turns,
+                                cur_elapsed,
+                                first_in_request=(loop_turn_index == 0),
+                            )
+                    if cur_goal_snapshot:
+                        self._emit_goal_plan(
+                            session,
+                            cur_goal_snapshot,
+                            current_turn=next_turn_num,
+                            stage_text=f"正在执行第 {next_turn_num} 轮",
+                        )
                 turn_started = time.monotonic()
                 try:
                     outcome, binding, raw_reply = self._execute_prompt_turn(
@@ -2251,6 +2363,7 @@ class Agent(acp_sync.SyncMixin):
                 except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as turn_err:
                     with self.state_lock:
                         self._pending_goal_turn_prefix.pop(session, None)
+                        self._active_goal_turn_meta.pop(session, None)
                     if not goal_drive:
                         raise
                     if self._is_retryable_goal_turn_error(turn_err) and turn_error_retries < 1 and not cancelled.is_set():
@@ -2262,8 +2375,17 @@ class Agent(acp_sync.SyncMixin):
                                 "text": f"⚠️ Goal 第 {next_turn_num} 轮遇到瞬态异常（{str(turn_err)[:100]}），3 秒后自动重试一次…",
                             },
                         })
+                        if cur_goal_snapshot:
+                            self._emit_goal_plan(
+                                session,
+                                cur_goal_snapshot,
+                                current_turn=next_turn_num,
+                                stage_text="遇到瞬态异常，3 秒后自动重试",
+                            )
                         if cancelled.wait(3.0):
-                            self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
+                            paused_cancel = self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
+                            if paused_cancel:
+                                self._emit_goal_plan(session, paused_cancel, status_override="cancelled")
                             self.result(request_id, {"stopReason": "cancelled"})
                             return
                         continue
@@ -2272,6 +2394,8 @@ class Agent(acp_sync.SyncMixin):
                         "paused",
                         reason=f"第 {next_turn_num} 轮执行异常：{str(turn_err)[:160]}",
                     )
+                    if paused:
+                        self._emit_goal_plan(session, paused, status_override="paused")
                     done_iters = paused["iterations"] if paused else max(0, next_turn_num - 1)
                     self.text(
                         session,
@@ -2284,6 +2408,7 @@ class Agent(acp_sync.SyncMixin):
                 finally:
                     with self.state_lock:
                         self._pending_goal_turn_prefix.pop(session, None)
+                        self._active_goal_turn_meta.pop(session, None)
                 turn_error_retries = 0
                 loop_turn_index += 1
                 turn_elapsed = max(0.0, time.monotonic() - turn_started)
@@ -2294,7 +2419,9 @@ class Agent(acp_sync.SyncMixin):
                     goal_scopes = new_scopes
                 if outcome == "cancelled":
                     if goal_drive or active_goal:
-                        self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
+                        paused_cancel = self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
+                        if paused_cancel:
+                            self._emit_goal_plan(session, paused_cancel, status_override="cancelled")
                     self.result(request_id, {"stopReason": "cancelled"})
                     return
                 if not (goal_drive or active_goal):
@@ -2309,6 +2436,8 @@ class Agent(acp_sync.SyncMixin):
                         status="completed",
                         reason=detail or "目标已完成并通过自检",
                     )
+                    if done:
+                        self._emit_goal_plan(session, done, status_override="completed", reason=done.get("last_reason") or "")
                     elapsed_str = acp_goal.format_duration(done["elapsed_seconds"] if done else turn_elapsed)
                     turns_done = done["iterations"] if done else 1
                     self.text(session, "assistant", f"\n\n🎯 **Goal 已达成**（共 {turns_done} 轮，累计耗时 {elapsed_str}）。")
@@ -2323,6 +2452,8 @@ class Agent(acp_sync.SyncMixin):
                         status="blocked",
                         reason=reason,
                     )
+                    if blocked:
+                        self._emit_goal_plan(session, blocked, status_override="blocked", reason=reason)
                     turns_done = blocked["iterations"] if blocked else 1
                     self.text(
                         session,
@@ -2350,6 +2481,12 @@ class Agent(acp_sync.SyncMixin):
                 )
                 if not goal_drive:
                     if updated_goal and updated_goal["status"] == "active":
+                        self._emit_goal_plan(
+                            session,
+                            updated_goal,
+                            status_override="paused",
+                            reason="已处理补充消息，发送 /goal resume 可继续自动推进",
+                        )
                         self.text(
                             session,
                             "assistant",
@@ -2358,14 +2495,18 @@ class Agent(acp_sync.SyncMixin):
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
                 if cancelled.is_set():
-                    self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
+                    paused_cancel = self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
+                    if paused_cancel:
+                        self._emit_goal_plan(session, paused_cancel, status_override="cancelled")
                     self.result(request_id, {"stopReason": "cancelled"})
                     return
                 if not updated_goal or updated_goal["status"] != "active":
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
                 if updated_goal["stagnant_streak"] >= acp_goal.STAGNANT_LIMIT:
-                    self.goal_store.update_status(goal_scopes, "paused", reason="连续两轮回复无进展，已自动暂停")
+                    paused_stagnant = self.goal_store.update_status(goal_scopes, "paused", reason="连续两轮回复无进展，已自动暂停")
+                    if paused_stagnant:
+                        self._emit_goal_plan(session, paused_stagnant, status_override="paused")
                     self.text(
                         session,
                         "assistant",
@@ -2374,11 +2515,13 @@ class Agent(acp_sync.SyncMixin):
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
                 if updated_goal.get("unmarked_streak", 0) >= acp_goal.UNMARKED_RETRY_LIMIT:
-                    self.goal_store.update_status(
+                    paused_unmarked = self.goal_store.update_status(
                         goal_scopes,
                         "paused",
                         reason=f"连续 {updated_goal['unmarked_streak']} 轮回复未输出 [GOAL_STATUS] 状态标记，已自动暂停",
                     )
+                    if paused_unmarked:
+                        self._emit_goal_plan(session, paused_unmarked, status_override="paused")
                     self.text(
                         session,
                         "assistant",
@@ -2387,11 +2530,13 @@ class Agent(acp_sync.SyncMixin):
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
                 if updated_goal["iterations"] >= updated_goal["max_turns"]:
-                    self.goal_store.update_status(
+                    paused_limit = self.goal_store.update_status(
                         goal_scopes,
                         "paused",
                         reason=f"已达自动续跑上限（{updated_goal['max_turns']} 轮）",
                     )
+                    if paused_limit:
+                        self._emit_goal_plan(session, paused_limit, status_override="paused")
                     self.text(
                         session,
                         "assistant",
@@ -2400,7 +2545,9 @@ class Agent(acp_sync.SyncMixin):
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
                 if not binding:
-                    self.goal_store.update_status(goal_scopes, "paused", reason="未能获取会话绑定 ID，无法自动续跑")
+                    paused_nobind = self.goal_store.update_status(goal_scopes, "paused", reason="未能获取会话绑定 ID，无法自动续跑")
+                    if paused_nobind:
+                        self._emit_goal_plan(session, paused_nobind, status_override="paused")
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
                 if transient_tool_disconnect:
@@ -2411,6 +2558,12 @@ class Agent(acp_sync.SyncMixin):
                             "text": f"🎯 Goal 第 {updated_goal['iterations']}/{updated_goal['max_turns']} 轮检测到工具/设备瞬断，正在自动重试该步骤…",
                         },
                     })
+                    self._emit_goal_plan(
+                        session,
+                        updated_goal,
+                        current_turn=int(updated_goal["iterations"]) + 1,
+                        stage_text="检测到工具/设备瞬断，正在自动重试",
+                    )
                 else:
                     self.update(session, {
                         "sessionUpdate": "agent_thought_chunk",
@@ -2419,6 +2572,12 @@ class Agent(acp_sync.SyncMixin):
                             "text": f"🎯 Goal 第 {updated_goal['iterations']}/{updated_goal['max_turns']} 轮完成，自动继续推进下一轮…",
                         },
                     })
+                    self._emit_goal_plan(
+                        session,
+                        updated_goal,
+                        current_turn=int(updated_goal["iterations"]) + 1,
+                        stage_text=f"第 {updated_goal['iterations']} 轮完成，自动继续第 {int(updated_goal['iterations']) + 1} 轮",
+                    )
                 current_parts = [{"type": "text", "text": ""}]
                 current_context = ""
                 current_message = acp_goal.build_continuation_prompt(
@@ -2555,12 +2714,25 @@ class Agent(acp_sync.SyncMixin):
                 args["effort"] = effort
             deadline = time.monotonic() + UI_QUEUE_SECONDS
             prior_turn_deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
+            with self.state_lock:
+                goal_turn_meta = dict(self._active_goal_turn_meta.get(session) or {}) if goal_mode else {}
+            goal_badge = str(goal_turn_meta.get("badge") or "").strip()
+            goal_snap_for_plan = goal_turn_meta.get("goal") if isinstance(goal_turn_meta.get("goal"), dict) else None
+            goal_turn_for_plan = goal_turn_meta.get("turn_num")
+
+            def _with_goal_badge(raw_title):
+                if not raw_title or not goal_badge:
+                    return raw_title
+                if raw_title.startswith(goal_badge):
+                    return raw_title
+                return f"{goal_badge} {raw_title}"
+
             tool = {"toolCallId": task_id}
             self.update(session, {"sessionUpdate": "tool_call", **tool,
-                                  "title": "Waiting for the Gemini Desktop window", "status": "pending"})
+                                  "title": _with_goal_badge("Waiting for the Gemini Desktop window"), "status": "pending"})
             if binding and not self.preflight_reconcile(session, binding, tool, prior_turn_deadline, cancelled):
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
-                                      "title": "Gemini submission cancelled"})
+                                      "title": _with_goal_badge("Gemini submission cancelled")})
                 return ("cancelled", binding, None)
             waiting_for_binding = False
             transient_retries = 0
@@ -2577,7 +2749,7 @@ class Agent(acp_sync.SyncMixin):
                     if result.get("code") == server.NATIVE_BINDING_PENDING:
                         if not waiting_for_binding:
                             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
-                                                  "title": "Waiting for Gemini to identify the previous task"})
+                                                  "title": _with_goal_badge("Waiting for Gemini to identify the previous task")})
                             waiting_for_binding = True
                         raise server.BridgeBusy(result["detail"])
                     if binding and result.get("code") == server.BOUND_TASK_PENDING:
@@ -2585,11 +2757,11 @@ class Agent(acp_sync.SyncMixin):
                             session, tool, result["active_task_id"], prior_turn_deadline, cancelled
                         ):
                             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
-                                                  "title": "Gemini submission cancelled"})
+                                                  "title": _with_goal_badge("Gemini submission cancelled")})
                             return ("cancelled", binding, None)
                         deadline = time.monotonic() + UI_QUEUE_SECONDS
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
-                                              "title": "Waiting for the Gemini Desktop window"})
+                                              "title": _with_goal_badge("Waiting for the Gemini Desktop window")})
                         continue
                     if (
                         binding
@@ -2629,7 +2801,7 @@ class Agent(acp_sync.SyncMixin):
                             },
                         })
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
-                                              "title": "原会话缺失，正在自动重建会话并发送…"})
+                                              "title": _with_goal_badge("原会话缺失，正在自动重建会话并发送…")})
                         continue
                     if (
                         result.get("status") == "not_submitted"
@@ -2648,10 +2820,10 @@ class Agent(acp_sync.SyncMixin):
                         )
                         delay = 1.5 * transient_retries
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
-                                              "title": f"Gemini 界面暂未就绪，正在自动重试 ({transient_retries}/{MAX_SUBMIT_TRANSIENT_RETRIES})…"})
+                                              "title": _with_goal_badge(f"Gemini 界面暂未就绪，正在自动重试 ({transient_retries}/{MAX_SUBMIT_TRANSIENT_RETRIES})…")})
                         if cancelled.wait(delay):
                             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
-                                                  "title": "Gemini submission cancelled"})
+                                                  "title": _with_goal_badge("Gemini submission cancelled")})
                             return ("cancelled", binding, None)
                         task_id = f"acp-{uuid.uuid4().hex}"
                         args["task_id"] = task_id
@@ -2663,13 +2835,13 @@ class Agent(acp_sync.SyncMixin):
                 except server.BridgeBusy:
                     if cancelled.wait(0.5):
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
-                                              "title": "Gemini submission cancelled"})
+                                              "title": _with_goal_badge("Gemini submission cancelled")})
                         return ("cancelled", binding, None)
                     if time.monotonic() >= deadline:
                         raise
             if result["status"] in {"busy", "not_submitted"} and cancelled.is_set():
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
-                                      "title": "Gemini submission cancelled"})
+                                      "title": _with_goal_badge("Gemini submission cancelled")})
                 return ("cancelled", binding, None)
             if result["status"] in {"busy", "not_submitted"}:
                 raise ValueError(result.get("detail", "Gemini did not submit the prompt."))
@@ -2690,9 +2862,23 @@ class Agent(acp_sync.SyncMixin):
                 pass
             verifying = "Checking whether Gemini received this message"
             self.update(session, {"sessionUpdate": "tool_call_update", **tool,
-                                  "title": verifying if result["status"] == "submission_unknown" else "Gemini Desktop",
+                                  "title": _with_goal_badge(verifying if result["status"] == "submission_unknown" else "Gemini Desktop"),
                                   "status": "in_progress"})
-            live_progress = LiveProgressTracker(task_id, lambda upd: self.update(session, upd))
+            live_progress = LiveProgressTracker(
+                task_id,
+                lambda upd: self.update(session, upd),
+                title_prefix=goal_badge,
+                on_stage=(
+                    (lambda stage_text: self._emit_goal_plan(
+                        session,
+                        goal_snap_for_plan,
+                        current_turn=goal_turn_for_plan,
+                        stage_text=stage_text,
+                    ))
+                    if goal_snap_for_plan is not None
+                    else None
+                ),
+            )
             prior_progress = (None, ())
             asked_card = None
             answer = None
@@ -3002,6 +3188,8 @@ class Agent(acp_sync.SyncMixin):
                     elif code in {"helper_busy", "helper_timeout", "helper_exited_without_response",
                                   "helper_launch_failed", "helper_launch_uncertain"}:
                         label = "Gemini reply read interrupted. Retrying the original task"
+                if label:
+                    label = _with_goal_badge(label)
                 if label and (label, options) != prior_progress:
                     update = {"sessionUpdate": "tool_call_update", **tool, "title": label, "status": "in_progress"}
                     if options:
@@ -3037,7 +3225,7 @@ class Agent(acp_sync.SyncMixin):
                     except (OSError, RuntimeError, sqlite3.Error) as error:
                         print(f"Unable to save Gemini tracking for {task_id}: {error}", file=sys.stderr)
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
-                                      "title": detail})
+                                      "title": _with_goal_badge(detail)})
                 return ("cancelled", binding, None)
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")

@@ -47,9 +47,12 @@ _STATUS_TAG_INLINE_RE = re.compile(
 _TRANSIENT_TOOL_ERROR_RE = re.compile(
     r"(?i)(?:"
     r"REMOTE_TOOL_DEVICE_UNREACHABLE"
+    r"|REMOTE_TOOL_TIMEOUT"
+    r"|REMOTE_TOOL_(?:ERROR|UNAVAILABLE|DISCONNECTED)"
     r"|device\s+unreachable"
-    r"|mcp\s*(?:server|tool|连接|链接)?\s*(?:disconnected|unreachable|timeout|断开|不可达|超时)"
-    r"|终端(?:连接|链接|工具)(?:已|一直)?(?:断开|不可用|超时|失联)"
+    r"|terminal-[0-9a-f]{6}[^\n]{0,40}(?:超时|断开|断连|不可达|不可用|timeout|unreachable|disconnected)"
+    r"|mcp\s*(?:server|tool|连接|链接)?\s*(?:disconnected|unreachable|timeout|断开|断连|不可达|超时)"
+    r"|终端(?:连接|链接|工具)(?:已|一直)?(?:断开|断连|不可用|超时|失联)"
     r"|connection\s+(?:refused|reset|closed|timed\s*out)"
     r"|ECONNRESET|ECONNREFUSED|ETIMEDOUT"
     r"|temporarily\s+unavailable"
@@ -306,7 +309,10 @@ def build_continuation_prompt(
     if tool_retry_nudge:
         prompt = (
             f"{header}\n"
-            "Your previous turn encountered a transient tool/device connection error.\n"
+            "Your previous turn encountered a transient tool/device connection error or timeout.\n"
+            "Before retrying: use THIS host's local `terminal-*` MCP server declared in `[本机工具]` above "
+            "(do NOT call a stale `terminal-*` ID from another host in earlier history), and for commands that may run >15s "
+            "(SSH, tests, builds, E2E) add `ConnectTimeout=8` or run them detached (`> /tmp/job.log 2>&1 </dev/null &`).\n"
             "Retry the interrupted step once now. If the required tool/device is still unreachable after retrying, "
             "report the exact error and end with `[GOAL_STATUS: BLOCKED: <concise reason>]`; otherwise continue normally.\n\n"
             "<objective>\n"
@@ -363,6 +369,116 @@ def build_active_goal_reminder(goal: dict) -> str:
         "if genuinely blocked, end with `[GOAL_STATUS: BLOCKED: <reason>]`.\n"
         "</active_goal>\n\n"
     )
+
+
+def format_goal_turn_badge(turn_num: int, max_turns: int, elapsed_seconds: float = 0.0) -> str:
+    """Compact live progress badge prefixed onto ACP tool_call titles during a Goal turn."""
+    turn = max(1, int(turn_num))
+    limit = max(1, int(max_turns))
+    if float(elapsed_seconds or 0.0) >= 1.0:
+        return f"[Goal 第 {turn}/{limit} 轮 · {format_duration(float(elapsed_seconds))}]"
+    return f"[Goal 第 {turn}/{limit} 轮]"
+
+
+def format_goal_turn_header(
+    turn_num: int,
+    max_turns: int,
+    elapsed_seconds: float = 0.0,
+    *,
+    first_in_request: bool = False,
+) -> str:
+    """Markdown turn divider inserted at the start of every Goal-driven assistant reply."""
+    turn = max(1, int(turn_num))
+    limit = max(1, int(max_turns))
+    if float(elapsed_seconds or 0.0) >= 1.0:
+        header = f"**🎯 Goal 第 {turn}/{limit} 轮（累计耗时 {format_duration(float(elapsed_seconds))}）**"
+    else:
+        header = f"**🎯 Goal 第 {turn}/{limit} 轮**"
+    return f"{header}\n\n" if first_in_request else f"\n\n{header}\n\n"
+
+
+def build_goal_plan_entries(
+    goal: dict,
+    *,
+    current_turn: int | None = None,
+    stage_text: str = "",
+    status_override: str | None = None,
+    reason: str = "",
+) -> list[dict]:
+    """Build standard ACP `sessionUpdate: "plan"` entries for T3 Code's live Goal checklist."""
+    status = str(status_override or goal.get("status") or "active")
+    iterations = max(0, int(goal.get("iterations") or 0))
+    max_turns = max(1, int(goal.get("max_turns") or DEFAULT_MAX_TURNS))
+    elapsed = format_duration(float(goal.get("elapsed_seconds") or 0.0))
+    objective = " ".join(str(goal.get("objective") or "").split())
+    if len(objective) > 120:
+        objective = objective[:119].rstrip() + "…"
+    note = " ".join(str(reason or goal.get("last_reason") or "").split())
+    if len(note) > 120:
+        note = note[:119].rstrip() + "…"
+    stage = " ".join(str(stage_text or "").split())
+    if len(stage) > 120:
+        stage = stage[:119].rstrip() + "…"
+
+    if status == "completed":
+        entries = [
+            {"content": f"🎯 目标：{objective}", "priority": "high", "status": "completed"},
+            {
+                "content": f"✅ 轮次进度：已完成 {iterations}/{max_turns} 轮（累计耗时 {elapsed}）",
+                "priority": "high",
+                "status": "completed",
+            },
+        ]
+        if note:
+            entries.append({"content": f"📌 验收说明：{note}", "priority": "medium", "status": "completed"})
+        return entries
+
+    if status == "cancelled":
+        return [
+            {"content": f"🎯 目标：{objective}", "priority": "high", "status": "cancelled"},
+            {
+                "content": f"🛑 已停止当前轮次（已完成 {iterations}/{max_turns} 轮 · 累计耗时 {elapsed}）",
+                "priority": "high",
+                "status": "completed" if iterations > 0 else "cancelled",
+            },
+        ]
+
+    if status in {"paused", "blocked"}:
+        label = _GOAL_STATUS_ZH.get(status, status)
+        entries = [
+            {"content": f"🎯 目标：{objective}", "priority": "high", "status": "pending"},
+            {
+                "content": f"📊 轮次进度：已完成 {iterations}/{max_turns} 轮（累计耗时 {elapsed}）",
+                "priority": "high",
+                "status": "completed" if iterations > 0 else "pending",
+            },
+            {
+                "content": f"⏸️ {label}：{note or '发送 /goal resume 可继续推进'}",
+                "priority": "medium",
+                "status": "pending",
+            },
+        ]
+        return entries
+
+    turn = max(1, int(current_turn if current_turn is not None else (iterations + 1)))
+    entries = [
+        {"content": f"🎯 目标：{objective}", "priority": "high", "status": "in_progress"},
+        {
+            "content": f"🔄 轮次进度：正在推进第 {turn}/{max_turns} 轮（已完成 {iterations} 轮 · 累计耗时 {elapsed}）",
+            "priority": "high",
+            "status": "in_progress",
+        },
+    ]
+    if stage:
+        entries.append({"content": f"⚡ 当前阶段：{stage}", "priority": "medium", "status": "in_progress"})
+    else:
+        checkpoint = extract_checkpoint_excerpt(goal.get("last_reply_preview") or "", max_chars=120)
+        checkpoint_line = " ".join(checkpoint.split())
+        if checkpoint_line:
+            if len(checkpoint_line) > 120:
+                checkpoint_line = checkpoint_line[:119].rstrip() + "…"
+            entries.append({"content": f"📌 上轮进展：{checkpoint_line}", "priority": "medium", "status": "completed"})
+    return entries
 
 
 def format_goal_status(goal: dict | None) -> str:
