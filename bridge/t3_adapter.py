@@ -168,6 +168,32 @@ def t3_active_task(thread, *, restart_only=False, remote=False, userdata=None, r
     return None
 
 
+def has_intervening_other_provider_run(userdata, thread_id):
+    """Return True if a non-Gemini provider ran in `thread_id` more recently than the last completed Gemini run."""
+    if userdata is None or not thread_id or thread_id.startswith(THREAD_PREFIX):
+        return False
+    database = userdata / "statev2.sqlite"
+    if not database.is_file():
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
+            rows = db.execute(
+                "SELECT provider_instance_id, status FROM orchestration_v2_projection_runs "
+                "WHERE thread_id=? ORDER BY ordinal DESC LIMIT 20",
+                (thread_id,),
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return False
+    if not rows:
+        return False
+    idx = 0
+    while idx < len(rows) and rows[idx][0] == "gemini-desktop-bridge" and rows[idx][1] in ("starting", "running", "waiting"):
+        idx += 1
+    if idx >= len(rows):
+        return False
+    return rows[idx][0] != "gemini-desktop-bridge"
+
+
 def resolve_t3_thread_id(
     session,
     *,

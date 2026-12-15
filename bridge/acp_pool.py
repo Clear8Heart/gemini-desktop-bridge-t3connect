@@ -1598,8 +1598,13 @@ class ACPPoolRouter:
                         timeout=5.0,
                     )
 
-    def _allocate_new_session_node(self, preferred_node: str | None) -> tuple[str, str | None]:
-        """Allocate a node for session/new, honoring soft-preference default_node with fallback."""
+    def _allocate_new_session_node(
+        self,
+        preferred_node: str | None,
+        *,
+        sticky_node_id: str | None = None,
+    ) -> tuple[str, str | None]:
+        """Allocate a node for session/new, honoring existing thread sticky node then soft-preference default_node."""
         probes = probe_all_nodes(
             self.config.nodes,
             with_bindings=False,
@@ -1608,6 +1613,11 @@ class ACPPoolRouter:
             probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
         )
         degraded = self._update_circuit_breaker(probes)
+        if sticky_node_id and self.config.node_by_id(sticky_node_id) is not None:
+            sticky_probe = probes.get(sticky_node_id) or {}
+            if sticky_probe.get("ready") and sticky_node_id not in degraded:
+                _pool_log(f"reused sticky node '{sticky_node_id}' for session/new")
+                return sticky_node_id, None
         if preferred_node and self.config.node_by_id(preferred_node) is not None:
             pref_probe = probes.get(preferred_node) or {}
             if pref_probe.get("ready") and preferred_node not in degraded:
@@ -2954,8 +2964,13 @@ class ACPPoolRouter:
 
         if method == "session/new":
             def work():
-                preferred_default = self._effective_default_node()
-                node_id, fallback_reason = self._allocate_new_session_node(preferred_default)
+                thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+                existing_sticky = self.state.lookup_sticky([f"thread:{thread_id}"]) if thread_id else None
+                sticky_node_id = (existing_sticky or {}).get("node_id")
+                preferred_default = (existing_sticky or {}).get("preferred_node") or self._effective_default_node()
+                node_id, fallback_reason = self._allocate_new_session_node(
+                    preferred_default, sticky_node_id=sticky_node_id
+                )
                 worker = self._get_worker(node_id)
                 node = self.config.node_by_id(node_id)
                 forwarded = self._prepare_request_for_node(node, request)
@@ -2963,15 +2978,20 @@ class ACPPoolRouter:
                 if "result" in response and isinstance(response["result"], dict):
                     session_id = response["result"].get("sessionId")
                     if isinstance(session_id, str) and session_id:
-                        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
                         init_cache = {}
                         if isinstance(params.get("cwd"), str) and params["cwd"]:
                             init_cache["cwd"] = params["cwd"]
                         if isinstance(params.get("mcpServers"), list) and params["mcpServers"]:
                             init_cache["mcpServers"] = params["mcpServers"]
+                        preserved_bid = (existing_sticky or {}).get("binding_id")
+                        preserved_cid = (existing_sticky or {}).get("conversation_id")
+                        preserved_robin = (existing_sticky or {}).get("robin_conversation_id")
+                        preserved_title = (existing_sticky or {}).get("title")
                         with self.lock:
                             self.session_nodes[session_id] = node_id
                             self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                            if preserved_bid:
+                                self.session_bindings[session_id] = preserved_bid
                             if init_cache:
                                 self.session_init_params[session_id] = init_cache
                         if _is_probe_session_id(session_id):
@@ -2979,10 +2999,25 @@ class ACPPoolRouter:
                         else:
                             with self.lock:
                                 self.session_preferred_nodes[session_id] = preferred_default
-                            sticky_keys = _sticky_keys_for(session_id, thread_id=thread_id)
-                            self.state.record_sticky(sticky_keys, node_id, preferred_node=preferred_default)
+                            sticky_keys = _sticky_keys_for(
+                                session_id,
+                                binding_id=preserved_bid,
+                                conversation_id=preserved_cid,
+                                robin_conversation_id=preserved_robin,
+                                thread_id=thread_id,
+                            )
+                            self.state.record_sticky(
+                                sticky_keys,
+                                node_id,
+                                binding_id=preserved_bid,
+                                conversation_id=preserved_cid,
+                                robin_conversation_id=preserved_robin,
+                                title=preserved_title,
+                                preferred_node=preferred_default,
+                            )
                             _pool_log(
-                                f"session/new {session_id} (thread={thread_id or '-'}, preferred={preferred_default or 'auto'}) -> {node_id}"
+                                f"session/new {session_id} (thread={thread_id or '-'}, preferred={preferred_default or 'auto'}, "
+                                f"reused_sticky={bool(sticky_node_id and node_id == sticky_node_id)}) -> {node_id}"
                             )
                             if thread_id and self.config.sync_on_complete:
                                 peers = [n for n in self.config.nodes if n.id != node_id]
@@ -2991,6 +3026,10 @@ class ACPPoolRouter:
                                         for peer in peers:
                                             push_sticky_to_peer(
                                                 peer, node_id, sticky_keys,
+                                                binding_id=preserved_bid,
+                                                conversation_id=preserved_cid,
+                                                robin_conversation_id=preserved_robin,
+                                                title=preserved_title,
                                                 preferred_node=preferred_default,
                                                 run_fn=self.run_fn,
                                             )

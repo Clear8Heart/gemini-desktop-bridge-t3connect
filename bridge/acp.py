@@ -1143,7 +1143,7 @@ def _handoff_source_thread(context, session):
     return acp_context._handoff_source_thread(context, session, acp_mod=sys.modules[__name__])
 
 
-def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None):
+def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None, switch_back_thread=None):
     return acp_context.bridge_prompt(
         message,
         files,
@@ -1153,6 +1153,7 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
         staging,
         compact=compact,
         handoff_thread=handoff_thread,
+        switch_back_thread=switch_back_thread,
         acp_mod=sys.modules[__name__],
     )
 
@@ -2578,13 +2579,36 @@ class Agent(acp_sync.SyncMixin):
             staging = server.SUPPORT / "acp-attachments" / task_id
             items, history = handoff_history(context, context_session)
             handoff_ref = _handoff_source_thread(context, context_session) if history else None
-            if not binding and not history and thread and not thread.startswith(THREAD_PREFIX):
-                fb_history, fb_ref = acp_context.fallback_t3_thread_history(
-                    thread, message, acp_mod=sys.modules[__name__],
-                )
-                if fb_history:
-                    history = fb_history
-                    handoff_ref = fb_ref
+            switch_back_ref = None
+            reentered_binding = False
+            if binding and session and not BINDING_ID.fullmatch(session):
+                with server.read_journal() as db:
+                    if db is not None:
+                        try:
+                            prev_acp_sid = server.binding(db, binding).get("acp_session_id")
+                            if prev_acp_sid and prev_acp_sid != session:
+                                reentered_binding = True
+                        except ValueError:
+                            pass
+            other_provider_intervened = bool(
+                binding
+                and thread
+                and not thread.startswith(THREAD_PREFIX)
+                and not remote_mode()
+                and t3_adapter.has_intervening_other_provider_run(t3_userdata(), thread)
+            )
+            if not history and thread and not thread.startswith(THREAD_PREFIX):
+                if not binding or reentered_binding or other_provider_intervened:
+                    fb_history, fb_ref = acp_context.fallback_t3_thread_history(
+                        thread, message, acp_mod=sys.modules[__name__],
+                    )
+                    if fb_history:
+                        history = fb_history
+                        handoff_ref = fb_ref
+                    elif binding and (reentered_binding or other_provider_intervened):
+                        switch_back_ref = acp_context.build_t3_thread_ref(
+                            thread, acp_mod=sys.modules[__name__],
+                        )
             files, references = prompt_attachments(parts, staging)
             message = t3_saved_attachments(message, files)
             with self.state_lock:
@@ -2592,7 +2616,7 @@ class Agent(acp_sync.SyncMixin):
             is_followup = bool(binding)
             message = bridge_prompt(
                 message, files, references, history, cwd, staging,
-                compact=is_followup, handoff_thread=handoff_ref,
+                compact=is_followup, handoff_thread=handoff_ref, switch_back_thread=switch_back_ref,
             )
             # 本机工具引导：默认走原生 terminal / task MCP；首轮完整提示，续轮 1 行提醒
             tools_cwd = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")

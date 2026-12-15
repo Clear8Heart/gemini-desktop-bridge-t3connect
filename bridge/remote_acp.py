@@ -224,12 +224,22 @@ def remote_command(options):
         "T3CODE_HOME",
         "-u",
         "T3CODE_THREAD_ID",
+        "-u",
+        "T3CODE_ENVIRONMENT_ID",
         "GEMINI_BRIDGE_REMOTE=1",
         "PYTHONUNBUFFERED=1",
     ]
     thread = os.environ.get("T3CODE_THREAD_ID")
     if thread:
         values.append(shlex.quote("T3CODE_THREAD_ID=" + thread))
+    env_id = (os.environ.get("T3CODE_ENVIRONMENT_ID") or "").strip()
+    if not env_id:
+        try:
+            env_id = (acp.t3_userdata() / "environment-id").read_text(encoding="utf-8").strip()
+        except OSError:
+            env_id = ""
+    if env_id:
+        values.append(shlex.quote("T3CODE_ENVIRONMENT_ID=" + env_id))
     values.extend([shell_path(options.remote_python), shell_path(options.remote_acp)])
     return " ".join(values)
 

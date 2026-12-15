@@ -385,13 +385,37 @@ def _handoff_source_thread(context, session, *, acp_mod):
         thread_id = (acp_mod.resolve_t3_thread_id(session, persist=False) or "").strip()
     if not thread_id:
         return None
+    if not env_id:
+        env_id = (os.environ.get("T3CODE_ENVIRONMENT_ID") or "").strip()
+    if not env_id and not acp_mod.remote_mode():
+        try:
+            env_id = (acp_mod.t3_userdata() / "environment-id").read_text(encoding="utf-8").strip()
+        except OSError:
+            env_id = ""
     ref = {"threadId": thread_id}
     if env_id:
         ref["environmentId"] = env_id
     return ref
 
 
-def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None, acp_mod):
+def build_t3_thread_ref(thread_id, *, acp_mod):
+    """Build a t3_thread_read argument dict for `thread_id` including environmentId when available."""
+    tid = (thread_id or "").strip()
+    if not tid or tid.startswith(THREAD_PREFIX):
+        return None
+    ref = {"threadId": tid}
+    env_id = (os.environ.get("T3CODE_ENVIRONMENT_ID") or "").strip()
+    if not env_id and not acp_mod.remote_mode():
+        try:
+            env_id = (acp_mod.t3_userdata() / "environment-id").read_text(encoding="utf-8").strip()
+        except OSError:
+            env_id = ""
+    if env_id:
+        ref["environmentId"] = env_id
+    return ref
+
+
+def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None, switch_back_thread=None, acp_mod):
     if len(files) > server.FILES["maxItems"]:
         raise ValueError("An ACP prompt cannot contain more than 10 attachments.")
     if not message.strip() and not files and not references:
@@ -446,6 +470,18 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
                 )
             else:
                 prefix += f"Read historical context with terminal.read_file from {pack}.\nCurrent request:\n"
+    elif isinstance(switch_back_thread, dict) and switch_back_thread.get("threadId"):
+        tid = switch_back_thread["threadId"]
+        mcp_args = json.dumps(
+            {**switch_back_thread, "view": "messages"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        prefix += (
+            f"[T3 Code 模型切回上下文] 本会话已切回原 Gemini 对话（T3 Thread: {tid}）。"
+            f"切走期间同一线程中可能与其他模型产生了新对话，请调用 T3 Code MCP `t3_thread_read({mcp_args})` "
+            "查看切走期间的完整对话记录后再继续作答。\n"
+        )
     if len(prefix) + len(message) + 1 > server.MAX_MESSAGE_CHARS:
         request = stage_text("t3-request.txt", message)
         message = f"Read the current user request with terminal.read_file from {request}."
