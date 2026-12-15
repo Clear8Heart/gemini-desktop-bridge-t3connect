@@ -164,6 +164,79 @@ class ACPNodeStatusAndBindingSyncTest(unittest.TestCase):
                 self.assertEqual(len(by_id[bid]["messages"]), 2)
                 self.assertIn(bid2, by_id)
 
+                # Regression: importing newer messages from peer must also advance sync_cursor
+                # so preflight_reconcile never replays stale historical replies after failover.
+                bid3 = "gemini-" + "c" * 24
+                old_msgs = [
+                    {"role": "user", "text": "q1"},
+                    {"role": "assistant", "text": "a1"},
+                ]
+                with server.journal() as db:
+                    server.journal_store.save_conversation(db, {
+                        "binding_id": bid3,
+                        "conversation_id": "sidebar.conversation.c_9999",
+                        "title": "Cross-node Cursor Test",
+                        "messages": old_msgs,
+                        "sync_cursor": old_msgs,
+                        "unreadable_rows": 0,
+                        "updated_at": 1000.0,
+                    })
+                new_msgs = [
+                    *old_msgs,
+                    {"role": "user", "text": "q2"},
+                    {"role": "assistant", "text": "a2"},
+                    {"role": "user", "text": "q3"},
+                    {"role": "assistant", "text": "a3"},
+                ]
+                # Case A: peer exports explicit sync_cursor (e.g. delivered through q2/a2, q3/a3 still pending)
+                res_a = acp.import_bindings({
+                    "bindings": [{
+                        "binding_id": bid3,
+                        "conversation_id": "sidebar.conversation.c_9999",
+                        "title": "Cross-node Cursor Test",
+                        "messages": new_msgs,
+                        "sync_cursor": new_msgs[:4],
+                        "updated_at": 2000.0,
+                    }]
+                })
+                self.assertEqual(res_a["updated"], 1)
+                with server.read_journal() as db:
+                    stored_a = server.binding(db, bid3)
+                self.assertEqual(len(stored_a["messages"]), 6)
+                self.assertEqual(len(stored_a["sync_cursor"]), 4)
+
+                # Case B: peer later delivers q3/a3 (messages unchanged, sync_cursor advances to 6)
+                res_b = acp.import_bindings({
+                    "bindings": [{
+                        "binding_id": bid3,
+                        "conversation_id": "sidebar.conversation.c_9999",
+                        "title": "Cross-node Cursor Test",
+                        "messages": new_msgs,
+                        "sync_cursor": new_msgs,
+                        "updated_at": 2500.0,
+                    }]
+                })
+                self.assertEqual(res_b["updated"], 1)
+                with server.read_journal() as db:
+                    stored_b = server.binding(db, bid3)
+                self.assertEqual(len(stored_b["sync_cursor"]), 6)
+
+                # Case C: peer sends newer messages without explicit sync_cursor -> cursor advances with messages
+                newer_msgs = [*new_msgs, {"role": "user", "text": "q4"}, {"role": "assistant", "text": "a4"}]
+                res_c = acp.import_bindings({
+                    "bindings": [{
+                        "binding_id": bid3,
+                        "conversation_id": "sidebar.conversation.c_9999",
+                        "title": "Cross-node Cursor Test",
+                        "messages": newer_msgs,
+                        "updated_at": 3000.0,
+                    }]
+                })
+                self.assertEqual(res_c["updated"], 1)
+                with server.read_journal() as db:
+                    stored_c = server.binding(db, bid3)
+                self.assertEqual(len(stored_c["sync_cursor"]), 8)
+
 
 class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
     def _make_config(self, folder: str, *, allow_failover: bool = True) -> acp_pool.PoolConfig:

@@ -899,6 +899,8 @@ def import_bindings(payload, *, chat_store_path=None):
                     normalized["robin_conversation_id"] = robin_id
                 normalized.setdefault("title", "")
                 normalized.setdefault("messages", [])
+                if "sync_cursor" not in normalized and normalized["messages"]:
+                    normalized["sync_cursor"] = list(normalized["messages"])
                 normalized.setdefault("unreadable_rows", 0)
                 normalized.setdefault("updated_at", time.time())
                 server.journal_store.save_conversation(db, normalized)
@@ -921,8 +923,28 @@ def import_bindings(payload, *, chat_store_path=None):
                 changed = True
             inc_msgs = entry.get("messages") if isinstance(entry.get("messages"), list) else []
             cur_msgs = existing.get("messages") if isinstance(existing.get("messages"), list) else []
+            msgs_updated = False
             if inc_msgs and (len(inc_msgs) > len(cur_msgs) or (inc_updated > cur_updated and len(inc_msgs) >= len(cur_msgs))):
                 merged["messages"] = inc_msgs
+                msgs_updated = True
+                changed = True
+            inc_cursor = entry.get("sync_cursor") if isinstance(entry.get("sync_cursor"), list) else None
+            cur_cursor = existing.get("sync_cursor") if isinstance(existing.get("sync_cursor"), list) else None
+            if inc_cursor is not None:
+                if (
+                    cur_cursor is None
+                    or len(inc_cursor) > len(cur_cursor)
+                    or (inc_updated > cur_updated and len(inc_cursor) >= len(cur_cursor) and inc_cursor != cur_cursor)
+                ):
+                    merged["sync_cursor"] = inc_cursor
+                    if merged.get("sync_cursor") == merged.get("messages"):
+                        merged.pop("sync_tail_recovered", None)
+                    changed = True
+            elif msgs_updated and cur_cursor is not None:
+                # Peer synced newer messages without an explicit sync_cursor: advance local cursor
+                # so preflight_reconcile does not replay hours-old delivered replies from another node.
+                merged["sync_cursor"] = list(inc_msgs)
+                merged.pop("sync_tail_recovered", None)
                 changed = True
             for thread_key in ("t3_thread_id",):
                 if entry.get(thread_key) and not merged.get(thread_key):
