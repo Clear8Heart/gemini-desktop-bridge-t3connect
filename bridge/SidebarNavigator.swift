@@ -859,6 +859,14 @@ extension Gemini {
         return ["status": "ready", "conversation_id": id]
     }
 
+    /// Bound snapshots taken while a conversation is still generating only need a recent tail
+    /// window to check progress and overlap with stored history; full history is read once idle.
+    static func snapshotRowLimit(explicitLimit: Int?, running: Bool, isBound: Bool) -> Int? {
+        if let explicitLimit { return explicitLimit }
+        if running && isBound { return 12 }
+        return nil
+    }
+
     func snapshot() throws -> [String: Any] {
         try yieldToSubmission()
         if request.followSidebar == true, let id = request.nativeConversationID, let main = mainWindow(),
@@ -915,7 +923,12 @@ extension Gemini {
         var latestNeedsCopy = false
         var gaps = 0
         let rows = visiblePairs.filter { $0.1 == "AXRow" }
-        let count = request.limit.map { min(rows.count, max(1, $0)) } ?? rows.count
+        let effectiveLimit = Self.snapshotRowLimit(
+            explicitLimit: request.limit,
+            running: running,
+            isBound: request.conversationID != nil
+        )
+        let count = effectiveLimit.map { min(rows.count, max(1, $0)) } ?? rows.count
         for (row, _) in rows.suffix(count) {
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < request.deadline else {

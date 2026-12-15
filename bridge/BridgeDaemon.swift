@@ -416,6 +416,48 @@ final class BridgeDaemon {
         return otherSessionWaiting ? 20.0 : 28.0
     }
 
+    /// Per-snapshot execution slice budget: snapshots traverse the visible transcript AX rows
+    /// (unlike queries which can stop at the latest turn), so long conversations under maclator
+    /// need wider slices than 14s to finish reading after a turn settles.
+    static func snapshotSliceSeconds(
+        usesNativeLauncher: Bool,
+        otherSessionWaiting: Bool,
+        sameAsLastActive: Bool
+    ) -> TimeInterval {
+        guard usesNativeLauncher else {
+            return otherSessionWaiting ? 6.0 : 10.0
+        }
+        if sameAsLastActive {
+            return otherSessionWaiting ? 24.0 : 35.0
+        }
+        return otherSessionWaiting ? 30.0 : 40.0
+    }
+
+    /// Zero-AX sidebar fast-path eligibility for followSidebar snapshot polls: while the
+    /// background sidebar watcher already confirms a bound conversation is still `.running`,
+    /// `/sync` and watch-daemon polls do not need to lock the UI and scrape every transcript row.
+    static func shouldUseCachedSidebarSnapshot(
+        action: String,
+        followSidebar: Bool?,
+        conversationID: String?,
+        limit: Int?,
+        windowFound: Bool,
+        ageSeconds: TimeInterval,
+        usesNativeLauncher: Bool,
+        entryStatus: SidebarTaskStatus?
+    ) -> Bool {
+        guard action == "snapshot",
+              followSidebar == true,
+              let convID = conversationID, !convID.isEmpty,
+              limit == nil,
+              windowFound else {
+            return false
+        }
+        let maxAge: TimeInterval = usesNativeLauncher ? 6.0 : 3.5
+        guard ageSeconds >= 0 && ageSeconds < maxAge else { return false }
+        return entryStatus == .running
+    }
+
     /// Cooperative Allow-scan preemption budget for queries: preserves fast 4s preemption when an
     /// Allow button actually needs the window, while giving maclator background queries 16-22s so
     /// they do not abort mid-selection at 10s.
@@ -1187,6 +1229,38 @@ final class BridgeDaemon {
         return nil
     }
 
+    private func cachedSidebarSnapshotResponse(_ request: Request) -> [String: Any]? {
+        let age = Date().timeIntervalSince1970 - latestSidebar.updatedAt
+        let entry = request.conversationID.flatMap { sidebarEntry(for: $0) }
+        guard Self.shouldUseCachedSidebarSnapshot(
+            action: request.action,
+            followSidebar: request.followSidebar,
+            conversationID: request.conversationID,
+            limit: request.limit,
+            windowFound: latestSidebar.windowFound,
+            ageSeconds: age,
+            usesNativeLauncher: usesNativeLauncher,
+            entryStatus: entry?.status
+        ), let rawConvID = request.conversationID, let entry else {
+            return nil
+        }
+        let title: String
+        if let requestedTitle = request.conversationTitle, !requestedTitle.isEmpty {
+            title = requestedTitle
+        } else {
+            title = entry.title
+        }
+        return [
+            "status": "running",
+            "conversation_id": rawConvID,
+            "truncated": true,
+            "title": title,
+            "messages": [[String: String]](),
+            "unreadable_rows": 0,
+            "sidebar_cached": true,
+        ]
+    }
+
     private func unboundMarker(_ request: Request) -> String? {
         guard request.action == "query", request.nativeConversationID == nil, request.captureConversation == true,
               request.windowTitle?.isEmpty != false, let marker = request.marker, !marker.isEmpty else { return nil }
@@ -1666,6 +1740,40 @@ final class BridgeDaemon {
                     }
                 }
                 break
+            }
+            condition.unlock()
+        }
+        if request.action == "snapshot", request.followSidebar == true,
+           let rawConvID = request.conversationID, !rawConvID.isEmpty {
+            condition.lock()
+            lastActivityTime = Date().timeIntervalSince1970
+            if draining {
+                condition.unlock()
+                _ = sendJSON([
+                    "status": "daemon_restarting",
+                    "detail": "Bridge daemon is restarting.",
+                    "may_have_submitted": false,
+                    "retry_safe": true,
+                ], to: fd)
+                return false
+            }
+            if pendingStops > 0 {
+                condition.unlock()
+                return sendJSON([
+                    "status": "stop_pending",
+                    "detail": "A Gemini stop request is waiting for the window.",
+                ], to: fd)
+            }
+            if pendingSubmits > 0 {
+                condition.unlock()
+                return sendJSON([
+                    "status": "submission_pending",
+                    "detail": "A Gemini submission is waiting for the window.",
+                ], to: fd)
+            }
+            if let fast = cachedSidebarSnapshotResponse(request) {
+                condition.unlock()
+                return sendJSON(fast, to: fd)
             }
             condition.unlock()
         }
@@ -2175,12 +2283,18 @@ final class BridgeDaemon {
         let sliceNow = Date().timeIntervalSince1970
         let maxSliceSeconds: TimeInterval?
         switch effectiveRequest.action {
-        case "query", "snapshot", "select":
+        case "query", "select":
             maxSliceSeconds = Self.querySliceSeconds(
                 usesNativeLauncher: usesNativeLauncher,
                 otherSessionWaiting: otherSessionWaiting,
                 sameAsLastActive: sameAsLastActive,
                 verifyDelivery: effectiveRequest.verifyDelivery == true
+            )
+        case "snapshot":
+            maxSliceSeconds = Self.snapshotSliceSeconds(
+                usesNativeLauncher: usesNativeLauncher,
+                otherSessionWaiting: otherSessionWaiting,
+                sameAsLastActive: sameAsLastActive
             )
         case "submit":
             if (effectiveRequest.files ?? []).isEmpty {

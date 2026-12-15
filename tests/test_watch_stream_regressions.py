@@ -16,6 +16,7 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 import acp  # noqa: E402
+import acp_sync  # noqa: E402
 import gemini_watchdog as wd  # noqa: E402
 import server  # noqa: E402
 
@@ -423,6 +424,108 @@ class WatchStreamRegressionTests(unittest.TestCase):
             wd.restart_gemini(123, launcher="native")
 
         self.assertEqual(events, ["sigterm", "sigkill", "exited", "wal"])
+
+    def test_track_live_running_defers_full_read_when_sidebar_running_and_wakes_on_ready(self):
+        binding = "gemini-watch-sb-run"
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_sb_run",
+                "title": "Sidebar Running Test",
+                "messages": [{"role": "user", "text": "hello"}],
+                "sync_cursor": [{"role": "user", "text": "hello"}],
+                "unreadable_rows": 0,
+                "updated_at": time.time(),
+            })
+        server.DAEMON_SOCK.write_text("", encoding="utf-8")
+
+        agent = acp.Agent()
+        cancelled = threading.Event()
+        clock = [1000.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_wait(timeout):
+            clock[0] += 10.0  # advance 10s per loop iteration
+            return False
+
+        # Ticks at +10s, +20s, +30s: unchanged + sidebar_status=running -> must NOT trigger 15s full read!
+        # Tick at +40s: sidebar_status flips to ready -> MUST immediately trigger read_conversation().
+        watch_seq = [
+            {"status": "unchanged", "version": 0, "sidebar_status": "running"},
+            {"status": "unchanged", "version": 0, "sidebar_status": "running"},
+            {"status": "unchanged", "version": 0, "sidebar_status": "running"},
+            {"status": "unchanged", "version": 0, "sidebar_status": "ready"},
+        ]
+        read_times = []
+
+        def fake_read(bid, **_kwargs):
+            read_times.append(clock[0])
+            with server.journal() as db:
+                rec = server.binding(db, bid)
+                rec["messages"].append({"role": "assistant", "text": "done after sidebar ready"})
+                server.save_conversation(db, rec)
+            return {"status": "ready", "title": "Sidebar Running Test", "messages": rec["messages"]}
+
+        with mock.patch.object(acp_sync.time, "monotonic", side_effect=fake_monotonic), \
+             mock.patch.object(cancelled, "wait", side_effect=fake_wait), \
+             mock.patch.object(server, "daemon_watch_snapshot", side_effect=watch_seq), \
+             mock.patch.object(server, "invoke_daemon") as invoke_mock, \
+             mock.patch.object(server, "read_conversation", side_effect=fake_read):
+            out = agent._track_live_running_conversation(binding, cancelled, title="Sidebar Running Test")
+
+        self.assertIn("done after sidebar ready", out)
+        self.assertEqual(read_times, [1040.0], "Should skip 15s/30s AX reads while sidebar confirms running and wake immediately on ready")
+        invoke_mock.assert_not_called()
+
+    def test_track_live_running_backs_off_after_ui_deadline(self):
+        binding = "gemini-watch-backoff"
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_backoff",
+                "title": "Backoff Test",
+                "messages": [{"role": "user", "text": "q"}],
+                "sync_cursor": [{"role": "user", "text": "q"}],
+                "unreadable_rows": 0,
+                "updated_at": time.time(),
+            })
+        server.DAEMON_SOCK.write_text("", encoding="utf-8")
+
+        agent = acp.Agent()
+        cancelled = threading.Event()
+        clock = [2000.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_wait(timeout):
+            clock[0] += 15.0
+            return False
+
+        read_times = []
+
+        def fake_read(bid, **_kwargs):
+            read_times.append(clock[0])
+            if len(read_times) == 1:
+                return {"status": "ui_deadline", "detail": "timed out"}
+            with server.journal() as db:
+                rec = server.binding(db, bid)
+                rec["messages"].append({"role": "assistant", "text": "recovered"})
+                server.save_conversation(db, rec)
+            return {"status": "ready", "title": "Backoff Test", "messages": rec["messages"]}
+
+        with mock.patch.object(acp_sync.time, "monotonic", side_effect=fake_monotonic), \
+             mock.patch.object(cancelled, "wait", side_effect=fake_wait), \
+             mock.patch.object(server, "daemon_watch_snapshot", return_value=None), \
+             mock.patch.object(server, "invoke_daemon", return_value={"status": "ready", "entries": []}), \
+             mock.patch.object(server, "read_conversation", side_effect=fake_read):
+            out = agent._track_live_running_conversation(binding, cancelled, title="Backoff Test")
+
+        self.assertIn("recovered", out)
+        # First read at +15s (2015), gets ui_deadline -> streak=1 -> backoff to 30s -> next read at 2045 (skips 2030).
+        self.assertEqual(read_times, [2015.0, 2045.0])
 
     def test_bridge_daemon_swift_guards_chatuuid_and_watch_identity(self):
         src = (BRIDGE_DIR / "BridgeDaemon.swift").read_text(encoding="utf-8")

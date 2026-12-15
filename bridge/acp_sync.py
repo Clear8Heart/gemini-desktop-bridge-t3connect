@@ -18,7 +18,9 @@ TRANSIENT_SYNC_STATUSES = frozenset({
     "helper_busy",
     "window_busy",
     "submission_pending",
+    "confirmation_pending",
     "helper_timeout",
+    "history_read_timeout",
     "read_yielded",
     "ui_deadline",
     "history_changed",
@@ -793,6 +795,7 @@ class SyncMixin:
         last_preview = ""
         interval = 3.0
         watch_version = 0
+        transient_read_streak = 0
         while time.monotonic() < deadline:
             if cancelled.wait(interval):
                 if acp_session:
@@ -804,23 +807,37 @@ class SyncMixin:
                     })
                 self.ensure_background_watch(binding_id)
                 return None
-            need_full_read = (time.monotonic() - last_full_read) >= 15.0
+            need_full_read = False
+            sidebar_confirms_running = False
             if conv_id and _acp().server.daemon_socket_path().exists():
                 snap = _acp().server.daemon_watch_snapshot(conv_id, since_version=watch_version, long_poll_ms=2000)
-                if isinstance(snap, dict) and snap.get("status") in {"ready", "ok"}:
-                    watch_version = max(watch_version, int(snap.get("version") or 0))
-                    payload = (
-                        snap.get("payload")
-                        if isinstance(snap.get("payload"), dict)
-                        else (snap.get("result") if isinstance(snap.get("result"), dict) else None)
-                    )
-                    if payload:
-                        pst = str(payload.get("status") or "")
-                        # WatchHub snapshots are wake-up hints, not sync_cursor authority:
-                        # any non-running status triggers authoritative read_conversation().
-                        if pst and pst not in {"running", "generating"}:
+                checked_sidebar = False
+                if isinstance(snap, dict):
+                    if snap.get("status") in {"ready", "ok"}:
+                        watch_version = max(watch_version, int(snap.get("version") or 0))
+                        payload = (
+                            snap.get("payload")
+                            if isinstance(snap.get("payload"), dict)
+                            else (snap.get("result") if isinstance(snap.get("result"), dict) else None)
+                        )
+                        if payload:
+                            pst = str(payload.get("status") or "")
+                            # WatchHub snapshots are wake-up hints, not sync_cursor authority:
+                            # any non-running status triggers authoritative read_conversation().
+                            if pst and pst not in {"running", "generating"}:
+                                need_full_read = True
+                                checked_sidebar = True
+                            elif pst in {"running", "generating"}:
+                                sidebar_confirms_running = True
+                                checked_sidebar = True
+                    sb_status = str(snap.get("sidebar_status") or "")
+                    if not need_full_read and sb_status:
+                        checked_sidebar = True
+                        if sb_status in {"running", "generating"}:
+                            sidebar_confirms_running = True
+                        else:
                             need_full_read = True
-                elif canon_conv:
+                if not checked_sidebar and canon_conv:
                     sb = _acp().server.invoke_daemon("sidebar-status", 2)
                     if isinstance(sb, dict) and sb.get("status") == "ready":
                         entries = sb.get("entries") or []
@@ -832,8 +849,17 @@ class SyncMixin:
                                 break
                         if matched is not None:
                             st = str(matched.get("status") or "")
-                            if st not in {"running", "generating"}:
+                            if st in {"running", "generating"}:
+                                sidebar_confirms_running = True
+                            elif st:
                                 need_full_read = True
+            if not need_full_read:
+                if sidebar_confirms_running:
+                    full_read_cadence = min(120.0, 60.0 + transient_read_streak * 30.0)
+                else:
+                    full_read_cadence = min(60.0, 15.0 * (2 ** min(transient_read_streak, 2)))
+                if (time.monotonic() - last_full_read) >= full_read_cadence:
+                    need_full_read = True
             if not need_full_read:
                 interval = min(5.0, interval + 0.5)
                 continue
@@ -847,6 +873,7 @@ class SyncMixin:
                     wait_seconds=2,
                 )
             except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error):
+                transient_read_streak = min(transient_read_streak + 1, 4)
                 interval = 5.0
                 continue
             if cancelled.is_set():
@@ -860,6 +887,11 @@ class SyncMixin:
                 self.ensure_background_watch(binding_id)
                 return None
             live_status, live_msgs, is_history_gap = self._effective_live_state(live, [])
+            if live_status in TRANSIENT_SYNC_STATUSES:
+                transient_read_streak = min(transient_read_streak + 1, 4)
+                interval = 5.0
+                continue
+            transient_read_streak = 0
             if live_status == "running":
                 preview = self._tail_preview_from_messages(live_msgs or [])
                 if acp_session and preview and preview != last_preview:

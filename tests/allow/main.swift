@@ -354,3 +354,41 @@ precondition(BridgeDaemon.queryAllowDeadlineSeconds(
 precondition(BridgeDaemon.queryAllowDeadlineSeconds(
     usesNativeLauncher: false, isCompletedRead: false, verifyDelivery: true, allowNeedsWindow: false, hasPins: true, isUnbound: false
 ) == 4.5)
+
+// Snapshot slice budget, zero-AX sidebar running fast-path, and running tail-row cap
+precondition(BridgeDaemon.snapshotSliceSeconds(usesNativeLauncher: true, otherSessionWaiting: true, sameAsLastActive: true) == 24.0)
+precondition(BridgeDaemon.snapshotSliceSeconds(usesNativeLauncher: true, otherSessionWaiting: false, sameAsLastActive: true) == 35.0)
+precondition(BridgeDaemon.snapshotSliceSeconds(usesNativeLauncher: true, otherSessionWaiting: true, sameAsLastActive: false) == 30.0)
+precondition(BridgeDaemon.snapshotSliceSeconds(usesNativeLauncher: true, otherSessionWaiting: false, sameAsLastActive: false) == 40.0)
+precondition(BridgeDaemon.snapshotSliceSeconds(usesNativeLauncher: false, otherSessionWaiting: true, sameAsLastActive: true) == 6.0)
+precondition(BridgeDaemon.snapshotSliceSeconds(usesNativeLauncher: false, otherSessionWaiting: false, sameAsLastActive: false) == 10.0)
+
+precondition(BridgeDaemon.shouldUseCachedSidebarSnapshot(
+    action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+    limit: nil, windowFound: true, ageSeconds: 2.0, usesNativeLauncher: true, entryStatus: .running
+), "Fresh sidebar .running should satisfy followSidebar snapshot without AX scraping")
+precondition(!BridgeDaemon.shouldUseCachedSidebarSnapshot(
+    action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+    limit: nil, windowFound: true, ageSeconds: 2.0, usesNativeLauncher: true, entryStatus: .ready
+), "Completed sidebar status must trigger authoritative AX snapshot")
+precondition(!BridgeDaemon.shouldUseCachedSidebarSnapshot(
+    action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+    limit: nil, windowFound: true, ageSeconds: 2.0, usesNativeLauncher: true, entryStatus: .attention
+), "Attention status must trigger authoritative AX snapshot")
+precondition(!BridgeDaemon.shouldUseCachedSidebarSnapshot(
+    action: "snapshot", followSidebar: false, conversationID: "sidebar.conversation.c_1",
+    limit: nil, windowFound: true, ageSeconds: 1.0, usesNativeLauncher: true, entryStatus: .running
+), "Explicit non-followSidebar snapshot must read live AX")
+precondition(!BridgeDaemon.shouldUseCachedSidebarSnapshot(
+    action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+    limit: 4, windowFound: true, ageSeconds: 1.0, usesNativeLauncher: true, entryStatus: .running
+), "Explicit limit snapshot must read live AX")
+precondition(!BridgeDaemon.shouldUseCachedSidebarSnapshot(
+    action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+    limit: nil, windowFound: true, ageSeconds: 6.5, usesNativeLauncher: true, entryStatus: .running
+), "Stale sidebar cache must fall back to live AX snapshot")
+
+precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: true, isBound: true) == 12)
+precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: false, isBound: true) == nil)
+precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: true, isBound: false) == nil)
+precondition(Gemini.snapshotRowLimit(explicitLimit: 5, running: true, isBound: true) == 5)
