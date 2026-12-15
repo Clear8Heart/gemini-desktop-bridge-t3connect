@@ -1395,7 +1395,7 @@ class ACPPoolRouter:
         self._session_locks: dict[str, threading.Lock] = {}
         self._probe_failures: dict[str, int] = {}
         self._degraded_until: dict[str, float] = {}
-        self._last_fallback_notice: dict[str, tuple[str, str]] = {}
+        self._route_notice_state: dict[str, tuple] = {}
 
     def _session_lock(self, session_id: str) -> threading.Lock:
         with self.lock:
@@ -1678,7 +1678,7 @@ class ACPPoolRouter:
             if self._has_active_prompt_for_session(session_id, known_bid):
                 raise PoolError("当前会话有正在执行的任务，请等待本轮完成后再切换工作环境。")
             with self.lock:
-                self._last_fallback_notice.pop(session_id, None)
+                self._route_notice_state.pop(session_id, None)
 
             current_node = (sticky or {}).get("node_id") or self.session_nodes.get(session_id)
             if target is None:
@@ -2052,7 +2052,7 @@ class ACPPoolRouter:
                 pref = self._session_preferred_node(session_id, sticky=sticky)
                 if pref == old_node_id and new_owner != pref:
                     with self.lock:
-                        self._last_fallback_notice[session_id] = (pref, new_owner)
+                        self._route_notice_state[session_id] = ("degraded", pref, new_owner)
                     self._emit_thought(
                         session_id,
                         f"⚠️ 首选工作环境 {self._node_display(pref)} 暂时不可用（{reason[:80]}），"
@@ -2187,6 +2187,16 @@ class ACPPoolRouter:
                 f"Gemini node '{failed_node_id}' disconnected and Goal auto-resume failed: {error}. Use /goal resume or /sync.",
             )
 
+    def _canonical_binding_for(self, session_id: str) -> str | None:
+        """Return the canonical Gemini binding_id known for a client ACP session_id, if any."""
+        if not session_id:
+            return None
+        with self.lock:
+            known = self.session_bindings.get(session_id) or self.session_failover_aliases.get(session_id)
+        if known:
+            return known
+        return session_id if acp.BINDING_ID.fullmatch(session_id) else None
+
     def _resolve_client_session_id(self, worker_sid: str) -> str:
         """Map a worker-side failover alias (binding_id) back to the client's original ACP sessionId."""
         if not worker_sid:
@@ -2202,14 +2212,19 @@ class ACPPoolRouter:
                     return orig_sid
         return worker_sid
 
+    def _rewrite_incoming_session_ids(self, msg: dict) -> None:
+        """Single ingress boundary: translate any worker-side sessionId back to the client's immutable sessionId."""
+        for container_key in ("params", "result"):
+            container = msg.get(container_key)
+            if isinstance(container, dict) and isinstance(container.get("sessionId"), str):
+                client_sid = self._resolve_client_session_id(container["sessionId"])
+                if client_sid != container["sessionId"]:
+                    container["sessionId"] = client_sid
+
     def _handle_worker_message(self, node_id: str, msg: dict) -> None:
         msg_id = msg.get("id")
         method = msg.get("method")
-        params_obj = msg.get("params")
-        if isinstance(params_obj, dict) and isinstance(params_obj.get("sessionId"), str):
-            client_sid = self._resolve_client_session_id(params_obj["sessionId"])
-            if client_sid != params_obj["sessionId"]:
-                params_obj["sessionId"] = client_sid
+        self._rewrite_incoming_session_ids(msg)
         if method is not None and msg_id is not None:
             with self.lock:
                 self.pending_server_requests[msg_id] = node_id
@@ -2312,8 +2327,7 @@ class ACPPoolRouter:
         if owner is None:
             return
         thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
-        with self.lock:
-            known_bid = self.session_bindings.get(session_id) or self.session_failover_aliases.get(session_id)
+        known_bid = self._canonical_binding_for(session_id)
         probe = self.probe_fn(
             owner,
             with_bindings=False,
@@ -2327,7 +2341,7 @@ class ACPPoolRouter:
         robin_id = matched.get("robin_conversation_id") if isinstance(matched, dict) and matched.get("found") else None
         title = matched.get("title") if isinstance(matched, dict) and matched.get("found") else None
         if not binding_id:
-            binding_id = known_bid or (session_id if acp.BINDING_ID.fullmatch(session_id or "") else None)
+            binding_id = known_bid
 
         keys = _sticky_keys_for(
             session_id,
@@ -2419,6 +2433,12 @@ class ACPPoolRouter:
                         with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
                             exported = export_node_bindings(source_node, binding_id=binding_id, run_fn=self.run_fn)
                             if exported:
+                                if session_id and session_id != acp.PROBE_SESSION and not acp.BINDING_ID.fullmatch(session_id):
+                                    for entry in exported:
+                                        if isinstance(entry, dict):
+                                            sids = list(entry.get("acp_session_ids") or []) if isinstance(entry.get("acp_session_ids"), list) else []
+                                            if session_id not in sids:
+                                                entry["acp_session_ids"] = [*sids, session_id]
                                 import_node_bindings(target, exported, run_fn=self.run_fn)
                                 break
         # Best-effort pull Goal state from any reachable peer (or old node if still reachable) onto target.
@@ -2438,7 +2458,14 @@ class ACPPoolRouter:
                     break
         return binding_id
 
-    def resolve_session_node(self, session_id: str, *, for_new: bool = False, emit_notices: bool = True) -> str:
+    def resolve_session_node(
+        self,
+        session_id: str,
+        *,
+        for_new: bool = False,
+        emit_notices: bool = True,
+        allow_failover: bool = True,
+    ) -> str:
         """Resolve or allocate the owning node, enforcing cross-host binding_lease, soft preference & device stickiness."""
         thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
         keys = [] if for_new else _sticky_keys_for(session_id, thread_id=thread_id)
@@ -2446,17 +2473,31 @@ class ACPPoolRouter:
         preferred_node = None if for_new else self._session_preferred_node(session_id, sticky=sticky)
 
         if not for_new:
+            now = time.monotonic()
             with self.lock:
                 cached = self.session_nodes.get(session_id)
                 worker = self.workers.get(cached) if cached else None
                 degraded_until = self._degraded_until.get(cached, 0.0) if cached else 0.0
+                pref_degraded_until = self._degraded_until.get(preferred_node, 0.0) if preferred_node else 0.0
+            # Control-plane RPCs (load/set_model/set_config_option/cancel) never trigger cross-node
+            # failover or SSH probe storms when an owner is already known.
+            if not allow_failover:
+                if cached and self.config.node_by_id(cached) is not None and worker is not None and worker.alive:
+                    return cached
+                sticky_node = (sticky or {}).get("node_id")
+                if sticky_node and self.config.node_by_id(sticky_node) is not None:
+                    return sticky_node
             if (
                 cached
                 and self.config.node_by_id(cached) is not None
                 and worker is not None
                 and worker.alive
-                and degraded_until <= time.monotonic()
-                and (preferred_node is None or cached == preferred_node)
+                and degraded_until <= now
+                and (
+                    preferred_node is None
+                    or cached == preferred_node
+                    or pref_degraded_until > now
+                )
             ):
                 return cached
 
@@ -2541,7 +2582,7 @@ class ACPPoolRouter:
             prev_owner = (sticky or {}).get("node_id") or self.session_nodes.get(session_id)
             if pref_probe.get("ready") and preferred_node not in degraded:
                 with self.lock:
-                    self._last_fallback_notice.pop(session_id, None)
+                    self._route_notice_state[session_id] = ("preferred", preferred_node)
                 if prev_owner and prev_owner != preferred_node:
                     _pool_log(f"preferred node {preferred_node} recovered; switching {session_id} {prev_owner} -> {preferred_node}")
                     failover_bid = self._failover_binding(session_id, prev_owner, preferred_node, probes, sticky)
@@ -2620,9 +2661,9 @@ class ACPPoolRouter:
                 if eff_bid and eff_bid != session_id:
                     self.session_failover_aliases[session_id] = eff_bid
                     self.session_bindings[session_id] = eff_bid
-                notice_key = (preferred_node, new_owner)
-                if emit_notices and self._last_fallback_notice.get(session_id) != notice_key:
-                    self._last_fallback_notice[session_id] = notice_key
+                notice_state = ("degraded", preferred_node, new_owner)
+                if emit_notices and self._route_notice_state.get(session_id) != notice_state:
+                    self._route_notice_state[session_id] = notice_state
                     should_emit_notice = True
             if should_emit_notice:
                 self._emit_thought(
@@ -2964,7 +3005,7 @@ class ACPPoolRouter:
                     if fallback_reason and isinstance(session_id, str) and session_id and not _is_probe_session_id(session_id):
                         if preferred_default:
                             with self.lock:
-                                self._last_fallback_notice[session_id] = (preferred_default, node_id)
+                                self._route_notice_state[session_id] = ("degraded", preferred_default, node_id)
                         self._emit_thought(
                             session_id,
                             f"⚠️ 默认工作环境 {self._node_display(preferred_default)} 当前不可用（{fallback_reason}），"
@@ -3012,7 +3053,13 @@ class ACPPoolRouter:
                 if sync_parsed is not None and sync_parsed[0] == "sync" and req_id is not None:
                     if self._maybe_short_circuit_locked_casual_sync(req_id, session_id):
                         return
-                node_id = self.resolve_session_node(session_id, for_new=False, emit_notices=(method == "session/prompt"))
+                is_turn_boundary = (method == "session/prompt")
+                node_id = self.resolve_session_node(
+                    session_id,
+                    for_new=False,
+                    emit_notices=is_turn_boundary,
+                    allow_failover=is_turn_boundary,
+                )
                 node = self.config.node_by_id(node_id)
                 worker = self._get_worker(node_id)
                 if method == "session/load":

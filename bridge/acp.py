@@ -199,6 +199,28 @@ def _conversation_binding_for_t3_thread(db, thread_id):
     return best[1] if best else None
 
 
+def _conversation_binding_for_acp_session(db, session):
+    if db is None or not session or session == PROBE_SESSION:
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'").fetchone():
+        return None
+    best = None
+    for (raw,) in db.execute("SELECT item FROM conversation"):
+        try:
+            conv = json.loads(raw)
+        except ValueError:
+            continue
+        bid = conv.get("binding_id")
+        if not isinstance(bid, str) or not BINDING_ID.fullmatch(bid):
+            continue
+        sids = conv.get("acp_session_ids") if isinstance(conv.get("acp_session_ids"), list) else []
+        if conv.get("acp_session_id") == session or session in sids:
+            ts = float(conv.get("updated_at") or 0.0)
+            if best is None or ts > best[0]:
+                best = (ts, bid)
+    return best[1] if best else None
+
+
 def session_binding(session):
     if pending := pending_session(session):
         thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
@@ -206,11 +228,19 @@ def session_binding(session):
             item = server.acp_first_task(db, pending)
             if item and item.get("binding_id"):
                 return item.get("binding_id")
+            found = _conversation_binding_for_acp_session(db, session)
+            if found:
+                return found
             if thread_id:
                 found = _conversation_binding_for_t3_thread(db, thread_id)
                 if found:
                     return found
         return None
+    if session and session != PROBE_SESSION and not BINDING_ID.fullmatch(session):
+        with server.read_journal() as db:
+            found = _conversation_binding_for_acp_session(db, session)
+            if found:
+                return found
     if session and session.startswith(NEW_SESSION_PREFIX):
         raise ValueError("This Gemini ACP session belongs to another T3 Code thread.")
     return imported_t3_binding() if session == PROBE_SESSION or is_current_acp_session(session) else session
@@ -889,6 +919,19 @@ def export_bindings(*, since=0.0, binding_id=None, chat_store_path=None):
             if robin_id:
                 enriched["robin_conversation_id"] = robin_id
             enriched["robin_resolved"] = bool(resolved_robin)
+            bid_val = enriched.get("binding_id")
+            if isinstance(bid_val, str) and bid_val:
+                cur_sids = list(enriched.get("acp_session_ids") or []) if isinstance(enriched.get("acp_session_ids"), list) else []
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task'").fetchone():
+                    for (task_sid,) in db.execute(
+                        "SELECT DISTINCT json_extract(item, '$.acp_session') FROM task "
+                        "WHERE json_extract(item, '$.binding_id')=? AND json_extract(item, '$.acp_session') IS NOT NULL",
+                        (bid_val,),
+                    ):
+                        if isinstance(task_sid, str) and task_sid and task_sid != PROBE_SESSION and task_sid not in cur_sids:
+                            cur_sids.append(task_sid)
+                if cur_sids:
+                    enriched["acp_session_ids"] = cur_sids
             items.append(enriched)
     items.sort(key=lambda entry: float(entry.get("updated_at") or 0.0), reverse=True)
     return {"bindings": items}
@@ -993,6 +1036,12 @@ def import_bindings(payload, *, chat_store_path=None):
             if combined_threads != cur_threads and combined_threads:
                 merged["t3_thread_ids"] = combined_threads
                 changed = True
+            inc_sids = entry.get("acp_session_ids") if isinstance(entry.get("acp_session_ids"), list) else []
+            cur_sids = merged.get("acp_session_ids") if isinstance(merged.get("acp_session_ids"), list) else []
+            combined_sids = list(dict.fromkeys([s for s in [*cur_sids, *inc_sids] if isinstance(s, str) and s and s != PROBE_SESSION]))
+            if combined_sids != cur_sids and combined_sids:
+                merged["acp_session_ids"] = combined_sids
+                changed = True
             if inc_updated > cur_updated:
                 merged["updated_at"] = inc_updated
                 changed = True
@@ -1079,19 +1128,7 @@ _ensure_git_info_exclude = acp_context._ensure_git_info_exclude
 handoff_pack_path = acp_context.handoff_pack_path
 _is_tool_result_user_message = acp_context._is_tool_result_user_message
 _strip_tool_call_blocks = acp_context._strip_tool_call_blocks
-
-
-def _strip_bridge_preambles(text: str) -> str:
-    """Strip Bridge-injected preambles, tool_result tags, and text-protocol tool_call blocks."""
-    if not text:
-        return ""
-    cleaned = re.sub(r"(?is)<tool_result\b[^>]*>.*?</tool_result>", "", str(text))
-    cleaned = _strip_tool_call_blocks(cleaned)
-    cleaned = re.sub(r"(?m)^\s*\[本机工具\][^\n]*\n?", "", cleaned)
-    cleaned = re.sub(r"(?m)^\s*\[Bridge file access\][^\n]*\n?", "", cleaned)
-    cleaned = re.sub(r"(?m)^\s*cwd\s*\([^)]*\)\s*:[^\n]*\n?", "", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip()
+_strip_bridge_preambles = acp_context.sanitize_conversation_text
 
 
 def handoff_history(context, session):
@@ -3080,12 +3117,9 @@ class Agent(acp_sync.SyncMixin):
                 result, binding, task_id = self.run_tool_loop(
                     session, task_id, result, binding, cancelled, tools_cwd, tool)
                 ran_tool_loop = (task_id != prev_tid)
-            elif local_tools is not None:
+            else:
                 candidate_reply = result.get("reply_markdown") or result.get("reply") or ""
-                if (
-                    local_tools.parse_tool_calls(candidate_reply)
-                    and len(_strip_tool_call_blocks(candidate_reply).strip()) < 40
-                ):
+                if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=local_tools):
                     self._mark_internal_tool_turn_delivered(task_id)
                     follow_id = "acp-" + uuid.uuid4().hex
                     follow_message = (
@@ -3143,6 +3177,10 @@ class Agent(acp_sync.SyncMixin):
                             stored["sync_cursor"] = msgs
                         if pending_selection is not None:
                             stored.setdefault("acp_selection", pending_selection)
+                        if session and session != PROBE_SESSION and not BINDING_ID.fullmatch(session):
+                            sids = stored.get("acp_session_ids") if isinstance(stored.get("acp_session_ids"), list) else []
+                            if session not in sids:
+                                stored["acp_session_ids"] = [*sids, session]
                         server.save_conversation(db, stored)
             except (OSError, RuntimeError, sqlite3.Error) as error:
                 print(f"Unable to record ACP delivery for {task_id}: {error}", file=sys.stderr)

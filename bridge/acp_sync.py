@@ -2040,6 +2040,13 @@ class SyncMixin:
             _acp().server.save(db, item)
         try:
             text = _acp().reply_with_media(result)
+            if not _acp().CHAT_TOOL_LOOP and _acp().acp_context.is_leaked_text_tool_call(
+                text, local_tools_mod=_acp().local_tools
+            ):
+                text = (
+                    "⚠️ 本轮 Gemini 输出了已停用的文本协议 `tool_call` 代码块而未调用原生 `terminal` MCP，"
+                    "Bridge 已拦截原始 JSON。请直接重试或继续发送指令。"
+                )
             if emit:
                 emit(text)
         except BaseException:

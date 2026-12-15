@@ -130,6 +130,8 @@ def handoff_history(context, session, *, acp_mod):
         content = context[match.end():end].strip()
         if kind == "user_message":
             content = user_prompt(content)
+        if kind in {"user_message", "assistant_message"}:
+            content = sanitize_conversation_text(content)
         if kind == "file_change" and (diff := diffs.get(item_id)):
             length = len(diff.encode("utf-8"))
             if diff_bytes + length <= HANDOFF_DIFF_BYTES:
@@ -163,6 +165,7 @@ def fallback_t3_thread_history(thread_id, current_message, *, acp_mod):
                 continue
             if role == "user":
                 cleaned = user_prompt(cleaned)
+            cleaned = sanitize_conversation_text(cleaned)
             if cleaned:
                 combined.append((order, role, cleaned))
     if not combined:
@@ -463,6 +466,47 @@ def _strip_tool_call_blocks(text: str) -> str:
     cleaned = re.sub(r"(?s)<tool_call>.*?</tool_call>", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(?m)^\s*(?:TOOL_CALL|tool_call)\s*:\s*\{.*\}\s*$", "", cleaned)
     return cleaned.strip()
+
+
+_LEAKED_TOOL_CALL_RE = re.compile(
+    r"(?is)(?:`{3,4}tool_call\b|<tool_call>|(?m)^\s*(?:TOOL_CALL|tool_call)\s*:\s*\{)"
+)
+
+
+def sanitize_conversation_text(text: str) -> str:
+    """Strip Bridge control-plane preambles, tool_result tags, and text-protocol tool_call blocks."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"(?is)<tool_result\b[^>]*>.*?</tool_result>", "", str(text))
+    cleaned = _strip_tool_call_blocks(cleaned)
+    cleaned = re.sub(r"(?m)^\s*\[本机工具\][^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*\[Bridge file access\][^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*cwd\s*\([^)]*\)\s*:[^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*Read these input files with terminal\.read_file:[^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def is_leaked_text_tool_call(reply: str, *, local_tools_mod=None) -> bool:
+    """Return True when reply is a bare deprecated text-protocol tool_call with negligible prose."""
+    if not isinstance(reply, str) or not reply.strip():
+        return False
+    has_call = False
+    if local_tools_mod is not None:
+        try:
+            if local_tools_mod.parse_tool_calls(reply):
+                has_call = True
+            else:
+                detector = getattr(local_tools_mod, "detect_malformed_tool_call", None)
+                if callable(detector) and detector(reply):
+                    has_call = True
+        except Exception:  # noqa: BLE001
+            has_call = False
+    if not has_call and _LEAKED_TOOL_CALL_RE.search(reply):
+        has_call = True
+    if not has_call:
+        return False
+    return len(_strip_tool_call_blocks(reply).strip()) < 40
 
 
 def _is_internal_tool_message(message, next_message=None, *, local_tools_mod=None):

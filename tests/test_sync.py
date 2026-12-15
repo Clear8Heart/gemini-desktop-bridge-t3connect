@@ -1459,6 +1459,38 @@ class SyncRedesignTests(unittest.TestCase):
         mark_mock.assert_called_once()
         self.assertTrue(any("原生 terminal MCP" in t for t in delivered))
 
+    def test_deliver_reply_blocks_leaked_text_tool_call_at_egress(self):
+        leaked = "```tool_call\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"pwd\"}}\n```"
+        normal = (
+            "你之前看到的是旧版文本协议的示例格式，现在已经统一切换到原生 terminal MCP，不会再解析下面的示例块：\n"
+            "```tool_call\n{\"name\": \"run_command\", \"arguments\": {}}\n```"
+        )
+        emitted = []
+        with mock.patch.object(acp, "CHAT_TOOL_LOOP", False):
+            acp.Agent.deliver_reply(None, None, {"reply": leaked, "reply_markdown": leaked}, emitted.append)
+            acp.Agent.deliver_reply(None, None, {"reply": normal, "reply_markdown": normal}, emitted.append)
+        self.assertEqual(len(emitted), 2)
+        self.assertIn("已拦截原始 JSON", emitted[0])
+        self.assertNotIn("run_command", emitted[0])
+        self.assertIn("旧版文本协议的示例格式", emitted[1])
+
+    def test_cross_node_import_bindings_resolves_acp_session_natively(self):
+        bid = "gemini-" + "a" * 24
+        orig_sid = "gemini-acp-session-crossnode-11112222333344445555666677778888"
+        res = acp.import_bindings({
+            "bindings": [{
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_cross_1",
+                "robin_conversation_id": "c_cross_1",
+                "title": "跨机原生存活",
+                "acp_session_ids": [orig_sid],
+                "messages": [],
+                "updated_at": 1700000000.0,
+            }]
+        })
+        self.assertEqual(res["imported"], 1)
+        self.assertEqual(acp.session_binding(orig_sid), bid)
+
 
 if __name__ == "__main__":
     unittest.main()

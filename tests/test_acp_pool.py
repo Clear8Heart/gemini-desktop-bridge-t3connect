@@ -1279,6 +1279,33 @@ class ACPPoolTargetEnvironmentTest(unittest.TestCase):
                 self.assertEqual(router.resolve_session_node(sid, emit_notices=True), "lamac")
                 self.assertEqual(len(thoughts), 3)
 
+    def test_control_plane_rpc_and_cooldown_skip_ssh_probes(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_config(td)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            sid = "sess-control-fastpath-1"
+            store.record_sticky(acp_pool._sticky_keys_for(sid), "lamac", preferred_node="win-mac")
+            probe_calls = []
+
+            def fail_if_probed(node, **_kw):
+                probe_calls.append(node.id)
+                return {"node_id": node.id, "reachable": True, "ready": node.id == "lamac", "active_bindings": []}
+
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=fail_if_probed)
+            fake_lamac = mock.MagicMock()
+            fake_lamac.alive = True
+            router.workers["lamac"] = fake_lamac
+            router.session_nodes[sid] = "lamac"
+
+            # Control-plane RPC (allow_failover=False) returns immediately with 0 probes
+            self.assertEqual(router.resolve_session_node(sid, allow_failover=False, emit_notices=False), "lamac")
+            self.assertEqual(probe_calls, [])
+
+            # Turn-boundary RPC while preferred_node is in circuit-breaker cooldown also skips probes
+            router._degraded_until["win-mac"] = acp_pool.time.monotonic() + 60.0
+            self.assertEqual(router.resolve_session_node(sid, allow_failover=True, emit_notices=True), "lamac")
+            self.assertEqual(probe_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
