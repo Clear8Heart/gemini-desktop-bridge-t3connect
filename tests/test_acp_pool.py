@@ -983,6 +983,61 @@ class ACPPoolTargetEnvironmentTest(unittest.TestCase):
             )
             self.assertEqual(prepared["params"].get("cwd"), "/Users/dee/work/demo")
 
+    def test_pool_hot_reload_state_roundtrip_and_idle_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store)
+            router.init_request = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
+            router.session_nodes["s1"] = "win-mac"
+            router.session_bindings["s1"] = "gemini-" + "a" * 24
+            router.session_preferred_nodes["s1"] = "win-mac"
+            router.session_init_params["s1"] = {"cwd": "/tmp/demo"}
+            router.session_non_env_configs["s1"] = {"model": "gem-pro"}
+            router.session_synced_workers["s1"] = {"win-mac"}
+            router._last_base_config_options = [{"id": "model", "type": "select", "currentValue": "gem-pro", "options": []}]
+
+            # Idle gate checks
+            self.assertTrue(router.is_idle())
+            router._active_guarded_tasks = 1
+            self.assertFalse(router.is_idle())
+            router._active_guarded_tasks = 0
+            router.inflight_prompts[42] = ("win-mac", "s1", None)
+            self.assertFalse(router.is_idle())
+            router.inflight_prompts.clear()
+            self.assertTrue(router.is_idle())
+
+            # Save & load hot state roundtrip + file cleanup
+            state_path = acp_pool._save_pool_hot_state(router, '{"jsonrpc":"2.0","id":2,"method":"session/list"}\n', b"rem")
+            self.assertTrue(Path(state_path).exists())
+            os.environ[acp_pool.POOL_HOT_STATE_ENV] = state_path
+            loaded = acp_pool._load_pool_hot_state()
+            self.assertFalse(Path(state_path).exists())
+            self.assertEqual(loaded["pending_line"], '{"jsonrpc":"2.0","id":2,"method":"session/list"}\n')
+
+            restored = acp_pool.ACPPoolRouter(cfg, state_store=store)
+            restored.import_hot_state(loaded["router"])
+            self.assertEqual(restored.init_request["method"], "initialize")
+            self.assertEqual(restored.session_nodes["s1"], "win-mac")
+            self.assertEqual(restored.session_preferred_nodes["s1"], "win-mac")
+            self.assertEqual(restored.session_init_params["s1"]["cwd"], "/tmp/demo")
+            self.assertEqual(restored.session_non_env_configs["s1"]["model"], "gem-pro")
+            # Workers are freshly spawned after execv, so synced set must be cleared
+            self.assertEqual(restored.session_synced_workers, {})
+
+            # Syntax gate rejects broken py/json and accepts valid files
+            good_py = Path(folder) / "good.py"
+            good_py.write_text("x = 1\n", encoding="utf-8")
+            good_json = Path(folder) / "pool.json"
+            good_json.write_text('{"nodes":[]}\n', encoding="utf-8")
+            self.assertTrue(acp_pool._pool_hot_reload_syntax_ok([good_py, good_json]))
+            bad_py = Path(folder) / "bad.py"
+            bad_py.write_text("def broken(:\n", encoding="utf-8")
+            self.assertFalse(acp_pool._pool_hot_reload_syntax_ok([good_py, bad_py]))
+            bad_json = Path(folder) / "bad.json"
+            bad_json.write_text("{broken", encoding="utf-8")
+            self.assertFalse(acp_pool._pool_hot_reload_syntax_ok([good_py, bad_json]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@ Routes ACP sessions across multiple Macs signed into the same Gemini account
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -90,6 +92,8 @@ _LOG_LOCK = threading.Lock()
 _POOL_LOG_MAX_BYTES = 2 * 1024 * 1024
 _ACTIVE_ROUTER = None
 _UNSET = object()
+POOL_HOT_RELOAD_ENV = "GEMINI_BRIDGE_POOL_HOT_RELOAD"
+POOL_HOT_STATE_ENV = "GEMINI_BRIDGE_POOL_HOT_STATE_FILE"
 ENV_CONFIG_ID = "environment"
 ENV_AUTO_VALUE = "auto"
 ENV_COMMAND = {
@@ -1379,6 +1383,7 @@ class ACPPoolRouter:
         self.inflight_failover_meta: dict = {}  # request_id -> {request, session_id, node_id, binding_id, tried_nodes, submitted_progress}
         self._last_lease_refresh: dict[str, float] = {}
         self.pending_server_requests: dict = {}  # server_req_id -> node_id
+        self._active_guarded_tasks: int = 0
         self._session_locks: dict[str, threading.Lock] = {}
         self._probe_failures: dict[str, int] = {}
         self._degraded_until: dict[str, float] = {}
@@ -2976,30 +2981,132 @@ class ACPPoolRouter:
         threading.Thread(target=self._run_guarded, args=(req_id, route_session_request), daemon=True).start()
 
     def _run_guarded(self, req_id, work) -> None:
+        with self.lock:
+            self._active_guarded_tasks += 1
         try:
             work()
         except Exception as error:  # noqa: BLE001
             if req_id is not None:
                 _send_error(req_id, str(error))
+        finally:
+            with self.lock:
+                self._active_guarded_tasks = max(0, self._active_guarded_tasks - 1)
+
+    def is_idle(self) -> bool:
+        with self.lock:
+            return (
+                self._active_guarded_tasks == 0
+                and not self.inflight_prompts
+                and not self.inflight_goal_meta
+                and not self.inflight_failover_meta
+                and not self.pending_server_requests
+                and not self._pending_config_sessions
+            )
+
+    def export_hot_state(self) -> dict:
+        with self.lock:
+            return {
+                "init_request": self.init_request,
+                "session_nodes": dict(self.session_nodes),
+                "session_bindings": dict(self.session_bindings),
+                "session_failover_aliases": dict(self.session_failover_aliases),
+                "session_preferred_nodes": dict(self.session_preferred_nodes),
+                "session_config_options": {
+                    k: [dict(o) if isinstance(o, dict) else o for o in v]
+                    for k, v in self.session_config_options.items()
+                },
+                "last_base_config_options": [
+                    dict(o) if isinstance(o, dict) else o for o in self._last_base_config_options
+                ],
+                "session_init_params": {k: dict(v) for k, v in self.session_init_params.items()},
+                "session_non_env_configs": {k: dict(v) for k, v in self.session_non_env_configs.items()},
+            }
+
+    def import_hot_state(self, state: dict | None) -> None:
+        if not isinstance(state, dict):
+            return
+        with self.lock:
+            if isinstance(state.get("init_request"), dict):
+                self.init_request = state["init_request"]
+            if isinstance(state.get("session_nodes"), dict):
+                self.session_nodes.update({str(k): str(v) for k, v in state["session_nodes"].items() if k and v})
+            if isinstance(state.get("session_bindings"), dict):
+                self.session_bindings.update({str(k): str(v) for k, v in state["session_bindings"].items() if k and v})
+            if isinstance(state.get("session_failover_aliases"), dict):
+                self.session_failover_aliases.update(
+                    {str(k): str(v) for k, v in state["session_failover_aliases"].items() if k and v}
+                )
+            if isinstance(state.get("session_preferred_nodes"), dict):
+                self.session_preferred_nodes.update(
+                    {str(k): (str(v) if v is not None else None) for k, v in state["session_preferred_nodes"].items() if k}
+                )
+            if isinstance(state.get("session_config_options"), dict):
+                for k, v in state["session_config_options"].items():
+                    if k and isinstance(v, list):
+                        self.session_config_options[str(k)] = [dict(o) if isinstance(o, dict) else o for o in v]
+            if isinstance(state.get("last_base_config_options"), list):
+                self._last_base_config_options = [
+                    dict(o) if isinstance(o, dict) else o for o in state["last_base_config_options"]
+                ]
+            if isinstance(state.get("session_init_params"), dict):
+                for k, v in state["session_init_params"].items():
+                    if k and isinstance(v, dict):
+                        self.session_init_params[str(k)] = dict(v)
+            if isinstance(state.get("session_non_env_configs"), dict):
+                for k, v in state["session_non_env_configs"].items():
+                    if k and isinstance(v, dict):
+                        self.session_non_env_configs[str(k)] = {str(ck): str(cv) for ck, cv in v.items() if ck and isinstance(cv, str)}
+            # Workers are freshly spawned after execv, so replay cached model/config state on next turn.
+            self.session_synced_workers.clear()
+
+    def _dispatch_raw_line(self, raw_line: str) -> None:
+        line = raw_line.strip()
+        if not line:
+            return
+        try:
+            request = json.loads(line)
+        except ValueError:
+            _send_error(None, "Parse error", -32700)
+            return
+        self.handle_request(request)
 
     def run_stdio(self) -> int:
         global _ACTIVE_ROUTER
         _ACTIVE_ROUTER = self
-        source = getattr(sys.stdin, "buffer", sys.stdin)
+        watch_paths = _pool_hot_reload_watch_paths()
+        watch_baseline = _pool_hot_reload_snapshot(watch_paths)
+        hot_state = _load_pool_hot_state()
+        initial_remainder = b""
+        if isinstance(hot_state, dict):
+            self.import_hot_state(hot_state.get("router"))
+            rem_b64 = hot_state.get("remainder_b64") or ""
+            if rem_b64:
+                with contextlib.suppress(ValueError):
+                    initial_remainder = base64.b64decode(rem_b64)
+            pending_line = hot_state.get("pending_line")
+            if isinstance(pending_line, str) and pending_line:
+                self._dispatch_raw_line(pending_line)
+        reader = acp._StdinLineReader(initial_bytes=initial_remainder)
         try:
-            for raw_line in source:
-                if isinstance(raw_line, bytes):
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                else:
-                    line = raw_line.strip()
+            while True:
+                line = reader.readline()
                 if not line:
-                    continue
-                try:
-                    request = json.loads(line)
-                except ValueError:
-                    _send_error(None, "Parse error", -32700)
-                    continue
-                self.handle_request(request)
+                    break
+                if (
+                    _pool_hot_reload_changed(watch_paths, watch_baseline)
+                    and self.is_idle()
+                    and _pool_hot_reload_syntax_ok(watch_paths)
+                ):
+                    try:
+                        state_path = _save_pool_hot_state(self, line, bytes(reader.buf))
+                        os.environ[POOL_HOT_STATE_ENV] = state_path
+                        _pool_log(f"hot-reload execv pid={os.getpid()}")
+                        self.shutdown()
+                        _pool_execv_self()
+                    except OSError as err:
+                        _pool_log(f"hot-reload failed: {err}")
+                        os.environ.pop(POOL_HOT_STATE_ENV, None)
+                self._dispatch_raw_line(line)
         finally:
             self.shutdown()
         return 0
@@ -3010,6 +3117,89 @@ class ACPPoolRouter:
             self.workers.clear()
         for worker in workers:
             worker.terminate()
+
+
+def _pool_hot_reload_watch_paths() -> list[Path]:
+    here = Path(__file__).resolve()
+    candidates = [here, here.parent / "remote_acp.py", here.parent / "pool.json"]
+    seen: set[str] = set()
+    paths: list[Path] = []
+    for p in candidates:
+        sp = str(p)
+        if sp not in seen and p.exists():
+            seen.add(sp)
+            paths.append(p)
+    return paths
+
+
+def _pool_hot_reload_snapshot(paths: list[Path]) -> dict[str, tuple[int, int] | None]:
+    snap: dict[str, tuple[int, int] | None] = {}
+    for p in paths:
+        try:
+            st = p.stat()
+            snap[str(p)] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            snap[str(p)] = None
+    return snap
+
+
+def _pool_hot_reload_changed(paths: list[Path], baseline: dict[str, tuple[int, int] | None]) -> bool:
+    if os.environ.get(POOL_HOT_RELOAD_ENV) == "0" or os.environ.get(acp.HOT_RELOAD_ENV) == "0":
+        return False
+    return _pool_hot_reload_snapshot(paths) != baseline
+
+
+def _pool_hot_reload_syntax_ok(paths: list[Path]) -> bool:
+    for p in paths:
+        try:
+            source = p.read_text(encoding="utf-8")
+            if p.suffix == ".py":
+                compile(source, str(p), "exec")
+            elif p.suffix == ".json":
+                json.loads(source)
+        except (OSError, SyntaxError, ValueError) as err:
+            _pool_log(f"hot-reload skipped due to invalid {p.name}: {err}")
+            return False
+    return True
+
+
+def _save_pool_hot_state(router: ACPPoolRouter, pending_line: str, remainder_bytes: bytes) -> str:
+    payload = {
+        "router": router.export_hot_state(),
+        "pending_line": pending_line,
+        "remainder_b64": base64.b64encode(remainder_bytes).decode("ascii") if remainder_bytes else "",
+    }
+    fd, path = tempfile.mkstemp(prefix="gemini-acp-pool-hot-", suffix=".json")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return path
+
+
+def _load_pool_hot_state() -> dict | None:
+    path = os.environ.pop(POOL_HOT_STATE_ENV, None)
+    if not path:
+        return None
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+        return json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _pool_execv_self() -> None:
+    sys.stdout.flush()
+    sys.stderr.flush()
+    script = str(Path(__file__).resolve())
+    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
 
 
 def build_parser() -> argparse.ArgumentParser:
