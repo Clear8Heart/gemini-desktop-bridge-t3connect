@@ -20,6 +20,12 @@ import {
   handleT3BridgeToolCall,
   isT3BridgeTool,
 } from './t3_mcp_bridge.mjs'
+import {
+  appendEgoBridgeTools,
+  handleEgoBridgeToolCall,
+  isEgoBridgeTool,
+  parseStartProcessEgoCommand,
+} from './ego_mcp_bridge.mjs'
 
 const IS_WIN = process.platform === 'win32'
 const NODE = process.execPath
@@ -32,7 +38,8 @@ const TASK_GUARD_INSTRUCTIONS =
   + 'template for the bundled `task` tool in this same terminal MCP (e.g. task(task="sh.exec", body="<UTF-8 base64>") '
   + 'or registered task IDs).'
   + ' Also bundles live T3 Code thread & environment tools (t3_thread_read, t3_thread_send, t3_thread_list, '
-  + 't3_thread_wait, t3_environment_links, t3_tool_search, t3_tool_call) directly in this same MCP server.'
+  + 't3_thread_wait, t3_environment_links, t3_tool_search, t3_tool_call) and multi-host Ego Lite browser '
+  + 'tools (ego_status, ego_run, ego_guide across deemac, lamac, and win-mac) directly in this same MCP server.'
 
 const INSTRUCTIONS = (IS_WIN
   ? 'Runs on the user\'s Windows PC outside Gemini\'s sandbox, with their real user environment '
@@ -113,7 +120,7 @@ function loadUnixEnv() {
   })
 }
 
-function loadShellEnv() {
+export function loadShellEnv() {
   cachedEnv ??= IS_WIN ? loadWindowsEnv() : loadUnixEnv()
   return cachedEnv
 }
@@ -163,18 +170,33 @@ export function createBridgeServer() {
   )
   server.setRequestHandler(ListToolsRequestSchema, async request => {
     const result = await (await getClient()).listTools(request.params)
-    return appendT3BridgeTools(appendTaskTool(result))
+    return appendEgoBridgeTools(appendT3BridgeTools(appendTaskTool(result)))
   })
   server.setRequestHandler(CallToolRequestSchema, async request => {
     const params = request.params || {}
     if (isT3BridgeTool(params.name)) {
       return handleT3BridgeToolCall(params.name, params.arguments)
     }
+    if (isEgoBridgeTool(params.name)) {
+      const env = await loadShellEnv()
+      return handleEgoBridgeToolCall(params.name, params.arguments, { env })
+    }
     if (params.name === 'task') {
       const env = await loadShellEnv()
       return handleTaskToolCall(params.arguments, { env })
     }
     if (params.name === 'start_process') {
+      const fallbackEgo = parseStartProcessEgoCommand(params.arguments?.command)
+      if (fallbackEgo) {
+        if (fallbackEgo.error) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: `EgoRefused: ${fallbackEgo.error}` }],
+          }
+        }
+        const env = await loadShellEnv()
+        return handleEgoBridgeToolCall(fallbackEgo.tool, fallbackEgo.args, { env })
+      }
       const fallbackTask = parseStartProcessTaskCommand(params.arguments?.command)
       if (fallbackTask) {
         if (fallbackTask.error) {

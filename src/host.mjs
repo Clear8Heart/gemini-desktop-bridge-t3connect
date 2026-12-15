@@ -7,7 +7,8 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { closeBridge, createBridgeServer, warmBridge } from './bridge.mjs'
+import { closeBridge, createBridgeServer, loadShellEnv, warmBridge } from './bridge.mjs'
+import { createEgoMcpServer } from './ego_mcp_bridge.mjs'
 import { createT3McpServer } from './t3_mcp_bridge.mjs'
 
 const IS_WIN = process.platform === 'win32'
@@ -92,7 +93,7 @@ const http = createServer(async (request, response) => {
     return void response.writeHead(400).end()
   }
   if (pathname === '/health') {
-    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true,"routes":["/mcp/terminal","/mcp/t3"]}')
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true,"routes":["/mcp/terminal","/mcp/t3","/mcp/ego"]}')
     return
   }
   let route = null
@@ -113,6 +114,14 @@ const http = createServer(async (request, response) => {
     if (pathToken.includes('/')) return void response.writeHead(404).end()
     route = 't3'
     authed = authorizedPathToken(request, pathToken)
+  } else if (pathname === '/mcp/ego') {
+    route = 'ego'
+    authed = authorizedHeader(request)
+  } else if (pathname.startsWith('/mcp/ego/')) {
+    const pathToken = pathname.slice('/mcp/ego/'.length)
+    if (pathToken.includes('/')) return void response.writeHead(404).end()
+    route = 'ego'
+    authed = authorizedPathToken(request, pathToken)
   } else {
     return void response.writeHead(404).end()
   }
@@ -122,9 +131,13 @@ const http = createServer(async (request, response) => {
     return void response.writeHead(405, { Allow: 'POST, DELETE' }).end()
   }
 
-  // Stateless HTTP wrapper around either the long-lived Desktop Commander child
-  // or the dynamic T3 Code MCP bridge (reading t3-acp-mcp.json on each call).
-  const server = route === 't3' ? createT3McpServer() : createBridgeServer()
+  // Stateless HTTP wrapper around the long-lived Desktop Commander child,
+  // the dynamic T3 Code MCP bridge, or the multi-host Ego Lite MCP bridge.
+  const server = route === 't3'
+    ? createT3McpServer()
+    : route === 'ego'
+      ? createEgoMcpServer({ envProvider: loadShellEnv })
+      : createBridgeServer()
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
   response.on('close', () => { transport.close(); server.close() })
   try {

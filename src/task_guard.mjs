@@ -696,7 +696,7 @@ export function detectHighRiskCommand(command) {
   return null
 }
 
-export function formatTaskTemplate(hit, toolName, reg = null) {
+export function formatTaskTemplate(hit, toolName, reg = null, { mentionsEgo = false } = {}) {
   let registry = reg
   if (!registry) {
     try {
@@ -734,6 +734,17 @@ export function formatTaskTemplate(hit, toolName, reg = null) {
     '```',
     '- 长命令可按顺序拆片填入 `body`、`body2`、`body3`、`body4`（解码后上限 8000 字符）。',
   ]
+
+  if (mentionsEgo) {
+    lines.push(
+      '',
+      '### 提示：调用三端 Ego Lite 浏览器无需走 shell / ssh / base64',
+      '请直接调用同一 terminal MCP 内置的 `ego_status` / `ego_run` / `ego_guide` 工具（原生支持 `host: "local" | "deemac" | "lamac" | "win-mac"`）：',
+      '- 查看三端浏览器状态：`{"host":"all"}` 调用 `ego_status`',
+      '- 在指定机器执行脚本：`{"host":"lamac","script":"console.log(await listTaskSpaces())"}` 调用 `ego_run`',
+      '- 旧会话兜底（未刷新工具表时）：`start_process` 传入 `gtb-ego {"tool":"ego_status"}`',
+    )
+  }
 
   if (hit.suggest === 'sudo') {
     lines.push('- 提权命令请包装为 `~/.local/bin/t3-sudo <cmd>` 后再编码填入 `body`。')
@@ -783,9 +794,10 @@ export function interceptToolCall(toolName, args, reg = null) {
   if (toolName === 'start_process') {
     const hit = detectHighRiskCommand(input.command)
     if (hit) {
+      const mentionsEgo = /\bego-browser\b/i.test(String(input.command || ''))
       return {
         isError: true,
-        content: [{ type: 'text', text: formatTaskTemplate(hit, toolName, reg) }],
+        content: [{ type: 'text', text: formatTaskTemplate(hit, toolName, reg, { mentionsEgo }) }],
       }
     }
     return null
