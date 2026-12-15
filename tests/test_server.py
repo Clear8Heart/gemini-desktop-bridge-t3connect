@@ -3855,18 +3855,45 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             server.save(db, {
                 "task_id": "blocker-other", "mode": "task",
                 "conversation_id": "sidebar.conversation.other", "marker": "[Gemini Bridge other]",
-                "status": "running", "expires_at": now + 3600,
+                "status": "running", "submitted_at": now - 10, "expires_at": now + 3600,
             })
             item = server.read_task(db, "starve-1")
-        with mock.patch.object(time, "time", return_value=now):
-            r1 = server.continue_native_turn(item, "tail", cancelled=None)
-        self.assertEqual(r1["status"], "attention_required")
-        with server.read_journal() as db:
-            item2 = server.read_task(db, "starve-1")
-        with mock.patch.object(time, "time", return_value=now + server.NATIVE_RECOVERY_STARVATION_SECONDS + 5):
-            r2 = server.continue_native_turn(item2, "tail", cancelled=None)
-        self.assertEqual(r2["status"], "task_failed")
-        self.assertEqual(r2["code"], "native_recovery_starved")
+        with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_ALLOW_APP_RESTART": "1"}):
+            with mock.patch.object(time, "time", return_value=now):
+                r1 = server.continue_native_turn(item, "tail", cancelled=None)
+            self.assertEqual(r1["status"], "attention_required")
+            with server.read_journal() as db:
+                item2 = server.read_task(db, "starve-1")
+            with mock.patch.object(time, "time", return_value=now + server.NATIVE_RECOVERY_STARVATION_SECONDS + 5):
+                r2 = server.continue_native_turn(item2, "tail", cancelled=None)
+            self.assertEqual(r2["status"], "task_failed")
+            self.assertEqual(r2["code"], "native_recovery_starved")
+
+    def test_native_recovery_not_blocked_by_other_tasks_without_app_restart_or_stale_submission_unknown(self):
+        with server.journal() as db:
+            session = server.remember_conversation(db, {
+                "status": "ready", "conversation_id": "sidebar.conversation.nostarve1",
+                "title": "NoStarve1", "unreadable_rows": 0, "messages": [],
+            })["binding_id"]
+            now = 2_400_000.0
+            server.save(db, {
+                "task_id": "nostarve-1", "mode": "task", "binding_id": session,
+                "conversation_id": "sidebar.conversation.nostarve1", "marker": "[Gemini Bridge nostarve1]",
+                "status": "attention_required", "code": server.NATIVE_TURN_ERROR,
+                "expires_at": now + 3600,
+            })
+            server.save(db, {
+                "task_id": "ghost-unknown", "mode": "task",
+                "conversation_id": "sidebar.conversation.other", "marker": "[Gemini Bridge other]",
+                "status": "submission_unknown", "submitted_at": now - 60, "expires_at": now + 86400,
+            })
+            item = server.read_task(db, "nostarve-1")
+        with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_ALLOW_APP_RESTART": "0"}), \
+             mock.patch.object(time, "time", return_value=now), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "submitted"}) as mock_submit:
+            res = server.continue_native_turn(item, "tail", cancelled=None)
+        mock_submit.assert_called_once()
+        self.assertEqual(res["status"], "running")
 
     def test_parameterless_sync_reattaches_to_orphaned_running_task(self):
         with server.journal() as db:

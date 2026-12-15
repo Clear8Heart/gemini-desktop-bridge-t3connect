@@ -1597,13 +1597,13 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
                                 detail=f"Gemini still shows an error after {recovery_attempts} recovery attempts.")
                     save(db, item)
                     return expose(item)
-                if db.execute(
+                restart_native_recovery = os.environ.get("GEMINI_BRIDGE_ALLOW_APP_RESTART") == "1"
+                if restart_native_recovery and db.execute(
                     "SELECT 1 FROM task WHERE id != ? AND json_extract(item, '$.expires_at') > ? "
-                    "AND json_extract(item, '$.status') IN "
-                    "('running', 'submission_unknown', 'result_unavailable', 'conversation_not_found', 'attention_required') "
-                    "AND NOT (json_extract(item, '$.status') = 'attention_required' "
-                    "AND coalesce(json_extract(item, '$.code'), '') = ?) LIMIT 1",
-                    (task_id, time.time(), NATIVE_TURN_ERROR),
+                    "AND json_extract(item, '$.status') = 'running' "
+                    "AND (coalesce(json_extract(item, '$.updated_at'), json_extract(item, '$.submitted_at'), 0) = 0 "
+                    "OR coalesce(json_extract(item, '$.updated_at'), json_extract(item, '$.submitted_at'), 0) > ?) LIMIT 1",
+                    (task_id, time.time(), time.time() - 900),
                 ).fetchone():
                     now = time.time()
                     starved_since = item.setdefault("native_recovery_starved_since", now)
@@ -1649,7 +1649,7 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
                 "submit", NATIVE_RECOVERY_SECONDS, cancelled=cancelled,
                 mode="task", conversationID=item["conversation_id"], conversationTitle=title,
                 message=recovery_message, files=[], marker=marker, recoveryAfter=recovery_tail,
-                restartNativeRecovery=(os.environ.get("GEMINI_BRIDGE_ALLOW_APP_RESTART") == "1"), **options,
+                restartNativeRecovery=restart_native_recovery, **options,
             )
             with journal(wait_seconds=4) as db:
                 current = read_task(db, task_id)
