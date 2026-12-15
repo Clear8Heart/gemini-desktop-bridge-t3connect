@@ -223,6 +223,46 @@ def conversation_binding_id(native_id):
     return "gemini-" + hashlib.sha256(native_id.encode()).hexdigest()[:24]
 
 
+def _alnum_chars(text):
+    return "".join(ch for ch in (text or "") if ch.isalnum())
+
+
+def is_truncated_markdown(markdown, plain):
+    """Return True when markdown drops a material portion/tail of its plain text."""
+    plain_alnum = _alnum_chars(plain)
+    if not plain_alnum:
+        return False
+    md_alnum = _alnum_chars(markdown)
+    if not md_alnum:
+        return True
+    if len(plain_alnum) < 40:
+        return False
+    if len(md_alnum) < int(len(plain_alnum) * 0.92):
+        return True
+    if len(plain_alnum) >= 80 and len(md_alnum) + 20 < len(plain_alnum):
+        tail_anchor = plain_alnum[-12:]
+        if tail_anchor not in md_alnum[-120:]:
+            return True
+    return False
+
+
+def prefer_complete_markdown(markdown, plain):
+    """Return markdown when complete relative to plain text, else fall back to plain."""
+    clean_plain = re.sub(r"[\ufffc\u2060]", "", plain or "").strip() if isinstance(plain, str) else ""
+    clean_md = markdown.strip() if isinstance(markdown, str) else ""
+    if not clean_md:
+        return clean_plain
+    if clean_plain and is_truncated_markdown(clean_md, clean_plain):
+        return clean_plain
+    return clean_md
+
+
+def best_message_text(message):
+    if not isinstance(message, dict):
+        return ""
+    return prefer_complete_markdown(message.get("markdown"), message.get("text") or "")
+
+
 def visible_messages(snapshot):
     messages = []
     for message in snapshot["messages"]:
@@ -234,9 +274,10 @@ def visible_messages(snapshot):
         if text:
             item = {"role": message["role"], "text": text}
             if item["role"] == "assistant" and message.get("markdown"):
-                item["markdown"] = message["markdown"]
-                if message.get("markdown_source") == "copy":
-                    item["markdown_source"] = "copy"
+                if not is_truncated_markdown(message["markdown"], text):
+                    item["markdown"] = message["markdown"]
+                    if message.get("markdown_source") == "copy":
+                        item["markdown_source"] = "copy"
             messages.append(item)
     return messages
 

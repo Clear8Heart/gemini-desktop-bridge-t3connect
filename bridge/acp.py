@@ -273,7 +273,7 @@ def media_markdown(media):
 
 
 def reply_with_media(result):
-    text = result.get("reply_markdown", result["reply"])
+    text = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply", ""))
     extra = media_markdown(result.get("media"))
     return f"{text}\n\n{extra}" if extra else text
 
@@ -3042,7 +3042,7 @@ class Agent(acp_sync.SyncMixin):
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
             ran_tool_loop = False
-            candidate_reply = result.get("reply_markdown") or result.get("reply") or ""
+            candidate_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply") or "")
             if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=local_tools):
                 self._mark_internal_tool_turn_delivered(task_id)
                 follow_id = "acp-" + uuid.uuid4().hex
@@ -3063,7 +3063,7 @@ class Agent(acp_sync.SyncMixin):
                     task_id = follow_id
                     binding = binding or result.get("binding_id")
                     ran_tool_loop = True
-            raw_reply = result.get("reply_markdown", result.get("reply", ""))
+            raw_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply", ""))
             with self.state_lock:
                 turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""
             with server.journal(wait_seconds=8) as db:

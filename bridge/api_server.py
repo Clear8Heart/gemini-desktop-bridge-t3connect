@@ -24,6 +24,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+try:
+    from journal_store import prefer_complete_markdown
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from journal_store import prefer_complete_markdown
+
 SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Gemini Desktop Bridge"
 DEFAULT_SOCK = SUPPORT_DIR / "bridge.sock"
 DEFAULT_KEY_FILE = SUPPORT_DIR / "api-key.json"
@@ -638,7 +644,7 @@ class GeminiApiHandler(BaseHTTPRequestHandler):
     ) -> tuple[str, str, str | None]:
         submission = submission or {}
         if submission.get("status") == "completed":
-            text = submission.get("reply_markdown") or submission.get("reply") or ""
+            text = prefer_complete_markdown(submission.get("reply_markdown"), submission.get("reply") or "")
             if on_delta is not None and text:
                 on_delta(text)
             return "completed", text, cid
@@ -736,7 +742,7 @@ class GeminiApiHandler(BaseHTTPRequestHandler):
                     if user_key:
                         self.state.sessions.set(user_key, cid)
                     ensure_watch_registered(cid)
-                text = res.get("reply_markdown") or res.get("reply") or ""
+                text = prefer_complete_markdown(res.get("reply_markdown"), res.get("reply") or "")
                 if text and len(text) > len(emitted) and text.startswith(emitted):
                     delta = text[len(emitted):]
                     emitted = text
@@ -748,7 +754,7 @@ class GeminiApiHandler(BaseHTTPRequestHandler):
                     last_beat = time.time()
 
                 if status == "completed":
-                    final_text = res.get("reply_markdown") or res.get("reply") or emitted
+                    final_text = prefer_complete_markdown(res.get("reply_markdown"), res.get("reply") or "") or emitted
                     if final_text.startswith(emitted) and len(final_text) > len(emitted) and on_delta is not None:
                         on_delta(final_text[len(emitted):])
                         emitted = final_text

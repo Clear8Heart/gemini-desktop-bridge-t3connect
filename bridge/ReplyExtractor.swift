@@ -109,8 +109,13 @@ extension Gemini {
             if role == "AXStaticText" && isGeminiTransientStatusText(text) {
                 return nil
             }
-            let markdown = role == "AXStaticText" && !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? description : text
+            let markdown: String
+            if role == "AXStaticText",
+               let complete = MarkdownReply.preferCompleteMarkdown(description, plain: text) {
+                markdown = complete
+            } else {
+                markdown = text
+            }
             return (text, markdown)
         }
         let rawText = fragments.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -149,15 +154,19 @@ extension Gemini {
         let plain = board.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard expected.map({ matchesExpected(plain, expected: $0) }) != false,
               board.changeCount == change else { return nil }
+        let referencePlain = plain.count >= (text ?? "").count ? plain : (text ?? plain)
         let html = board.string(forType: .html).flatMap(MarkdownReply.fromHTML).flatMap { formatted in
             if let expected, !matchesExpected(formatted.markdown ?? "", expected: expected) {
                 return nil as (markdown: String?, mediaURLs: [String])?
             }
-            return formatted
+            let checkedMarkdown = MarkdownReply.preferCompleteMarkdown(formatted.markdown, plain: referencePlain)
+            return (markdown: checkedMarkdown, mediaURLs: formatted.mediaURLs)
         }
         guard board.changeCount == change, expected.flatMap({ $0.isEmpty ? nil : $0 }) != nil || html != nil,
               !plain.isEmpty || !(html?.mediaURLs ?? []).isEmpty else { return nil }
-        let fallbackMarkdown: String? = (html?.markdown == nil && !plain.isEmpty && plain != (text ?? "")) ? plain : nil
+        let fallbackMarkdown: String? = (html?.markdown == nil && !plain.isEmpty && plain != (text ?? ""))
+            ? MarkdownReply.preferCompleteMarkdown(plain, plain: referencePlain)
+            : nil
         return (plain, html?.markdown ?? fallbackMarkdown, html?.mediaURLs ?? [])
     }
 
@@ -343,7 +352,8 @@ extension Gemini {
             return turnFailure(in: [], replyText: text, title: label(main))
         }
         var completed: [String: Any] = ["status": "completed", "reply": text, "window_title": label(main)]
-        if let markdown = copied?.markdown ?? reply?.markdown, !markdown.isEmpty, markdown != text {
+        if let markdown = MarkdownReply.preferCompleteMarkdown(copied?.markdown ?? reply?.markdown, plain: text),
+           markdown != text {
             completed["reply_markdown"] = markdown
         }
         recordReplyMedia(mediaURLs, conversationID: conversationID, in: main, result: &completed)
@@ -844,7 +854,10 @@ extension Gemini {
                 if !cleanText.isEmpty {
                     result["status"] = "completed"
                     result["reply"] = cleanText
-                    if !reply.markdown.isEmpty, reply.markdown != cleanText { result["reply_markdown"] = reply.markdown }
+                    if let completeMarkdown = MarkdownReply.preferCompleteMarkdown(reply.markdown, plain: cleanText),
+                       completeMarkdown != cleanText {
+                        result["reply_markdown"] = completeMarkdown
+                    }
                     recordReplyMedia(reply.mediaURLs, conversationID: selected, in: main, result: &result)
                 } else {
                     result = [

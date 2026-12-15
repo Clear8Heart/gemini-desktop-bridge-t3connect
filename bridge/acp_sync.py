@@ -556,7 +556,7 @@ class SyncMixin:
                 return empty_message
             reply = "\n\n".join(
                 f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                + m.get("markdown", m["text"])
+                + _acp().server.best_message_text(m)
                 for m in delta
             )
             if emit and reply:
@@ -1262,7 +1262,7 @@ class SyncMixin:
                         used_gap_tail = bool(delta)
                     reply = "\n\n".join(
                         f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                        + m.get("markdown", m["text"])
+                        + _acp().server.best_message_text(m)
                         for m in delta
                     )
                     if emit and reply:
@@ -1556,7 +1556,7 @@ class SyncMixin:
                 used_gap_tail = bool(delta)
             reply = "\n\n".join(
                 f"**{'Gemini' if message['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                + message.get("markdown", message["text"])
+                + _acp().server.best_message_text(message)
                 for message in delta
             )
             if emit and reply:
@@ -1739,7 +1739,7 @@ class SyncMixin:
             return "\n".join(lines)
         for msg in tail:
             role = "Gemini" if msg.get("role") == "assistant" else "用户"
-            body = msg.get("markdown") or msg.get("text") or ""
+            body = _acp().server.best_message_text(msg)
             lines.append(f"\n**{role}**\n\n{body}")
         return "\n".join(lines)
 

@@ -793,6 +793,40 @@ enum MarkdownReply {
         text.replacingOccurrences(of: "\u{FFFC}", with: "").replacingOccurrences(of: "\u{2060}", with: "")
     }
 
+    static func alnumScalars(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.lazy.filter { CharacterSet.alphanumerics.contains($0) }))
+    }
+
+    static func isTruncatedMarkdown(_ markdown: String, comparedTo plain: String) -> Bool {
+        let plainAlnum = alnumScalars(plain)
+        let mdAlnum = alnumScalars(markdown)
+        if plainAlnum.isEmpty { return false }
+        if mdAlnum.isEmpty { return true }
+        if plainAlnum.count < 40 { return false }
+        if mdAlnum.count < Int(Double(plainAlnum.count) * 0.92) {
+            return true
+        }
+        if plainAlnum.count >= 80 && mdAlnum.count + 20 < plainAlnum.count {
+            let tailAnchor = String(plainAlnum.suffix(12))
+            let mdTail = String(mdAlnum.suffix(120))
+            if !mdTail.contains(tailAnchor) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func preferCompleteMarkdown(_ markdown: String?, plain: String) -> String? {
+        guard let markdown = markdown?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !markdown.isEmpty else { return nil }
+        let cleanPlain = cleanAX(plain).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPlain.isEmpty else { return markdown }
+        if isTruncatedMarkdown(markdown, comparedTo: cleanPlain) {
+            return nil
+        }
+        return markdown
+    }
+
     static func fromHTML(_ html: String) -> (markdown: String?, mediaURLs: [String])? {
         guard let document = try? XMLDocument(xmlString: html, options: [.documentTidyHTML, .nodeLoadExternalEntitiesNever]),
               let body = try? document.nodes(forXPath: "//*[local-name()='body']").first else { return nil }

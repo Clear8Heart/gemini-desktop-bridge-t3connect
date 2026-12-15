@@ -749,7 +749,7 @@ def save(db, item):
             and not item.get("conversation_updated")):
         prompt = item.get("prompt_text") or item.get("acp_first_prompt")
         reply = {"role": "assistant", "text": item["reply"]}
-        if item.get("reply_markdown"):
+        if item.get("reply_markdown") and not is_truncated_markdown(item["reply_markdown"], item["reply"]):
             reply["markdown"] = item["reply_markdown"]
         stored = binding(db, item["binding_id"])
         messages = stored["messages"]
@@ -784,7 +784,7 @@ def save(db, item):
         if stored is not None:
             user_msg = {"role": "user", "text": item["prompt_text"]}
             reply_msg = {"role": "assistant", "text": item["reply"]}
-            if item.get("reply_markdown"):
+            if item.get("reply_markdown") and not is_truncated_markdown(item["reply_markdown"], item["reply"]):
                 reply_msg["markdown"] = item["reply_markdown"]
             tail = stored["messages"][-2:]
             if list(map(message_identity, tail)) != list(map(message_identity, [user_msg, reply_msg])):
@@ -916,6 +916,9 @@ conversation_binding_id = journal_store.conversation_binding_id
 remember_conversation = journal_store.remember_conversation
 visible_messages = journal_store.visible_messages
 message_identity = journal_store.message_identity
+is_truncated_markdown = journal_store.is_truncated_markdown
+prefer_complete_markdown = journal_store.prefer_complete_markdown
+best_message_text = journal_store.best_message_text
 _normalized_lines = journal_store._normalized_lines
 assistant_text_subset_match = journal_store.assistant_text_subset_match
 _messages_equivalent = journal_store._messages_equivalent

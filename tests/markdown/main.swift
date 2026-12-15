@@ -206,3 +206,21 @@ precondition(isBlankComposerText(" "))
 precondition(isBlankComposerText(" \n\t\u{200B}\u{2060}\u{FEFF} "))
 precondition(isBlankComposerText("\u{FFFC}"), "Object replacement placeholder must count as blank draft")
 precondition(!isBlankComposerText(" a "))
+
+let fullPlain = "已全部完成既定验证：\n"
+    + String(repeating: "1. 回归测试通过 tests/test_app_production_wiring.py\n", count: 25)
+    + "### 3. 重启并验证 8770 工作台服务\n已停止旧进程 PID 51591，重新拉起新进程 PID 85866，健康检查返回 HTTP 200。"
+let truncatedAXDesc = "已全部完成既定验证：\n"
+    + String(repeating: "1. 回归测试通过 tests/test_app_production_wiring.py\n", count: 25)
+    + "### 3. 重启并验证 8770 工作台服务\n * 已停止"
+precondition(MarkdownReply.isTruncatedMarkdown(truncatedAXDesc, comparedTo: fullPlain),
+             "Truncated AXDescription missing tail must be detected")
+precondition(MarkdownReply.preferCompleteMarkdown(truncatedAXDesc, plain: fullPlain) == nil,
+             "preferCompleteMarkdown must reject truncated markdown")
+let completeMd = "**已全部完成既定验证**：\n"
+    + String(repeating: "- 回归测试通过 `tests/test_app_production_wiring.py`\n", count: 25)
+    + "### 3. 重启并验证 `8770` 工作台服务\n- 已停止旧进程 PID `51591`，重新拉起新进程 PID `85866`，健康检查返回 `HTTP 200`。"
+precondition(!MarkdownReply.isTruncatedMarkdown(completeMd, comparedTo: fullPlain),
+             "Complete formatted markdown must not be flagged as truncated")
+precondition(MarkdownReply.preferCompleteMarkdown(completeMd, plain: fullPlain) == completeMd,
+             "preferCompleteMarkdown must preserve complete formatted markdown")
