@@ -89,6 +89,14 @@ STDOUT_LOCK = threading.Lock()
 _LOG_LOCK = threading.Lock()
 _POOL_LOG_MAX_BYTES = 2 * 1024 * 1024
 _ACTIVE_ROUTER = None
+_UNSET = object()
+ENV_CONFIG_ID = "environment"
+ENV_AUTO_VALUE = "auto"
+ENV_COMMAND = {
+    "name": "env",
+    "description": "查看或指定当前会话 / 全局默认的工作环境（执行节点）",
+    "input": {"hint": "[status | <node|auto> | default <node|auto>]"},
+}
 
 
 def _is_probe_session_id(session_id: str | None) -> bool:
@@ -132,6 +140,7 @@ class NodeConfig:
     id: str
     hosts: list[str]
     is_local: bool = False
+    label: str | None = None
     remote_acp: str = DEFAULT_REMOTE_ACP
     remote_python: str = DEFAULT_REMOTE_PYTHON
     ssh: str = DEFAULT_SSH
@@ -143,12 +152,19 @@ class NodeConfig:
     def local_acp_path(self) -> str:
         return str(Path(self.remote_acp).expanduser())
 
+    def display_name(self) -> str:
+        label = (self.label or "").strip()
+        if label and label != self.id:
+            return f"{label} ({self.id})"
+        return self.id
+
 
 @dataclass
 class PoolConfig:
     nodes: list[NodeConfig]
     account: str = "default"
     self_node: str | None = None
+    default_node: str | None = None
     probe_timeout: float = DEFAULT_PROBE_TIMEOUT
     lease_ttl: float = DEFAULT_LEASE_TTL
     allow_failover: bool = True
@@ -161,6 +177,25 @@ class PoolConfig:
             if node.id == node_id:
                 return node
         return None
+
+    def resolve_node_target(self, raw: str | None) -> str | None:
+        """Resolve a user-supplied environment name/id into a node_id or None (auto)."""
+        token = (raw or "").strip()
+        if not token or token.lower() in {ENV_AUTO_VALUE, "自动", "自动调度"}:
+            return None
+        for node in self.nodes:
+            if node.id == token:
+                return node.id
+        lower = token.lower()
+        for node in self.nodes:
+            if node.id.lower() == lower:
+                return node.id
+        for node in self.nodes:
+            label = (node.label or "").strip()
+            if label and label.lower() == lower:
+                return node.id
+        available = ", ".join([ENV_AUTO_VALUE, *(n.display_name() for n in self.nodes)])
+        raise PoolError(f"未找到工作环境 '{token}'。可选环境：{available}")
 
 
 def _parse_nodes_spec(spec: str, *, self_node: str | None = None, defaults: dict | None = None) -> list[NodeConfig]:
@@ -249,6 +284,7 @@ def load_pool_config(options) -> PoolConfig:
                     id=node_id,
                     hosts=hosts,
                     is_local=is_local,
+                    label=str(entry["label"]).strip() if entry.get("label") else None,
                     remote_acp=str(entry.get("remote_acp") or defaults["remote_acp"]),
                     remote_python=str(entry.get("remote_python") or defaults["remote_python"]),
                     ssh=str(entry.get("ssh") or defaults["ssh"]),
@@ -272,10 +308,16 @@ def load_pool_config(options) -> PoolConfig:
     if "allow_failover" in data and not getattr(options, "strict_sticky", False):
         allow_failover = bool(data["allow_failover"])
 
-    return PoolConfig(
+    raw_default_node = (
+        getattr(options, "default_node", None)
+        or os.environ.get("GEMINI_BRIDGE_POOL_DEFAULT_NODE")
+        or data.get("default_node")
+    )
+    cfg = PoolConfig(
         nodes=nodes,
         account=str(data.get("account") or "default"),
         self_node=self_node,
+        default_node=None,
         probe_timeout=float(getattr(options, "probe_timeout", None) or data.get("probe_timeout_seconds") or DEFAULT_PROBE_TIMEOUT),
         lease_ttl=float(data.get("lease_ttl_seconds") or DEFAULT_LEASE_TTL),
         allow_failover=allow_failover,
@@ -283,6 +325,9 @@ def load_pool_config(options) -> PoolConfig:
         sync_on_complete=bool(data.get("sync_on_complete", True)),
         state_db=state_db,
     )
+    if raw_default_node is not None:
+        cfg.default_node = cfg.resolve_node_target(str(raw_default_node))
+    return cfg
 
 
 class PoolStateStore:
@@ -312,12 +357,21 @@ class PoolStateStore:
                     "conversation_id TEXT, "
                     "robin_conversation_id TEXT, "
                     "title TEXT, "
+                    "preferred_node TEXT, "
                     "updated_at REAL NOT NULL, "
                     "last_used_at REAL NOT NULL)"
                 )
                 cols = {row[1] for row in db.execute("PRAGMA table_info(sticky_routes)").fetchall()}
                 if "robin_conversation_id" not in cols:
                     db.execute("ALTER TABLE sticky_routes ADD COLUMN robin_conversation_id TEXT")
+                if "preferred_node" not in cols:
+                    db.execute("ALTER TABLE sticky_routes ADD COLUMN preferred_node TEXT")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS pool_settings ("
+                    "key TEXT PRIMARY KEY, "
+                    "value TEXT NOT NULL, "
+                    "updated_at REAL NOT NULL)"
+                )
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_sticky_binding ON sticky_routes(binding_id)"
                 )
@@ -359,7 +413,7 @@ class PoolStateStore:
         placeholders = ",".join("?" for _ in clean)
         with self.lock, contextlib.closing(self._connect()) as db:
             rows = db.execute(
-                f"SELECT key, node_id, binding_id, conversation_id, robin_conversation_id, title, updated_at, last_used_at "
+                f"SELECT key, node_id, binding_id, conversation_id, robin_conversation_id, title, preferred_node, updated_at, last_used_at "
                 f"FROM sticky_routes WHERE key IN ({placeholders}) ORDER BY updated_at DESC",
                 clean,
             ).fetchall()
@@ -374,6 +428,12 @@ class PoolStateStore:
                     break
             if chosen is None:
                 chosen = rows[0]
+            pref = chosen[6]
+            if not pref:
+                for row in rows:
+                    if row[6]:
+                        pref = row[6]
+                        break
             return {
                 "key": chosen[0],
                 "node_id": chosen[1],
@@ -381,8 +441,9 @@ class PoolStateStore:
                 "conversation_id": chosen[3],
                 "robin_conversation_id": chosen[4],
                 "title": chosen[5],
-                "updated_at": chosen[6],
-                "last_used_at": chosen[7],
+                "preferred_node": pref or None,
+                "updated_at": chosen[7],
+                "last_used_at": chosen[8],
             }
 
     def record_sticky(
@@ -394,6 +455,7 @@ class PoolStateStore:
         conversation_id: str | None = None,
         robin_conversation_id: str | None = None,
         title: str | None = None,
+        preferred_node=_UNSET,
         updated_at: float | None = None,
     ) -> None:
         clean = list(dict.fromkeys(k for k in keys if isinstance(k, str) and k))
@@ -401,28 +463,54 @@ class PoolStateStore:
             return
         now = time.time()
         ts = float(updated_at) if updated_at is not None else now
+        update_pref = preferred_node is not _UNSET
+        pref_val = ((str(preferred_node).strip() or None) if preferred_node is not None else None) if update_pref else None
+        pref_clause = "preferred_node=excluded.preferred_node, " if update_pref else ""
         with self.lock, contextlib.closing(self._connect()) as db:
             with db:
                 for key in clean:
                     db.execute(
                         "INSERT INTO sticky_routes("
-                        "key, node_id, binding_id, conversation_id, robin_conversation_id, title, updated_at, last_used_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                        "key, node_id, binding_id, conversation_id, robin_conversation_id, title, preferred_node, updated_at, last_used_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET "
                         "node_id=excluded.node_id, "
                         "binding_id=COALESCE(excluded.binding_id, sticky_routes.binding_id), "
                         "conversation_id=COALESCE(excluded.conversation_id, sticky_routes.conversation_id), "
                         "robin_conversation_id=COALESCE(excluded.robin_conversation_id, sticky_routes.robin_conversation_id), "
                         "title=COALESCE(NULLIF(excluded.title, ''), sticky_routes.title), "
+                        f"{pref_clause}"
                         "updated_at=MAX(sticky_routes.updated_at, excluded.updated_at), "
                         "last_used_at=excluded.last_used_at",
-                        (key, node_id, binding_id, conversation_id, robin_conversation_id, title or "", ts, now),
+                        (key, node_id, binding_id, conversation_id, robin_conversation_id, title or "", pref_val, ts, now),
                     )
                 db.execute(
                     "INSERT INTO node_history(node_id, last_assigned_at) VALUES (?, ?) "
                     "ON CONFLICT(node_id) DO UPDATE SET last_assigned_at=MAX(node_history.last_assigned_at, excluded.last_assigned_at)",
                     (node_id, now),
                 )
+
+    def get_setting(self, key: str) -> str | None:
+        if not key:
+            return None
+        with self.lock, contextlib.closing(self._connect()) as db:
+            row = db.execute("SELECT value FROM pool_settings WHERE key=?", (key,)).fetchone()
+            return row[0] if row is not None else None
+
+    def set_setting(self, key: str, value: str | None) -> None:
+        if not key:
+            return
+        now = time.time()
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                if value is None or not str(value).strip():
+                    db.execute("DELETE FROM pool_settings WHERE key=?", (key,))
+                else:
+                    db.execute(
+                        "INSERT INTO pool_settings(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (key, str(value).strip(), now),
+                    )
 
     def acquire_binding_lease(
         self,
@@ -552,7 +640,7 @@ class PoolStateStore:
     def list_sticky(self, limit: int = 50) -> list[dict]:
         with self.lock, contextlib.closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT key, node_id, binding_id, conversation_id, title, updated_at, last_used_at "
+                "SELECT key, node_id, binding_id, conversation_id, title, preferred_node, updated_at, last_used_at "
                 "FROM sticky_routes ORDER BY last_used_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -563,8 +651,9 @@ class PoolStateStore:
                     "binding_id": r[2],
                     "conversation_id": r[3],
                     "title": r[4],
-                    "updated_at": r[5],
-                    "last_used_at": r[6],
+                    "preferred_node": r[5] or None,
+                    "updated_at": r[6],
+                    "last_used_at": r[7],
                 }
                 for r in rows
             ]
@@ -882,6 +971,7 @@ def push_sticky_to_peer(
     binding_id: str | None = None,
     conversation_id: str | None = None,
     title: str | None = None,
+    preferred_node=_UNSET,
     timeout: float = 5.0,
     run_fn=subprocess.run,
 ) -> None:
@@ -896,6 +986,8 @@ def push_sticky_to_peer(
         cli.extend(["--conversation-id", conversation_id])
     if title:
         cli.extend(["--title", title])
+    if preferred_node is not _UNSET:
+        cli.extend(["--preferred-node", preferred_node or ENV_AUTO_VALUE])
     cli.extend(keys)
     parts = [
         "/usr/bin/env",
@@ -1212,6 +1304,45 @@ def _is_goal_prompt_request(params: dict) -> bool:
     return parsed[0] in {"set", "resume"}
 
 
+def _extract_prompt_text_only(params: dict) -> str | None:
+    """Return unwrapped user prompt text if the prompt contains only text parts, else None."""
+    parts = params.get("prompt")
+    if not isinstance(parts, list) or not parts:
+        return None
+    if any(not isinstance(p, dict) or p.get("type") != "text" or not isinstance(p.get("text"), str) for p in parts):
+        return None
+    raw = "\n".join(
+        acp.unwrap_t3_prompt(p["text"])
+        for p in parts
+        if not p["text"].startswith("<runtime_info>In case you're asked: you are running in T3 Code")
+    )
+    return acp.user_prompt(raw).strip()
+
+
+def _parse_env_command(text: str | None) -> tuple[str, str] | None:
+    """Parse /env slash commands: status, set <target>, default_status, default_set <target>."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    lower = stripped.lower()
+    if lower == "/env":
+        return ("status", "")
+    if not lower.startswith("/env") or not stripped[4:5].isspace():
+        return None
+    rest = stripped[4:].strip()
+    if not rest or rest.lower() == "status":
+        return ("status", "")
+    parts = rest.split(None, 1)
+    head = parts[0].lower()
+    if head == "default":
+        if len(parts) == 1 or not parts[1].strip():
+            return ("default_status", "")
+        return ("default_set", parts[1].strip())
+    return ("set", rest)
+
+
 class ACPPoolRouter:
     """Multiplexing ACP JSON-RPC router with 4D concurrency scheduling, binding leases, stickiness, and sync."""
 
@@ -1236,6 +1367,9 @@ class ACPPoolRouter:
         self.session_leases: dict[str, str] = {}
         self.session_failover_aliases: dict[str, str] = {}  # original acp_session -> binding_id on failover
         self.session_bindings: dict[str, str] = {}  # session_id -> known binding_id
+        self.session_preferred_nodes: dict[str, str | None] = {}  # session_id -> preferred node_id or None (auto)
+        self.session_config_options: dict[str, list[dict]] = {}  # session_id -> non-env configOptions from worker
+        self._pending_config_sessions: dict = {}  # req_id -> session_id for session/load & session/set_config_option
         self.inflight_prompts: dict = {}  # request_id -> (node_id, session_id, binding_id)
         self.inflight_goal_meta: dict = {}  # request_id -> {session_id, node_id, binding_id, is_goal, retries}
         self.inflight_failover_meta: dict = {}  # request_id -> {request, session_id, node_id, binding_id, tried_nodes, submitted_progress}
@@ -1252,6 +1386,388 @@ class ACPPoolRouter:
                 lock = threading.Lock()
                 self._session_locks[session_id] = lock
             return lock
+
+    def _node_display(self, node_id: str | None) -> str:
+        if not node_id:
+            return "自动调度 (auto)"
+        node = self.config.node_by_id(node_id)
+        return node.display_name() if node is not None else node_id
+
+    def _emit_thought(self, session_id: str | None, text: str) -> None:
+        if not session_id or not text:
+            return
+        _send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        })
+
+    def _emit_assistant_text(self, session_id: str | None, text: str) -> None:
+        if not session_id or not text:
+            return
+        _send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        })
+
+    def _effective_default_node(self) -> str | None:
+        saved = self.state.get_setting("default_node")
+        if saved is not None:
+            if saved.strip().lower() == ENV_AUTO_VALUE:
+                return None
+            if self.config.node_by_id(saved.strip()) is not None:
+                return saved.strip()
+        if self.config.default_node and self.config.node_by_id(self.config.default_node) is not None:
+            return self.config.default_node
+        return None
+
+    def _session_preferred_node(self, session_id: str | None, *, sticky: dict | None = None) -> str | None:
+        if not session_id:
+            return None
+        with self.lock:
+            cached = self.session_preferred_nodes.get(session_id, _UNSET)
+        if cached is not _UNSET:
+            if cached and self.config.node_by_id(cached) is not None:
+                return cached
+            return None
+        if sticky is None:
+            thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+            with self.lock:
+                known_bid = self.session_bindings.get(session_id) or self.session_failover_aliases.get(session_id)
+            sticky = self.state.lookup_sticky(
+                _sticky_keys_for(session_id, binding_id=known_bid, thread_id=thread_id)
+            )
+        pref = (sticky or {}).get("preferred_node")
+        if pref and self.config.node_by_id(pref) is not None:
+            with self.lock:
+                self.session_preferred_nodes[session_id] = pref
+            return pref
+        return None
+
+    def _environment_config_option(self, current_preferred: str | None) -> dict:
+        return {
+            "id": ENV_CONFIG_ID,
+            "category": ENV_CONFIG_ID,
+            "name": "工作环境",
+            "type": "select",
+            "currentValue": current_preferred or ENV_AUTO_VALUE,
+            "options": [
+                {"value": ENV_AUTO_VALUE, "name": "自动调度"},
+                *[{"value": n.id, "name": n.display_name()} for n in self.config.nodes],
+            ],
+        }
+
+    def _inject_environment_config_option(
+        self,
+        result: dict,
+        *,
+        session_id: str | None = None,
+        preferred_node=_UNSET,
+    ) -> dict:
+        if not isinstance(result, dict):
+            return result
+        raw_opts = result.get("configOptions")
+        if not isinstance(raw_opts, list):
+            return result
+        base_opts = [
+            opt for opt in raw_opts
+            if not (isinstance(opt, dict) and opt.get("id") == ENV_CONFIG_ID)
+        ]
+        if session_id:
+            with self.lock:
+                self.session_config_options[session_id] = [dict(o) if isinstance(o, dict) else o for o in base_opts]
+        if preferred_node is not _UNSET:
+            pref = preferred_node
+        elif session_id:
+            pref = self._session_preferred_node(session_id)
+        else:
+            pref = self._effective_default_node()
+        result["configOptions"] = [*base_opts, self._environment_config_option(pref)]
+        return result
+
+    def _allocate_new_session_node(self, preferred_node: str | None) -> tuple[str, str | None]:
+        """Allocate a node for session/new, honoring soft-preference default_node with fallback."""
+        probes = probe_all_nodes(
+            self.config.nodes,
+            with_bindings=False,
+            find_session=None,
+            timeout=self.config.probe_timeout,
+            probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+        )
+        degraded = self._update_circuit_breaker(probes)
+        if preferred_node and self.config.node_by_id(preferred_node) is not None:
+            pref_probe = probes.get(preferred_node) or {}
+            if pref_probe.get("ready") and preferred_node not in degraded:
+                _pool_log(f"allocated new session to preferred node '{preferred_node}'")
+                return preferred_node, None
+            reason = (
+                pref_probe.get("block_reason")
+                or pref_probe.get("error")
+                or ("degraded" if preferred_node in degraded else "offline")
+            )
+            fallback = select_idle_node(
+                probes,
+                self.state,
+                prefer_local=self.config.prefer_local,
+                exclude_nodes=degraded | {preferred_node},
+            )
+            fb_id = fallback["node_id"]
+            _pool_log(
+                f"preferred default node '{preferred_node}' unavailable ({reason}); "
+                f"falling back new session -> '{fb_id}'"
+            )
+            return fb_id, str(reason)
+        chosen = select_idle_node(
+            probes,
+            self.state,
+            prefer_local=self.config.prefer_local,
+            exclude_nodes=degraded,
+        )
+        node_id = chosen["node_id"]
+        _pool_log(
+            f"allocated new session to node '{node_id}' "
+            f"(runtime={chosen.get('runtime_kind')}, one_active={chosen.get('one_active_busy')}, "
+            f"send_busy={chosen.get('send_window_busy')}, active_bindings={chosen.get('active_binding_count')})"
+        )
+        return node_id, None
+
+    def _has_active_prompt_for_session(self, session_id: str, known_bid: str | None = None) -> bool:
+        with self.lock:
+            for _req_id, (_nid, sid, bid) in self.inflight_prompts.items():
+                if sid == session_id or (known_bid and bid == known_bid):
+                    return True
+        if known_bid and self.state.lookup_binding_lease(known_bid) is not None:
+            return True
+        return False
+
+    def _set_session_environment(self, session_id: str, raw_target: str | None) -> dict:
+        """Set or hot-switch the soft-preferred work environment for an existing session."""
+        target = self.config.resolve_node_target(raw_target)
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        with self._session_lock(session_id):
+            with self.lock:
+                known_bid = (
+                    self.session_bindings.get(session_id)
+                    or self.session_failover_aliases.get(session_id)
+                    or (session_id if acp.BINDING_ID.fullmatch(session_id) else None)
+                )
+            keys = _sticky_keys_for(session_id, binding_id=known_bid, thread_id=thread_id)
+            sticky = self.state.lookup_sticky(keys)
+            if not known_bid and sticky and sticky.get("binding_id"):
+                known_bid = sticky["binding_id"]
+                keys = _sticky_keys_for(
+                    session_id,
+                    binding_id=known_bid,
+                    conversation_id=sticky.get("conversation_id"),
+                    robin_conversation_id=sticky.get("robin_conversation_id"),
+                    thread_id=thread_id,
+                )
+            if self._has_active_prompt_for_session(session_id, known_bid):
+                raise PoolError("当前会话有正在执行的任务，请等待本轮完成后再切换工作环境。")
+
+            current_node = (sticky or {}).get("node_id") or self.session_nodes.get(session_id)
+            if target is None:
+                with self.lock:
+                    self.session_preferred_nodes[session_id] = None
+                if current_node:
+                    self.state.record_sticky(
+                        keys,
+                        current_node,
+                        binding_id=known_bid,
+                        conversation_id=(sticky or {}).get("conversation_id"),
+                        robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                        title=(sticky or {}).get("title"),
+                        preferred_node=None,
+                    )
+                    if self.config.sync_on_complete:
+                        for peer in (n for n in self.config.nodes if n.id != current_node):
+                            push_sticky_to_peer(
+                                peer, current_node, keys,
+                                binding_id=known_bid,
+                                conversation_id=(sticky or {}).get("conversation_id"),
+                                title=(sticky or {}).get("title"),
+                                preferred_node=None,
+                                run_fn=self.run_fn,
+                            )
+                return {
+                    "preferred_node": None,
+                    "node_id": current_node,
+                    "switched": False,
+                    "ready": True,
+                    "message": (
+                        f"已将当前会话切换为**自动调度 (auto)**"
+                        + (f"（当前所在节点：`{self._node_display(current_node)}`）。" if current_node else "。")
+                    ),
+                }
+
+            probes = probe_all_nodes(
+                self.config.nodes,
+                with_bindings=False,
+                find_session=known_bid or session_id,
+                timeout=self.config.probe_timeout,
+                probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+            )
+            degraded = self._update_circuit_breaker(probes)
+            target_probe = probes.get(target) or {}
+            target_ready = bool(target_probe.get("ready")) and target not in degraded
+            with self.lock:
+                self.session_preferred_nodes[session_id] = target
+
+            if target_ready:
+                switched = bool(current_node and current_node != target)
+                eff_bid = known_bid
+                if switched:
+                    failover_bid = self._failover_binding(session_id, current_node, target, probes, sticky)
+                    eff_bid = failover_bid or known_bid
+                    with self.lock:
+                        if eff_bid and eff_bid != session_id:
+                            self.session_failover_aliases[session_id] = eff_bid
+                            self.session_bindings[session_id] = eff_bid
+                record_keys = _sticky_keys_for(
+                    session_id,
+                    binding_id=eff_bid,
+                    conversation_id=(sticky or {}).get("conversation_id"),
+                    robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                    thread_id=thread_id,
+                )
+                self.state.record_sticky(
+                    record_keys,
+                    target,
+                    binding_id=eff_bid,
+                    conversation_id=(sticky or {}).get("conversation_id"),
+                    robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                    title=(sticky or {}).get("title"),
+                    preferred_node=target,
+                )
+                with self.lock:
+                    self.session_nodes[session_id] = target
+                if self.config.sync_on_complete:
+                    for peer in (n for n in self.config.nodes if n.id != target):
+                        push_sticky_to_peer(
+                            peer, target, record_keys,
+                            binding_id=eff_bid,
+                            conversation_id=(sticky or {}).get("conversation_id"),
+                            title=(sticky or {}).get("title"),
+                            preferred_node=target,
+                            run_fn=self.run_fn,
+                        )
+                _pool_log(f"env_switch session={session_id} {current_node or '-'} -> {target} (switched={switched})")
+                msg = (
+                    f"已将当前会话热切换至工作环境 **{self._node_display(target)}**（已同步会话上下文与 Goal 状态）。"
+                    if switched
+                    else f"已将当前会话的工作环境设为 **{self._node_display(target)}**。"
+                )
+                return {
+                    "preferred_node": target,
+                    "node_id": target,
+                    "switched": switched,
+                    "ready": True,
+                    "message": msg,
+                }
+
+            reason = (
+                target_probe.get("block_reason")
+                or target_probe.get("error")
+                or ("degraded" if target in degraded else "offline")
+            )
+            owner_to_keep = current_node or target
+            self.state.record_sticky(
+                keys,
+                owner_to_keep,
+                binding_id=known_bid,
+                conversation_id=(sticky or {}).get("conversation_id"),
+                robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                title=(sticky or {}).get("title"),
+                preferred_node=target,
+            )
+            _pool_log(f"env_prefer session={session_id} target={target} currently unavailable ({reason})")
+            return {
+                "preferred_node": target,
+                "node_id": current_node,
+                "switched": False,
+                "ready": False,
+                "reason": str(reason),
+                "message": (
+                    f"已将当前会话首选工作环境设为 **{self._node_display(target)}**，"
+                    f"但该节点当前不可用（`{reason}`）。下一轮发送时若仍不可用将自动降级到其他就绪节点，恢复后自动切回。"
+                ),
+            }
+
+    def _handle_env_command(self, req_id, session_id: str, cmd: str, payload: str) -> None:
+        if cmd == "status":
+            pref = self._session_preferred_node(session_id)
+            thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+            with self.lock:
+                known_bid = self.session_bindings.get(session_id) or self.session_failover_aliases.get(session_id)
+                cached_node = self.session_nodes.get(session_id)
+            sticky = self.state.lookup_sticky(_sticky_keys_for(session_id, binding_id=known_bid, thread_id=thread_id))
+            actual_node = cached_node or (sticky or {}).get("node_id")
+            default_node = self._effective_default_node()
+            probes = probe_all_nodes(
+                self.config.nodes,
+                with_bindings=False,
+                timeout=self.config.probe_timeout,
+                probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+            )
+            lines = [
+                f"- **当前会话偏好**：`{self._node_display(pref)}`",
+                f"- **当前所在节点**：`{self._node_display(actual_node) if actual_node else '未分配'}`",
+                f"- **全局新建默认**：`{self._node_display(default_node)}`",
+                "",
+                "**节点实时状态**：",
+            ]
+            for node in self.config.nodes:
+                p = probes.get(node.id) or {}
+                if p.get("ready"):
+                    state_txt = "空闲就绪" if p.get("idle") else f"就绪（活跃任务 {p.get('active_tasks', 0)}）"
+                else:
+                    reason = p.get("block_reason") or p.get("error") or "离线"
+                    state_txt = f"不可用（{reason}）"
+                lines.append(f"- `{node.display_name()}`：{state_txt}")
+            lines.append("")
+            lines.append("用法：`/env <node|auto>` 切换当前会话，`/env default <node|auto>` 设置新建会话默认环境。")
+            self._emit_assistant_text(session_id, "\n".join(lines))
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            return
+
+        if cmd == "default_status":
+            default_node = self._effective_default_node()
+            self._emit_assistant_text(
+                session_id,
+                f"当前新建会话的全局默认工作环境为 **{self._node_display(default_node)}**。\n"
+                "使用 `/env default <node|auto>` 可修改。",
+            )
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            return
+
+        if cmd == "default_set":
+            target = self.config.resolve_node_target(payload)
+            self.state.set_setting("default_node", target or ENV_AUTO_VALUE)
+            self._emit_assistant_text(
+                session_id,
+                f"已将新建会话的全局默认工作环境更新为 **{self._node_display(target)}**（已持久化）。",
+            )
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            return
+
+        if cmd == "set":
+            info = self._set_session_environment(session_id, payload)
+            self._emit_assistant_text(session_id, info["message"])
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            return
 
     def _update_circuit_breaker(self, probes: dict[str, dict]) -> set[str]:
         """Update per-node consecutive failure counters and return currently degraded node IDs."""
@@ -1426,6 +1942,13 @@ class ACPPoolRouter:
                     if eff_bid and eff_bid != session_id:
                         self.session_failover_aliases[session_id] = eff_bid
                         self.session_bindings[session_id] = eff_bid
+                pref = self._session_preferred_node(session_id, sticky=sticky)
+                if pref == old_node_id and new_owner != pref:
+                    self._emit_thought(
+                        session_id,
+                        f"⚠️ 首选工作环境 {self._node_display(pref)} 暂时不可用（{reason[:80]}），"
+                        f"已自动降级到 {self._node_display(new_owner)} 执行；恢复后下一轮将自动切回。",
+                    )
 
                 node = self.config.node_by_id(new_owner)
                 worker = self._get_worker(new_owner)
@@ -1561,6 +2084,10 @@ class ACPPoolRouter:
             params = msg.get("params") or {}
             sid = params.get("sessionId")
             update = params.get("update") or {}
+            if update.get("sessionUpdate") == "available_commands_update":
+                cmds = update.get("availableCommands")
+                if isinstance(cmds, list) and not any(isinstance(c, dict) and c.get("name") == ENV_COMMAND["name"] for c in cmds):
+                    update["availableCommands"] = [*cmds, dict(ENV_COMMAND)]
             if isinstance(sid, str) and sid:
                 now = time.monotonic()
                 refresh_bid = None
@@ -1599,8 +2126,11 @@ class ACPPoolRouter:
                 if refresh_bid:
                     self.state.acquire_binding_lease(refresh_bid, node_id, session_key=sid)
         if ("result" in msg or "error" in msg) and method is None:
+            with self.lock:
+                config_sid = self._pending_config_sessions.pop(msg_id, None)
             if isinstance(msg.get("result"), dict) and "configOptions" in msg["result"]:
                 _enrich_model_config_options(msg["result"])
+                self._inject_environment_config_option(msg["result"], session_id=config_sid)
             prompt_info = None
             failover_meta = None
             with self.lock:
@@ -1757,8 +2287,12 @@ class ACPPoolRouter:
         return binding_id
 
     def resolve_session_node(self, session_id: str, *, for_new: bool = False) -> str:
-        """Resolve or allocate the owning node, enforcing cross-host binding_lease & device stickiness."""
+        """Resolve or allocate the owning node, enforcing cross-host binding_lease, soft preference & device stickiness."""
         thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        keys = [] if for_new else _sticky_keys_for(session_id, thread_id=thread_id)
+        sticky = None if for_new else self.state.lookup_sticky(keys)
+        preferred_node = None if for_new else self._session_preferred_node(session_id, sticky=sticky)
+
         if not for_new:
             with self.lock:
                 cached = self.session_nodes.get(session_id)
@@ -1770,11 +2304,10 @@ class ACPPoolRouter:
                 and worker is not None
                 and worker.alive
                 and degraded_until <= time.monotonic()
+                and (preferred_node is None or cached == preferred_node)
             ):
                 return cached
 
-        keys = [] if for_new else _sticky_keys_for(session_id, thread_id=thread_id)
-        sticky = None if for_new else self.state.lookup_sticky(keys)
         known_binding_id = None
         if not for_new:
             known_binding_id = (
@@ -1848,6 +2381,96 @@ class ACPPoolRouter:
                     robin_conversation_id=sticky["robin_conversation_id"],
                     title=sticky["title"],
                 )
+
+        # Soft-preferred environment routing: honor preferred_node when ready, fallback with notice when unavailable,
+        # and automatically switch back once preferred_node recovers.
+        if not for_new and preferred_node and self.config.node_by_id(preferred_node) is not None:
+            pref_probe = probes.get(preferred_node) or {}
+            prev_owner = (sticky or {}).get("node_id") or self.session_nodes.get(session_id)
+            if pref_probe.get("ready") and preferred_node not in degraded:
+                if prev_owner and prev_owner != preferred_node:
+                    _pool_log(f"preferred node {preferred_node} recovered; switching {session_id} {prev_owner} -> {preferred_node}")
+                    failover_bid = self._failover_binding(session_id, prev_owner, preferred_node, probes, sticky)
+                    eff_bid = failover_bid or (sticky or {}).get("binding_id") or known_binding_id
+                    self.state.record_sticky(
+                        _sticky_keys_for(
+                            session_id,
+                            binding_id=eff_bid,
+                            conversation_id=(sticky or {}).get("conversation_id"),
+                            robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                            thread_id=thread_id,
+                        ),
+                        preferred_node,
+                        binding_id=eff_bid,
+                        conversation_id=(sticky or {}).get("conversation_id"),
+                        robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                        title=(sticky or {}).get("title"),
+                        preferred_node=preferred_node,
+                    )
+                    with self.lock:
+                        self.session_nodes[session_id] = preferred_node
+                        if eff_bid and eff_bid != session_id:
+                            self.session_failover_aliases[session_id] = eff_bid
+                            self.session_bindings[session_id] = eff_bid
+                    self._emit_thought(
+                        session_id,
+                        f"✅ 首选工作环境 {self._node_display(preferred_node)} 已恢复就绪，本轮已自动切回执行。",
+                    )
+                else:
+                    self.state.touch_sticky(keys)
+                    with self.lock:
+                        self.session_nodes[session_id] = preferred_node
+                        if (sticky or {}).get("binding_id"):
+                            self.session_bindings[session_id] = sticky["binding_id"]
+                    _pool_log(f"route {session_id} -> {preferred_node} (reason=preferred binding={(sticky or {}).get('binding_id') or '-'})")
+                return preferred_node
+
+            reason = (
+                pref_probe.get("block_reason")
+                or pref_probe.get("error")
+                or ("degraded" if preferred_node in degraded else "offline")
+            )
+            fallback = select_idle_node(
+                probes,
+                self.state,
+                prefer_local=self.config.prefer_local,
+                exclude_nodes=degraded | {preferred_node},
+            )
+            new_owner = fallback["node_id"]
+            _pool_log(
+                f"preferred node {preferred_node} unavailable ({reason}); "
+                f"soft-fallback {session_id} -> {new_owner}"
+            )
+            failover_bid = None
+            if prev_owner and prev_owner != new_owner:
+                failover_bid = self._failover_binding(session_id, prev_owner, new_owner, probes, sticky)
+            eff_bid = failover_bid or (sticky or {}).get("binding_id") or known_binding_id
+            self.state.record_sticky(
+                _sticky_keys_for(
+                    session_id,
+                    binding_id=eff_bid,
+                    conversation_id=(sticky or {}).get("conversation_id"),
+                    robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                    thread_id=thread_id,
+                ),
+                new_owner,
+                binding_id=eff_bid,
+                conversation_id=(sticky or {}).get("conversation_id"),
+                robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                title=(sticky or {}).get("title"),
+                preferred_node=preferred_node,
+            )
+            with self.lock:
+                self.session_nodes[session_id] = new_owner
+                if eff_bid and eff_bid != session_id:
+                    self.session_failover_aliases[session_id] = eff_bid
+                    self.session_bindings[session_id] = eff_bid
+            self._emit_thought(
+                session_id,
+                f"⚠️ 首选工作环境 {self._node_display(preferred_node)} 当前不可用（{reason}），"
+                f"已自动降级到 {self._node_display(new_owner)} 执行；恢复后下一轮将自动切回。",
+            )
+            return new_owner
 
         if sticky is not None and self.config.node_by_id(sticky["node_id"]) is not None:
             owner_id = sticky["node_id"]
@@ -2065,7 +2688,8 @@ class ACPPoolRouter:
 
         if method == "session/new":
             def work():
-                node_id = self.resolve_session_node("", for_new=True)
+                preferred_default = self._effective_default_node()
+                node_id, fallback_reason = self._allocate_new_session_node(preferred_default)
                 worker = self._get_worker(node_id)
                 node = self.config.node_by_id(node_id)
                 forwarded = self._prepare_request_for_node(node, request)
@@ -2079,18 +2703,37 @@ class ACPPoolRouter:
                         if _is_probe_session_id(session_id):
                             _pool_log(f"session/new probe {session_id} -> {node_id} (ephemeral)")
                         else:
+                            with self.lock:
+                                self.session_preferred_nodes[session_id] = preferred_default
                             sticky_keys = _sticky_keys_for(session_id, thread_id=thread_id)
-                            self.state.record_sticky(sticky_keys, node_id)
-                            _pool_log(f"session/new {session_id} (thread={thread_id or '-'}) -> {node_id}")
+                            self.state.record_sticky(sticky_keys, node_id, preferred_node=preferred_default)
+                            _pool_log(
+                                f"session/new {session_id} (thread={thread_id or '-'}, preferred={preferred_default or 'auto'}) -> {node_id}"
+                            )
                             if thread_id and self.config.sync_on_complete:
                                 peers = [n for n in self.config.nodes if n.id != node_id]
                                 if peers:
                                     def _mirror_thread_sticky():
                                         for peer in peers:
-                                            push_sticky_to_peer(peer, node_id, sticky_keys, run_fn=self.run_fn)
+                                            push_sticky_to_peer(
+                                                peer, node_id, sticky_keys,
+                                                preferred_node=preferred_default,
+                                                run_fn=self.run_fn,
+                                            )
                                     threading.Thread(target=_mirror_thread_sticky, daemon=True).start()
                     _enrich_model_config_options(response["result"])
+                    self._inject_environment_config_option(
+                        response["result"],
+                        session_id=session_id if isinstance(session_id, str) and session_id else None,
+                        preferred_node=preferred_default,
+                    )
                     _send_json({"jsonrpc": "2.0", "id": req_id, "result": response["result"]})
+                    if fallback_reason and isinstance(session_id, str) and session_id and not _is_probe_session_id(session_id):
+                        self._emit_thought(
+                            session_id,
+                            f"⚠️ 默认工作环境 {self._node_display(preferred_default)} 当前不可用（{fallback_reason}），"
+                            f"已自动降级到 {self._node_display(node_id)} 创建会话；恢复后下一轮将自动切回。",
+                        )
                 else:
                     err = response.get("error") or {"code": -32000, "message": "session/new failed"}
                     _send_json({"jsonrpc": "2.0", "id": req_id, "error": err})
@@ -2104,12 +2747,37 @@ class ACPPoolRouter:
                 _send_error(req_id, "Invalid params: missing sessionId", -32602)
             return
 
+        if method == "session/set_config_option" and params.get("configId") == ENV_CONFIG_ID:
+            def work_env_option():
+                info = self._set_session_environment(session_id, params.get("value"))
+                with self.lock:
+                    base_opts = [dict(o) if isinstance(o, dict) else o for o in self.session_config_options.get(session_id, [])]
+                result = {"configOptions": [*base_opts, self._environment_config_option(info["preferred_node"])]}
+                _send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
+                self._emit_thought(session_id, info["message"])
+
+            threading.Thread(target=self._run_guarded, args=(req_id, work_env_option), daemon=True).start()
+            return
+
+        if method == "session/prompt" and req_id is not None:
+            env_text = _extract_prompt_text_only(params)
+            env_cmd = _parse_env_command(env_text)
+            if env_cmd is not None:
+                def work_env_cmd():
+                    self._handle_env_command(req_id, session_id, env_cmd[0], env_cmd[1])
+
+                threading.Thread(target=self._run_guarded, args=(req_id, work_env_cmd), daemon=True).start()
+                return
+
         def route_session_request():
             with self._session_lock(session_id):
                 node_id = self.resolve_session_node(session_id, for_new=False)
                 node = self.config.node_by_id(node_id)
                 worker = self._get_worker(node_id)
                 forwarded = self._prepare_request_for_node(node, request)
+                if method in {"session/load", "session/set_config_option"} and req_id is not None:
+                    with self.lock:
+                        self._pending_config_sessions[req_id] = session_id
                 acquired_lease: str | None = None
                 acquired_bid: str | None = None
                 if method == "session/prompt" and req_id is not None:
@@ -2214,12 +2882,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--probe-timeout", type=float, default=None, help="Per-node probe timeout in seconds")
     p.add_argument("--strict-sticky", action="store_true", help="Disable failover when sticky node is offline")
     p.add_argument("--prefer-local", action="store_true", help="Prefer local node on equal idle score & LRU")
+    p.add_argument("--default-node", default=None, help="Default soft-preferred work environment for new sessions (node ID or 'auto')")
     p.add_argument("--status", action="store_true", help="Print pool node readiness, idle scores, and sticky routes")
     p.add_argument("--sync", action="store_true", help="Run two-way same-account binding sync across all nodes")
     p.add_argument("--record-sticky", nargs="+", metavar=("NODE_ID", "KEY"), help="Record sticky route keys for NODE_ID")
     p.add_argument("--binding-id", default=None, help="Optional binding_id for --record-sticky")
     p.add_argument("--conversation-id", default=None, help="Optional conversation_id for --record-sticky")
     p.add_argument("--title", default=None, help="Optional title for --record-sticky")
+    p.add_argument("--preferred-node", default=None, help="Optional preferred_node ('auto' or node ID) for --record-sticky")
     return p
 
 
@@ -2233,12 +2903,17 @@ def main(argv=None) -> int:
             options.state_db or os.environ.get("GEMINI_BRIDGE_POOL_STATE_DB") or str(DEFAULT_STATE_DB)
         ).expanduser()
         store = PoolStateStore(state_db)
+        pref_arg = _UNSET
+        if options.preferred_node is not None:
+            raw_pref = options.preferred_node.strip()
+            pref_arg = None if (not raw_pref or raw_pref.lower() == ENV_AUTO_VALUE) else raw_pref
         store.record_sticky(
             options.record_sticky[1:],
             options.record_sticky[0],
             binding_id=options.binding_id,
             conversation_id=options.conversation_id,
             title=options.title,
+            preferred_node=pref_arg,
         )
         print(json.dumps({"ok": True, "node_id": options.record_sticky[0], "keys": options.record_sticky[1:]}))
         return 0
@@ -2250,9 +2925,16 @@ def main(argv=None) -> int:
         probes = probe_all_nodes(config.nodes, with_bindings=False, timeout=config.probe_timeout)
         leases = store.active_lease_counts()
         last_assigned = store.last_assigned_map()
+        saved_default = store.get_setting("default_node")
+        effective_default = (
+            None
+            if (saved_default or "").strip().lower() == ENV_AUTO_VALUE
+            else (saved_default or config.default_node)
+        )
         out = {
             "account": config.account,
             "self_node": config.self_node,
+            "default_node": effective_default or ENV_AUTO_VALUE,
             "allow_failover": config.allow_failover,
             "nodes": probes,
             "active_leases": leases,

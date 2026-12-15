@@ -652,5 +652,276 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                 self.assertEqual(store.active_lease_counts(), {})
 
 
+class ACPPoolTargetEnvironmentTest(unittest.TestCase):
+    def _make_config(self, folder: str, *, default_node=None) -> acp_pool.PoolConfig:
+        return acp_pool.PoolConfig(
+            nodes=[
+                acp_pool.NodeConfig(id="win-mac", hosts=["win-mac"], is_local=False, label="WinMac 主力机"),
+                acp_pool.NodeConfig(id="lamac", hosts=["local"], is_local=True, label="LAMac 备机"),
+            ],
+            self_node="lamac",
+            default_node=default_node,
+            state_db=Path(folder) / "pool-state.sqlite3",
+            sync_on_complete=False,
+        )
+
+    def test_pool_config_labels_default_node_and_resolve_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg_file = Path(folder) / "pool.json"
+            cfg_file.write_text(
+                json.dumps({
+                    "self_node": "lamac",
+                    "default_node": "win-mac",
+                    "nodes": [
+                        {"id": "win-mac", "hosts": ["win-mac"], "label": "WinMac 主力机"},
+                        {"id": "lamac", "hosts": ["local"], "label": "LAMac"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            opts = acp_pool.build_parser().parse_args(["--config", str(cfg_file)])
+            cfg = acp_pool.load_pool_config(opts)
+            self.assertEqual(cfg.default_node, "win-mac")
+            self.assertEqual(cfg.node_by_id("win-mac").display_name(), "WinMac 主力机 (win-mac)")
+            self.assertEqual(cfg.resolve_node_target("auto"), None)
+            self.assertEqual(cfg.resolve_node_target("自动调度"), None)
+            self.assertEqual(cfg.resolve_node_target("WIN-MAC"), "win-mac")
+            self.assertEqual(cfg.resolve_node_target("WinMac 主力机"), "win-mac")
+            with self.assertRaises(acp_pool.PoolError):
+                cfg.resolve_node_target("nonexistent-box")
+
+    def test_environment_config_option_injection_hot_switch_and_inflight_guard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            bid = "gemini-" + "d" * 24
+            probes = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "idle": True, "runtime_kind": "maclator"},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "idle": True, "runtime_kind": "native"},
+            }
+            workers: dict[str, _FakeACPProcess] = {}
+
+            def fake_popen(cmd, **kwargs):
+                nid = "lamac" if cmd[0] == acp_pool.DEFAULT_REMOTE_PYTHON else "win-mac"
+                proc = _FakeACPProcess(nid)
+                workers[nid] = proc
+                return proc
+
+            router = acp_pool.ACPPoolRouter(
+                cfg,
+                state_store=store,
+                popen=fake_popen,
+                probe_fn=lambda node, **kw: dict(probes[node.id]),
+            )
+
+            out: list[dict] = []
+            ev = threading.Event()
+
+            def _capture(msg):
+                out.append(msg)
+                if "id" in msg and ("result" in msg or "error" in msg):
+                    ev.set()
+
+            with mock.patch.object(acp_pool, "_send_json", side_effect=_capture), \
+                 mock.patch.object(acp_pool, "_enrich_model_config_options"), \
+                 mock.patch.object(router, "_failover_binding", return_value=bid) as mock_sync:
+                router.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                out.clear()
+                ev.clear()
+
+                # 1. session/new injects environment configOption (defaults to auto, allocated to native lamac)
+                router.handle_request({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
+                self.assertTrue(ev.wait(timeout=3.0))
+                new_res = next(m for m in out if m.get("id") == 2)["result"]
+                sid = new_res["sessionId"]
+                env_opt = next(o for o in new_res["configOptions"] if o["id"] == acp_pool.ENV_CONFIG_ID)
+                self.assertEqual(env_opt["currentValue"], "auto")
+                self.assertEqual([o["value"] for o in env_opt["options"]], ["auto", "win-mac", "lamac"])
+                self.assertEqual(router.session_nodes[sid], "lamac")
+
+                # 2. Hot-switch via session/set_config_option(configId="environment") -> win-mac
+                out.clear()
+                ev.clear()
+                router.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "environment", "value": "win-mac"},
+                })
+                self.assertTrue(ev.wait(timeout=3.0))
+                set_res = next(m for m in out if m.get("id") == 3)["result"]
+                env_opt2 = next(o for o in set_res["configOptions"] if o["id"] == acp_pool.ENV_CONFIG_ID)
+                self.assertEqual(env_opt2["currentValue"], "win-mac")
+                self.assertEqual(router.session_nodes[sid], "win-mac")
+                self.assertEqual(store.lookup_sticky([f"session:{sid}"])["preferred_node"], "win-mac")
+                mock_sync.assert_called_once()
+                # Downstream worker never receives environment set_config_option
+                for proc in workers.values():
+                    self.assertFalse(any(m.get("method") == "session/set_config_option" for m in proc.received))
+
+                # 3. Guard: reject environment switch while a prompt is in-flight
+                router.inflight_prompts[999] = ("win-mac", sid, bid)
+                out.clear()
+                ev.clear()
+                router.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_config_option",
+                    "params": {"sessionId": sid, "configId": "environment", "value": "lamac"},
+                })
+                self.assertTrue(ev.wait(timeout=3.0))
+                err_msg = next(m for m in out if m.get("id") == 4)
+                self.assertIn("error", err_msg)
+                self.assertIn("等待本轮完成", err_msg["error"]["message"])
+                router.inflight_prompts.pop(999, None)
+            router.shutdown()
+
+    def test_env_slash_commands_and_global_default_persistence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            probes = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "idle": True, "runtime_kind": "maclator"},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "idle": True, "runtime_kind": "native"},
+            }
+            router = acp_pool.ACPPoolRouter(
+                cfg,
+                state_store=store,
+                probe_fn=lambda node, **kw: dict(probes[node.id]),
+            )
+            fake_win = mock.MagicMock()
+            fake_win.alive = True
+            fake_win.call_sync.return_value = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"sessionId": "gemini-acp-session-new-default-1", "configOptions": []},
+            }
+            router.workers["win-mac"] = fake_win
+
+            out: list[dict] = []
+            ev = threading.Event()
+
+            def _capture(msg):
+                out.append(msg)
+                if "id" in msg and ("result" in msg or "error" in msg):
+                    ev.set()
+
+            sid = "gemini-acp-session-env-cmd-1"
+            store.record_sticky([f"session:{sid}"], "lamac")
+
+            with mock.patch.object(acp_pool, "_send_json", side_effect=_capture), \
+                 mock.patch.object(acp_pool, "_enrich_model_config_options"):
+                # 1. /env default win-mac persists global default
+                router.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/env default win-mac"}]},
+                })
+                self.assertTrue(ev.wait(timeout=3.0))
+                self.assertEqual(store.get_setting("default_node"), "win-mac")
+                self.assertTrue(any("全局默认工作环境" in (m.get("params", {}).get("update", {}).get("content", {}).get("text", "")) for m in out))
+
+                # 2. Next session/new honors persisted global default (win-mac)
+                out.clear()
+                ev.clear()
+                router.handle_request({"jsonrpc": "2.0", "id": 11, "method": "session/new", "params": {}})
+                self.assertTrue(ev.wait(timeout=3.0))
+                res_new = next(m for m in out if m.get("id") == 11)["result"]
+                self.assertEqual(router.session_nodes["gemini-acp-session-new-default-1"], "win-mac")
+                env_opt = next(o for o in res_new["configOptions"] if o["id"] == acp_pool.ENV_CONFIG_ID)
+                self.assertEqual(env_opt["currentValue"], "win-mac")
+
+                # 3. /env status displays current session + default + node health
+                out.clear()
+                ev.clear()
+                router.handle_request({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "session/prompt",
+                    "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "/env"}]},
+                })
+                self.assertTrue(ev.wait(timeout=3.0))
+                status_texts = [
+                    m.get("params", {}).get("update", {}).get("content", {}).get("text", "")
+                    for m in out
+                    if m.get("method") == "session/update"
+                ]
+                self.assertTrue(any("当前会话偏好" in t and "WinMac 主力机" in t for t in status_texts))
+
+                # 4. available_commands_update injects /env command
+                out.clear()
+                router._handle_worker_message("lamac", {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "sync"}]},
+                    },
+                })
+                cmds = out[0]["params"]["update"]["availableCommands"]
+                self.assertTrue(any(c.get("name") == "env" for c in cmds))
+
+    def test_soft_preference_fallback_and_auto_recovery_on_next_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            bid = "gemini-" + "e" * 24
+            sid = "gemini-acp-session-soft-pref-1"
+            store.record_sticky([f"session:{sid}", f"binding:{bid}"], "win-mac", binding_id=bid, preferred_node="win-mac")
+
+            probe_state = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": False, "block_reason": "screen_locked"},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "idle": True, "runtime_kind": "native"},
+            }
+            router = acp_pool.ACPPoolRouter(
+                cfg,
+                state_store=store,
+                probe_fn=lambda node, **kw: dict(probe_state[node.id]),
+            )
+            fake_lamac = mock.MagicMock()
+            fake_lamac.alive = True
+            router.workers["lamac"] = fake_lamac
+            fake_win = mock.MagicMock()
+            fake_win.alive = True
+            router.workers["win-mac"] = fake_win
+
+            thoughts: list[str] = []
+
+            def _capture(msg):
+                if msg.get("method") == "session/update":
+                    upd = msg.get("params", {}).get("update", {})
+                    if upd.get("sessionUpdate") == "agent_thought_chunk":
+                        thoughts.append(upd.get("content", {}).get("text", ""))
+
+            with mock.patch.object(acp_pool, "_send_json", side_effect=_capture), \
+                 mock.patch.object(router, "_failover_binding", return_value=bid) as mock_sync:
+                # Turn 1: win-mac locked -> soft fallback to lamac, preserve preferred_node='win-mac'
+                chosen1 = router.resolve_session_node(sid, for_new=False)
+                self.assertEqual(chosen1, "lamac")
+                sticky_after_fallback = store.lookup_sticky([f"session:{sid}"])
+                self.assertEqual(sticky_after_fallback["node_id"], "lamac")
+                self.assertEqual(sticky_after_fallback["preferred_node"], "win-mac")
+                self.assertTrue(any("自动降级" in t and "screen_locked" in t for t in thoughts))
+                self.assertEqual(mock_sync.call_count, 1)
+
+                # Turn 2: win-mac recovers -> bypass stale cache to lamac, auto-switch back to win-mac
+                thoughts.clear()
+                probe_state["win-mac"] = {"node_id": "win-mac", "reachable": True, "ready": True, "idle": True, "runtime_kind": "maclator"}
+                chosen2 = router.resolve_session_node(sid, for_new=False)
+                self.assertEqual(chosen2, "win-mac")
+                sticky_after_recover = store.lookup_sticky([f"session:{sid}"])
+                self.assertEqual(sticky_after_recover["node_id"], "win-mac")
+                self.assertEqual(sticky_after_recover["preferred_node"], "win-mac")
+                self.assertTrue(any("已恢复就绪" in t for t in thoughts))
+                self.assertEqual(mock_sync.call_count, 2)
+
+                # Single-writer protection: active binding_lease on lamac still wins over preference
+                store.acquire_binding_lease(bid, "lamac", session_key=sid)
+                router.session_nodes.pop(sid, None)
+                chosen3 = router.resolve_session_node(sid, for_new=False)
+                self.assertEqual(chosen3, "lamac")
+
+
 if __name__ == "__main__":
     unittest.main()
