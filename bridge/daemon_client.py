@@ -183,6 +183,8 @@ class DaemonWatchStream:
                 should_close = False
                 control_event = None
                 latest_snapshot = None
+                latest_progress = None
+                progress_events = []
                 latest_event = None
                 for ev in events:
                     latest_event = ev
@@ -196,14 +198,27 @@ class DaemonWatchStream:
                         pst = ev["payload"].get("status")
                         if pst and pst not in WATCH_REJECTED_STATUSES:
                             latest_snapshot = ev
+                    elif ev_type == "progress" and isinstance(ev.get("progress"), dict):
+                        latest_progress = ev
+                        progress_events.append(ev["progress"])
                 if should_close or (self._eof and b"\n" not in self._buf):
                     self.close()
                 if (latest_snapshot is not None
                         and latest_snapshot["payload"].get("status") in {"completed", "ready"}):
+                    if progress_events:
+                        latest_snapshot = dict(latest_snapshot, _progress_events=progress_events)
                     return latest_snapshot
                 if control_event is not None:
                     return control_event
-                return latest_snapshot if latest_snapshot is not None else latest_event
+                if latest_snapshot is not None:
+                    if progress_events:
+                        latest_snapshot = dict(latest_snapshot, _progress_events=progress_events)
+                    return latest_snapshot
+                if latest_progress is not None:
+                    if len(progress_events) > 1:
+                        latest_progress = dict(latest_progress, _progress_events=progress_events)
+                    return latest_progress
+                return latest_event
             if self.closed or self._eof or self._sock is None:
                 self.close()
                 return None

@@ -535,6 +535,83 @@ class WatchStreamRegressionTests(unittest.TestCase):
         self.assertIn("private func watchPayloadLocked", src)
         self.assertNotIn('["running", "attention_required", "result_unavailable", "conversation_not_found"]', src)
 
+    def test_watch_stream_preserves_progress_over_heartbeat_and_attaches_to_snapshot(self):
+        stream, peer = self._make_pair_stream()
+        burst = [
+            {"event": "progress", "status": "unchanged", "version": 2, "progress": {"stage": "thinking", "bytes": 289}},
+            {"event": "heartbeat", "status": "unchanged", "version": 2, "sidebar_status": "running"},
+        ]
+        peer.sendall(("".join(json.dumps(ev) + "\n" for ev in burst)).encode("utf-8"))
+        ev = stream.next_event(timeout=0.5)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["event"], "progress")
+        self.assertEqual(ev["progress"]["stage"], "thinking")
+
+        # When a progress burst arrives alongside a snapshot, snapshot wins and preserves _progress_events.
+        burst2 = [
+            {"event": "progress", "status": "unchanged", "version": 3, "progress": {"tool": "view_file", "tool_phase": "running", "tool_seq": 1}},
+            {"event": "progress", "status": "unchanged", "version": 3, "progress": {"tool": "view_file", "tool_phase": "completed", "tool_seq": 1, "tool_ms": 420}},
+            {"event": "snapshot", "status": "ready", "version": 4, "payload": {"status": "completed", "reply": "ok"}},
+        ]
+        peer.sendall(("".join(json.dumps(ev) + "\n" for ev in burst2)).encode("utf-8"))
+        ev2 = stream.next_event(timeout=0.5)
+        self.assertEqual(ev2["event"], "snapshot")
+        self.assertEqual(len(ev2.get("_progress_events") or []), 2)
+
+    def test_live_progress_tracker_emits_thoughts_and_tool_lifecycle_cleanly(self):
+        emitted = []
+        tracker = acp.LiveProgressTracker("acp-task-1", emitted.append)
+
+        # 1. Plan received + thinking
+        t1 = tracker.consume({"app_flow": "plan_received", "stage": "thinking", "bytes": 289})
+        self.assertEqual(t1, "Gemini is thinking...")
+        thoughts = [e["content"]["text"] for e in emitted if e["sessionUpdate"] == "agent_thought_chunk"]
+        self.assertEqual(thoughts, ["Gemini received execution plan.\n", "Gemini is thinking...\n"])
+
+        # Duplicate thinking update must not duplicate thought chunk
+        tracker.consume({"app_flow": "plan_received", "stage": "thinking", "bytes": 320})
+        self.assertEqual(len(emitted), 2)
+
+        # 2. Tool starts -> detail enriches -> tool finishes
+        t2 = tracker.consume({"stage": "thinking", "tool": "terminal:start_process", "tool_phase": "running", "tool_seq": 1})
+        self.assertEqual(t2, "Gemini running terminal:start_process")
+        self.assertEqual(emitted[-1]["sessionUpdate"], "tool_call")
+        self.assertEqual(emitted[-1]["toolCallId"], "acp-task-1:tool:1")
+        self.assertEqual(emitted[-1]["kind"], "execute")
+        self.assertEqual(emitted[-1]["status"], "in_progress")
+
+        t3 = tracker.consume({
+            "stage": "thinking",
+            "tool": "terminal:start_process",
+            "tool_phase": "running",
+            "tool_detail": "npm test",
+            "tool_seq": 1,
+        })
+        self.assertEqual(t3, "Gemini running terminal:start_process (npm test)")
+        self.assertEqual(emitted[-1]["sessionUpdate"], "tool_call_update")
+        self.assertEqual(emitted[-1]["title"], "terminal:start_process: npm test")
+
+        tracker.consume({
+            "stage": "responding",
+            "bytes": 6696,
+            "tool": "terminal:start_process",
+            "tool_phase": "completed",
+            "tool_detail": "npm test",
+            "tool_seq": 1,
+            "tool_ms": 1400,
+            "tool_ok": True,
+        })
+        tool_done = [e for e in emitted if e.get("toolCallId") == "acp-task-1:tool:1"][-1]
+        self.assertEqual(tool_done["status"], "completed")
+        self.assertEqual(tool_done["title"], "terminal:start_process: npm test (1.4s)")
+        self.assertEqual(tracker.latest_title, "Gemini is writing response (6.5 KB)")
+
+        # 3. Unclosed tool closes cleanly on close_open()
+        tracker.consume({"stage": "responding", "bytes": 7000, "tool": "view_file", "tool_phase": "running", "tool_seq": 2})
+        tracker.close_open(status="completed")
+        closed = [e for e in emitted if e.get("toolCallId") == "acp-task-1:tool:2"][-1]
+        self.assertEqual(closed["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

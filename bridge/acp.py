@@ -1177,6 +1177,161 @@ def save_t3_acp_mcp_context(*, override=None, thread_id=None):
 acp_sync.bind_acp_module(sys.modules[__name__])
 
 
+def _tool_kind_for_name(tool_name):
+    low = str(tool_name or "").lower()
+    if any(k in low for k in ("read", "view", "list", "search", "grep", "find", "status", "guide", "info", "get_")):
+        return "read"
+    if any(k in low for k in ("write", "edit", "move", "create", "delete", "replace", "patch")):
+        return "edit"
+    if any(k in low for k in ("command", "process", "exec", "task", "ego_run", "run", "shell")):
+        return "execute"
+    return "other"
+
+
+class LiveProgressTracker:
+    """Translates BridgeDaemon zero-AX progress events into deduplicated ACP thoughts & tool calls."""
+
+    def __init__(self, task_id, emit):
+        self.task_id = str(task_id)
+        self.emit = emit
+        self.last_stage = ""
+        self.last_app_flow = ""
+        self.last_thought_bytes = 0
+        self.active_tool_seq = None
+        self.active_tool_id = None
+        self.active_tool_title = ""
+        self.completed_tool_seqs = set()
+        self.latest_title = None
+
+    def _emit_thought(self, text):
+        self.emit({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": text},
+        })
+
+    def consume(self, progress):
+        if not isinstance(progress, dict):
+            return self.latest_title
+        stage = str(progress.get("stage") or "")
+        bytes_val = int(progress.get("bytes") or 0)
+        app_flow = str(progress.get("app_flow") or "")
+        tool_name = str(progress.get("tool") or "")
+        tool_phase = str(progress.get("tool_phase") or "")
+        tool_detail = str(progress.get("tool_detail") or "")
+        tool_seq = int(progress.get("tool_seq") or 0)
+        tool_ms = int(progress.get("tool_ms") or 0)
+        tool_ok = bool(progress.get("tool_ok", True))
+
+        if app_flow == "plan_received" and app_flow != self.last_app_flow:
+            self.last_app_flow = app_flow
+            self._emit_thought("Gemini received execution plan.\n")
+
+        if stage == "thinking" and self.last_stage != "thinking":
+            self.last_stage = "thinking"
+            self._emit_thought("Gemini is thinking...\n")
+        elif stage == "responding":
+            if self.last_stage != "responding":
+                self.last_stage = "responding"
+                self.last_thought_bytes = bytes_val
+                suffix = f" ({bytes_val / 1024:.1f} KB)" if bytes_val >= 1024 else ""
+                self._emit_thought(f"Gemini is writing response{suffix}...\n")
+            elif bytes_val - self.last_thought_bytes >= 4096:
+                self.last_thought_bytes = bytes_val
+                self._emit_thought(f"Gemini streaming response ({bytes_val / 1024:.1f} KB)...\n")
+
+        if tool_name and tool_seq > 0:
+            base_title = f"{tool_name}: {tool_detail}" if tool_detail else tool_name
+            if tool_phase == "running":
+                if self.active_tool_seq != tool_seq:
+                    if self.active_tool_id is not None:
+                        self.emit({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": self.active_tool_id,
+                            "title": self.active_tool_title,
+                            "status": "completed",
+                        })
+                    call_id = f"{self.task_id}:tool:{tool_seq}"
+                    self.active_tool_seq = tool_seq
+                    self.active_tool_id = call_id
+                    self.active_tool_title = base_title
+                    self.emit({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": call_id,
+                        "title": base_title,
+                        "status": "in_progress",
+                        "kind": _tool_kind_for_name(tool_name),
+                    })
+                elif base_title != self.active_tool_title and self.active_tool_id is not None:
+                    self.active_tool_title = base_title
+                    self.emit({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": self.active_tool_id,
+                        "title": base_title,
+                        "status": "in_progress",
+                    })
+            elif tool_phase in {"completed", "timeout"} and tool_seq not in self.completed_tool_seqs:
+                self.completed_tool_seqs.add(tool_seq)
+                dur = f" ({tool_ms / 1000:.1f}s)" if tool_ms >= 100 else ""
+                done_title = f"{base_title}{dur}"
+                done_status = "completed" if (tool_phase == "completed" and tool_ok) else "failed"
+                if self.active_tool_seq == tool_seq and self.active_tool_id is not None:
+                    self.emit({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": self.active_tool_id,
+                        "title": done_title,
+                        "status": done_status,
+                    })
+                    self.active_tool_seq = None
+                    self.active_tool_id = None
+                    self.active_tool_title = ""
+                else:
+                    call_id = f"{self.task_id}:tool:{tool_seq}"
+                    self.emit({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": call_id,
+                        "title": base_title,
+                        "status": "in_progress",
+                        "kind": _tool_kind_for_name(tool_name),
+                    })
+                    self.emit({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call_id,
+                        "title": done_title,
+                        "status": done_status,
+                    })
+
+        if tool_phase == "running" and tool_name:
+            title = f"Gemini running {tool_name} ({tool_detail})" if tool_detail else f"Gemini running {tool_name}"
+        elif stage == "thinking":
+            title = "Gemini is thinking..."
+        elif stage == "responding":
+            title = (
+                f"Gemini is writing response ({bytes_val / 1024:.1f} KB)"
+                if bytes_val >= 1024
+                else "Gemini is writing response..."
+            )
+        elif app_flow == "plan_received":
+            title = "Gemini received execution plan"
+        elif stage == "submitted":
+            title = "Gemini received message, starting..."
+        else:
+            title = self.latest_title
+        self.latest_title = title
+        return title
+
+    def close_open(self, status="completed"):
+        if self.active_tool_id is not None:
+            self.emit({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": self.active_tool_id,
+                "title": self.active_tool_title,
+                "status": status,
+            })
+            self.active_tool_seq = None
+            self.active_tool_id = None
+            self.active_tool_title = ""
+
+
 class Agent(acp_sync.SyncMixin):
     def __init__(self, write=server.send):
         self.write = write
@@ -2327,6 +2482,7 @@ class Agent(acp_sync.SyncMixin):
         stop_waited = False
         registered_watch_conv_id = None
         watch_stream = None
+        live_progress = None
         context_session = binding or pending
         try:
             task_id = "acp-" + uuid.uuid4().hex
@@ -2519,6 +2675,7 @@ class Agent(acp_sync.SyncMixin):
             self.update(session, {"sessionUpdate": "tool_call_update", **tool,
                                   "title": verifying if result["status"] == "submission_unknown" else "Gemini Desktop",
                                   "status": "in_progress"})
+            live_progress = LiveProgressTracker(task_id, lambda upd: self.update(session, upd))
             prior_progress = (None, ())
             asked_card = None
             answer = None
@@ -2633,12 +2790,21 @@ class Agent(acp_sync.SyncMixin):
                                 ev_ver = int(ev.get("version") or 0)
                                 if ev_ver > watch_version:
                                     watch_version = ev_ver
+                                ev_progress_batch = ev.get("_progress_events")
+                                if isinstance(ev_progress_batch, list):
+                                    for p_ev in ev_progress_batch:
+                                        live_progress.consume(p_ev)
+                                elif ev.get("event") == "progress" and isinstance(ev.get("progress"), dict):
+                                    live_progress.consume(ev["progress"])
                                 ev_payload = ev.get("payload")
                                 if (ev.get("event") == "snapshot"
                                         and isinstance(ev_payload, dict)
                                         and ev_payload.get("status")
                                         and ev_payload.get("status") not in server.WATCH_REJECTED_STATUSES):
                                     pushed_payload = ev_payload
+                                elif (ev.get("event") == "progress"
+                                      and (result.get("turn_observed") or result.get("status") == "running")):
+                                    skip_query_this_tick = True
                                 elif (ev.get("event") in {"sidebar", "heartbeat"}
                                       and ev.get("sidebar_status") in {"running", "generating"}
                                       and result.get("turn_observed")):
@@ -2713,18 +2879,18 @@ class Agent(acp_sync.SyncMixin):
                     else:
                         interval = 2
                 label = {
-                    "running": "Gemini Desktop is running",
+                    "running": live_progress.latest_title or "Gemini Desktop is running",
                     "submission_unknown": verifying,
                     "attention_required": "Gemini Desktop needs attention",
                     "conversation_not_found": "Open the bound task in Gemini Desktop",
                 }.get(result["status"])
-                if result.get("phase") == "wal_delivery_confirmed":
+                if result.get("phase") == "wal_delivery_confirmed" and not live_progress.latest_title:
                     label = "Gemini Desktop confirmed delivery"
-                if result.get("phase") == "awaiting_sidebar_status":
+                if result.get("phase") == "awaiting_sidebar_status" and not live_progress.latest_title:
                     label = "Waiting for the Gemini task in the sidebar"
                 if result.get("phase") == "waiting_for_input":
                     label = "Gemini Desktop is waiting for confirmation"
-                if result.get("phase") == "sidebar_not_visible":
+                if result.get("phase") == "sidebar_not_visible" and not live_progress.latest_title:
                     label = "Looking for the original Gemini task"
                 if result.get("phase") == "completed_reply_unavailable":
                     label = "Gemini Desktop completed. Reading the reply"
@@ -2736,7 +2902,7 @@ class Agent(acp_sync.SyncMixin):
                     attempt = result.get("native_recovery_attempts", 0)
                     label = (f"Gemini recovery {attempt}/{server.NATIVE_RECOVERY_LIMIT}: waiting for model output"
                              if attempt else "Gemini showed an error. Preparing to continue the original task")
-                if result.get("native_stream_observed") and result["status"] == "running":
+                if result.get("native_stream_observed") and result["status"] == "running" and not live_progress.latest_title:
                     label = "Gemini resumed. Model output is streaming"
                 options = ()
                 if result.get("phase") == "user_input_required" and result["status"] == "attention_required":
@@ -2911,6 +3077,8 @@ class Agent(acp_sync.SyncMixin):
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
             raise
         finally:
+            if live_progress is not None:
+                live_progress.close_open(status="failed" if cancelled.is_set() else "completed")
             if watch_stream is not None:
                 watch_stream.close()
             if registered_watch_conv_id:

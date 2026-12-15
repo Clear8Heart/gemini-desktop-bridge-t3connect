@@ -504,3 +504,51 @@ do {
     precondition(mergedSnap.selectedID == nil)
     precondition(mergedSnap.entries["sidebar.conversation.c_1"]?.selected == false)
 }
+
+// Zero-AX live session progress parsing & single-session attribution
+do {
+    precondition(BridgeDaemon.normalizeDiagnosticToolName("custom_local_mcp__terminal-65aee6:start_process") == "terminal:start_process")
+    precondition(BridgeDaemon.normalizeDiagnosticToolName("custom_local_mcp__terminal-a1b2c3:ego_run") == "terminal:ego_run")
+    precondition(BridgeDaemon.normalizeDiagnosticToolName("view_file") == "view_file")
+
+    precondition(
+        BridgeDaemon.parseDiagnosticProgressLine(
+            "20261215-151000.066 [ClientTools] Executing function call (1/1): custom_local_mcp__terminal-65aee6:start_process"
+        ) == .toolStart(name: "terminal:start_process")
+    )
+    precondition(
+        BridgeDaemon.parseDiagnosticProgressLine(
+            "20261215-151020.221 [McpTools] Timed out calling '[REDACTED]' on server '[REDACTED]'"
+        ) == .toolDone(ok: false)
+    )
+    precondition(
+        BridgeDaemon.parseDiagnosticProgressLine(
+            "20261215-151030.752 [ClientTools] Sending RobinOpResult with 1 response(s)"
+        ) == .toolDone(ok: true)
+    )
+    precondition(
+        BridgeDaemon.parseDiagnosticProgressLine(
+            "20261215-150618.935 [AppFlow] agentModeTask: planReceived"
+        ) == .appFlow(stage: "plan_received")
+    )
+
+    precondition(BridgeDaemon.inferChatStage(latestIsUser: true, latestMsgUUID: "r_123", latestMsgBytes: 200) == "submitted")
+    precondition(BridgeDaemon.inferChatStage(latestIsUser: false, latestMsgUUID: "thinking-c_1-4", latestMsgBytes: 289) == "thinking")
+    precondition(BridgeDaemon.inferChatStage(latestIsUser: false, latestMsgUUID: "rc_abcd", latestMsgBytes: 6696) == "responding")
+
+    precondition(BridgeDaemon.isSingleSessionAttributionSafe(
+        convID: "sidebar.conversation.c_1",
+        watchedConvIDs: ["sidebar.conversation.c_1"],
+        sidebarRunningConvIDs: ["sidebar.conversation.c_1"]
+    ))
+    precondition(!BridgeDaemon.isSingleSessionAttributionSafe(
+        convID: "sidebar.conversation.c_1",
+        watchedConvIDs: ["sidebar.conversation.c_1", "sidebar.conversation.c_2"],
+        sidebarRunningConvIDs: ["sidebar.conversation.c_1"]
+    ))
+    precondition(!BridgeDaemon.isSingleSessionAttributionSafe(
+        convID: "sidebar.conversation.c_1",
+        watchedConvIDs: ["sidebar.conversation.c_1"],
+        sidebarRunningConvIDs: ["sidebar.conversation.c_1", "sidebar.conversation.c_2"]
+    ))
+}
