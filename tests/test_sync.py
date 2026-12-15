@@ -1014,6 +1014,192 @@ class SyncRedesignTests(unittest.TestCase):
         )
         self.assertIn("当前窗口繁忙，展示缓存快照", out_busy)
 
+    def test_sync_conversation_not_found_first_turn_rehomes_binding_verbatim(self):
+        bid = self._seed_binding(
+            conv_id="sidebar.conversation.c_lost_first",
+            title="首轮丢失任务",
+            messages=[{"role": "user", "text": "帮我排查这个日志"}],
+        )
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-lost-first-1",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_lost_first",
+                "mode": "task",
+                "status": "task_failed",
+                "code": "native_recovery_starved",
+                "prompt_text": "帮我排查这个日志",
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+
+        submitted_calls = []
+
+        def fake_call(name, args, **kwargs):
+            submitted_calls.append((name, dict(args), dict(kwargs)))
+            temp_bid = "gemini-" + "b" * 24
+            with server.journal() as db:
+                server.save_conversation(db, {
+                    "binding_id": temp_bid,
+                    "conversation_id": "sidebar.conversation.c_rehomed_1",
+                    "title": "新排查会话",
+                    "messages": [{"role": "user", "text": args["message"]}, {"role": "assistant", "text": "已排查完成"}],
+                    "unreadable_rows": 0,
+                    "updated_at": time.time(),
+                })
+                server.save(db, {
+                    "task_id": args["task_id"],
+                    "binding_id": temp_bid,
+                    "conversation_id": "sidebar.conversation.c_rehomed_1",
+                    "mode": "task",
+                    "status": "completed",
+                    "reply": "已排查完成",
+                    "window_title": "Gemini - 新排查会话",
+                    "expires_at": time.time() + 300,
+                })
+            return {
+                "task_id": args["task_id"],
+                "status": "completed",
+                "reply": "已排查完成",
+                "binding_id": temp_bid,
+                "conversation_id": "sidebar.conversation.c_rehomed_1",
+                "window_title": "Gemini - 新排查会话",
+            }
+
+        agent = acp.Agent()
+        not_found = {"status": "conversation_not_found", "detail": "在侧边栏和搜索中未找到绑定的会话"}
+        with (
+            mock.patch.object(server, "read_conversation", return_value=not_found),
+            mock.patch.object(server, "call", side_effect=fake_call),
+        ):
+            res = agent.sync(bid, threading.Event())
+
+        self.assertEqual(res, "已排查完成")
+        self.assertEqual(len(submitted_calls), 1)
+        name, args, kwargs = submitted_calls[0]
+        self.assertEqual(name, "gemini_submit_task")
+        self.assertNotIn("binding_id", args)
+        self.assertEqual(args["message"], "帮我排查这个日志")
+        self.assertFalse(kwargs["queue_bound"])
+        self.assertTrue((kwargs.get("acp_session") or "").startswith("rehome-"))
+
+        with server.read_journal() as db:
+            rehomed = server.binding(db, bid)
+            self.assertEqual(rehomed["conversation_id"], "sidebar.conversation.c_rehomed_1")
+            self.assertEqual(rehomed["title"], "新排查会话")
+            temp_row = db.execute("SELECT id FROM conversation WHERE id=?", ("gemini-" + "b" * 24,)).fetchone()
+            self.assertIsNone(temp_row)
+
+    def test_sync_conversation_not_found_multiturn_includes_handoff_context(self):
+        bid = self._seed_binding(
+            conv_id="sidebar.conversation.c_lost_multi",
+            title="多轮丢失任务",
+            messages=[
+                {"role": "user", "text": "第一步做什么"},
+                {"role": "assistant", "text": "先检查配置再运行测试。"},
+                {"role": "user", "text": "继续执行第二步"},
+            ],
+        )
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-lost-multi-1",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_lost_multi",
+                "mode": "task",
+                "status": "not_submitted",
+                "code": "window_unavailable",
+                "prompt_text": "继续执行第二步",
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+
+        submitted_calls = []
+
+        def fake_call(name, args, **kwargs):
+            submitted_calls.append((name, dict(args), dict(kwargs)))
+            return {
+                "task_id": args["task_id"],
+                "status": "completed",
+                "reply": "第二步已接续完成",
+                "conversation_id": "sidebar.conversation.c_rehomed_multi",
+                "window_title": "Gemini - 多轮接续",
+            }
+
+        agent = acp.Agent()
+        not_found = {"status": "conversation_not_found", "detail": "missing from sidebar"}
+        with (
+            mock.patch.object(agent, "_probe_native_task_live", return_value=(not_found, False, None)),
+            mock.patch.object(server, "read_conversation", return_value=not_found),
+            mock.patch.object(server, "call", side_effect=fake_call),
+        ):
+            res = agent.sync(bid, threading.Event())
+
+        self.assertEqual(res, "第二步已接续完成")
+        self.assertEqual(len(submitted_calls), 1)
+        msg = submitted_calls[0][1]["message"]
+        self.assertIn("[会话重建接续上下文]", msg)
+        self.assertIn("先检查配置再运行测试", msg)
+        self.assertIn("继续执行第二步", msg)
+        with server.read_journal() as db:
+            self.assertEqual(server.binding(db, bid)["conversation_id"], "sidebar.conversation.c_rehomed_multi")
+
+    def test_sync_conversation_not_found_completed_shows_accurate_hint_and_retry_rehomes(self):
+        bid = self._seed_binding(
+            conv_id="sidebar.conversation.c_done_lost",
+            title="已完成但已删会话",
+            messages=[
+                {"role": "user", "text": "旧请求"},
+                {"role": "assistant", "text": "旧回答"},
+            ],
+        )
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-done-1",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_done_lost",
+                "mode": "task",
+                "status": "completed",
+                "prompt_text": "旧请求",
+                "reply": "旧回答",
+                "acp_delivered": True,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+
+        agent = acp.Agent()
+        not_found = {"status": "conversation_not_found", "detail": "在侧边栏和搜索中未找到绑定的会话"}
+        with mock.patch.object(server, "read_conversation", return_value=not_found):
+            diag = agent.sync(bid, threading.Event())
+
+        self.assertIn("未找到目标会话", diag)
+        self.assertIn("/sync retry", diag)
+        self.assertNotIn("未锁屏", diag)
+
+        submitted_calls = []
+
+        def fake_call(name, args, **kwargs):
+            submitted_calls.append(dict(args))
+            return {
+                "task_id": args["task_id"],
+                "status": "completed",
+                "reply": "重建后的新回复",
+                "conversation_id": "sidebar.conversation.c_rehomed_retry",
+            }
+
+        with (
+            mock.patch.object(server, "read_conversation", return_value=not_found),
+            mock.patch.object(server, "call", side_effect=fake_call),
+        ):
+            retry_res = agent.sync_retry(bid, threading.Event())
+
+        self.assertEqual(retry_res, "重建后的新回复")
+        self.assertEqual(len(submitted_calls), 1)
+        self.assertNotIn("binding_id", submitted_calls[0])
+        with server.read_journal() as db:
+            self.assertEqual(server.binding(db, bid)["conversation_id"], "sidebar.conversation.c_rehomed_retry")
+
 
 if __name__ == "__main__":
     unittest.main()

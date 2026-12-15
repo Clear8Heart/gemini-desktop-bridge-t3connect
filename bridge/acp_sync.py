@@ -619,6 +619,142 @@ class SyncMixin:
             tail_preview=self._tail_preview_from_messages(live_messages),
         )
 
+    @staticmethod
+    def _build_rehome_handoff_message(cached_messages, item):
+        original = ((item or {}).get("prompt_text") or (item or {}).get("acp_first_prompt") or "").strip()
+        history = [
+            m for m in (cached_messages or [])
+            if isinstance(m, dict)
+            and m.get("role") in {"user", "assistant"}
+            and (m.get("text") or m.get("markdown") or "").strip()
+        ]
+        has_assistant = any(m.get("role") == "assistant" for m in history)
+        if not has_assistant:
+            return original
+        lines = []
+        budget = 2400
+        for msg in history[-6:]:
+            role_label = "助手" if msg.get("role") == "assistant" else "用户"
+            text = " ".join((msg.get("text") or msg.get("markdown") or "").split())
+            if len(text) > 450:
+                text = text[:447] + "..."
+            entry = f"- {role_label}：{text}"
+            if budget - len(entry) < 0 and lines:
+                break
+            lines.append(entry)
+            budget -= len(entry)
+        tail_request = original or "请基于上述上下文继续完成上一轮未完成的任务。"
+        return (
+            "[会话重建接续上下文] 原 Gemini 会话已从侧边栏/搜索中丢失，以下为最近对话摘要，请在此上下文基础上继续：\n"
+            + "\n".join(lines)
+            + "\n\n[待继续/补发的当前请求]\n"
+            + tail_request
+        )
+
+    @staticmethod
+    def _rehome_binding_from_submission(old_binding_id, submitted, new_task_id):
+        if not old_binding_id:
+            return False
+        with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+            try:
+                stored = _acp().server.binding(db, old_binding_id)
+            except ValueError:
+                return False
+            rec = _acp().server.read_task(db, new_task_id) if new_task_id else None
+            sub_dict = submitted if isinstance(submitted, dict) else {}
+            temp_binding_id = (rec or {}).get("binding_id") or sub_dict.get("binding_id")
+            new_conv_id = (rec or {}).get("conversation_id") or sub_dict.get("conversation_id")
+            new_title = (
+                (rec or {}).get("window_title")
+                or sub_dict.get("window_title")
+                or sub_dict.get("title")
+                or ""
+            ).removeprefix("Gemini - ").strip()
+            if temp_binding_id and temp_binding_id != old_binding_id:
+                try:
+                    temp_conv = _acp().server.binding(db, temp_binding_id)
+                except ValueError:
+                    temp_conv = None
+                if temp_conv:
+                    new_conv_id = new_conv_id or temp_conv.get("conversation_id")
+                    if not new_title:
+                        new_title = (temp_conv.get("title") or "").strip()
+            if new_conv_id and new_conv_id != stored.get("conversation_id"):
+                stored["conversation_id"] = new_conv_id
+                if new_title and new_title != "Gemini Task":
+                    stored["title"] = new_title
+                stored["updated_at"] = time.time()
+                _acp().server.save_conversation(db, stored)
+            if rec and (rec.get("binding_id") != old_binding_id or (new_conv_id and rec.get("conversation_id") != new_conv_id)):
+                rec["binding_id"] = old_binding_id
+                if new_conv_id:
+                    rec["conversation_id"] = new_conv_id
+                rec.pop("acp_session", None)
+                _acp().server.save(db, rec)
+            if temp_binding_id and temp_binding_id != old_binding_id:
+                with db:
+                    db.execute("DELETE FROM conversation WHERE id=?", (temp_binding_id,))
+            return bool(new_conv_id)
+
+    def _handle_missing_conversation(
+        self,
+        session,
+        latest,
+        cached_msgs,
+        *,
+        live,
+        read_err,
+        live_title,
+        cancelled,
+        emit=None,
+        acp_session=None,
+        force_retry=False,
+    ):
+        has_assistant = any(
+            isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and (m.get("text") or m.get("markdown") or "").strip()
+            for m in (cached_msgs or [])
+        )
+        has_payload = bool(latest and (latest.get("prompt_text") or latest.get("acp_first_prompt") or "").strip())
+        latest_recoverable = bool(
+            latest
+            and (
+                force_retry
+                or (
+                    not latest.get("acp_delivered")
+                    and latest.get("status") in {"task_failed", "not_submitted", "timed_out", "submission_unknown"}
+                )
+            )
+        )
+        if latest_recoverable and (has_payload or has_assistant):
+            return self._auto_resend_or_continue(
+                session,
+                session,
+                latest,
+                mode="resend",
+                cancelled=cancelled,
+                emit=emit,
+                title=live_title,
+                tail_preview=self._tail_preview_from_messages(cached_msgs),
+                rehome_missing_conversation=True,
+                cached_messages=cached_msgs,
+                acp_session=acp_session,
+            )
+        return self._format_sync_diagnostic_zh(
+            title=live_title,
+            task_id=latest.get("task_id") if latest else None,
+            live_status="conversation_not_found",
+            landed="unknown",
+            tail_preview=self._tail_preview_from_messages(cached_msgs),
+            error_detail=(
+                (live.get("detail") if isinstance(live, dict) else None)
+                or read_err
+                or "在 Gemini 侧边栏和搜索中均未找到原绑定会话（可能已被删除或首轮未能创建会话）。"
+            ),
+            next_cmd="原 Gemini 会话已无法在侧边栏/搜索中定位。请发送 `/sync retry` 在新会话中重建并接续，或直接发送新消息。",
+        )
+
     def _auto_resend_or_continue(
         self,
         session,
@@ -632,6 +768,9 @@ class SyncMixin:
         auto_resend_used=False,
         title=None,
         tail_preview=None,
+        rehome_missing_conversation=False,
+        cached_messages=None,
+        acp_session=None,
     ):
         if auto_resend_used:
             return self._format_sync_diagnostic_zh(
@@ -648,7 +787,7 @@ class SyncMixin:
             "task_id": "acp-" + uuid.uuid4().hex,
             "timeout_seconds": _acp().server.MAX_TRACKING_SECONDS,
         }
-        if binding:
+        if binding and not rehome_missing_conversation:
             submit_args["binding_id"] = binding
         if item.get("model"):
             submit_args["model"] = item["model"]
@@ -667,7 +806,12 @@ class SyncMixin:
                     error_detail=f"附件文件已丢失，已中止补发：{', '.join(missing)}",
                     next_cmd="请重新上传附件后再发送，或发送 `/sync status` 查看当前状态。",
                 )
-            payload_text = item.get("prompt_text") or item.get("acp_first_prompt") or ""
+            original_text = item.get("prompt_text") or item.get("acp_first_prompt") or ""
+            payload_text = (
+                self._build_rehome_handoff_message(cached_messages, item)
+                if rehome_missing_conversation
+                else original_text
+            )
             if not payload_text.strip():
                 return self._format_sync_diagnostic_zh(
                     title=title,
@@ -679,13 +823,26 @@ class SyncMixin:
                     next_cmd="请重新发送消息，或发送 `/sync status` 查看会话状态。",
                 )
             submit_args["message"] = payload_text
-            already_prefixed = item.get("files_via_bridge") and payload_text.startswith(
+            already_prefixed = item.get("files_via_bridge") and original_text.startswith(
                 (_acp().server.BRIDGE_FILE_HEADER, _acp().server.BRIDGE_FILE_HEADER_COMPACT)
             )
             if files and not already_prefixed:
                 submit_args["files"] = files
         else:
             submit_args["message"] = "请继续完成上一轮未完成的任务。如已有部分进展请直接接续，不要重复已完成的操作。"
+        if rehome_missing_conversation and acp_session:
+            self.update(acp_session, {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "原 Gemini 会话在侧边栏和搜索中均未找到，正在自动新建会话并重新绑定当前线程…",
+                },
+            })
+        rehome_session = (
+            f"rehome-{binding or 'unbound'}-{uuid.uuid4().hex[:8]}"
+            if rehome_missing_conversation
+            else None
+        )
         submitted = None
         last_submit_err = None
         for submit_attempt in range(2):
@@ -698,8 +855,8 @@ class SyncMixin:
                     f"gemini_submit_{task_mode}",
                     submit_args,
                     cancelled=cancelled,
-                    acp_session=pending if not binding else None,
-                    queue_bound=bool(binding),
+                    acp_session=rehome_session if rehome_missing_conversation else (pending if not binding else None),
+                    queue_bound=bool(binding) and not rehome_missing_conversation,
                 )
                 last_submit_err = None
                 retryable = (
@@ -733,6 +890,8 @@ class SyncMixin:
             )
         new_task_id = submit_args["task_id"]
         st = submitted.get("status")
+        if rehome_missing_conversation and binding and st not in {"not_submitted", "busy", "task_failed"}:
+            self._rehome_binding_from_submission(binding, submitted, new_task_id)
         if st == "completed":
             with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
                 rec = _acp().server.read_task(db, new_task_id)
@@ -756,6 +915,12 @@ class SyncMixin:
             emit=emit,
             binding=binding or submitted.get("binding_id"),
         )
+        if rehome_missing_conversation and binding:
+            self._rehome_binding_from_submission(
+                binding,
+                payload if isinstance(payload, dict) else submitted,
+                new_task_id,
+            )
         if outcome == "completed":
             return payload
         if outcome == "cancelled":
@@ -1119,6 +1284,19 @@ class SyncMixin:
                 error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
                 next_cmd="请在 Gemini 窗口处理确认/输入卡片后再发 `/sync`。",
             )
+        if live_status == "conversation_not_found":
+            return self._handle_missing_conversation(
+                session,
+                latest,
+                cached_msgs,
+                live=live,
+                read_err=read_err,
+                live_title=live_title,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                force_retry=False,
+            )
         if live_status not in {"ready", "running", "task_failed"}:
             return self._format_sync_diagnostic_zh(
                 title=live_title,
@@ -1282,6 +1460,19 @@ class SyncMixin:
                 tail_preview=self._tail_preview_from_messages(live_messages),
                 error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
                 next_cmd="请在 Gemini 窗口处理确认/输入卡片后再试 `/sync`。",
+            )
+        if live_status == "conversation_not_found":
+            return self._handle_missing_conversation(
+                session,
+                latest,
+                cached_msgs,
+                live=live,
+                read_err=read_err,
+                live_title=live_title,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                force_retry=True,
             )
         if live_status not in {"ready", "running", "task_failed"}:
             return self._format_sync_diagnostic_zh(
@@ -1736,6 +1927,24 @@ class SyncMixin:
                 )
                 if cancelled and cancelled.is_set():
                     return None
+                if not is_cached and isinstance(live, dict) and live.get("status") == "conversation_not_found":
+                    with _acp().server.read_journal() as db:
+                        try:
+                            stored_snap = _acp().server.binding(db, session)
+                        except ValueError:
+                            stored_snap = None
+                    return self._handle_missing_conversation(
+                        session,
+                        item,
+                        (stored_snap or {}).get("messages") or [],
+                        live=live,
+                        read_err=probe_error,
+                        live_title=live.get("title") or (stored_snap or {}).get("title") or item.get("window_title"),
+                        cancelled=cancelled,
+                        emit=emit,
+                        acp_session=acp_session,
+                        force_retry=False,
+                    )
                 if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
                     failed_status = live.get("status") if isinstance(live, dict) else "helper_timeout"
                     busy_wait = not failed_status or failed_status in TRANSIENT_SYNC_STATUSES
@@ -1856,6 +2065,24 @@ class SyncMixin:
             )
             if cancelled and cancelled.is_set():
                 return None
+            if not is_cached and isinstance(live, dict) and live.get("status") == "conversation_not_found":
+                with _acp().server.read_journal() as db:
+                    try:
+                        stored_snap = _acp().server.binding(db, session)
+                    except ValueError:
+                        stored_snap = None
+                return self._handle_missing_conversation(
+                    session,
+                    item,
+                    (stored_snap or {}).get("messages") or [],
+                    live=live,
+                    read_err=probe_error,
+                    live_title=live.get("title") or (stored_snap or {}).get("title") or item.get("window_title"),
+                    cancelled=cancelled,
+                    emit=emit,
+                    acp_session=acp_session,
+                    force_retry=False,
+                )
             if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
                 failed_status = live.get("status") if isinstance(live, dict) else "helper_timeout"
                 busy_wait = not failed_status or failed_status in TRANSIENT_SYNC_STATUSES
