@@ -28,6 +28,16 @@ TRANSIENT_SYNC_STATUSES = frozenset({
     "ax_press_failed",
 })
 SYNC_QUEUE_WAIT_SECONDS = 120.0
+UNAVAILABLE_TRACKING_STATUSES = frozenset({
+    "window_unavailable",
+    "app_not_running",
+    "app_unresponsive",
+    "accessibility_required",
+    "bridge_unreachable",
+    "conversation_not_found",
+})
+LIVE_TRACK_UNAVAILABLE_LIMIT = 4
+LIVE_TRACK_TRANSIENT_LIMIT = 8
 
 
 def bind_acp_module(mod):
@@ -1128,6 +1138,7 @@ class SyncMixin:
         interval = 3.0
         watch_version = 0
         transient_read_streak = 0
+        unavailable_streak = 0
         while time.monotonic() < deadline:
             if cancelled.wait(interval):
                 if acp_session:
@@ -1187,7 +1198,7 @@ class SyncMixin:
                                 need_full_read = True
             if not need_full_read:
                 if sidebar_confirms_running:
-                    full_read_cadence = min(120.0, 60.0 + transient_read_streak * 30.0)
+                    full_read_cadence = min(120.0, 60.0 + min(transient_read_streak, 4) * 30.0)
                 else:
                     full_read_cadence = min(60.0, 15.0 * (2 ** min(transient_read_streak, 2)))
                 if (time.monotonic() - last_full_read) >= full_read_cadence:
@@ -1204,8 +1215,24 @@ class SyncMixin:
                     budget=_acp().server.BOUND_READ_SECONDS,
                     wait_seconds=2,
                 )
-            except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error):
-                transient_read_streak = min(transient_read_streak + 1, 4)
+            except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as err:
+                transient_read_streak += 1
+                if transient_read_streak >= LIVE_TRACK_TRANSIENT_LIMIT:
+                    if acp_session:
+                        self.update(acp_session, {
+                            "sessionUpdate": "tool_call_update",
+                            **tool,
+                            "title": "实时追踪读取连续受阻，已转入后台自动同步",
+                            "status": "completed",
+                        })
+                    self.ensure_background_watch(binding_id)
+                    return self._format_sync_diagnostic_zh(
+                        title=title,
+                        live_status="helper_busy",
+                        landed="unknown",
+                        error_detail=str(err),
+                        next_cmd="已转入后台自动同步；请确认 Gemini 窗口恢复后重试 `/sync`。",
+                    )
                 interval = 5.0
                 continue
             if cancelled.is_set():
@@ -1220,10 +1247,55 @@ class SyncMixin:
                 return None
             live_status, live_msgs, is_history_gap = self._effective_live_state(live, [])
             if live_status in TRANSIENT_SYNC_STATUSES:
-                transient_read_streak = min(transient_read_streak + 1, 4)
+                unavailable_streak = 0
+                transient_read_streak += 1
+                if transient_read_streak >= LIVE_TRACK_TRANSIENT_LIMIT:
+                    if acp_session:
+                        self.update(acp_session, {
+                            "sessionUpdate": "tool_call_update",
+                            **tool,
+                            "title": "实时追踪读取连续繁忙，已转入后台自动同步",
+                            "status": "completed",
+                        })
+                    self.ensure_background_watch(binding_id)
+                    return self._format_sync_diagnostic_zh(
+                        title=(live.get("title") if isinstance(live, dict) else None) or title,
+                        live_status=live_status,
+                        landed="unknown",
+                        error_detail=(live.get("detail") if isinstance(live, dict) else None) or f"连续 {transient_read_streak} 次读取繁忙（{live_status}）。",
+                        next_cmd="已转入后台自动同步；请稍后再试 `/sync` 或 `/sync status`。",
+                    )
+                interval = 5.0
+                continue
+            if live_status in UNAVAILABLE_TRACKING_STATUSES or not live_status:
+                unavailable_streak += 1
+                if unavailable_streak == 1 and acp_session:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update",
+                        **tool,
+                        "title": f"Gemini 窗口暂不可用（{_acp()._status_zh(live_status)}），正在重试（{unavailable_streak}/{LIVE_TRACK_UNAVAILABLE_LIMIT}）",
+                        "status": "in_progress",
+                    })
+                if unavailable_streak >= LIVE_TRACK_UNAVAILABLE_LIMIT:
+                    if acp_session:
+                        self.update(acp_session, {
+                            "sessionUpdate": "tool_call_update",
+                            **tool,
+                            "title": "Gemini 窗口连续不可用，已退出实时追踪并转入后台监控",
+                            "status": "completed",
+                        })
+                    self.ensure_background_watch(binding_id)
+                    return self._format_sync_diagnostic_zh(
+                        title=(live.get("title") if isinstance(live, dict) else None) or title,
+                        live_status=live_status or "window_unavailable",
+                        landed="unknown",
+                        error_detail=(live.get("detail") if isinstance(live, dict) else None) or f"连续 {unavailable_streak} 次实时读取不可用（{live_status or 'window_unavailable'}）。",
+                        next_cmd="已退出实时追踪并转入后台监控。请检查 Gemini 窗口与 Bridge Daemon 状态后重试 `/sync`。",
+                    )
                 interval = 5.0
                 continue
             transient_read_streak = 0
+            unavailable_streak = 0
             if live_status == "running":
                 preview = self._tail_preview_from_messages(live_msgs or [])
                 if acp_session and preview and preview != last_preview:

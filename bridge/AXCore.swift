@@ -145,8 +145,16 @@ func nativeHealth(deadline: TimeInterval) -> [String: Any] {
         AXUIElementSetMessagingTimeout(node, Float(max(0.01, min(timeout, remaining))))
         return batchAttrs(node, keys)
     }
-    guard let fields = read(root, ["AXWindows", "AXFocusedUIElement"], timeout: 0.65),
-          var pending = fields[0] as? [AXUIElement] else { return response }
+    AXUIElementSetMessagingTimeout(root, Float(max(0.01, min(0.65, end - Date().timeIntervalSince1970))))
+    var rawRoot: CFArray?
+    let rootErr = AXUIElementCopyMultipleAttributeValues(root, ["AXWindows", "AXFocusedUIElement"] as CFArray, [], &rawRoot)
+    if rootErr == .apiDisabled { TCCPermissionCache.shared.invalidateAX() }
+    guard rootErr == .success,
+          let fields = rawRoot as? [Any], fields.count == 2,
+          var pending = fields[0] as? [AXUIElement] else {
+        if rootErr != .success { response["ax_error"] = Int(rootErr.rawValue) }
+        return response
+    }
     if pending.count == 1, let window = pending.first, let focus = asAXElement(fields[1] as AnyObject),
        let input = read(focus, ["AXRole", "AXFocused", "AXEnabled", "AXWindow", "AXDescription", "AXPlaceholderValue"]),
        let owner = asAXElement(input[3] as AnyObject),

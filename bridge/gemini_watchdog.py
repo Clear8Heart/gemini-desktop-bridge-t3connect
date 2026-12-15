@@ -47,6 +47,7 @@ DEFAULT_POLICY = {
     "cooldown_s": 1800.0,
     "emergency_cooldown_s": 180.0,
     "emergency_backoff_cooldown_s": 600.0,
+    "daemon_restart_cooldown_s": 60.0,
     "frontmost_idle_s": 180.0,
     "freeze_ax_timeouts": 3,
     "freeze_consecutive_ticks": 2,
@@ -241,7 +242,7 @@ def load_state(path=None):
         "consecutive_stalled_busy": 0,
         "consecutive_emergency_restarts": 0,
         "last_restart_kind": None,
-        "last_restart_at": 0.0, "last_reason": None,
+        "last_restart_at": 0.0, "last_daemon_restart_at": 0.0, "last_reason": None,
         "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
     }
     if not target.is_file():
@@ -258,6 +259,7 @@ def load_state(path=None):
                 "consecutive_emergency_restarts": int(data.get("consecutive_emergency_restarts", 0)),
                 "last_restart_kind": data.get("last_restart_kind"),
                 "last_restart_at": float(data.get("last_restart_at", 0.0)),
+                "last_daemon_restart_at": float(data.get("last_daemon_restart_at", 0.0)),
                 "last_reason": data.get("last_reason"),
                 "restart_count": int(data.get("restart_count", 0)),
                 "attr_graph_log_offset": int(data.get("attr_graph_log_offset", 0)),
@@ -330,8 +332,9 @@ def hid_idle_seconds():
 def evaluate_watchdog(
     proc, daemon_ping, active_task_count, frontmost_gemini, idle_seconds, state, now, policy=None,
     *, attr_graph_cycles=0, open_fds=None, emfile_errors=0, daemon_health=None, nudge=None,
+    sidebar_running_count=0, daemon_binary_stale=False,
 ):
-    """Pure decision function for whether Gemini.app should be restarted."""
+    """Pure decision function for whether Gemini.app or BridgeDaemon should be restarted."""
     cfg = {**DEFAULT_POLICY, **(policy or {})}
     next_state = dict(state)
     next_state.setdefault("consecutive_freeze", 0)
@@ -340,6 +343,7 @@ def evaluate_watchdog(
     next_state.setdefault("consecutive_emergency_restarts", 0)
     next_state.setdefault("last_restart_kind", None)
     next_state.setdefault("last_restart_at", 0.0)
+    next_state.setdefault("last_daemon_restart_at", 0.0)
     next_state.setdefault("restart_count", 0)
     next_state["attr_graph_cycles"] = int(attr_graph_cycles)
 
@@ -415,7 +419,12 @@ def evaluate_watchdog(
         cfg["emergency_backoff_cooldown_s"] if consec_emerg >= 2 else cfg["emergency_cooldown_s"]
     )
     preventive_cd = float(cfg["cooldown_s"])
-    if last_restart_at > 0 and elapsed_since_restart >= max(emergency_cd, 600.0):
+    is_any_emergency_signal = is_unresponsive or is_wedged or is_fd_critical or is_stalled_busy
+    if (
+        last_restart_at > 0
+        and not is_any_emergency_signal
+        and elapsed_since_restart >= max(emergency_cd, 600.0)
+    ):
         next_state["consecutive_emergency_restarts"] = 0
         consec_emerg = 0
 
@@ -461,12 +470,57 @@ def evaluate_watchdog(
             "state": next_state,
         }
 
+    daemon_ax_error = (daemon_health or {}).get("ax_error")
+    if daemon_ax_error is None:
+        daemon_ax_error = (daemon_ping or {}).get("ax_error")
+    try:
+        daemon_ax_error = int(daemon_ax_error) if daemon_ax_error is not None else None
+    except (TypeError, ValueError):
+        daemon_ax_error = None
+    is_daemon_binary_stale = bool(
+        daemon_binary_stale
+        or (daemon_ping or {}).get("binary_stale")
+        or (daemon_health or {}).get("binary_stale")
+    )
+    last_daemon_restart_at = float(next_state.get("last_daemon_restart_at", 0.0))
+    elapsed_since_daemon_restart = (now - last_daemon_restart_at) if last_daemon_restart_at > 0 else float("inf")
+    daemon_cd = float(cfg.get("daemon_restart_cooldown_s", 60.0))
+
+    def _restart_daemon(reason, detail):
+        if last_daemon_restart_at > 0 and elapsed_since_daemon_restart < daemon_cd:
+            return {
+                "action": "noop",
+                "reason": "daemon_restart_cooldown",
+                "cooldown_remaining_s": round(daemon_cd - elapsed_since_daemon_restart, 1),
+                "state": next_state,
+            }
+        next_state["consecutive_freeze"] = 0
+        next_state["consecutive_unresponsive"] = 0
+        next_state["consecutive_stalled_busy"] = 0
+        next_state["consecutive_emergency_restarts"] = 0
+        next_state["last_daemon_restart_at"] = now
+        next_state["last_reason"] = reason
+        return {
+            "action": "restart_daemon",
+            "reason": reason,
+            "detail": detail,
+            "state": next_state,
+        }
+
     # Trigger B0: explicit on-demand emergency nudge from server/daemon
     if isinstance(nudge, dict) and nudge.get("reason"):
         return _emergency_restart(
             "emergency_nudge",
             f"nudge_reason={nudge.get('reason')} ax_timeouts={ax_timeouts} health={health_status}",
             allow_in_protected=True,
+        )
+
+    # Trigger B0.5: BridgeDaemon binary was overwritten on disk and its AX IPC is failing.
+    # Restart BridgeDaemon instead of killing a healthy Gemini.app.
+    if is_daemon_binary_stale and (is_unresponsive or ax_timeouts >= 2 or daemon_ax_error == -25204):
+        return _restart_daemon(
+            "daemon_binary_stale",
+            f"health={health_status} ax_timeouts={ax_timeouts} ax_error={daemon_ax_error}",
         )
 
     hard_freeze_override_ticks = int(cfg["hard_freeze_override_ticks"])
@@ -506,6 +560,19 @@ def evaluate_watchdog(
 
     # Trigger B3: sustained app_unresponsive from BridgeDaemon health probe
     if next_state["consecutive_unresponsive"] >= int(cfg["unresponsive_consecutive_ticks"]):
+        if (
+            consec_emerg >= 2
+            and next_state.get("last_reason") == "emergency_unresponsive"
+            and not bool(proc.get("overloaded"))
+            and (daemon_ax_error == -25204 or daemon_ax_error is None)
+        ):
+            return _restart_daemon(
+                "daemon_ax_broken",
+                (
+                    f"health={health_status} consec_emerg={consec_emerg} "
+                    f"ax_error={daemon_ax_error} cpu={proc.get('cpu_percent')}%"
+                ),
+            )
         return _emergency_restart(
             "emergency_unresponsive",
             (
@@ -542,7 +609,14 @@ def evaluate_watchdog(
     cpu_pct = float(proc.get("cpu_percent") or 0.0)
     ui_busy = bool((daemon_ping or {}).get("ui_busy"))
     queued = int((daemon_ping or {}).get("queued") or 0)
-    is_bridge_idle = active_task_count == 0 and not ui_busy and queued == 0 and ax_backoff_s <= 0.0
+    sidebar_running = int(sidebar_running_count or 0)
+    is_bridge_idle = (
+        active_task_count == 0
+        and sidebar_running == 0
+        and not ui_busy
+        and queued == 0
+        and ax_backoff_s <= 0.0
+    )
 
     if (
         is_bridge_idle
@@ -582,6 +656,7 @@ def evaluate_watchdog(
             "action": "defer",
             "reason": "bridge_busy",
             "active_tasks": active_task_count,
+            "sidebar_running": sidebar_running,
             "ui_busy": ui_busy,
             "queued": queued,
             "state": next_state,
@@ -1019,12 +1094,79 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
     subprocess.run(["/usr/bin/open", "-g", "-a", app_path], check=False, timeout=10)
 
 
+BRIDGE_DAEMON_BINARY = Path.home() / "Applications/Gemini Desktop Bridge.app/Contents/MacOS/GeminiDesktopBridge"
+BRIDGE_DAEMON_LABELS = (
+    "local.gemini-desktop-bridge.native",
+    "local.gemini-desktop-bridge.allow",
+)
+
+
+def count_sidebar_running(sidebar_status=None):
+    """Count conversations currently marked running/generating in BridgeDaemon sidebar-status."""
+    sb = sidebar_status if isinstance(sidebar_status, dict) else (server.invoke_daemon("sidebar-status", 2) or {})
+    if sb.get("status") != "ready":
+        return 0
+    entries = sb.get("entries") or []
+    return sum(
+        1 for e in entries
+        if isinstance(e, dict) and str(e.get("status") or "").lower() in {"running", "generating"}
+    )
+
+
+def is_bridge_daemon_binary_stale(daemon_ping, binary_path=None):
+    """Return True if BridgeDaemon reports binary_stale or its on-disk binary is newer than the running process."""
+    if isinstance(daemon_ping, dict) and daemon_ping.get("binary_stale"):
+        return True
+    pid = (daemon_ping or {}).get("pid") if isinstance(daemon_ping, dict) else None
+    if not pid:
+        return False
+    target = Path(binary_path) if binary_path else BRIDGE_DAEMON_BINARY
+    try:
+        if not target.is_file():
+            return False
+        mtime = target.stat().st_mtime
+        out = subprocess.run(
+            ["/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
+            check=True, capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        if not out:
+            return False
+        started = datetime.strptime(out, "%a %b %d %H:%M:%S %Y").timestamp()
+        return mtime > started + 2.0
+    except Exception:
+        return False
+
+
+def restart_bridge_daemon(daemon_pid=None):
+    """Restart BridgeDaemon via launchctl kickstart -k across known labels (falling back to SIGTERM)."""
+    uid = os.getuid()
+    for label in BRIDGE_DAEMON_LABELS:
+        service = f"gui/{uid}/{label}"
+        proc = subprocess.run(
+            ["/bin/launchctl", "kickstart", "-k", service],
+            check=False, capture_output=True, text=True, timeout=15,
+        )
+        if proc.returncode == 0:
+            return True
+    if daemon_pid:
+        try:
+            os.kill(int(daemon_pid), signal.SIGTERM)
+            return True
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+    return False
+
+
 def run_once(*, dry_run=False, verbose=False):
     if STOP_FILE.exists():
         return {"action": "noop", "reason": "paused_by_stop_file"}
     proc = doctor.check_gemini_process()
     daemon_ping = server.invoke_daemon("ping", 2) or {}
     daemon_health = (server.invoke_daemon("health", 5) or {}) if proc.get("running") else {}
+    sidebar_running_count = count_sidebar_running() if proc.get("running") else 0
+    daemon_binary_stale = is_bridge_daemon_binary_stale(daemon_ping)
     open_fds = count_open_fds(int(proc["pid"])) if proc.get("running") and proc.get("pid") else None
     tasks = doctor.check_tasks_and_events(limit_events=0)
     active_count = len(tasks.get("active_tasks") or [])
@@ -1041,14 +1183,19 @@ def run_once(*, dry_run=False, verbose=False):
         proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now,
         policy=policy, attr_graph_cycles=total_cycles,
         open_fds=open_fds, emfile_errors=new_emfile, daemon_health=daemon_health, nudge=nudge,
+        sidebar_running_count=sidebar_running_count, daemon_binary_stale=daemon_binary_stale,
     )
     decision["gemini_process"] = proc
     decision["open_fds"] = open_fds
     decision["emfile_errors"] = new_emfile
+    decision["sidebar_running_count"] = sidebar_running_count
+    decision["daemon_binary_stale"] = daemon_binary_stale
     decision["daemon_health_status"] = daemon_health.get("status")
     decision["daemon_ping"] = {
         "status": daemon_ping.get("status"),
+        "pid": daemon_ping.get("pid"),
         "allow": daemon_ping.get("allow"),
+        "binary_stale": daemon_binary_stale,
         "ui_busy": daemon_ping.get("ui_busy"),
         "queued": daemon_ping.get("queued"),
         "ax_backoff_s": daemon_ping.get("ax_backoff_s"),
@@ -1071,7 +1218,20 @@ def run_once(*, dry_run=False, verbose=False):
             if ensure_nice(int(proc["pid"]), target_nice=target_nice):
                 log_line(f"RENICE pid={proc['pid']} nice=+{target_nice}")
         save_state(decision["state"])
-        if decision["action"] == "restart":
+        if decision["action"] == "restart_daemon":
+            log_line(
+                f"RESTART_DAEMON daemon_pid={daemon_ping.get('pid')} "
+                f"reason={decision['reason']} {decision.get('detail', '')}"
+            )
+            restart_bridge_daemon(daemon_ping.get("pid"))
+            warm_deadline = time.monotonic() + 8.0
+            while time.monotonic() < warm_deadline:
+                ping_after = server.invoke_daemon("ping", 2) or {}
+                if ping_after.get("status") == "ready" and ping_after.get("pid") != daemon_ping.get("pid"):
+                    break
+                time.sleep(0.5)
+            log_line(f"DAEMON_RESTARTED reason={decision['reason']}")
+        elif decision["action"] == "restart":
             log_line(
                 f"RESTART pid={proc.get('pid')} launcher={proc.get('launcher', 'native')} "
                 f"reason={decision['reason']} {decision.get('detail', '')}"

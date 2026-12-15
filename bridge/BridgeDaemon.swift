@@ -124,6 +124,30 @@ final class ClientRequest {
 }
 
 final class BridgeDaemon {
+    struct BinaryIdentity: Equatable {
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int64
+        let mtimeNsec: Int64
+    }
+
+    static func readBinaryIdentity(path: String) -> BinaryIdentity? {
+        guard !path.isEmpty else { return nil }
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return BinaryIdentity(
+            inode: UInt64(st.st_ino),
+            size: Int64(st.st_size),
+            mtimeSec: Int64(st.st_mtimespec.tv_sec),
+            mtimeNsec: Int64(st.st_mtimespec.tv_nsec)
+        )
+    }
+
+    static func binaryIdentityChanged(initial: BinaryIdentity?, current: BinaryIdentity?) -> Bool {
+        guard let initial, let current else { return false }
+        return initial != current
+    }
+
     struct ConfirmationSchedule {
         private var stalledScans = 0
         private(set) var reservesWindow = false
@@ -768,6 +792,8 @@ final class BridgeDaemon {
     private var lastActionStatus: String = ""
     private var lastActionMs: Int = 0
     private var lastActionAt: TimeInterval = 0
+    private let executablePath: String
+    private let initialBinaryIdentity: BinaryIdentity?
     private var listenFD: Int32 = -1
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
@@ -777,6 +803,9 @@ final class BridgeDaemon {
         self.socketURL = support.appendingPathComponent("bridge.sock")
         self.readOnlyFolder = support.appendingPathComponent("daemon-readonly")
         try? FileManager.default.createDirectory(at: self.readOnlyFolder, withIntermediateDirectories: true)
+        let execPath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
+        self.executablePath = execPath
+        self.initialBinaryIdentity = Self.readBinaryIdentity(path: execPath)
         let logURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/gemini-desktop-bridge.allow.log")
         weak var daemonRef: BridgeDaemon?
@@ -784,6 +813,11 @@ final class BridgeDaemon {
             daemonRef?.hasPendingAllowPreempt() ?? false
         }
         daemonRef = self
+    }
+
+    private func isBinaryStale() -> Bool {
+        guard let initial = initialBinaryIdentity else { return false }
+        return Self.binaryIdentityChanged(initial: initial, current: Self.readBinaryIdentity(path: executablePath))
     }
 
     private func notifyAXEvent() {
@@ -2094,6 +2128,7 @@ final class BridgeDaemon {
             result["allow"] = state
             result["daemon"] = true
             result["pid"] = getpid()
+            result["binary_stale"] = isBinaryStale()
             let uptimeNow = ProcessInfo.processInfo.systemUptime
             let wallNow = Date().timeIntervalSince1970
             condition.lock()
@@ -2402,6 +2437,7 @@ final class BridgeDaemon {
         var previousState = ""
         var ticks = 0
         var lastAllowScanAt: TimeInterval = 0
+        var lastBinaryCheckAt: TimeInterval = 0
         var confirmations = ConfirmationSchedule()
         var hasPins = false
         var lastJobWasCompletedRead = false
@@ -2806,6 +2842,16 @@ final class BridgeDaemon {
             }
             if postBackoff > 0 {
                 sleepSecs = max(sleepSecs, postBackoff)
+            }
+            let shouldCheckBinary = !draining && !inFlightUI && highPriorityQueue.isEmpty && normalQueue.isEmpty && (uptimePost - lastBinaryCheckAt >= 15.0)
+            if shouldCheckBinary {
+                lastBinaryCheckAt = uptimePost
+                if isBinaryStale() {
+                    condition.unlock()
+                    allow.log("BridgeDaemon binary_updated_on_disk; initiating graceful restart")
+                    beginShutdown()
+                    continue
+                }
             }
             if !draining && ((!axEventPending && !diagnosticAllowPending && !diagnosticCompletionPending) || postBackoff > 0) && highPriorityQueue.isEmpty && normalQueue.isEmpty {
                 condition.wait(until: Date(timeIntervalSinceNow: sleepSecs))

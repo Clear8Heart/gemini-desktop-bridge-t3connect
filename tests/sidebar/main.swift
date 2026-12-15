@@ -144,4 +144,14 @@ precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
     sidebarStatus: .failed
 ))
 
+// BridgeDaemon binary identity change detection (stale binary after rebuild)
+let idA = BridgeDaemon.BinaryIdentity(inode: 1001, size: 500_000, mtimeSec: 1_700_000_000, mtimeNsec: 0)
+let idB = BridgeDaemon.BinaryIdentity(inode: 1002, size: 500_000, mtimeSec: 1_700_000_000, mtimeNsec: 0)
+let idC = BridgeDaemon.BinaryIdentity(inode: 1001, size: 500_000, mtimeSec: 1_700_000_010, mtimeNsec: 0)
+precondition(!BridgeDaemon.binaryIdentityChanged(initial: idA, current: idA))
+precondition(BridgeDaemon.binaryIdentityChanged(initial: idA, current: idB))
+precondition(BridgeDaemon.binaryIdentityChanged(initial: idA, current: idC))
+precondition(!BridgeDaemon.binaryIdentityChanged(initial: nil, current: idA))
+precondition(!BridgeDaemon.binaryIdentityChanged(initial: idA, current: nil))
+
 print("Sidebar status and question summary parsing passed")
