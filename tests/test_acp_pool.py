@@ -922,6 +922,67 @@ class ACPPoolTargetEnvironmentTest(unittest.TestCase):
                 chosen3 = router.resolve_session_node(sid, for_new=False)
                 self.assertEqual(chosen3, "lamac")
 
+    def test_hot_switch_syncs_from_online_old_node_emits_config_update_and_replays_state(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            bid = "gemini-" + "f" * 24
+            sid = "gemini-acp-session-review-fixes"
+            store.record_sticky([f"session:{sid}", f"binding:{bid}"], "win-mac", binding_id=bid)
+
+            probes = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "idle": True, "matched_session": {"found": True, "binding_id": bid}},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "idle": True, "matched_session": {"found": False}},
+            }
+            router = acp_pool.ACPPoolRouter(
+                cfg,
+                state_store=store,
+                probe_fn=lambda node, **kw: dict(probes[node.id]),
+            )
+            router._last_base_config_options = [{"id": "model", "category": "model", "type": "select", "currentValue": "gem-1", "options": [{"value": "gem-1", "name": "Gem 1"}]}]
+            router.session_init_params[sid] = {"cwd": "/Users/dee/work/demo"}
+            router.session_non_env_configs[sid] = {"model": "gem-1"}
+            router.session_synced_workers[sid] = {"win-mac"}
+
+            # 1. _failover_binding pulls binding from online old_node_id in 2-node pool
+            exported_from: list[str] = []
+            imported_to: list[str] = []
+            with mock.patch.object(acp_pool, "export_node_bindings", side_effect=lambda node, **kw: exported_from.append(node.id) or [{"binding_id": bid}]), \
+                 mock.patch.object(acp_pool, "import_node_bindings", side_effect=lambda node, rows, **kw: imported_to.append(node.id)), \
+                 mock.patch.object(acp_pool, "export_node_goals", return_value=[]):
+                out_bid = router._failover_binding(sid, "win-mac", "lamac", probes, {"binding_id": bid})
+                self.assertEqual(out_bid, bid)
+                self.assertEqual(exported_from, ["win-mac"])
+                self.assertEqual(imported_to, ["lamac"])
+
+            # 2. /env set emits config_option_update with fallback base_opts
+            sent_msgs: list[dict] = []
+            with mock.patch.object(acp_pool, "_send_json", side_effect=sent_msgs.append), \
+                 mock.patch.object(router, "_failover_binding", return_value=bid), \
+                 mock.patch.object(router, "_mirror_sticky_async"):
+                router._handle_env_command(99, sid, "set", "lamac")
+            cfg_updates = [
+                m for m in sent_msgs
+                if m.get("method") == "session/update"
+                and m.get("params", {}).get("update", {}).get("sessionUpdate") == "config_option_update"
+            ]
+            self.assertEqual(len(cfg_updates), 1)
+            opt_ids = [o["id"] for o in cfg_updates[0]["params"]["update"]["configOptions"]]
+            self.assertIn("model", opt_ids)
+            self.assertIn("environment", opt_ids)
+
+            # 3. _ensure_worker_session_state replays model and _prepare_request_for_node attaches cwd
+            fake_worker = mock.MagicMock()
+            router._ensure_worker_session_state("lamac", sid, fake_worker)
+            fake_worker.call_sync.assert_called_once_with(
+                "session/set_model", {"sessionId": bid, "modelId": "gem-1"}, timeout=5.0
+            )
+            prepared = router._prepare_request_for_node(
+                cfg.node_by_id("lamac"),
+                {"jsonrpc": "2.0", "id": 100, "method": "session/prompt", "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}]}},
+            )
+            self.assertEqual(prepared["params"].get("cwd"), "/Users/dee/work/demo")
+
 
 if __name__ == "__main__":
     unittest.main()

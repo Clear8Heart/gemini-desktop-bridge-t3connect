@@ -1369,6 +1369,10 @@ class ACPPoolRouter:
         self.session_bindings: dict[str, str] = {}  # session_id -> known binding_id
         self.session_preferred_nodes: dict[str, str | None] = {}  # session_id -> preferred node_id or None (auto)
         self.session_config_options: dict[str, list[dict]] = {}  # session_id -> non-env configOptions from worker
+        self._last_base_config_options: list[dict] = []  # fallback non-env configOptions after pool restart
+        self.session_init_params: dict[str, dict] = {}  # session_id -> {"cwd": ..., "mcpServers": ...}
+        self.session_non_env_configs: dict[str, dict[str, str]] = {}  # session_id -> {configId: value}
+        self.session_synced_workers: dict[str, set[str]] = {}  # session_id -> set of node_ids with synced state
         self._pending_config_sessions: dict = {}  # req_id -> session_id for session/load & session/set_config_option
         self.inflight_prompts: dict = {}  # request_id -> (node_id, session_id, binding_id)
         self.inflight_goal_meta: dict = {}  # request_id -> {session_id, node_id, binding_id, is_goal, retries}
@@ -1488,7 +1492,13 @@ class ACPPoolRouter:
         ]
         if session_id:
             with self.lock:
-                self.session_config_options[session_id] = [dict(o) if isinstance(o, dict) else o for o in base_opts]
+                copied = [dict(o) if isinstance(o, dict) else o for o in base_opts]
+                self.session_config_options[session_id] = copied
+                if copied:
+                    self._last_base_config_options = [dict(o) if isinstance(o, dict) else o for o in copied]
+        elif base_opts:
+            with self.lock:
+                self._last_base_config_options = [dict(o) if isinstance(o, dict) else o for o in base_opts]
         if preferred_node is not _UNSET:
             pref = preferred_node
         elif session_id:
@@ -1497,6 +1507,82 @@ class ACPPoolRouter:
             pref = self._effective_default_node()
         result["configOptions"] = [*base_opts, self._environment_config_option(pref)]
         return result
+
+    def _base_config_options_for(self, session_id: str | None) -> list[dict]:
+        with self.lock:
+            opts = self.session_config_options.get(session_id) if session_id else None
+            source = opts if opts else self._last_base_config_options
+            return [dict(o) if isinstance(o, dict) else o for o in source]
+
+    def _emit_config_option_update(self, session_id: str | None, preferred_node: str | None) -> None:
+        if not session_id:
+            return
+        base_opts = self._base_config_options_for(session_id)
+        _send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [*base_opts, self._environment_config_option(preferred_node)],
+                },
+            },
+        })
+
+    def _mirror_sticky_async(
+        self,
+        owner_node_id: str,
+        keys: list[str],
+        *,
+        binding_id: str | None = None,
+        conversation_id: str | None = None,
+        title: str | None = None,
+        preferred_node=_UNSET,
+    ) -> None:
+        if not self.config.sync_on_complete or not owner_node_id or not keys:
+            return
+        peers = [n for n in self.config.nodes if n.id != owner_node_id]
+        if not peers:
+            return
+
+        def _push():
+            for peer in peers:
+                with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                    push_sticky_to_peer(
+                        peer,
+                        owner_node_id,
+                        keys,
+                        binding_id=binding_id,
+                        conversation_id=conversation_id,
+                        title=title,
+                        preferred_node=preferred_node,
+                        run_fn=self.run_fn,
+                    )
+
+        threading.Thread(target=_push, daemon=True).start()
+
+    def _ensure_worker_session_state(self, node_id: str, session_id: str, worker) -> None:
+        """Replay cached model/config options to a worker that has not yet seen this session."""
+        with self.lock:
+            synced = self.session_synced_workers.setdefault(session_id, set())
+            if node_id in synced:
+                return
+            configs = dict(self.session_non_env_configs.get(session_id) or {})
+            eff_sid = self.session_failover_aliases.get(session_id) or session_id
+            synced.add(node_id)
+        if not configs:
+            return
+        for cfg_id, cfg_val in configs.items():
+            with contextlib.suppress(PoolError, OSError, ValueError):
+                if cfg_id == "model":
+                    worker.call_sync("session/set_model", {"sessionId": eff_sid, "modelId": cfg_val}, timeout=5.0)
+                else:
+                    worker.call_sync(
+                        "session/set_config_option",
+                        {"sessionId": eff_sid, "configId": cfg_id, "value": cfg_val},
+                        timeout=5.0,
+                    )
 
     def _allocate_new_session_node(self, preferred_node: str | None) -> tuple[str, str | None]:
         """Allocate a node for session/new, honoring soft-preference default_node with fallback."""
@@ -1592,16 +1678,14 @@ class ACPPoolRouter:
                         title=(sticky or {}).get("title"),
                         preferred_node=None,
                     )
-                    if self.config.sync_on_complete:
-                        for peer in (n for n in self.config.nodes if n.id != current_node):
-                            push_sticky_to_peer(
-                                peer, current_node, keys,
-                                binding_id=known_bid,
-                                conversation_id=(sticky or {}).get("conversation_id"),
-                                title=(sticky or {}).get("title"),
-                                preferred_node=None,
-                                run_fn=self.run_fn,
-                            )
+                    self._mirror_sticky_async(
+                        current_node,
+                        keys,
+                        binding_id=known_bid,
+                        conversation_id=(sticky or {}).get("conversation_id"),
+                        title=(sticky or {}).get("title"),
+                        preferred_node=None,
+                    )
                 return {
                     "preferred_node": None,
                     "node_id": current_node,
@@ -1654,16 +1738,14 @@ class ACPPoolRouter:
                 )
                 with self.lock:
                     self.session_nodes[session_id] = target
-                if self.config.sync_on_complete:
-                    for peer in (n for n in self.config.nodes if n.id != target):
-                        push_sticky_to_peer(
-                            peer, target, record_keys,
-                            binding_id=eff_bid,
-                            conversation_id=(sticky or {}).get("conversation_id"),
-                            title=(sticky or {}).get("title"),
-                            preferred_node=target,
-                            run_fn=self.run_fn,
-                        )
+                self._mirror_sticky_async(
+                    target,
+                    record_keys,
+                    binding_id=eff_bid,
+                    conversation_id=(sticky or {}).get("conversation_id"),
+                    title=(sticky or {}).get("title"),
+                    preferred_node=target,
+                )
                 _pool_log(f"env_switch session={session_id} {current_node or '-'} -> {target} (switched={switched})")
                 msg = (
                     f"已将当前会话热切换至工作环境 **{self._node_display(target)}**（已同步会话上下文与 Goal 状态）。"
@@ -1690,6 +1772,14 @@ class ACPPoolRouter:
                 binding_id=known_bid,
                 conversation_id=(sticky or {}).get("conversation_id"),
                 robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                title=(sticky or {}).get("title"),
+                preferred_node=target,
+            )
+            self._mirror_sticky_async(
+                owner_to_keep,
+                keys,
+                binding_id=known_bid,
+                conversation_id=(sticky or {}).get("conversation_id"),
                 title=(sticky or {}).get("title"),
                 preferred_node=target,
             )
@@ -1765,6 +1855,7 @@ class ACPPoolRouter:
 
         if cmd == "set":
             info = self._set_session_environment(session_id, payload)
+            self._emit_config_option_update(session_id, info["preferred_node"])
             self._emit_assistant_text(session_id, info["message"])
             _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
             return
@@ -2234,6 +2325,7 @@ class ACPPoolRouter:
                 binding_id=binding_id,
                 conversation_id=conv_id,
                 title=title,
+                preferred_node=self._session_preferred_node(session_id),
                 run_fn=self.run_fn,
             )
 
@@ -2258,10 +2350,17 @@ class ACPPoolRouter:
             return None
         target_matched = (probes.get(target_node_id) or {}).get("matched_session") or {}
         if not target_matched.get("found"):
-            for nid, p in probes.items():
-                if nid in {old_node_id, target_node_id} or not p.get("reachable"):
+            # Check old_node_id first when still reachable (e.g. active hot-switch or auto-recovery in 2-node pool),
+            # then fall back to any other reachable peer.
+            candidate_nids = [
+                nid for nid in (old_node_id, *(k for k in probes.keys() if k != old_node_id))
+                if nid and nid != target_node_id and nid in probes
+            ]
+            for nid in candidate_nids:
+                p = probes[nid]
+                if not p.get("reachable"):
                     continue
-                if (p.get("matched_session") or {}).get("found"):
+                if (p.get("matched_session") or {}).get("found") or nid == old_node_id:
                     source_node = self.config.node_by_id(nid)
                     if source_node:
                         with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
@@ -2535,8 +2634,10 @@ class ACPPoolRouter:
 
     def _prepare_request_for_node(self, node: NodeConfig, request: dict) -> dict:
         sid = None
+        orig_sid = None
         if isinstance(request.get("params"), dict):
-            sid = request["params"].get("sessionId")
+            orig_sid = request["params"].get("sessionId")
+            sid = orig_sid
             alias_bid = self.session_failover_aliases.get(sid) if isinstance(sid, str) else None
             if alias_bid and alias_bid != sid:
                 request = {
@@ -2544,6 +2645,19 @@ class ACPPoolRouter:
                     "params": {**request["params"], "sessionId": alias_bid},
                 }
                 sid = alias_bid
+            if request.get("method") == "session/prompt" and isinstance(orig_sid, str) and orig_sid:
+                with self.lock:
+                    cached_init = dict(self.session_init_params.get(orig_sid) or {})
+                extra = {}
+                if cached_init.get("cwd") and not request["params"].get("cwd"):
+                    extra["cwd"] = cached_init["cwd"]
+                if cached_init.get("mcpServers") and not request["params"].get("mcpServers"):
+                    extra["mcpServers"] = cached_init["mcpServers"]
+                if extra:
+                    request = {
+                        **request,
+                        "params": {**request["params"], **extra},
+                    }
         if node.is_local:
             return request
         request = remote_acp.expose_t3_mcp(request)
@@ -2698,8 +2812,16 @@ class ACPPoolRouter:
                     session_id = response["result"].get("sessionId")
                     if isinstance(session_id, str) and session_id:
                         thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+                        init_cache = {}
+                        if isinstance(params.get("cwd"), str) and params["cwd"]:
+                            init_cache["cwd"] = params["cwd"]
+                        if isinstance(params.get("mcpServers"), list) and params["mcpServers"]:
+                            init_cache["mcpServers"] = params["mcpServers"]
                         with self.lock:
                             self.session_nodes[session_id] = node_id
+                            self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                            if init_cache:
+                                self.session_init_params[session_id] = init_cache
                         if _is_probe_session_id(session_id):
                             _pool_log(f"session/new probe {session_id} -> {node_id} (ephemeral)")
                         else:
@@ -2750,8 +2872,7 @@ class ACPPoolRouter:
         if method == "session/set_config_option" and params.get("configId") == ENV_CONFIG_ID:
             def work_env_option():
                 info = self._set_session_environment(session_id, params.get("value"))
-                with self.lock:
-                    base_opts = [dict(o) if isinstance(o, dict) else o for o in self.session_config_options.get(session_id, [])]
+                base_opts = self._base_config_options_for(session_id)
                 result = {"configOptions": [*base_opts, self._environment_config_option(info["preferred_node"])]}
                 _send_json({"jsonrpc": "2.0", "id": req_id, "result": result})
                 self._emit_thought(session_id, info["message"])
@@ -2774,6 +2895,29 @@ class ACPPoolRouter:
                 node_id = self.resolve_session_node(session_id, for_new=False)
                 node = self.config.node_by_id(node_id)
                 worker = self._get_worker(node_id)
+                if method == "session/load":
+                    init_cache = {}
+                    if isinstance(params.get("cwd"), str) and params["cwd"]:
+                        init_cache["cwd"] = params["cwd"]
+                    if isinstance(params.get("mcpServers"), list) and params["mcpServers"]:
+                        init_cache["mcpServers"] = params["mcpServers"]
+                    with self.lock:
+                        if init_cache:
+                            self.session_init_params[session_id] = {**self.session_init_params.get(session_id, {}), **init_cache}
+                        self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                elif method == "session/set_model" and isinstance(params.get("modelId"), str) and params["modelId"]:
+                    with self.lock:
+                        self.session_non_env_configs.setdefault(session_id, {})["model"] = params["modelId"]
+                        self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                elif method == "session/set_config_option":
+                    cfg_id = params.get("configId")
+                    cfg_val = params.get("value")
+                    if isinstance(cfg_id, str) and cfg_id and cfg_id != ENV_CONFIG_ID and isinstance(cfg_val, str):
+                        with self.lock:
+                            self.session_non_env_configs.setdefault(session_id, {})[cfg_id] = cfg_val
+                            self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                elif method == "session/prompt":
+                    self._ensure_worker_session_state(node_id, session_id, worker)
                 forwarded = self._prepare_request_for_node(node, request)
                 if method in {"session/load", "session/set_config_option"} and req_id is not None:
                     with self.lock:

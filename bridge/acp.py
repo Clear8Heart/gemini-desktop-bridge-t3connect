@@ -2921,6 +2921,8 @@ class Agent(acp_sync.SyncMixin):
             parts = params["prompt"]
             with self.state_lock:
                 self.closing.discard(session)
+                if isinstance(params.get("cwd"), str) and params["cwd"]:
+                    self.working_directories[session] = params["cwd"]
                 if t3_override is not None:
                     self.t3_mcp_overrides[session] = t3_override
                 prompt_t3_override = t3_override or self.t3_mcp_overrides.get(session)
