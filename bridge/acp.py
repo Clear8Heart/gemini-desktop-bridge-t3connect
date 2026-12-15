@@ -101,9 +101,7 @@ DELIVERY_CLAIM_SECONDS = 30.0
 
 BUSY_RETRY_SECONDS = 90
 BUSY_DETAIL = "Gemini Desktop is busy with another task."
-MAX_TOOL_ITERATIONS = None
 TOOL_OUTPUT_LIMIT = 12000
-CHAT_TOOL_LOOP = os.environ.get("GEMINI_BRIDGE_CHAT_TOOL_LOOP", "0") == "1"
 
 
 def clamp_tool_output(text, limit=TOOL_OUTPUT_LIMIT):
@@ -1861,98 +1859,6 @@ class Agent(acp_sync.SyncMixin):
                 interval = max(0.1, 0.4 - (time.monotonic() - started))
         return result
 
-    def run_tool_loop(self, session, task_id, result, binding, cancelled, cwd, tool):
-        # 默认不限轮数，但连续 4 轮给出完全相同的 tool_call 就停，防止卡死。
-        last_signature = None
-        repeat_count = 0
-        iterations = 0
-        malformed_retries = 0
-        while MAX_TOOL_ITERATIONS is None or iterations < MAX_TOOL_ITERATIONS:
-            if cancelled.is_set():
-                raise ValueError("Gemini tool loop cancelled.")
-            reply = result.get("reply_markdown") or result.get("reply") or ""
-            calls = local_tools.parse_tool_calls(reply)
-            if not calls:
-                detector = getattr(local_tools, "detect_malformed_tool_call", None)
-                malformed = detector(reply) if callable(detector) else None
-                if malformed and malformed_retries < 2:
-                    malformed_retries += 1
-                    follow_message = (
-                        f"<tool_result name=\"tool_call_error\">\n"
-                        f"工具调用解析失败：{malformed}\n"
-                        f"请将工具调用 JSON 包裹在 ```tool_call 代码块中重新输出；"
-                        f"若调用 write_file 写入含引号/反引号的代码文件，请改用 content_b64（UTF-8 base64 编码）参数。"
-                        f"\n</tool_result>"
-                    )
-                    follow_id = "acp-" + uuid.uuid4().hex
-                    args = {
-                        "task_id": follow_id,
-                        "message": follow_message,
-                        "timeout_seconds": server.MAX_TRACKING_SECONDS,
-                        "continue_from_task_id": task_id,
-                    }
-                    self._mark_internal_tool_turn_delivered(task_id)
-                    result = self.submit_tool_followup(session, args, cancelled, tool)
-                    task_id = follow_id
-                    binding = binding or result.get("binding_id")
-                    if result["status"] != "completed":
-                        raise ValueError(f"Gemini tool follow-up: {result.get('detail') or result['status']}")
-                    continue
-                return result, binding, task_id
-            malformed_retries = 0
-            signature = json.dumps(calls, sort_keys=True, ensure_ascii=False)
-            if signature == last_signature:
-                repeat_count += 1
-                if repeat_count >= 3:
-                    break
-            else:
-                last_signature = signature
-                repeat_count = 0
-            iterations += 1
-            outputs = []
-            # 回灌是一条 ACP 消息，整体受 16000 字符上限约束，多个结果平分预算。
-            budget = max(1200, (server.MAX_MESSAGE_CHARS - 800) // max(1, len(calls)))
-            for call in calls:
-                call_id = "tool-" + uuid.uuid4().hex[:16]
-                title = f"本机工具：{call['name']}"
-                self.update(session, {"sessionUpdate": "tool_call", "toolCallId": call_id,
-                                      "title": title, "status": "in_progress", "kind": "execute"})
-                try:
-                    output = local_tools.execute_tool(call["name"], call["arguments"], cwd)
-                    status = "completed"
-                except Exception as error:  # noqa: BLE001 - 把工具失败如实回给模型
-                    output = f"{type(error).__name__}: {error}"
-                    status = "failed"
-                self.update(session, {"sessionUpdate": "tool_call_update", "toolCallId": call_id,
-                                      "status": status,
-                                      "content": [{"type": "content",
-                                                   "content": {"type": "text", "text": output[:4000]}}]})
-                outputs.append((call["name"], clamp_tool_output(output, budget)))
-            follow_message = (
-                local_tools.format_tool_results(outputs)
-                + "\n\n请根据工具结果继续完成任务。如果还需要调用工具，继续用 ```tool_call 代码块输出 JSON；"
-                  "否则给出最终回答。"
-            )
-            if len(follow_message) > server.MAX_MESSAGE_CHARS:
-                notice = "\n\n…（工具输出过长，前文已截断）\n\n"
-                keep = max(0, server.MAX_MESSAGE_CHARS - len(notice))
-                follow_message = notice + follow_message[len(follow_message) - keep:]
-            follow_id = "acp-" + uuid.uuid4().hex
-            args = {
-                "task_id": follow_id,
-                "message": follow_message,
-                "timeout_seconds": server.MAX_TRACKING_SECONDS,
-                "continue_from_task_id": task_id,
-            }
-            self._mark_internal_tool_turn_delivered(task_id)
-            result = self.submit_tool_followup(session, args, cancelled, tool)
-            task_id = follow_id
-            binding = binding or result.get("binding_id")
-            if result["status"] != "completed":
-                raise ValueError(f"Gemini tool follow-up: {result.get('detail') or result['status']}")
-        # 轮数上限到了还在要工具：标记一下，让交付的文本解释为什么停。
-        return {**(result or {}), "tool_loop_exhausted": True}, binding, task_id
-
     @staticmethod
     def _mark_internal_tool_turn_delivered(task_id):
         """Mark consumed intermediate tool-loop task as delivered so preflight_reconcile never replays it."""
@@ -2623,7 +2529,7 @@ class Agent(acp_sync.SyncMixin):
             preamble = ""
             if local_tools is not None and cwd:
                 try:
-                    preamble = local_tools.preamble(tools_cwd, compact=is_followup, text_protocol=CHAT_TOOL_LOOP)
+                    preamble = local_tools.preamble(tools_cwd, compact=is_followup)
                 except Exception:  # noqa: BLE001 - 引导失败不该拖垮这一轮
                     preamble = ""
             if preamble:
@@ -3136,33 +3042,27 @@ class Agent(acp_sync.SyncMixin):
             if result["status"] != "completed":
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
             ran_tool_loop = False
-            if CHAT_TOOL_LOOP and local_tools is not None:
-                prev_tid = task_id
-                result, binding, task_id = self.run_tool_loop(
-                    session, task_id, result, binding, cancelled, tools_cwd, tool)
-                ran_tool_loop = (task_id != prev_tid)
-            else:
-                candidate_reply = result.get("reply_markdown") or result.get("reply") or ""
-                if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=local_tools):
-                    self._mark_internal_tool_turn_delivered(task_id)
-                    follow_id = "acp-" + uuid.uuid4().hex
-                    follow_message = (
-                        "文本协议的 ```tool_call 代码块已停用，不会被 Bridge 解析执行。"
-                        "请不要在回复中输出 ```tool_call JSON，改为直接调用已接入的原生 terminal MCP 工具"
-                        "（例如 task、start_process、read_file、write_file）完成上一步操作并给出最终答复。"
-                    )
-                    follow_args = {
-                        "task_id": follow_id,
-                        "message": follow_message,
-                        "timeout_seconds": server.MAX_TRACKING_SECONDS,
-                        "continue_from_task_id": task_id,
-                    }
-                    follow_result = self.submit_tool_followup(session, follow_args, cancelled, tool)
-                    if isinstance(follow_result, dict) and follow_result.get("status") == "completed":
-                        result = follow_result
-                        task_id = follow_id
-                        binding = binding or result.get("binding_id")
-                        ran_tool_loop = True
+            candidate_reply = result.get("reply_markdown") or result.get("reply") or ""
+            if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=local_tools):
+                self._mark_internal_tool_turn_delivered(task_id)
+                follow_id = "acp-" + uuid.uuid4().hex
+                follow_message = (
+                    "文本协议的 ```tool_call 代码块已停用，不会被 Bridge 解析执行。"
+                    "请不要在回复中输出 ```tool_call JSON，改为直接调用已接入的原生 terminal MCP 工具"
+                    "（例如 task、start_process、read_file、write_file）完成上一步操作并给出最终答复。"
+                )
+                follow_args = {
+                    "task_id": follow_id,
+                    "message": follow_message,
+                    "timeout_seconds": server.MAX_TRACKING_SECONDS,
+                    "continue_from_task_id": task_id,
+                }
+                follow_result = self.submit_tool_followup(session, follow_args, cancelled, tool)
+                if isinstance(follow_result, dict) and follow_result.get("status") == "completed":
+                    result = follow_result
+                    task_id = follow_id
+                    binding = binding or result.get("binding_id")
+                    ran_tool_loop = True
             raw_reply = result.get("reply_markdown", result.get("reply", ""))
             with self.state_lock:
                 turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""

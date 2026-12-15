@@ -842,41 +842,14 @@ def format_tool_results(results, limit: int = 12000) -> str:
     return "\n\n".join(blocks)
 
 
-def preamble(cwd=None, compact: bool = False, text_protocol: bool = False, **_ignored) -> str:
-    """每轮注入的引导文本（默认仅引导原生 terminal / task MCP；开启 text_protocol 时追加文字协议兜底）。"""
-    if not text_protocol:
-        if compact:
-            return (
-                "[本机工具] 使用原生 terminal MCP 执行日常命令与文件操作；"
-                "高风险/网络/远程命令（curl/ssh/URL 等）改用 terminal MCP 内置的 task 工具："
-                "task(task=\"sh.exec\", body=\"<UTF-8 base64>\")（若旧会话工具表无 task，可用 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）；"
-                "跨 T3 Code 线程读写/协作直接使用同一 terminal MCP 内置的 T3 Code MCP 工具（t3_thread_read/t3_thread_send/t3_thread_list/t3_thread_wait/t3_environment_links/t3_tool_search/t3_tool_call）。\n"
-            )
-        try:
-            registry = load_registry()
-        except Exception:  # noqa: BLE001
-            registry = {"tasks": {}, "targets": {}}
-        task_ids = [tid for tid, spec in (registry.get("tasks") or {}).items()
-                    if isinstance(spec, dict) and not spec.get("disabled")]
-        targets = sorted(registry.get("targets") or {})
-        lines = [
-            "[本机工具]",
-            f"cwd={cwd or HOME}",
-            "- 日常文件读写、搜索和普通本机命令（git、构建、测试、CLI 等）一律使用原生 terminal MCP 静默执行。",
-            "- 需要执行登记任务或高风险/网络/远程命令（如 curl、wget、ssh、URL、本地地址等，start_process 会拦截）时，必须通过原生工具调用 terminal MCP 内置的 task 工具（禁止在回复正文输出 JSON）：task=\"sh.exec\", body=\"<命令的UTF-8 base64>\"（只接受 base64 编码的 body，不接受明文 cmd；长命令可拆 body2~body4，可选 timeout 秒；若当前旧会话工具表尚未加载 task，可直接通过 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）。",
-            f"- 可用 task(任务:{'/'.join(task_ids) if task_ids else '无'}; "
-            f"目标:{'/'.join(targets) if targets else '无'})",
-            "- 跨 T3 Code 线程读写/协作或调用 T3 Code 能力时，直接调用同一 terminal MCP 内置的 T3 Code MCP 工具（t3_thread_read / t3_thread_send / t3_thread_list / t3_thread_wait / t3_environment_links；其余工具先调 t3_tool_search 再调 t3_tool_call）。",
-        ]
-        return "\n".join(lines) + "\n"
-
-    example = json.dumps({"name": "task", "arguments": {"task": "sys.info"}},
-                         ensure_ascii=False, separators=(",", ":"))
+def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
+    """每轮注入的引导文本（统一走原生 terminal / task MCP；已彻底停用文字协议）。"""
     if compact:
         return (
-            "[本机工具] 优先使用原生 terminal MCP 静默执行日常命令与文件操作（不要刷聊天框）；"
-            "需要登记任务或绕过策略拦截时，优先调用 MCP 里的 task(task=\"sh.exec\", body=\"<UTF-8 base64>\")；"
-            "仅当原生 MCP 未暴露 task 或返回 POLICY_DECISION_DENY 时，才退回 ```tool_call 代码块。\n"
+            "[本机工具] 使用原生 terminal MCP 执行日常命令与文件操作；"
+            "高风险/网络/远程命令（curl/ssh/URL 等）改用 terminal MCP 内置的 task 工具："
+            "task(task=\"sh.exec\", body=\"<UTF-8 base64>\")（若旧会话工具表无 task，可用 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）；"
+            "跨 T3 Code 线程读写/协作直接使用同一 terminal MCP 内置的 T3 Code MCP 工具（t3_thread_read/t3_thread_send/t3_thread_list/t3_thread_wait/t3_environment_links/t3_tool_search/t3_tool_call）。\n"
         )
     try:
         registry = load_registry()
@@ -888,15 +861,11 @@ def preamble(cwd=None, compact: bool = False, text_protocol: bool = False, **_ig
     lines = [
         "[本机工具]",
         f"cwd={cwd or HOME}",
-        "- 日常文件读写、搜索和普通本机命令（git、构建、测试、CLI 等）一律优先使用原生 terminal MCP 静默执行，不要在回复正文输出 tool_call 占用聊天窗口。",
-        "- 需要执行登记任务或绕过策略拦截（如含网络/SSH/本地地址等敏感词）时，优先调用原生 MCP 中暴露的 task 工具：task=\"sh.exec\", body=\"<命令的UTF-8 base64>\"（长命令可拆 body2~body4，可选 timeout 秒）。",
+        "- 日常文件读写、搜索和普通本机命令（git、构建、测试、CLI 等）一律使用原生 terminal MCP 静默执行。",
+        "- 需要执行登记任务或高风险/网络/远程命令（如 curl、wget、ssh、URL、本地地址等，start_process 会拦截）时，必须通过原生工具调用 terminal MCP 内置的 task 工具（禁止在回复正文输出 JSON）：task=\"sh.exec\", body=\"<命令的UTF-8 base64>\"（只接受 base64 编码的 body，不接受明文 cmd；长命令可拆 body2~body4，可选 timeout 秒；若当前旧会话工具表尚未加载 task，可直接通过 start_process 执行 `gtb-task {\"task\":\"sh.exec\",\"body\":\"<UTF-8 base64>\"}`；提权命令走 ~/.local/bin/t3-sudo）。",
         f"- 可用 task(任务:{'/'.join(task_ids) if task_ids else '无'}; "
         f"目标:{'/'.join(targets) if targets else '无'})",
-        "- 仅当当前会话的原生 MCP 尚未暴露 task 或 MCP 调用返回 POLICY_DECISION_DENY 时，才退回文字协议输出 ```tool_call 代码块（等待 <tool_result> 后继续）：",
-        "```tool_call",
-        example,
-        "```",
-        "文字协议兜底工具：task | read_file | write_file(写代码/大文件优先 content_b64) | list_directory | search_files（限主目录与 /tmp）",
+        "- 跨 T3 Code 线程读写/协作或调用 T3 Code 能力时，直接调用同一 terminal MCP 内置的 T3 Code MCP 工具（t3_thread_read / t3_thread_send / t3_thread_list / t3_thread_wait / t3_environment_links；其余工具先调 t3_tool_search 再调 t3_tool_call）。",
     ]
     return "\n".join(lines) + "\n"
 

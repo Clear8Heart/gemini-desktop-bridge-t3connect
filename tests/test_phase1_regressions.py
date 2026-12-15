@@ -155,7 +155,8 @@ class Phase1RegressionTests(unittest.TestCase):
         self.assertNotIn("```tool_call", compact)
 
         fallback = policy_shim.preamble("/tmp", compact=False, text_protocol=True)
-        self.assertIn("```tool_call", fallback)
+        self.assertNotIn("```tool_call", fallback)
+        self.assertIn("terminal MCP", fallback)
 
     def test_sync_task_normalizes_failure_placeholder_before_acp_delivered_check(self):
         binding = "gemini-" + "d" * 24

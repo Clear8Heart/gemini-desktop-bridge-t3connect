@@ -430,23 +430,6 @@ class SyncMixin:
                             self.elicitations.pop(input_request, None)
                         input_request = None
                 if result["status"] == "completed" and not cancelled.is_set():
-                    if _acp().CHAT_TOOL_LOOP and _acp().local_tools is not None:
-                        reply_body = result.get("reply_markdown") or result.get("reply") or ""
-                        try:
-                            has_calls = bool(_acp().local_tools.parse_tool_calls(reply_body))
-                        except Exception:  # noqa: BLE001
-                            has_calls = False
-                        if has_calls:
-                            tool = {"toolCallId": f"sync-{task_id}", "kind": "other"}
-                            result, binding, task_id = self.run_tool_loop(
-                                target_session,
-                                task_id,
-                                result,
-                                binding,
-                                cancelled,
-                                cwd or os.getcwd(),
-                                tool,
-                            )
                     with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
                         item = _acp().server.read_task(db, task_id)
                         delivered = self.deliver_reply(db, item, result, emit)
@@ -2040,7 +2023,7 @@ class SyncMixin:
             _acp().server.save(db, item)
         try:
             text = _acp().reply_with_media(result)
-            if not _acp().CHAT_TOOL_LOOP and _acp().acp_context.is_leaked_text_tool_call(
+            if _acp().acp_context.is_leaked_text_tool_call(
                 text, local_tools_mod=_acp().local_tools
             ):
                 text = (

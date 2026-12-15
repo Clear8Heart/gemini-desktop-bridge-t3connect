@@ -383,8 +383,8 @@ class SyncRedesignTests(unittest.TestCase):
         answer_mock.assert_called_once()
         self.assertEqual(answer_mock.call_args.args[3], "测试环境")
 
-    # 10. Local Tool Loop: resend <tool_result> without re-exec & resume run_tool_loop on ```tool_call
-    def test_local_tool_loop_resend_no_reexec_and_resume(self):
+    # 10. Sync never executes deprecated text-protocol tool_call and blocks leaked JSON at egress
+    def test_sync_blocks_leaked_tool_call_without_executing_text_protocol(self):
         binding = self._seed_binding(messages=[])
         tool_result_payload = '<tool_result name="sh.exec">\nexit_code=0\n</tool_result>'
         with server.journal() as db:
@@ -403,7 +403,6 @@ class SyncRedesignTests(unittest.TestCase):
         tool_call_reply = '```tool_call\n{"name":"task","arguments":{"task":"sys.info"}}\n```'
 
         def fake_call(name, args, **kwargs):
-            # Must resend verbatim <tool_result>
             self.assertEqual(args["message"], tool_result_payload)
             return {"task_id": args["task_id"], "status": "running", "binding_id": binding}
 
@@ -411,17 +410,14 @@ class SyncRedesignTests(unittest.TestCase):
         fake_lt = mock.MagicMock()
         fake_lt.parse_tool_calls.return_value = [{"name": "task", "arguments": {"task": "sys.info"}}]
 
-        with mock.patch.object(acp, "CHAT_TOOL_LOOP", True), \
-             mock.patch.object(acp, "local_tools", fake_lt), \
+        with mock.patch.object(acp, "local_tools", fake_lt), \
              mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
              mock.patch.object(server, "call", side_effect=fake_call), \
              mock.patch.object(server, "get_result", return_value={"status": "completed", "reply": tool_call_reply, "binding_id": binding}), \
-             mock.patch.object(acp, "wait_to_poll", return_value=True), \
-             mock.patch.object(agent, "run_tool_loop", return_value=({"status": "completed", "reply": "工具循环最终回复"}, binding, "acp-tool-final")) as loop_mock:
+             mock.patch.object(acp, "wait_to_poll", return_value=True):
             result = agent.sync(binding, threading.Event())
 
-        self.assertEqual(result, "工具循环最终回复")
-        loop_mock.assert_called_once()
+        self.assertIn("已拦截原始 JSON", result)
         fake_lt.execute_tool.assert_not_called()
 
     # 11. /sync tail [N] [raw]: filters tool messages by default, raw shows all, never advances sync_cursor
@@ -1436,7 +1432,6 @@ class SyncRedesignTests(unittest.TestCase):
             "binding_id": bid,
         }
         with (
-            mock.patch.object(acp, "CHAT_TOOL_LOOP", False),
             mock.patch.object(agent, "preflight_reconcile", return_value=True),
             mock.patch.object(agent, "submit_tool_followup", side_effect=fake_followup),
             mock.patch.object(agent, "_mark_internal_tool_turn_delivered") as mark_mock,
@@ -1466,9 +1461,8 @@ class SyncRedesignTests(unittest.TestCase):
             "```tool_call\n{\"name\": \"run_command\", \"arguments\": {}}\n```"
         )
         emitted = []
-        with mock.patch.object(acp, "CHAT_TOOL_LOOP", False):
-            acp.Agent.deliver_reply(None, None, {"reply": leaked, "reply_markdown": leaked}, emitted.append)
-            acp.Agent.deliver_reply(None, None, {"reply": normal, "reply_markdown": normal}, emitted.append)
+        acp.Agent.deliver_reply(None, None, {"reply": leaked, "reply_markdown": leaked}, emitted.append)
+        acp.Agent.deliver_reply(None, None, {"reply": normal, "reply_markdown": normal}, emitted.append)
         self.assertEqual(len(emitted), 2)
         self.assertIn("已拦截原始 JSON", emitted[0])
         self.assertNotIn("run_command", emitted[0])
