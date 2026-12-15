@@ -16,6 +16,7 @@ import {
   resolveTargetHost,
   validateServerName,
 } from '../src/ego_mcp_bridge.mjs'
+import { recordToolEvent, summarizeToolCall } from '../src/bridge.mjs'
 import { interceptToolCall } from '../src/task_guard.mjs'
 
 const HOST_SCRIPT = fileURLToPath(new URL('../src/host.mjs', import.meta.url))
@@ -368,6 +369,33 @@ test('host.mjs: /mcp/ego/<token> and bundled /mcp/terminal/<token> serve ego too
     assert.match(JSON.parse(fallbackRes.data).result.content[0].text, /fake guide v0\.6\.4\.99/)
   } finally {
     await stopChild(child)
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('bridge.mjs: summarizeToolCall redacts secrets and recordToolEvent writes compact JSONL', async () => {
+  assert.equal(summarizeToolCall('start_process', { command: 'npm test -- --watch\nsecond line' }), 'npm test -- --watch second line')
+  const redacted = summarizeToolCall('start_process', { command: 'curl -H "Authorization: Bearer secret1234567890" https://x' })
+  assert.ok(!redacted.includes('secret1234567890'))
+  assert.ok(redacted.includes('<redacted>'))
+  assert.equal(summarizeToolCall('write_file', { path: '/Users/dee/src/app/BridgeDaemon.swift' }), 'app/BridgeDaemon.swift')
+  assert.equal(summarizeToolCall('ego_run', { host: 'lamac', script: 'console.log(1)' }), 'host=lamac')
+  assert.equal(summarizeToolCall('task', { task: 'sh.exec', body: 'c2VjcmV0' }), 'sh.exec')
+
+  const dir = await mkdtemp(join(tmpdir(), 'gtb-tool-events-'))
+  const eventsFile = join(dir, 'tool-events.jsonl')
+  try {
+    await recordToolEvent({ phase: 'start', tool: 'write_file', summary: 'app/Foo.swift' }, { eventsPath: eventsFile })
+    await recordToolEvent({ phase: 'end', tool: 'write_file', summary: 'app/Foo.swift', ms: 42, ok: true }, { eventsPath: eventsFile })
+    const lines = (await readFile(eventsFile, 'utf8')).trim().split('\n').map(l => JSON.parse(l))
+    assert.equal(lines.length, 2)
+    assert.equal(lines[0].phase, 'start')
+    assert.equal(lines[0].tool, 'write_file')
+    assert.equal(lines[0].summary, 'app/Foo.swift')
+    assert.equal(lines[1].phase, 'end')
+    assert.equal(lines[1].ms, 42)
+    assert.equal(lines[1].ok, true)
+  } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })

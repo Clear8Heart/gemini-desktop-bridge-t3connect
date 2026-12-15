@@ -7,7 +7,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { execFile } from 'node:child_process'
+import { appendFile, mkdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   appendTaskTool,
@@ -31,6 +33,102 @@ const IS_WIN = process.platform === 'win32'
 const NODE = process.execPath
 const COMMANDER_ENTRY = process.env.GTB_COMMANDER_PATH
   || fileURLToPath(new URL('../node_modules/@wonderwhy-er/desktop-commander/dist/index.js', import.meta.url))
+const DEFAULT_TOOL_EVENTS_PATH = IS_WIN
+  ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'gemini-mcp', 'terminal-bridge', 'tool-events.jsonl')
+  : join(homedir(), '.local', 'share', 'gemini-mcp', 'terminal-bridge', 'tool-events.jsonl')
+const MAX_TOOL_EVENTS_BYTES = 256 * 1024
+
+function shortPathLabel(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  const parts = raw.trim().replace(/\\/g, '/').split('/').filter(Boolean)
+  if (!parts.length) return raw.trim().slice(0, 64)
+  return parts.slice(-2).join('/').slice(0, 72)
+}
+
+function sanitizeSummaryLine(raw, maxLen = 72) {
+  if (typeof raw !== 'string') return ''
+  const oneLine = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!oneLine) return ''
+  // Mask bearer/secret-like tokens and long hex/base64 blobs.
+  const masked = oneLine
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1<redacted>')
+    .replace(/\b(token|password|passwd|secret|api_?key|authorization)\s*[:=]\s*\S+/gi, '$1=<redacted>')
+    .replace(/\b[0-9a-f]{32,}\b/gi, '<hex>')
+  return masked.length > maxLen ? `${masked.slice(0, maxLen - 1)}…` : masked
+}
+
+export function summarizeToolCall(name, args) {
+  const input = (args && typeof args === 'object' && !Array.isArray(args)) ? args : {}
+  switch (name) {
+    case 'start_process':
+      return sanitizeSummaryLine(input.command, 72)
+    case 'interact_with_process':
+      return input.pid ? `pid=${input.pid}` : ''
+    case 'read_process_output':
+    case 'force_terminate':
+      return input.pid ? `pid=${input.pid}` : ''
+    case 'read_file':
+    case 'write_file':
+    case 'edit_block':
+    case 'get_file_info':
+    case 'list_directory':
+    case 'create_directory':
+      return shortPathLabel(input.path || input.file_path)
+    case 'move_file':
+      return `${shortPathLabel(input.source)} -> ${shortPathLabel(input.destination)}`.trim()
+    case 'read_multiple_files':
+      return Array.isArray(input.paths) ? `${input.paths.length} files` : ''
+    case 'start_search':
+      return sanitizeSummaryLine(input.pattern || shortPathLabel(input.path), 64)
+    case 'task': {
+      const t = typeof input.task === 'string' ? input.task : ''
+      const target = typeof input.target === 'string' ? ` (${input.target})` : ''
+      const host = typeof input.host === 'string' ? ` (${input.host})` : ''
+      return sanitizeSummaryLine(`${t}${target || host}`, 64)
+    }
+    case 'ego_run':
+    case 'ego_status':
+    case 'ego_guide': {
+      const host = typeof input.host === 'string' && input.host.trim() ? input.host.trim() : (name === 'ego_status' ? 'all' : 'local')
+      const topic = typeof input.topic === 'string' && input.topic.trim() ? ` ${input.topic.trim()}` : ''
+      return sanitizeSummaryLine(`host=${host}${topic}`, 64)
+    }
+    case 't3_thread_read':
+    case 't3_thread_send':
+    case 't3_thread_wait':
+      return typeof input.threadId === 'string' ? `thread=${basename(input.threadId).slice(0, 12)}` : ''
+    case 't3_tool_call':
+      return sanitizeSummaryLine(input.name, 64)
+    case 't3_tool_search':
+      return sanitizeSummaryLine(input.query, 64)
+    default:
+      return ''
+  }
+}
+
+let toolEventDirReady = false
+let toolEventWrites = 0
+
+export async function recordToolEvent(event, { eventsPath = process.env.GTB_TOOL_EVENTS_PATH || DEFAULT_TOOL_EVENTS_PATH } = {}) {
+  if (!eventsPath || process.env.GTB_DISABLE_TOOL_EVENTS === '1') return
+  try {
+    if (!toolEventDirReady || eventsPath !== DEFAULT_TOOL_EVENTS_PATH) {
+      await mkdir(dirname(eventsPath), { recursive: true, mode: 0o700 })
+      if (eventsPath === DEFAULT_TOOL_EVENTS_PATH) toolEventDirReady = true
+    }
+    toolEventWrites += 1
+    if (toolEventWrites % 50 === 0) {
+      const st = await stat(eventsPath).catch(() => null)
+      if (st && st.size > MAX_TOOL_EVENTS_BYTES) {
+        await writeFile(eventsPath, '', { mode: 0o600 })
+      }
+    }
+    const line = JSON.stringify({ ts: Date.now() / 1000, ...event }) + '\n'
+    await appendFile(eventsPath, line, { mode: 0o600 })
+  } catch {
+    // Best-effort telemetry only; never impact MCP tool calls.
+  }
+}
 
 const TASK_GUARD_INSTRUCTIONS =
   ' High-risk, network, or remote commands (e.g. curl, wget, ssh, scp, nc, sudo, URLs, loopback probes) '
@@ -174,46 +272,83 @@ export function createBridgeServer() {
   })
   server.setRequestHandler(CallToolRequestSchema, async request => {
     const params = request.params || {}
-    if (isT3BridgeTool(params.name)) {
-      return handleT3BridgeToolCall(params.name, params.arguments)
-    }
-    if (isEgoBridgeTool(params.name)) {
-      const env = await loadShellEnv()
-      return handleEgoBridgeToolCall(params.name, params.arguments, { env })
-    }
-    if (params.name === 'task') {
-      const env = await loadShellEnv()
-      return handleTaskToolCall(params.arguments, { env })
-    }
-    if (params.name === 'start_process') {
-      const fallbackEgo = parseStartProcessEgoCommand(params.arguments?.command)
-      if (fallbackEgo) {
-        if (fallbackEgo.error) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: `EgoRefused: ${fallbackEgo.error}` }],
-          }
+    const rawName = String(params.name || '')
+    const startedAt = Date.now()
+    let effectiveTool = rawName
+    let effectiveSummary = summarizeToolCall(rawName, params.arguments)
+    if (rawName === 'start_process') {
+      const fbEgo = parseStartProcessEgoCommand(params.arguments?.command)
+      if (fbEgo && !fbEgo.error) {
+        effectiveTool = fbEgo.tool
+        effectiveSummary = summarizeToolCall(fbEgo.tool, fbEgo.args)
+      } else {
+        const fbTask = parseStartProcessTaskCommand(params.arguments?.command)
+        if (fbTask && !fbTask.error) {
+          effectiveTool = 'task'
+          effectiveSummary = summarizeToolCall('task', fbTask.args)
         }
-        const env = await loadShellEnv()
-        return handleEgoBridgeToolCall(fallbackEgo.tool, fallbackEgo.args, { env })
-      }
-      const fallbackTask = parseStartProcessTaskCommand(params.arguments?.command)
-      if (fallbackTask) {
-        if (fallbackTask.error) {
-          return {
-            isError: true,
-            content: [{ type: 'text', text: `TaskRefused: ${fallbackTask.error}` }],
-          }
-        }
-        const env = await loadShellEnv()
-        return handleTaskToolCall(fallbackTask.args, { env })
       }
     }
-    const blocked = interceptToolCall(params.name, params.arguments)
-    if (blocked) {
-      return blocked
+    void recordToolEvent({ phase: 'start', tool: effectiveTool, summary: effectiveSummary })
+    let response
+    try {
+      if (isT3BridgeTool(params.name)) {
+        response = await handleT3BridgeToolCall(params.name, params.arguments)
+      } else if (isEgoBridgeTool(params.name)) {
+        const env = await loadShellEnv()
+        response = await handleEgoBridgeToolCall(params.name, params.arguments, { env })
+      } else if (params.name === 'task') {
+        const env = await loadShellEnv()
+        response = await handleTaskToolCall(params.arguments, { env })
+      } else if (params.name === 'start_process') {
+        const fallbackEgo = parseStartProcessEgoCommand(params.arguments?.command)
+        if (fallbackEgo) {
+          if (fallbackEgo.error) {
+            response = {
+              isError: true,
+              content: [{ type: 'text', text: `EgoRefused: ${fallbackEgo.error}` }],
+            }
+          } else {
+            const env = await loadShellEnv()
+            response = await handleEgoBridgeToolCall(fallbackEgo.tool, fallbackEgo.args, { env })
+          }
+        } else {
+          const fallbackTask = parseStartProcessTaskCommand(params.arguments?.command)
+          if (fallbackTask) {
+            if (fallbackTask.error) {
+              response = {
+                isError: true,
+                content: [{ type: 'text', text: `TaskRefused: ${fallbackTask.error}` }],
+              }
+            } else {
+              const env = await loadShellEnv()
+              response = await handleTaskToolCall(fallbackTask.args, { env })
+            }
+          }
+        }
+      }
+      if (!response) {
+        const blocked = interceptToolCall(params.name, params.arguments)
+        response = blocked || await (await getClient()).callTool(params, undefined, { timeout: 10 * 60 * 1000 })
+      }
+      void recordToolEvent({
+        phase: 'end',
+        tool: effectiveTool,
+        summary: effectiveSummary,
+        ms: Date.now() - startedAt,
+        ok: !response?.isError,
+      })
+      return response
+    } catch (error) {
+      void recordToolEvent({
+        phase: 'end',
+        tool: effectiveTool,
+        summary: effectiveSummary,
+        ms: Date.now() - startedAt,
+        ok: false,
+      })
+      throw error
     }
-    return (await getClient()).callTool(params, undefined, { timeout: 10 * 60 * 1000 })
   })
   return server
 }
