@@ -17,6 +17,7 @@ import time
 
 import acp
 import acp_errors
+import acp_goal
 import bridge_gate
 import server
 import state_machine
@@ -340,6 +341,33 @@ def check_ui_diagnostics(limit=5, log_path=None):
     return entries
 
 
+def check_goals(support_dir=None, limit=20):
+    """Summarize non-completed ACP goals (active / paused / blocked) stored on this host."""
+    try:
+        store = acp_goal.GoalStore(support_dir=support_dir)
+        items = store.list_goals(statuses=("active", "paused", "blocked"), limit=limit)
+    except Exception as error:
+        return {"total": 0, "active": 0, "paused": 0, "blocked": 0, "items": [], "error": str(error)}
+    counts = Counter(str(g.get("status") or "") for g in items)
+    return {
+        "total": len(items),
+        "active": int(counts.get("active", 0)),
+        "paused": int(counts.get("paused", 0)),
+        "blocked": int(counts.get("blocked", 0)),
+        "items": [
+            {
+                "scope": g.get("scope"),
+                "status": g.get("status"),
+                "iterations": g.get("iterations"),
+                "max_turns": g.get("max_turns"),
+                "last_reason": g.get("last_reason") or "",
+                "objective": (g.get("objective") or "")[:120],
+            }
+            for g in items
+        ],
+    }
+
+
 def check_self_healing_summary(limit=20, log_path=None):
     """Summarize recent 6-field self-healing diagnostics, screen-lock status, and watchdog marker."""
     entries = acp_errors.read_recent_diagnostics(limit=limit, log_path=log_path)
@@ -410,6 +438,7 @@ def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
         "daemon_ping": check_daemon_ping() if daemon.get("ok") else {"ok": False, "status": "daemon_unavailable"},
         "gemini_process": check_gemini_process(),
         "tasks": check_tasks_and_events(),
+        "goals": check_goals(),
         "local_tools": check_local_tools(base_dir),
         "allow_state": check_json_state("allow-state.json"),
         "watchdog_state": check_json_state("watchdog-state.json"),
@@ -482,6 +511,14 @@ def main(argv=None):
         print(f"  Expired inactive records: {len(report['tasks']['expired_tasks'])}")
         for t in report["tasks"]["active_tasks"]:
             print(f"    - {t['task_id']} [{t['status']}/{t['phase']}] age={t['age_s']}s owner_alive={t['owner_alive']} {t['window_title'] or ''}")
+        goals = report.get("goals") or {}
+        if goals.get("total"):
+            print(
+                f"  Goals: {goals['total']} unfinished "
+                f"(active={goals.get('active', 0)}, paused={goals.get('paused', 0)}, blocked={goals.get('blocked', 0)})"
+            )
+            for g in goals.get("items") or []:
+                print(f"    - [{g['status']}] {g['scope']} ({g['iterations']}/{g['max_turns']}) {g['objective']}")
         if report.get("self_healing"):
             sh = report["self_healing"]
             print(

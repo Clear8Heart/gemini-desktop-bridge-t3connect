@@ -13,21 +13,22 @@ import time
 
 GOAL_COMMAND = {
     "name": "goal",
-    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal <目标> | status | pause | resume | clear | complete | max <N>）",
-    "input": {"hint": "目标描述，或 status | pause | resume | clear | complete | max <N>"},
+    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal <目标> | status | list | steer <补充> | pause | resume [补充] | clear | complete | max <N>）",
+    "input": {"hint": "目标描述，或 status | list | steer <补充> | pause | resume [补充] | clear | complete | max <N>"},
 }
 
 MAX_OBJECTIVE_CHARS = 4000
 HARD_MAX_TURNS = 5000
 DEFAULT_MAX_TURNS = max(
     1,
-    min(HARD_MAX_TURNS, int(os.environ.get("GEMINI_BRIDGE_GOAL_MAX_TURNS", "5000") or "5000")),
+    min(HARD_MAX_TURNS, int(os.environ.get("GEMINI_BRIDGE_GOAL_MAX_TURNS", "20") or "20")),
 )
 STAGNANT_LIMIT = 2
 STAGNANT_SIMILARITY_THRESHOLD = 0.85
 UNMARKED_RETRY_LIMIT = 2
-COMPACT_OBJECTIVE_CHARS = 180
-FULL_OBJECTIVE_INTERVAL = 10
+TRANSIENT_TOOL_RETRY_LIMIT = 2
+COMPACT_OBJECTIVE_CHARS = 400
+FULL_OBJECTIVE_INTERVAL = 5
 _PREVIEW_MAX_CHARS = 1200
 
 _GOAL_STATUS_ZH = {
@@ -42,6 +43,17 @@ _STATUS_TAG_RE = re.compile(
 )
 _STATUS_TAG_INLINE_RE = re.compile(
     r"(?i)`?\\?\[GOAL\\?_STATUS:\s*(COMPLETE|BLOCKED|CONTINUE)(?:\s*:\s*([^\n\]]*?))?\\?\]`?"
+)
+_TRANSIENT_TOOL_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"REMOTE_TOOL_DEVICE_UNREACHABLE"
+    r"|device\s+unreachable"
+    r"|mcp\s*(?:server|tool|连接|链接)?\s*(?:disconnected|unreachable|timeout|断开|不可达|超时)"
+    r"|终端(?:连接|链接|工具)(?:已|一直)?(?:断开|不可用|超时|失联)"
+    r"|connection\s+(?:refused|reset|closed|timed\s*out)"
+    r"|ECONNRESET|ECONNREFUSED|ETIMEDOUT"
+    r"|temporarily\s+unavailable"
+    r")"
 )
 _T3_CONTEXT_BLOCK_RE = re.compile(r'(?ms)\n*<t3_context\b[^>]*>.*?</t3_context>\s*')
 _T3_ATTACHMENT_LINE_RE = re.compile(
@@ -95,10 +107,23 @@ def parse_goal_command(text: str):
     lower = check_text.lower()
     if lower == "status" and not rest[len(check_text):].strip():
         return ("status", None)
+    if lower == "list" and not rest[len(check_text):].strip():
+        return ("list", None)
     if lower == "pause" and not rest[len(check_text):].strip():
         return ("pause", None)
     if lower == "resume":
         return ("resume", None)
+    resume_match = re.match(r"(?is)^resume\s+([\s\S]+)$", rest)
+    if resume_match:
+        return ("resume", resume_match.group(1).strip())
+    if lower == "steer":
+        raise ValueError("用法：`/goal steer <补充或纠正指令>`")
+    steer_match = re.match(r"(?is)^steer\s+([\s\S]+)$", rest)
+    if steer_match:
+        note = steer_match.group(1).strip()
+        if len(note) > MAX_OBJECTIVE_CHARS:
+            raise ValueError(f"补充指令过长（{len(note)} 字符，上限 {MAX_OBJECTIVE_CHARS} 字符）。")
+        return ("steer", note)
     if lower == "clear" and not rest[len(check_text):].strip():
         return ("clear", None)
     if lower in {"complete", "done"} and not rest[len(check_text):].strip():
@@ -167,12 +192,36 @@ def evaluate_turn_reply(text: str):
     return (kind, detail)
 
 
+def is_transient_tool_disconnect_reply(text: str) -> bool:
+    """Return True when a reply looks like a transient MCP/terminal tool disconnect rather than real stagnation."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return bool(_TRANSIENT_TOOL_ERROR_RE.search(text))
+
+
 def strip_goal_status_tag(text: str) -> str:
-    """Remove trailing machine-readable [GOAL_STATUS: ...] markers for clean display."""
+    """Remove machine-readable [GOAL_STATUS: ...] markers (standalone or inline) for clean display."""
     if not isinstance(text, str):
         return ""
-    cleaned = _STATUS_TAG_RE.sub("", text).strip()
+    cleaned = _STATUS_TAG_RE.sub("", text)
+    cleaned = _STATUS_TAG_INLINE_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned if cleaned else text.strip()
+
+
+def extract_checkpoint_excerpt(reply_text: str, *, max_chars: int = 360) -> str:
+    """Extract a concise tail excerpt of the previous turn reply to anchor progress across compaction."""
+    cleaned = strip_goal_status_tag(reply_text or "").strip()
+    if not cleaned:
+        return ""
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    joined = " | ".join(lines[-4:])
+    if len(joined) > max_chars:
+        joined = "…" + joined[-(max_chars - 1):].lstrip()
+    return joined
 
 
 def format_duration(seconds: float) -> str:
@@ -196,7 +245,8 @@ def build_initial_prompt(goal: dict, *, attachment_suffix: str = "") -> str:
         f"{objective}\n"
         "</objective>\n\n"
         "Execution & completion-audit rules:\n"
-        "1. Work methodically in verifiable checkpoints (observe -> decide -> act -> validate -> review).\n"
+        "1. Work methodically in verifiable checkpoints (observe -> decide -> act -> validate -> review). "
+        "At the end of each non-final turn, state a concise checkpoint (done / remaining / next step) so progress survives context compaction.\n"
         "2. Do NOT stop prematurely with partial work or a plan-only answer when you can execute the next step directly.\n"
         "3. Before declaring completion, run a concrete completion audit using observable evidence (files, tests, command outputs, or live checks) proving every requirement in <objective> is satisfied.\n"
         "4. Stop and ask the user ONLY for a genuine external blocker, missing credentials/info you cannot derive, or an irreversible high-risk decision.\n"
@@ -215,6 +265,10 @@ def build_continuation_prompt(
     *,
     is_resume: bool = False,
     unmarked_nudge: bool = False,
+    tool_retry_nudge: bool = False,
+    steer_note: str = "",
+    last_checkpoint: str = "",
+    attachment_suffix: str = "",
 ) -> str:
     next_turn = int(goal.get("iterations", 0)) + 1
     max_turns = int(goal.get("max_turns", DEFAULT_MAX_TURNS))
@@ -227,6 +281,7 @@ def build_continuation_prompt(
     objective = goal["objective"]
     use_full = (
         is_resume
+        or bool(steer_note)
         or next_turn <= 2
         or (next_turn % FULL_OBJECTIVE_INTERVAL == 0)
         or len(objective) <= COMPACT_OBJECTIVE_CHARS
@@ -237,8 +292,30 @@ def build_continuation_prompt(
         one_line = " ".join(objective.split())
         obj_body = one_line[:COMPACT_OBJECTIVE_CHARS].rstrip() + "… (full objective already in session history)"
 
-    if unmarked_nudge:
-        return (
+    steer_block = (
+        f"\n<user_steering>\n{steer_note.strip()}\n</user_steering>\n"
+        if steer_note and steer_note.strip()
+        else ""
+    )
+    checkpoint_block = (
+        f"\n<previous_checkpoint>\n{last_checkpoint.strip()}\n</previous_checkpoint>\n"
+        if last_checkpoint and last_checkpoint.strip() and (is_resume or next_turn >= 3)
+        else ""
+    )
+
+    if tool_retry_nudge:
+        prompt = (
+            f"{header}\n"
+            "Your previous turn encountered a transient tool/device connection error.\n"
+            "Retry the interrupted step once now. If the required tool/device is still unreachable after retrying, "
+            "report the exact error and end with `[GOAL_STATUS: BLOCKED: <concise reason>]`; otherwise continue normally.\n\n"
+            "<objective>\n"
+            f"{obj_body}\n"
+            "</objective>\n"
+            f"{checkpoint_block}"
+        )
+    elif unmarked_nudge:
+        prompt = (
             f"{header}\n"
             "Your previous reply omitted the required final-line `[GOAL_STATUS: ...]` marker.\n"
             "Do NOT repeat completed work. Immediately evaluate your current state against the objective:\n"
@@ -248,20 +325,31 @@ def build_continuation_prompt(
             "<objective>\n"
             f"{obj_body}\n"
             "</objective>\n"
+            f"{checkpoint_block}"
         )
-
-    return (
-        f"{header}\n"
-        "Continue working toward the active objective below without waiting for manual prompting.\n\n"
-        "<objective>\n"
-        f"{obj_body}\n"
-        "</objective>\n\n"
-        "Rules for this turn:\n"
-        "- Pick up immediately from your previous checkpoint; do not repeat completed steps.\n"
-        "- Run concrete verification (tests, build, diff, or observable checks) before declaring completion.\n"
-        "- End with EXACTLY ONE final-line status marker: "
-        "`[GOAL_STATUS: CONTINUE]`, `[GOAL_STATUS: COMPLETE]`, or `[GOAL_STATUS: BLOCKED: <reason>]`.\n"
-    )
+    else:
+        lead = (
+            "Apply the user steering instruction below immediately and continue working toward the active objective without waiting for manual prompting."
+            if steer_block
+            else "Continue working toward the active objective below without waiting for manual prompting."
+        )
+        prompt = (
+            f"{header}\n"
+            f"{lead}\n"
+            f"{steer_block}\n"
+            "<objective>\n"
+            f"{obj_body}\n"
+            "</objective>\n"
+            f"{checkpoint_block}\n"
+            "Rules for this turn:\n"
+            "- Pick up immediately from your previous checkpoint; do not repeat completed steps.\n"
+            "- Run concrete verification (tests, build, diff, or observable checks) before declaring completion.\n"
+            "- End with EXACTLY ONE final-line status marker: "
+            "`[GOAL_STATUS: CONTINUE]`, `[GOAL_STATUS: COMPLETE]`, or `[GOAL_STATUS: BLOCKED: <reason>]`.\n"
+        )
+    if attachment_suffix:
+        prompt = f"{prompt}\n{attachment_suffix}\n"
+    return prompt
 
 
 def build_active_goal_reminder(goal: dict) -> str:
@@ -281,7 +369,7 @@ def format_goal_status(goal: dict | None) -> str:
     if not goal:
         return (
             "当前会话没有设置 Goal。\n"
-            "用法：`/goal <目标描述>` 启动自动推进，或 `/goal max <N>` 调整最大续跑轮数。"
+            "用法：`/goal <目标描述>` 启动自动推进，`/goal list` 查看所有活跃 Goal，或 `/goal max <N>` 调整最大续跑轮数。"
         )
     status_label = _GOAL_STATUS_ZH.get(goal["status"], goal["status"])
     elapsed = format_duration(float(goal.get("elapsed_seconds") or 0.0))
@@ -292,7 +380,27 @@ def format_goal_status(goal: dict | None) -> str:
     ]
     if goal.get("last_reason"):
         lines.append(f"- **说明**：{goal['last_reason']}")
-    lines.append("- **可用命令**：`/goal pause` | `/goal resume` | `/goal complete` | `/goal clear` | `/goal max <N>`")
+    lines.append(
+        "- **可用命令**：`/goal steer <补充>` | `/goal pause` | `/goal resume [补充]` | `/goal complete` | `/goal clear` | `/goal max <N>` | `/goal list`"
+    )
+    return "\n".join(lines)
+
+
+def format_goal_list(goals: list[dict]) -> str:
+    if not goals:
+        return "当前本机没有未完成的 Goal（active / paused / blocked）。"
+    lines = [f"🎯 **未完成的 Goal 列表**（共 {len(goals)} 个）："]
+    for g in goals:
+        status_label = _GOAL_STATUS_ZH.get(g.get("status", ""), g.get("status", ""))
+        elapsed = format_duration(float(g.get("elapsed_seconds") or 0.0))
+        obj = " ".join(str(g.get("objective") or "").split())
+        if len(obj) > 80:
+            obj = obj[:79].rstrip() + "…"
+        scope = g.get("scope") or "-"
+        reason = f" — {g['last_reason']}" if g.get("last_reason") else ""
+        lines.append(
+            f"- `[{status_label}]` `{scope}`（{g.get('iterations', 0)}/{g.get('max_turns', DEFAULT_MAX_TURNS)} 轮，{elapsed}）：{obj}{reason}"
+        )
     return "\n".join(lines)
 
 
@@ -324,7 +432,7 @@ class GoalStore:
                     objective TEXT NOT NULL,
                     status TEXT NOT NULL,
                     iterations INTEGER NOT NULL DEFAULT 0,
-                    max_turns INTEGER NOT NULL DEFAULT 5000,
+                    max_turns INTEGER NOT NULL DEFAULT 20,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     elapsed_seconds REAL NOT NULL DEFAULT 0.0,
@@ -497,6 +605,7 @@ class GoalStore:
         status: str | None = None,
         reason: str = "",
         unmarked: bool = False,
+        skip_stagnation: bool = False,
     ) -> dict | None:
         cleaned = self._clean_scopes(scopes)
         if not cleaned:
@@ -513,11 +622,14 @@ class GoalStore:
                 elapsed = float(row["elapsed_seconds"]) + max(0.0, float(elapsed_delta or 0.0))
                 prev_hash = row["last_reply_hash"] or ""
                 prev_preview = row["last_reply_preview"] or ""
-                stagnant = (
-                    int(row["stagnant_streak"]) + 1
-                    if is_reply_stagnant(prev_hash, prev_preview, rhash, preview)
-                    else 0
-                )
+                if skip_stagnation:
+                    stagnant = int(row["stagnant_streak"])
+                else:
+                    stagnant = (
+                        int(row["stagnant_streak"]) + 1
+                        if is_reply_stagnant(prev_hash, prev_preview, rhash, preview)
+                        else 0
+                    )
                 unmarked_streak = (int(row["unmarked_streak"]) + 1) if unmarked else 0
                 next_status = status if status is not None else row["status"]
                 conn.execute(
@@ -556,6 +668,25 @@ class GoalStore:
                 if cur.rowcount > 0:
                     removed = True
         return removed
+
+    def list_goals(self, *, statuses=None, limit: int = 30) -> list[dict]:
+        """List persisted goals ordered by most recently updated, optionally filtered by status."""
+        with self._connect() as conn:
+            if statuses:
+                clean = [str(s).strip() for s in statuses if isinstance(s, str) and s.strip()]
+                if not clean:
+                    return []
+                placeholders = ",".join("?" for _ in clean)
+                rows = conn.execute(
+                    f"SELECT * FROM goal WHERE status IN ({placeholders}) ORDER BY updated_at DESC LIMIT ?",
+                    (*clean, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM goal ORDER BY updated_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [self._row_to_dict(row) for row in rows]
 
     def export_goals(self, *, scope: str | None = None) -> list[dict]:
         """Export persisted goals (all or for a single scope) for cross-node sync."""

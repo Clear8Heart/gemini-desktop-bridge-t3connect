@@ -53,8 +53,13 @@ class AcpGoalTests(unittest.TestCase):
         self.assertEqual(acp_goal.parse_goal_command("/goal"), ("status", None))
         self.assertEqual(acp_goal.parse_goal_command("/goal   "), ("status", None))
         self.assertEqual(acp_goal.parse_goal_command("/goal status"), ("status", None))
+        self.assertEqual(acp_goal.parse_goal_command("/goal list"), ("list", None))
         self.assertEqual(acp_goal.parse_goal_command("/goal PAUSE"), ("pause", None))
         self.assertEqual(acp_goal.parse_goal_command("/goal resume"), ("resume", None))
+        self.assertEqual(acp_goal.parse_goal_command("/goal resume 环境已恢复"), ("resume", "环境已恢复"))
+        self.assertEqual(acp_goal.parse_goal_command("/goal steer 先修 win-mac"), ("steer", "先修 win-mac"))
+        with self.assertRaises(ValueError):
+            acp_goal.parse_goal_command("/goal steer")
         self.assertEqual(acp_goal.parse_goal_command("/goal clear"), ("clear", None))
         self.assertEqual(acp_goal.parse_goal_command("/goal complete"), ("complete", None))
         self.assertEqual(acp_goal.parse_goal_command("/goal done"), ("complete", None))
@@ -121,7 +126,8 @@ class AcpGoalTests(unittest.TestCase):
     def test_goal_store_lifecycle_and_scope_migration(self):
         store = acp_goal.GoalStore(self.support)
         default_goal = store.set_goal("gemini-t3-default", "默认轮次检查")
-        self.assertEqual(default_goal["max_turns"], 5000)
+        self.assertEqual(default_goal["max_turns"], acp_goal.DEFAULT_MAX_TURNS)
+        self.assertEqual(acp_goal.DEFAULT_MAX_TURNS, 20)
         store.clear(["gemini-t3-default"])
 
         g = store.set_goal("gemini-t3-pending", "跑通全量测试", max_turns=3)
@@ -478,6 +484,209 @@ class AcpGoalTests(unittest.TestCase):
             acp_goal.evaluate_turn_reply(reply_inline),
             ("continue", "下轮继续核验"),
         )
+        # Inline status tag is also stripped cleanly (P2-6)
+        self.assertEqual(
+            acp_goal.strip_goal_status_tag(reply_inline),
+            "本轮进展正常，",
+        )
+        self.assertEqual(
+            acp_goal.strip_goal_status_tag("已确认完成 [GOAL_STATUS: COMPLETE]"),
+            "已确认完成",
+        )
+
+    def test_goal_steer_and_resume_with_note_keep_autonomous_loop(self):
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.goal_store.set_goal(binding, "完善投递工作台", max_turns=10)
+        submitted = []
+
+        def steer_turns(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            submitted.append((message, goal_mode))
+            if len(submitted) == 1:
+                return ("completed", cur_binding, "已按纠偏优先修 OAuth。\n[GOAL_STATUS: CONTINUE]")
+            return ("completed", cur_binding, "所有链路验收通过。\n[GOAL_STATUS: COMPLETE]")
+
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=steer_turns):
+            agent.prompt("req-st1", binding, [{"type": "text", "text": "/goal steer 先修 OAuth 回调"}], threading.Event())
+
+        self.assertEqual(len(submitted), 2)
+        self.assertIn("先修 OAuth 回调", submitted[0][0])
+        self.assertTrue(all(gm for _, gm in submitted))
+        self.assertEqual(agent.goal_store.get([binding])["status"], "completed")
+
+        # Pause then /goal resume <note>
+        agent.goal_store.set_goal(binding, "部署三机", max_turns=10)
+        agent.goal_store.update_status([binding], "paused")
+        resumed_msgs = []
+
+        def resume_note_turn(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            resumed_msgs.append(message)
+            return ("completed", cur_binding, "三机部署完成。\n[GOAL_STATUS: COMPLETE]")
+
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=resume_note_turn):
+            agent.prompt("req-rn1", binding, [{"type": "text", "text": "/goal resume 网络已恢复"}], threading.Event())
+
+        self.assertEqual(len(resumed_msgs), 1)
+        self.assertIn("网络已恢复", resumed_msgs[0])
+        self.assertEqual(agent.goal_store.get([binding])["status"], "completed")
+
+    def test_goal_turn_exception_retries_once_and_pauses_cleanly_on_fatal(self):
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        attempts = {"n": 0}
+
+        def flaky_then_ok(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("bridge socket connection reset by peer")
+            return ("completed", cur_binding or binding, "重试后完成。\n[GOAL_STATUS: COMPLETE]")
+
+        with (
+            mock.patch.object(agent, "_execute_prompt_turn", side_effect=flaky_then_ok),
+            mock.patch.object(acp.time, "sleep", return_value=None),
+        ):
+            agent.prompt("req-retry", binding, [{"type": "text", "text": "/goal 验证瞬时重试"}], threading.Event())
+
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(agent.goal_store.get([binding])["status"], "completed")
+
+        # Non-retryable error pauses cleanly with last_reason instead of leaving Goal active
+        frames.clear()
+        agent.goal_store.set_goal(binding, "验证致命异常暂停", max_turns=5)
+
+        def fatal_turn(*args, **kwargs):
+            raise ValueError("invalid payload schema")
+
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=fatal_turn):
+            agent.prompt("req-fatal", binding, [{"type": "text", "text": "/goal resume"}], threading.Event())
+
+        goal = agent.goal_store.get([binding])
+        self.assertEqual(goal["status"], "paused")
+        self.assertIn("invalid payload schema", goal["last_reason"])
+        self.assertEqual(frames[-1]["result"], {"stopReason": "end_turn"})
+
+    def test_transient_tool_disconnect_retries_without_false_stagnation(self):
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        prompts = []
+        replies = [
+            "执行命令失败：REMOTE_TOOL_DEVICE_UNREACHABLE，终端暂不可达。",
+            "执行命令仍失败：REMOTE_TOOL_DEVICE_UNREACHABLE，终端暂不可达。",
+            "终端已恢复，全部验证通过。\n[GOAL_STATUS: COMPLETE]",
+        ]
+
+        def tool_flaky_turn(session, parts, message, context, cur_binding, pending, thread, cancelled, *, goal_mode=False):
+            prompts.append(message)
+            return ("completed", cur_binding or binding, replies.pop(0))
+
+        with (
+            mock.patch.object(agent, "_execute_prompt_turn", side_effect=tool_flaky_turn),
+            mock.patch.object(acp.time, "sleep", return_value=None),
+        ):
+            agent.prompt("req-tool", binding, [{"type": "text", "text": "/goal 跑完远程检查"}], threading.Event())
+
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("transient tool/device connection error", prompts[1].lower())
+        self.assertIn("transient tool/device connection error", prompts[2].lower())
+        goal = agent.goal_store.get([binding])
+        self.assertEqual(goal["status"], "completed")
+        self.assertEqual(goal["stagnant_streak"], 0)
+        self.assertEqual(goal["unmarked_streak"], 0)
+
+    def test_goal_list_and_doctor_check_goals(self):
+        import doctor
+
+        store = acp_goal.GoalStore(self.support)
+        store.set_goal("gemini-111111111111111111111111", "未完成目标 A", max_turns=20)
+        store.set_goal("gemini-222222222222222222222222", "暂停目标 B", max_turns=20)
+        store.update_status(["gemini-222222222222222222222222"], "paused", reason="等待网络")
+
+        goals = store.list_goals()
+        self.assertEqual(len(goals), 2)
+        formatted = acp_goal.format_goal_list(goals)
+        self.assertIn("未完成目标 A", formatted)
+        self.assertIn("暂停目标 B", formatted)
+
+        doc_goals = doctor.check_goals(support_dir=self.support)
+        self.assertEqual(doc_goals["total"], 2)
+        self.assertEqual(doc_goals["active"], 1)
+        self.assertEqual(doc_goals["paused"], 1)
+
+        # /goal list control command does not invoke _execute_prompt_turn
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        with mock.patch.object(agent, "_execute_prompt_turn") as turn_mock:
+            agent.prompt("req-list", binding, [{"type": "text", "text": "/goal list"}], threading.Event())
+        turn_mock.assert_not_called()
+        texts = [
+            f["params"]["update"]["content"]["text"]
+            for f in frames
+            if f.get("method") == "session/update"
+            and f["params"]["update"].get("sessionUpdate") == "agent_message_chunk"
+        ]
+        self.assertTrue(any("未完成目标 A" in t for t in texts))
+
+    def test_pool_goal_thought_strict_matching_and_mid_goal_sync(self):
+        import acp_pool
+
+        self.assertTrue(acp_pool._is_goal_prompt_request({"prompt": [{"type": "text", "text": "/goal steer 先修 A"}]}))
+        self.assertTrue(acp_pool._is_goal_prompt_request({"prompt": [{"type": "text", "text": "/goal resume 继续"}]}))
+        self.assertFalse(acp_pool._is_goal_prompt_request({"prompt": [{"type": "text", "text": "/goal list"}]}))
+
+        cfg = acp_pool.PoolConfig(
+            nodes=[acp_pool.NodeConfig(id="win-mac", hosts=["local"], is_local=True)],
+            state_db=self.support / "pool-strict.sqlite3",
+        )
+        router = acp_pool.ACPPoolRouter(cfg)
+        router.inflight_prompts["req-p1"] = ("win-mac", "gemini-aaaaaaaaaaaaaaaaaaaaaaaa", "gemini-aaaaaaaaaaaaaaaaaaaaaaaa")
+        router.inflight_goal_meta["req-p1"] = {
+            "session_id": "gemini-aaaaaaaaaaaaaaaaaaaaaaaa",
+            "node_id": "win-mac",
+            "binding_id": "gemini-aaaaaaaaaaaaaaaaaaaaaaaa",
+            "is_goal": False,
+            "retries": 0,
+        }
+
+        sync_calls = []
+        with (
+            mock.patch.object(acp_pool, "_send_json", return_value=None),
+            mock.patch.object(router, "_post_prompt_sync", side_effect=lambda *a: sync_calls.append(a)),
+        ):
+            # Non-goal thought merely mentioning "/goal" must NOT flip is_goal
+            router._handle_worker_message("win-mac", {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "gemini-aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "用户提到了 /goal 命令，但这是普通问答。"},
+                    },
+                },
+            })
+            self.assertFalse(router.inflight_goal_meta["req-p1"]["is_goal"])
+
+            # Structured Goal thought prefix flips is_goal and triggers mid-Goal sync
+            router._handle_worker_message("win-mac", {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "gemini-aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "🎯 Goal 第 1/20 轮完成，自动继续第 2 轮…"},
+                    },
+                },
+            })
+            import time as _time
+            _time.sleep(0.05)
+            self.assertTrue(router.inflight_goal_meta["req-p1"]["is_goal"])
+            self.assertEqual(len(sync_calls), 1)
+            self.assertEqual(sync_calls[0], ("win-mac", "gemini-aaaaaaaaaaaaaaaaaaaaaaaa"))
 
 
 if __name__ == "__main__":

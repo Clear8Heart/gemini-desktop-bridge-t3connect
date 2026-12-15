@@ -1287,10 +1287,18 @@ def _sticky_keys_for(
 
 MAX_GOAL_DISCONNECT_RETRIES = 2
 LEASE_REFRESH_INTERVAL = 60.0
+_GOAL_THOUGHT_PREFIXES = (
+    "🎯 已启动 Goal",
+    "▶️ 恢复 Goal",
+    "▶️ 检测到断连重启，自动续跑 Goal",
+    "🎯 已注入补充指令",
+    "🎯 Goal 第 ",
+)
+_GOAL_TURN_COMPLETE_PREFIX = "🎯 Goal 第 "
 
 
 def _is_goal_prompt_request(params: dict) -> bool:
-    """Return True if a session/prompt payload initiates or resumes a /goal loop."""
+    """Return True if a session/prompt payload initiates, steers, or resumes a /goal loop."""
     parts = params.get("prompt")
     if not isinstance(parts, list):
         return False
@@ -1305,7 +1313,7 @@ def _is_goal_prompt_request(params: dict) -> bool:
     parsed = acp._parse_goal_command(raw)
     if not parsed:
         return False
-    return parsed[0] in {"set", "resume"}
+    return parsed[0] in {"set", "resume", "steer"}
 
 
 def _extract_prompt_text_only(params: dict) -> str | None:
@@ -2113,10 +2121,14 @@ class ACPPoolRouter:
             },
         })
         try:
+            if failed_node_id and len(self.config.nodes) > 1:
+                with self.lock:
+                    self._degraded_until[failed_node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
             with self._session_lock(session_id):
                 node_id = self.resolve_session_node(session_id, for_new=False)
                 node = self.config.node_by_id(node_id)
                 worker = self._get_worker(node_id)
+                self._ensure_worker_session_state(node_id, session_id, worker)
                 resume_req = {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -2207,12 +2219,15 @@ class ACPPoolRouter:
                         for fm in self.inflight_failover_meta.values():
                             if fm.get("node_id") == node_id and fm.get("session_id") == sid:
                                 fm["submitted_progress"] = True
+                    trigger_mid_goal_sync = False
                     if upd_kind == "agent_thought_chunk":
                         text = ((update.get("content") or {}).get("text") or "")
-                        if "🎯" in text or "Goal" in text:
+                        if text.startswith(_GOAL_THOUGHT_PREFIXES):
                             for m in self.inflight_goal_meta.values():
                                 if m.get("node_id") == node_id and m.get("session_id") == sid:
                                     m["is_goal"] = True
+                            if text.startswith(_GOAL_TURN_COMPLETE_PREFIX) and self.config.sync_on_complete:
+                                trigger_mid_goal_sync = True
                     if now - self._last_lease_refresh.get(sid, 0.0) >= LEASE_REFRESH_INTERVAL:
                         for info in self.inflight_prompts.values():
                             if info[0] == node_id and info[1] == sid and info[2]:
@@ -2221,6 +2236,12 @@ class ACPPoolRouter:
                                 break
                 if refresh_bid:
                     self.state.acquire_binding_lease(refresh_bid, node_id, session_key=sid)
+                if trigger_mid_goal_sync:
+                    threading.Thread(
+                        target=self._post_prompt_sync,
+                        args=(node_id, sid),
+                        daemon=True,
+                    ).start()
         if ("result" in msg or "error" in msg) and method is None:
             with self.lock:
                 config_sid = self._pending_config_sessions.pop(msg_id, None)
