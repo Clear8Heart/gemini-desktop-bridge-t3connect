@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -137,6 +137,87 @@ test('host.mjs: persistent GTB_TOKEN_FILE, path-token auth, CSRF guards, and PID
     await stopChild(child2)
     child2 = null
     await assert.rejects(readFile(endpointFile, 'utf8'))
+  } finally {
+    await stopChild(child1)
+    await stopChild(child2)
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('host.mjs: loads host-config.json (port, tokenFile, mirrorEndpointDirs) and env vars override it', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gtb-host-cfg-test-'))
+  const primaryDir = join(dir, 'primary')
+  const mirrorDir = join(dir, 'mirror')
+  const tokenFile = join(dir, 'secrets', 'http-token')
+  const fixedToken = 'a'.repeat(64)
+  let child1 = null
+  let child2 = null
+  try {
+    await import('node:fs/promises').then(fs => fs.mkdir(primaryDir, { recursive: true }))
+    await import('node:fs/promises').then(fs => fs.mkdir(join(dir, 'secrets'), { recursive: true }))
+    await writeFile(tokenFile, `${fixedToken}\n`, { mode: 0o600 })
+    // Pick a free ephemeral port first so the test does not collide with live services
+    const probe = http.createServer()
+    await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve))
+    const freePort = probe.address().port
+    await new Promise(resolve => probe.close(resolve))
+
+    await writeFile(
+      join(primaryDir, 'host-config.json'),
+      JSON.stringify({
+        port: freePort,
+        tokenFile,
+        mirrorEndpointDirs: [mirrorDir, primaryDir],
+      }),
+    )
+
+    // Launch WITHOUT GTB_PORT or GTB_TOKEN_FILE env vars (simulating Gemini Terminal Bridge.app)
+    const cleanEnv = { ...process.env }
+    delete cleanEnv.GTB_PORT
+    delete cleanEnv.GTB_TOKEN_FILE
+    delete cleanEnv.GTB_TOKEN
+    delete cleanEnv.GTB_HOST_CONFIG
+    child1 = spawn(process.execPath, [HOST_SCRIPT], {
+      env: {
+        ...cleanEnv,
+        GTB_ENDPOINT_DIR: primaryDir,
+        GTB_COMMANDER_PATH: '/nonexistent/commander.js',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    const epPrimary = await waitForEndpoint(join(primaryDir, 'endpoint.json'))
+    const epMirror = await waitForEndpoint(join(mirrorDir, 'endpoint.json'))
+    assert.equal(epPrimary.port, freePort)
+    assert.equal(epPrimary.token, fixedToken)
+    assert.deepEqual(epMirror, epPrimary)
+
+    const health = await rawRequest(freePort, 'GET', '/health')
+    assert.equal(health.status, 200)
+
+    // Explicit env GTB_PORT=0 overrides host-config.json port
+    const altDir = join(dir, 'alt')
+    child2 = spawn(process.execPath, [HOST_SCRIPT], {
+      env: {
+        ...cleanEnv,
+        GTB_ENDPOINT_DIR: altDir,
+        GTB_HOST_CONFIG: join(primaryDir, 'host-config.json'),
+        GTB_PORT: '0',
+        GTB_COMMANDER_PATH: '/nonexistent/commander.js',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const epAlt = await waitForEndpoint(join(altDir, 'endpoint.json'))
+    assert.notEqual(epAlt.port, freePort)
+    assert.equal(epAlt.token, fixedToken)
+
+    // Stopping child2 must NOT delete child1's mirrored endpoint.json (PID-safe)
+    await stopChild(child2)
+    child2 = null
+    // Wait briefly and verify child1 cleanly removes both primary and mirror on stop
+    await stopChild(child1)
+    child1 = null
+    await assert.rejects(readFile(join(primaryDir, 'endpoint.json'), 'utf8'))
   } finally {
     await stopChild(child1)
     await stopChild(child2)

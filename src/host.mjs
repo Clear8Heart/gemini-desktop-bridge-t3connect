@@ -16,12 +16,48 @@ const DEFAULT_ENDPOINT_DIR = IS_WIN
   ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'gemini-mcp', 'terminal-bridge')
   : join(homedir(), '.local', 'share', 'gemini-mcp', 'terminal-bridge')
 
-export const ENDPOINT_DIR = process.env.GTB_ENDPOINT_DIR || DEFAULT_ENDPOINT_DIR
-const ENDPOINT_FILE = join(ENDPOINT_DIR, 'endpoint.json')
-const TOKEN_FILE = process.env.GTB_TOKEN_FILE || ''
-const PORT = Number(process.env.GTB_PORT || 0)
+function expandHome(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (trimmed === '~') return homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homedir(), trimmed.slice(2))
+  }
+  return trimmed
+}
 
-await mkdir(ENDPOINT_DIR, { recursive: true, mode: 0o700 })
+export const ENDPOINT_DIR = expandHome(process.env.GTB_ENDPOINT_DIR) || DEFAULT_ENDPOINT_DIR
+const CONFIG_FILE = expandHome(process.env.GTB_HOST_CONFIG) || join(ENDPOINT_DIR, 'host-config.json')
+
+async function loadHostConfig() {
+  try {
+    const raw = await readFile(CONFIG_FILE, 'utf8')
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      console.error(`[gemini-terminal-bridge] ignoring invalid ${CONFIG_FILE}: ${err.message}`)
+    }
+    return {}
+  }
+}
+
+const fileConfig = await loadHostConfig()
+const envPort = process.env.GTB_PORT
+const PORT = envPort !== undefined && envPort !== ''
+  ? Number(envPort)
+  : Number(fileConfig.port || 0)
+const TOKEN_FILE = expandHome(process.env.GTB_TOKEN_FILE) || expandHome(fileConfig.tokenFile)
+const MIRROR_ENDPOINT_DIRS = Array.from(new Set(
+  (Array.isArray(fileConfig.mirrorEndpointDirs) ? fileConfig.mirrorEndpointDirs : [])
+    .map(expandHome)
+    .filter(dir => dir && dir !== ENDPOINT_DIR)
+))
+const ALL_ENDPOINT_DIRS = [ENDPOINT_DIR, ...MIRROR_ENDPOINT_DIRS]
+
+for (const dir of ALL_ENDPOINT_DIRS) {
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+}
 
 async function loadOrCreateToken() {
   if (process.env.GTB_TOKEN) return process.env.GTB_TOKEN
@@ -156,17 +192,24 @@ await new Promise((resolve, reject) => {
   http.once('error', reject)
   http.listen(PORT, '127.0.0.1', resolve)
 })
+async function writeEndpointFile(dir, payload) {
+  const endpointFile = join(dir, 'endpoint.json')
+  const temporary = join(dir, `.endpoint-${process.pid}`)
+  await writeFile(temporary, payload, { mode: 0o600 })
+  if (!IS_WIN) await chmod(temporary, 0o600)
+  try {
+    await rename(temporary, endpointFile)
+  } catch {
+    // On Windows, rename can fail if another process briefly holds the target file open.
+    await writeFile(endpointFile, payload, { mode: 0o600 })
+    await unlink(temporary).catch(() => {})
+  }
+}
+
 const port = http.address().port
 const payload = JSON.stringify({ port, token, pid: process.pid })
-const temporary = join(ENDPOINT_DIR, `.endpoint-${process.pid}`)
-await writeFile(temporary, payload, { mode: 0o600 })
-if (!IS_WIN) await chmod(temporary, 0o600)
-try {
-  await rename(temporary, ENDPOINT_FILE)
-} catch {
-  // On Windows, rename can fail if another process briefly holds the target file open.
-  await writeFile(ENDPOINT_FILE, payload, { mode: 0o600 })
-  await unlink(temporary).catch(() => {})
+for (const dir of ALL_ENDPOINT_DIRS) {
+  await writeEndpointFile(dir, payload)
 }
 console.error(`[gemini-terminal-bridge] listening on 127.0.0.1:${port}`)
 warmBridge()
@@ -175,10 +218,13 @@ let stopping = false
 async function stop() {
   if (stopping) return
   stopping = true
-  try {
-    const published = JSON.parse(await readFile(ENDPOINT_FILE, 'utf8'))
-    if (published.pid === process.pid && published.token === token) await unlink(ENDPOINT_FILE)
-  } catch {}
+  for (const dir of ALL_ENDPOINT_DIRS) {
+    const endpointFile = join(dir, 'endpoint.json')
+    try {
+      const published = JSON.parse(await readFile(endpointFile, 'utf8'))
+      if (published.pid === process.pid && published.token === token) await unlink(endpointFile)
+    } catch {}
+  }
   await closeBridge()
   http.close(() => process.exit(0))
   setTimeout(() => process.exit(0), 1000).unref()
