@@ -98,6 +98,7 @@ struct ConfirmationRules {
     static func actionPriority(_ action: String) -> Int {
         switch action {
         case "始终允许": return 4
+        case "允许在此对话中使用": return 3
         case "允许", "继续", "重试": return 2
         default: return 0
         }
@@ -107,9 +108,8 @@ struct ConfirmationRules {
         guard allow == Self.defaultAllow, enabled == true else { return false }
         let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
-        let anchorLabels = Self.allowOnceLabels + Self.allowForChatLabels
-        return Self.matchesLabeledButton(name: name, identifier: identifier, labels: anchorLabels)
-            || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: anchorLabels))
+        return Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowOnceLabels)
+            || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowOnceLabels))
     }
 
     func action(title: String, description: String, identifier: String, enabled: Bool?) -> String? {
@@ -123,6 +123,11 @@ struct ConfirmationRules {
            Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.alwaysAllowLabels, allowPrefix: true) ||
            (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.alwaysAllowLabels, allowPrefix: true)) {
             return "始终允许"
+        }
+        if allow == Self.defaultAllow, enabled == true, !isDenied,
+           Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowForChatLabels) ||
+           (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowForChatLabels)) {
+            return "允许在此对话中使用"
         }
         let standardAllow = allow == Self.defaultAllow && enabled == true &&
             Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowLabels, requireShortcut: true)
@@ -1096,8 +1101,8 @@ final class AutomaticConfirmation {
                                                         window: window, outline: outline,
                                                         expectedTitle: expectedTitle, checkSheet: checkSheet)
                     }
-                    // For "允许" (priority 2), first check the enclosing card for "始终允许" (priority 4)
-                    // so we never downgrade a multi-option card to "允许" when "始终允许" is present.
+                    // For "允许在此对话中使用" (priority 3) or "允许" (priority 2), first check the enclosing card
+                    // for a higher-priority option ("始终允许"=4 > "允许在此对话中使用"=3 > "允许"=2).
                     let cardScan = scanCardForPreferredConfirmation(
                         anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
                     )
@@ -1106,14 +1111,19 @@ final class AutomaticConfirmation {
                                                         session: scan.session, window: window, outline: outline,
                                                         expectedTitle: expectedTitle, checkSheet: checkSheet)
                     }
-                    if bestCandidate == nil || priority > bestCandidate!.priority {
+                    if let preferred = cardScan.best, preferred.priority > priority {
+                        if bestCandidate == nil || preferred.priority > bestCandidate!.priority {
+                            bestCandidate = preferred
+                            scanUntil = max(scanUntil, now + (usesNativeLauncher ? 0.35 : 0.15))
+                        }
+                    } else if bestCandidate == nil || priority > bestCandidate!.priority {
                         bestCandidate = (item, action, priority)
                         scanUntil = max(scanUntil, now + (usesNativeLauncher ? 0.35 : 0.15))
                     }
                 } else if rules.isAllowOnceAnchor(title: title, description: description,
                                                   identifier: identifier, enabled: enabled) {
-                    // Never click "允许一次" / "允许在此对话中使用" — use it only as a read-only anchor
-                    // to locate "始终允许" (preferred) or "允许" within the enclosing confirmation card.
+                    // Never click "允许一次" — use it only as a read-only anchor to locate
+                    // "始终允许" (4), "允许在此对话中使用" (3), or "允许" (2) within the enclosing card.
                     let cardScan = scanCardForPreferredConfirmation(
                         anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
                     )

@@ -182,7 +182,10 @@ class SyncMixin:
         lines = [header]
         status_text = _acp()._status_zh(live_status) if live_status else "无法读取（盲态）"
         if cached_fallback:
-            status_text += "（当前窗口繁忙，展示缓存快照）"
+            if not live_status or live_status in TRANSIENT_SYNC_STATUSES:
+                status_text += "（当前窗口繁忙，展示缓存快照）"
+            else:
+                status_text += "（实时读取受阻，展示缓存快照）"
         lines.append(f"- **实时状态**：{status_text}")
         if task_id:
             lines.append(f"- **相关轮次**：`{task_id}`")
@@ -1325,9 +1328,16 @@ class SyncMixin:
             filtered.append(msg)
         tail = filtered[-max(1, int(count)):]
         mode_note = "原始模式（含内部工具消息）" if raw else "已过滤内部工具消息"
+        cached_suffix = ""
+        if is_cached:
+            cached_suffix = (
+                "（当前窗口繁忙，展示缓存快照）"
+                if (not live_status or live_status in TRANSIENT_SYNC_STATUSES)
+                else "（实时读取受阻，展示缓存快照）"
+            )
         lines = [
             f"### 最新消息预览：{title}（最近 {len(tail)} 条，{mode_note}，仅查看不推进同步游标）",
-            f"- **实时状态**：{_acp()._status_zh(live_status)}" + ("（当前窗口繁忙，展示缓存快照）" if is_cached else ""),
+            f"- **实时状态**：{_acp()._status_zh(live_status)}{cached_suffix}",
         ]
         if is_cached and probe_error:
             lines.append(f"- **读取提示**：{_acp().localize_error_zh(str(probe_error))}")
@@ -1695,12 +1705,18 @@ class SyncMixin:
                 if cancelled and cancelled.is_set():
                     return None
                 if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
+                    failed_status = live.get("status") if isinstance(live, dict) else "helper_timeout"
+                    busy_wait = not failed_status or failed_status in TRANSIENT_SYNC_STATUSES
                     return self._format_sync_diagnostic_zh(
                         task_id=task_id,
-                        live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
+                        live_status=failed_status,
                         landed="unknown",
                         error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法读取 Gemini 实时状态。",
-                        next_cmd="排队等待后实时读取仍受阻，已拒绝盲目重发。请稍后重试 `/sync` 或 `/sync retry`。",
+                        next_cmd=(
+                            "排队等待后实时读取仍受阻，已拒绝盲目重发。请稍后重试 `/sync` 或 `/sync retry`。"
+                            if busy_wait
+                            else "实时读取受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或 `/sync retry`。"
+                        ),
                         cached_fallback=is_cached,
                     )
                 if live["status"] == "running":
@@ -1809,12 +1825,18 @@ class SyncMixin:
             if cancelled and cancelled.is_set():
                 return None
             if is_cached or not isinstance(live, dict) or live.get("status") not in {"ready", "running", "task_failed"}:
+                failed_status = live.get("status") if isinstance(live, dict) else "helper_timeout"
+                busy_wait = not failed_status or failed_status in TRANSIENT_SYNC_STATUSES
                 return self._format_sync_diagnostic_zh(
                     task_id=task_id,
-                    live_status=live.get("status") if isinstance(live, dict) else "helper_timeout",
+                    live_status=failed_status,
                     landed="unknown",
                     error_detail=probe_error or (live.get("detail") if isinstance(live, dict) else None) or "无法核验该轮消息是否落地。",
-                    next_cmd="排队等待后实时读取仍受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或发送 `/sync status`。",
+                    next_cmd=(
+                        "排队等待后实时读取仍受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或发送 `/sync status`。"
+                        if busy_wait
+                        else "实时读取受阻，已拒绝盲目重发。请检查 Gemini 窗口后重试 `/sync` 或发送 `/sync status`。"
+                    ),
                     cached_fallback=is_cached,
                 )
             live_messages = live.get("messages") or []

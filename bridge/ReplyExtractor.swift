@@ -317,7 +317,7 @@ extension Gemini {
                                   result: inout [String: Any]) {
         guard !urls.isEmpty, let id = conversationID, id.hasPrefix("sidebar.conversation."),
               let marker = request.marker, !shouldYield(), let current = mainWindow(),
-              CFEqual(current, main), isSelected(id, in: current, until: request.deadline),
+              CFEqual(current, main), isSelected(id, in: current, until: request.deadline, allowTitleFallback: true),
               !shouldYield() else { return }
         let source: [String: Any] = ["conversation_id": id, "task_marker": marker, "urls": urls]
         result["reply_media_source"] = source
@@ -330,7 +330,7 @@ extension Gemini {
         let shouldCopy = reply == nil || reply!.needsCopy
         let copied: (text: String, markdown: String?, mediaURLs: [String])?
         if canPressCopy && shouldCopy && (reply != nil || (done && label(copy, "AXIdentifier") == "copy-button")),
-           let id = conversationID, isSelected(id, in: main) {
+           let id = conversationID, isSelected(id, in: main, allowTitleFallback: true) {
             copied = copiedReply(copy, matching: reply?.text)
         } else {
             copied = nil
@@ -398,7 +398,7 @@ extension Gemini {
     }
 
     func revealLatestReply(near prompt: AXUIElement, in window: AXUIElement) throws -> Bool {
-        guard let id = request.nativeConversationID, isSelected(id, in: window) else { return false }
+        guard let id = request.nativeConversationID, isSelected(id, in: window, allowTitleFallback: true) else { return false }
         var element = prompt
         for _ in 0..<10 {
             try yieldToSubmission()
@@ -406,7 +406,7 @@ extension Gemini {
                let scroll = asAXElement(attr(element, "AXVerticalScrollBar")),
                let value = attr(scroll, "AXValue") as? Double {
                 let end = attr(scroll, "AXMaxValue") as? Double ?? 1
-                guard value < end, isSelected(id, in: window) else { return false }
+                guard value < end, isSelected(id, in: window, allowTitleFallback: true) else { return false }
                 try yieldToSubmission()
                 return AXUIElementSetAttributeValue(scroll, "AXValue" as CFString, NSNumber(value: end)) == .success
             }
@@ -420,7 +420,7 @@ extension Gemini {
                                   marker: String? = nil, sidebarStatus: SidebarTaskStatus = .unlabelled) throws -> [String: Any]? {
         guard let main = mainWindow() else { return nil }
         let deadline = request.deadline - 1.5
-        if let id = request.nativeConversationID, !isSelected(id, in: main, until: deadline) { return nil }
+        if let id = request.nativeConversationID, !isSelected(id, in: main, until: deadline, allowTitleFallback: true) { return nil }
         let waiting = ["status": "result_unavailable", "detail": "Gemini did not finish exposing this turn before the read deadline."]
         var rows: [AXUIElement] = []
         var controls: [AXUIElement] = []
@@ -771,7 +771,7 @@ extension Gemini {
         guard let main = mainWindow() else { return nil }
         let selected: String?
         if let id = request.nativeConversationID {
-            guard isSelected(id, in: main, until: request.deadline) else { return nil }
+            guard isSelected(id, in: main, until: request.deadline, allowTitleFallback: true) else { return nil }
             selected = id
         } else {
             selected = selectedConversation(main).map { label($0, "AXIdentifier") }
@@ -1377,13 +1377,13 @@ extension Gemini {
             return ["status": "not_running", "conversation_id": id, "window_title": label(main)]
         }
         try press(stop, verifyEffect: true) {
-            guard self.isSelected(id, in: main) else {
+            guard self.isSelected(id, in: main, allowTitleFallback: true) else {
                 throw BridgeError("conversation_not_selected", "Gemini switched away from the task before it could be stopped.")
             }
         }
         let _: Bool = try waitFor("stop_not_confirmed", "Gemini did not acknowledge the stop request.", seconds: 5,
                                   { () -> Bool? in
-            guard let current = self.mainWindow(), self.isSelected(id, in: current) else {
+            guard let current = self.mainWindow(), self.isSelected(id, in: current, allowTitleFallback: true) else {
                 return nil
             }
             let visible = self.pickerElements(in: current)
@@ -1441,65 +1441,71 @@ extension Gemini {
                         visible = selected
                         alreadySelected = true
                     }
-                } catch let error as BridgeError where error.code == "conversation_not_found" {
+                } catch let error as BridgeError where error.code == "conversation_not_found" || error.code == "conversation_deleted_or_missing" {
                     return ["status": error.code, "detail": error.detail]
                 }
             }
             try yieldToSubmission()
-            guard let task = visible else {
-                return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
-            }
-            let taskID: String
-            let taskDesc: String
-            if let fields = batchAttrs(task, ["AXIdentifier", "AXDescription"]) {
-                taskID = fields[0] as? String ?? ""
-                taskDesc = fields[1] as? String ?? ""
-            } else {
-                taskID = label(task, "AXIdentifier")
-                taskDesc = label(task, "AXDescription")
-            }
-            guard taskID == conversationID else {
-                return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
-            }
-            let status = SidebarTaskStatus(description: taskDesc)
-            if status == .running, request.recoveryMarker == nil, request.verifyDelivery != true {
-                return ["status": "sidebar_waiting", "phase": "generating"]
-            }
-            var isCurrent = alreadySelected || isSelected(conversationID, in: main)
-            if status == .running, !isCurrent, request.allowUnlabelledLookup == false {
-                return ["status": "sidebar_waiting", "phase": "generating"]
-            }
-            if status == .attention && request.verifyDelivery != true {
-                let flagged = ["status": "attention_required", "phase": "sidebar_attention"]
-                if !isCurrent {
-                    guard request.allowUnlabelledLookup != false else { return flagged }
-                    queryStage = "select_attention"
-                    try selectTaskForTracking(conversationID, in: main, knownTarget: task)
-                }
-                let card = try taskInputCard(in: main)
-                guard isSelected(conversationID, in: main) else { return flagged }
-                isCurrent = true
-                if let card {
-                    return taskInputPayload(card)
-                }
-            }
-            if !isCurrent {
-                guard status.hasResult || request.allowUnlabelledLookup != false else {
-                    return ["status": "sidebar_waiting", "phase": "awaiting_sidebar_status"]
-                }
-                queryStage = "focus_and_select"
-                if (attr(main, "AXMinimized") as? Bool) == true {
-                    let focused = try focusMainWindow()
-                    try selectTaskForTracking(conversationID, in: focused, knownTarget: CFEqual(focused, main) ? task : nil)
-                    main = focused
+            let status: SidebarTaskStatus
+            var isCurrent: Bool
+            if let task = visible {
+                let taskID: String
+                let taskDesc: String
+                if let fields = batchAttrs(task, ["AXIdentifier", "AXDescription"]) {
+                    taskID = fields[0] as? String ?? ""
+                    taskDesc = fields[1] as? String ?? ""
                 } else {
-                    try selectTaskForTracking(conversationID, in: main, knownTarget: task)
+                    taskID = label(task, "AXIdentifier")
+                    taskDesc = label(task, "AXDescription")
                 }
+                guard taskID == conversationID else {
+                    return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
+                }
+                status = SidebarTaskStatus(description: taskDesc)
+                if status == .running, request.recoveryMarker == nil, request.verifyDelivery != true {
+                    return ["status": "sidebar_waiting", "phase": "generating"]
+                }
+                isCurrent = alreadySelected || isSelected(conversationID, in: main)
+                if status == .running, !isCurrent, request.allowUnlabelledLookup == false {
+                    return ["status": "sidebar_waiting", "phase": "generating"]
+                }
+                if status == .attention && request.verifyDelivery != true {
+                    let flagged = ["status": "attention_required", "phase": "sidebar_attention"]
+                    if !isCurrent {
+                        guard request.allowUnlabelledLookup != false else { return flagged }
+                        queryStage = "select_attention"
+                        try selectTaskForTracking(conversationID, in: main, knownTarget: task)
+                    }
+                    let card = try taskInputCard(in: main)
+                    guard isSelected(conversationID, in: main, allowTitleFallback: true) else { return flagged }
+                    isCurrent = true
+                    if let card {
+                        return taskInputPayload(card)
+                    }
+                }
+                if !isCurrent {
+                    guard status.hasResult || request.allowUnlabelledLookup != false else {
+                        return ["status": "sidebar_waiting", "phase": "awaiting_sidebar_status"]
+                    }
+                    queryStage = "focus_and_select"
+                    if (attr(main, "AXMinimized") as? Bool) == true {
+                        let focused = try focusMainWindow()
+                        try selectTaskForTracking(conversationID, in: focused, knownTarget: CFEqual(focused, main) ? task : nil)
+                        main = focused
+                    } else {
+                        try selectTaskForTracking(conversationID, in: main, knownTarget: task)
+                    }
+                }
+            } else if isSelected(conversationID, in: main, allowTitleFallback: true) {
+                status = .unlabelled
+                isCurrent = true
+            } else {
+                return ["status": "sidebar_waiting", "phase": "sidebar_not_visible"]
             }
             queryStage = "bound_obs"
             if let recoveryMarker = request.recoveryMarker {
                 if var result = try boundObservation(promptText: "", priorMatches: nil, marker: recoveryMarker, sidebarStatus: status),
-                   isSelected(conversationID, in: main) {
+                   isSelected(conversationID, in: main, allowTitleFallback: true) {
                     if ["running", "attention_required", "completed", "task_failed"].contains(result["status"] as? String ?? "") {
                         result["turn_observed"] = true
                     }
@@ -1518,7 +1524,7 @@ extension Gemini {
                 result = observation(marker: marker)
             }
             try yieldToSubmission()
-            if var result, let latest = mainWindow(), CFEqual(main, latest), isSelected(conversationID, in: latest) {
+            if var result, let latest = mainWindow(), CFEqual(main, latest), isSelected(conversationID, in: latest, allowTitleFallback: true) {
                 if ["running", "attention_required", "completed", "task_failed"].contains(result["status"] as? String ?? "") ||
                     result["phase"] as? String == "completed_reply_unavailable" {
                     result["turn_observed"] = true

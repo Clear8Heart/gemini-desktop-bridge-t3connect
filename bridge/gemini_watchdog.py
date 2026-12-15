@@ -41,6 +41,8 @@ DEFAULT_POLICY = {
     "idle_cpu_min_uptime_hours": 1.0,
     "idle_cpu_consecutive_ticks": 3,
     "cooldown_s": 1800.0,
+    "emergency_cooldown_s": 180.0,
+    "emergency_backoff_cooldown_s": 600.0,
     "frontmost_idle_s": 180.0,
     "freeze_ax_timeouts": 3,
     "freeze_consecutive_ticks": 2,
@@ -160,12 +162,62 @@ def state_path():
     return server.SUPPORT / "watchdog-state.json"
 
 
+def restarting_marker_path(support_dir=None):
+    return (Path(support_dir) if support_dir else server.SUPPORT) / "watchdog-restarting.json"
+
+
+def write_restarting_marker(reason, *, phase="restarting", expected_seconds=25.0, support_dir=None):
+    target = restarting_marker_path(support_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    payload = {
+        "started_at": now,
+        "expected_ready_at": now + float(expected_seconds),
+        "reason": str(reason or "unknown"),
+        "phase": str(phase),
+    }
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def clear_restarting_marker(support_dir=None):
+    try:
+        restarting_marker_path(support_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_and_consume_nudge(support_dir=None, *, now=None, max_age_s=120.0):
+    target = (Path(support_dir) if support_dir else server.SUPPORT) / "watchdog-nudge.json"
+    if not target.is_file():
+        return None
+    now_ts = time.time() if now is None else float(now)
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not isinstance(data, dict):
+        return None
+    ts = float(data.get("ts") or 0.0)
+    if ts > 0 and (now_ts - ts) <= max_age_s:
+        return data
+    return None
+
+
 def load_state(path=None):
     target = Path(path) if path else state_path()
     default_state = {
         "consecutive_freeze": 0, "consecutive_idle_high_cpu": 0,
         "consecutive_fd_critical": 0, "consecutive_unresponsive": 0,
         "consecutive_stalled_busy": 0,
+        "consecutive_emergency_restarts": 0,
+        "last_restart_kind": None,
         "last_restart_at": 0.0, "last_reason": None,
         "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
     }
@@ -180,6 +232,8 @@ def load_state(path=None):
                 "consecutive_fd_critical": int(data.get("consecutive_fd_critical", 0)),
                 "consecutive_unresponsive": int(data.get("consecutive_unresponsive", 0)),
                 "consecutive_stalled_busy": int(data.get("consecutive_stalled_busy", 0)),
+                "consecutive_emergency_restarts": int(data.get("consecutive_emergency_restarts", 0)),
+                "last_restart_kind": data.get("last_restart_kind"),
                 "last_restart_at": float(data.get("last_restart_at", 0.0)),
                 "last_reason": data.get("last_reason"),
                 "restart_count": int(data.get("restart_count", 0)),
@@ -252,7 +306,7 @@ def hid_idle_seconds():
 
 def evaluate_watchdog(
     proc, daemon_ping, active_task_count, frontmost_gemini, idle_seconds, state, now, policy=None,
-    *, attr_graph_cycles=0, open_fds=None, emfile_errors=0, daemon_health=None,
+    *, attr_graph_cycles=0, open_fds=None, emfile_errors=0, daemon_health=None, nudge=None,
 ):
     """Pure decision function for whether Gemini.app should be restarted."""
     cfg = {**DEFAULT_POLICY, **(policy or {})}
@@ -260,6 +314,8 @@ def evaluate_watchdog(
     next_state.setdefault("consecutive_freeze", 0)
     next_state.setdefault("consecutive_fd_critical", 0)
     next_state.setdefault("consecutive_unresponsive", 0)
+    next_state.setdefault("consecutive_emergency_restarts", 0)
+    next_state.setdefault("last_restart_kind", None)
     next_state.setdefault("last_restart_at", 0.0)
     next_state.setdefault("restart_count", 0)
     next_state["attr_graph_cycles"] = int(attr_graph_cycles)
@@ -306,14 +362,15 @@ def evaluate_watchdog(
         next_state["consecutive_stalled_busy"] = 0
 
     last_restart_at = float(next_state.get("last_restart_at", 0.0))
-    cooldown_remaining = cfg["cooldown_s"] - (now - last_restart_at)
-    if last_restart_at > 0 and cooldown_remaining > 0:
-        return {
-            "action": "noop",
-            "reason": "cooldown",
-            "cooldown_remaining_s": round(cooldown_remaining, 1),
-            "state": next_state,
-        }
+    elapsed_since_restart = (now - last_restart_at) if last_restart_at > 0 else float("inf")
+    consec_emerg = int(next_state.get("consecutive_emergency_restarts", 0))
+    emergency_cd = float(
+        cfg["emergency_backoff_cooldown_s"] if consec_emerg >= 2 else cfg["emergency_cooldown_s"]
+    )
+    preventive_cd = float(cfg["cooldown_s"])
+    if last_restart_at > 0 and elapsed_since_restart >= max(emergency_cd, 600.0):
+        next_state["consecutive_emergency_restarts"] = 0
+        consec_emerg = 0
 
     ax_backoff_s = float((daemon_ping or {}).get("ax_backoff_s") or 0.0)
     is_maclator = str(proc.get("launcher") or "native") == "maclator"
@@ -331,6 +388,13 @@ def evaluate_watchdog(
         }
 
     def _emergency_restart(reason, detail, *, allow_in_protected=False):
+        if last_restart_at > 0 and elapsed_since_restart < emergency_cd:
+            return {
+                "action": "noop",
+                "reason": "cooldown",
+                "cooldown_remaining_s": round(emergency_cd - elapsed_since_restart, 1),
+                "state": next_state,
+            }
         if protected_window and not allow_in_protected:
             return _defer_protected(reason)
         next_state["consecutive_freeze"] = 0
@@ -339,6 +403,8 @@ def evaluate_watchdog(
         next_state["consecutive_stalled_busy"] = 0
         next_state["consecutive_idle_high_cpu"] = 0
         next_state["attr_graph_cycles"] = 0
+        next_state["consecutive_emergency_restarts"] = consec_emerg + 1
+        next_state["last_restart_kind"] = "emergency"
         next_state["last_restart_at"] = now
         next_state["last_reason"] = reason
         next_state["restart_count"] = int(next_state.get("restart_count", 0)) + 1
@@ -348,6 +414,14 @@ def evaluate_watchdog(
             "detail": detail,
             "state": next_state,
         }
+
+    # Trigger B0: explicit on-demand emergency nudge from server/daemon
+    if isinstance(nudge, dict) and nudge.get("reason"):
+        return _emergency_restart(
+            "emergency_nudge",
+            f"nudge_reason={nudge.get('reason')} ax_timeouts={ax_timeouts} health={health_status}",
+            allow_in_protected=True,
+        )
 
     hard_freeze_override_ticks = int(cfg["hard_freeze_override_ticks"])
     sustained_hard_deadlock = (
@@ -403,6 +477,13 @@ def evaluate_watchdog(
         )
 
     # Trigger A: preventive idle rotation before memory/FD/XPC/AttributeGraph accumulation degrades UI
+    if last_restart_at > 0 and elapsed_since_restart < preventive_cd:
+        return {
+            "action": "noop",
+            "reason": "cooldown",
+            "cooldown_remaining_s": round(preventive_cd - elapsed_since_restart, 1),
+            "state": next_state,
+        }
     uptime = proc.get("uptime_hours")
     rss_mb = float(proc.get("rss_mb") or 0.0)
     cpu_pct = float(proc.get("cpu_percent") or 0.0)
@@ -458,6 +539,8 @@ def evaluate_watchdog(
                     else ("idle_rotation_attr_graph_cycle" if attr_graph_storm else "idle_rotation_high_cpu")))
     )
     next_state["last_restart_at"] = now
+    next_state["last_restart_kind"] = "preventive"
+    next_state["consecutive_emergency_restarts"] = 0
     next_state["last_reason"] = reason
     next_state["restart_count"] = int(next_state.get("restart_count", 0)) + 1
     next_state["attr_graph_cycles"] = 0
@@ -552,10 +635,11 @@ def run_once(*, dry_run=False, verbose=False):
     new_cycles, new_emfile, new_offset = scan_maclator_log_signals(prev_state.get("attr_graph_log_offset", 0))
     total_cycles = int(prev_state.get("attr_graph_cycles", 0)) + new_cycles
     prev_state["attr_graph_log_offset"] = new_offset
+    nudge = None if dry_run else read_and_consume_nudge(now=now)
     decision = evaluate_watchdog(
         proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now,
         policy=policy, attr_graph_cycles=total_cycles,
-        open_fds=open_fds, emfile_errors=new_emfile, daemon_health=daemon_health,
+        open_fds=open_fds, emfile_errors=new_emfile, daemon_health=daemon_health, nudge=nudge,
     )
     decision["gemini_process"] = proc
     decision["open_fds"] = open_fds
@@ -583,9 +667,20 @@ def run_once(*, dry_run=False, verbose=False):
                 f"RESTART pid={proc.get('pid')} launcher={proc.get('launcher', 'native')} "
                 f"reason={decision['reason']} {decision.get('detail', '')}"
             )
-            restart_gemini(int(proc["pid"]), launcher=proc.get("launcher", "native"))
-            decision["state"]["last_relaunch_at"] = time.time()
-            save_state(decision["state"])
+            write_restarting_marker(decision["reason"], phase="restarting", expected_seconds=25.0)
+            try:
+                restart_gemini(int(proc["pid"]), launcher=proc.get("launcher", "native"))
+                write_restarting_marker(decision["reason"], phase="warming_up", expected_seconds=15.0)
+                decision["state"]["last_relaunch_at"] = time.time()
+                save_state(decision["state"])
+                warm_deadline = time.monotonic() + 12.0
+                while time.monotonic() < warm_deadline:
+                    ping_after = server.invoke_daemon("health", 2) or {}
+                    if ping_after.get("status") == "ready":
+                        break
+                    time.sleep(1.0)
+            finally:
+                clear_restarting_marker()
             log_line(f"RELAUNCHED reason={decision['reason']}")
         elif (
             verbose

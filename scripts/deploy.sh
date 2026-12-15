@@ -38,7 +38,7 @@ python3 -m py_compile "$REPO_ROOT"/bridge/*.py
 if [[ $SKIP_TESTS -eq 0 ]]; then
   echo "==> Running unit tests..."
   (cd "$REPO_ROOT" && python3 -m unittest discover -s tests)
-  echo "==> Running Swift self-tests (allow, markdown)..."
+  echo "==> Verifying Swift release build (-O -warnings-as-errors) and all 5 self-tests..."
   SWIFT_TEST_TMP="$(mktemp -d)"
   trap 'rm -rf "$SWIFT_TEST_TMP"' EXIT
   SWIFT_LIB=(
@@ -49,9 +49,11 @@ if [[ $SKIP_TESTS -eq 0 ]]; then
     "$REPO_ROOT/bridge/AutomaticConfirmation.swift"
     "$REPO_ROOT/bridge/BridgeDaemon.swift"
   )
-  for suite in allow markdown; do
+  cp "$REPO_ROOT/bridge/GeminiDesktopBridge.swift" "$SWIFT_TEST_TMP/main.swift"
+  /usr/bin/swiftc -O -warnings-as-errors "$SWIFT_TEST_TMP/main.swift" "${SWIFT_LIB[@]}" -o "$SWIFT_TEST_TMP/bridge_check" -lsqlite3
+  for suite in allow attachments markdown quota sidebar; do
     cat "$REPO_ROOT/bridge/GeminiDesktopBridge.swift" "$REPO_ROOT/tests/$suite/main.swift" > "$SWIFT_TEST_TMP/main.swift"
-    /usr/bin/swiftc -D BRIDGE_PARSER_TEST "$SWIFT_TEST_TMP/main.swift" "${SWIFT_LIB[@]}" -o "$SWIFT_TEST_TMP/test_$suite"
+    /usr/bin/swiftc -D BRIDGE_PARSER_TEST -warnings-as-errors "$SWIFT_TEST_TMP/main.swift" "${SWIFT_LIB[@]}" -o "$SWIFT_TEST_TMP/test_$suite" -lsqlite3
     "$SWIFT_TEST_TMP/test_$suite"
   done
   rm -rf "$SWIFT_TEST_TMP"

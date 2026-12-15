@@ -542,6 +542,38 @@ def submission_pending():
     return lock_is_held(SUPPORT / "stop-priority.lock") or lock_is_held(SUPPORT / "send-priority.lock")
 
 
+PRE_SUBMIT_RETRYABLE_STATUSES = frozenset({
+    "gemini_not_frontmost",
+    "accessibility_required",
+    "window_unavailable",
+    "conversation_not_selected",
+    "gemini_main_window_not_focused",
+    "model_menu_missing",
+    "model_selector_missing",
+    "picker_still_open",
+    "folder_control_missing",
+    "folder_menu_missing",
+    "folder_menu_still_open",
+    "attachment_menu_missing",
+    "file_picker_missing",
+    "keyboard_unavailable",
+    "composer_changed",
+    "ax_control_unavailable",
+    "mode_missing",
+    "new_chat_missing",
+    "composer_missing",
+    "search_open",
+    "helper_busy",
+    "submission_pending",
+    "daemon_restarting",
+    "watchdog_restarting",
+    "app_starting",
+    "app_unresponsive",
+    "draft_present",
+})
+PRE_SUBMIT_RETRY_BACKOFFS = (1.5, 3.0, 5.0, 8.0)
+
+
 def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request):
     deadline = time.monotonic() + budget
     if cancelled is not None:
@@ -549,17 +581,12 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
     result = invoke(action, budget, **request)
     if request.get("restartNativeRecovery"):
         return result
-    for _ in range(3 if action == "submit" else 1):
+    backoffs = PRE_SUBMIT_RETRY_BACKOFFS if action == "submit" else (0.5,)
+    unresponsive_streak = 0
+    for delay in backoffs:
         status = result.get("status")
         recoverable = status == "gemini_not_frontmost" or (
-            action == "submit" and status in {
-                "accessibility_required",
-                "window_unavailable", "conversation_not_selected", "gemini_main_window_not_focused",
-                "model_menu_missing", "model_selector_missing", "picker_still_open",
-                "folder_control_missing", "folder_menu_missing", "folder_menu_still_open",
-                "attachment_menu_missing", "file_picker_missing", "keyboard_unavailable",
-                "composer_changed", "ax_control_unavailable",
-            }
+            action == "submit" and status in PRE_SUBMIT_RETRYABLE_STATUSES
         )
         if (not recoverable or result.get("may_have_submitted") is not False
                 or not result.get("retry_safe", not request.get("files"))):
@@ -567,15 +594,39 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
         remaining = deadline - time.monotonic()
         if remaining <= 0 or (cancelled is not None and cancelled.is_set()):
             break
-        try:
-            opened = subprocess.run(
-                ["/usr/bin/open", "-b", "com.google.GeminiMacOS"],
-                capture_output=True, text=True, timeout=min(4, remaining),
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            break
+        if status in {"window_unavailable", "app_unresponsive"}:
+            unresponsive_streak += 1
+            wake_info = bridge_gate.wake_display_and_app(timeout=min(4.0, remaining))
+            if wake_info.get("screen_locked"):
+                result = {
+                    "status": "screen_locked",
+                    "detail": "Mac screen is locked.",
+                    "may_have_submitted": False,
+                }
+                break
+            if unresponsive_streak >= 3:
+                try:
+                    bridge_gate.write_watchdog_nudge(SUPPORT, reason=status)
+                except OSError:
+                    pass
+        elif status in {"daemon_restarting", "app_starting", "watchdog_restarting"}:
+            wait_for_mcp_registration_ready(cancelled=cancelled)
+        else:
+            try:
+                subprocess.run(
+                    ["/usr/bin/open", "-b", "com.google.GeminiMacOS"],
+                    capture_output=True, text=True, timeout=min(4, remaining),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        wait_time = min(delay, max(0.0, deadline - time.monotonic()))
+        if wait_time > 0:
+            if cancelled is None:
+                time.sleep(wait_time)
+            elif cancelled.wait(wait_time):
+                break
         remaining = deadline - time.monotonic()
-        if opened.returncode != 0 or remaining <= 0 or (cancelled is not None and cancelled.is_set()):
+        if remaining <= 0 or (cancelled is not None and cancelled.is_set()):
             break
         result = invoke(action, remaining, **request)
     return result
@@ -1158,11 +1209,13 @@ def _mcp_gate_block_reason(state, now, expect_custom_mcp):
     return bridge_gate.mcp_gate_block_reason(state, now, expect_custom_mcp)
 
 
-def wait_for_mcp_registration_ready(cancelled=None):
-    """Wait briefly before submit if BridgeDaemon is backing off/restarting or Gemini RemoteControl is in cold start."""
+def wait_for_mcp_registration_ready(cancelled=None, *, max_total_wait=120.0):
+    """Wait before submit if watchdog is restarting Gemini, BridgeDaemon is backing off/restarting, or MCP is cold-starting."""
     expect_custom = _has_custom_local_mcp_servers()
 
     def current_reason():
+        if bridge_gate.read_watchdog_restarting(SUPPORT) is not None:
+            return "watchdog_restarting"
         if daemon_socket_path().exists():
             probe = bridge_gate.probe_daemon_readiness(daemon_ping)
             if probe.get("block_reason"):
@@ -1174,22 +1227,22 @@ def wait_for_mcp_registration_ready(cancelled=None):
     if not reason:
         return 0
     started = time.monotonic()
-    if reason in {"register_in_flight", "daemon_restarting", "daemon_ax_backoff"}:
-        max_wait = 6.0
-    elif reason == "post_relaunch_cooldown" or reason.startswith("cold_start_"):
-        max_wait = 20.0
-    else:
-        max_wait = 10.0
-    deadline = started + max_wait
+    hard_deadline = started + float(max_total_wait)
+    phase_deadline = min(hard_deadline, started + bridge_gate.gate_max_wait_seconds(reason))
     last_reason = reason
-    while time.monotonic() < deadline:
+    while time.monotonic() < phase_deadline:
         if cancelled is not None and cancelled.is_set():
             break
-        time.sleep(0.4)
+        if cancelled is None:
+            time.sleep(0.4)
+        elif cancelled.wait(0.4):
+            break
         reason = current_reason()
         if not reason:
             break
-        last_reason = reason
+        if reason != last_reason:
+            last_reason = reason
+            phase_deadline = min(hard_deadline, time.monotonic() + bridge_gate.gate_max_wait_seconds(reason))
     waited_ms = round((time.monotonic() - started) * 1000)
     try:
         log_file = Path.home() / "Library/Logs/gemini-desktop-bridge.allow.log"

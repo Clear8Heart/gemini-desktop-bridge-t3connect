@@ -608,7 +608,7 @@ def node_status(*, with_bindings=False, find_session=None):
         ax_consecutive_timeouts = int(raw_ping.get("ax_consecutive_timeouts") or 0)
         if raw_ping.get("allow") == "accessibility_required":
             allow_enabled = False
-    if not block_reason and bridge_gate.read_watchdog_restarting() is not None:
+    if not block_reason and bridge_gate.read_watchdog_restarting(server.SUPPORT) is not None:
         block_reason = "watchdog_restarting"
     if not block_reason and bridge_gate.is_screen_locked():
         block_reason = "screen_locked"

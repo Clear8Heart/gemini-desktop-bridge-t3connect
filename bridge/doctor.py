@@ -16,6 +16,8 @@ import sys
 import time
 
 import acp
+import acp_errors
+import bridge_gate
 import server
 import state_machine
 
@@ -336,6 +338,28 @@ def check_ui_diagnostics(limit=5, log_path=None):
     return entries
 
 
+def check_self_healing_summary(limit=20, log_path=None):
+    """Summarize recent 6-field self-healing diagnostics, screen-lock status, and watchdog marker."""
+    entries = acp_errors.read_recent_diagnostics(limit=limit, log_path=log_path)
+    by_code = Counter()
+    by_action = Counter()
+    for entry in entries:
+        code = entry.get("code")
+        action = entry.get("recovery_action")
+        if code:
+            by_code[str(code)] += 1
+        if action:
+            by_action[str(action)] += 1
+    return {
+        "screen_locked": bool(bridge_gate.is_screen_locked()),
+        "watchdog_restarting": bridge_gate.read_watchdog_restarting(server.SUPPORT),
+        "diagnostics_count": len(entries),
+        "by_code": dict(by_code),
+        "by_recovery_action": dict(by_action),
+        "recent": entries[-5:],
+    }
+
+
 def classify_health(report, *, probe_ui=False, remote_host=None):
     """Classify unified bridge health into healthy / degraded / unhealthy."""
     unhealthy_reasons = []
@@ -358,6 +382,11 @@ def classify_health(report, *, probe_ui=False, remote_host=None):
     ping = report.get("daemon_ping") or {}
     if float(ping.get("ax_backoff_s") or 0.0) > 0.0:
         degraded_reasons.append("ax_backoff_active")
+    sh = report.get("self_healing") or {}
+    if sh.get("screen_locked"):
+        degraded_reasons.append("screen_locked")
+    if sh.get("watchdog_restarting"):
+        degraded_reasons.append("watchdog_restarting")
     local_tools = report.get("local_tools") or {}
     if local_tools and not local_tools.get("ok"):
         degraded_reasons.append("local_tools_incomplete")
@@ -382,6 +411,7 @@ def collect_report(*, probe_ui=False, remote_host=None, code_dir=None):
         "local_tools": check_local_tools(base_dir),
         "allow_state": check_json_state("allow-state.json"),
         "watchdog_state": check_json_state("watchdog-state.json"),
+        "self_healing": check_self_healing_summary(),
         "t3_cli": check_t3_cli(),
         "hashes": file_hashes(base_dir),
         "ui_diagnostics": check_ui_diagnostics(),
@@ -450,6 +480,14 @@ def main(argv=None):
         print(f"  Expired inactive records: {len(report['tasks']['expired_tasks'])}")
         for t in report["tasks"]["active_tasks"]:
             print(f"    - {t['task_id']} [{t['status']}/{t['phase']}] age={t['age_s']}s owner_alive={t['owner_alive']} {t['window_title'] or ''}")
+        if report.get("self_healing"):
+            sh = report["self_healing"]
+            print(
+                f"  Self-healing: screen_locked={sh.get('screen_locked')} "
+                f"watchdog_restarting={bool(sh.get('watchdog_restarting'))} "
+                f"recent_diagnostics={sh.get('diagnostics_count', 0)} "
+                f"codes={sh.get('by_code') or {}}"
+            )
         if report.get("ui_diagnostics"):
             latest = report["ui_diagnostics"][-1]
             print(f"  Recent UI diagnostics ({len(report['ui_diagnostics'])}): latest={latest.get('code')} action={latest.get('action')} ts={latest.get('ts')} elements={len(latest.get('elements') or [])}")

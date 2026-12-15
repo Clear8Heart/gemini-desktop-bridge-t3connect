@@ -273,6 +273,40 @@ final class BridgeDaemon {
         default: return 3
         }
     }
+
+    /// Pure fairness helpers for multi-session queueing so every queued session gets
+    /// a turn for Allow confirmation or input/submit without starvation.
+    static func shouldYieldHighPriorityForAllow(
+        topRank: Int,
+        lastJobWasHigh: Bool,
+        sinceAllow: TimeInterval,
+        allowNeedsWindow: Bool,
+        diagAllow: Bool,
+        distinctHighSessions: Int,
+        hasPins: Bool,
+        backoffRemaining: TimeInterval
+    ) -> Bool {
+        guard topRank > 0, backoffRemaining <= 0, lastJobWasHigh else { return false }
+        if (allowNeedsWindow || diagAllow) && sinceAllow >= 1.0 { return true }
+        if (distinctHighSessions > 1 || hasPins) && sinceAllow >= 2.0 { return true }
+        return false
+    }
+
+    static func pickFairHighPriorityIndex(
+        ranks: [Int],
+        convIDs: [String?],
+        lastActiveConvID: String?,
+        consecutiveLocalityHits: Int
+    ) -> Int {
+        guard !ranks.isEmpty else { return 0 }
+        let topRank = ranks[0]
+        guard topRank > 0, let prevConv = lastActiveConvID else { return 0 }
+        if consecutiveLocalityHits >= 1,
+           let otherIdx = ranks.indices.first(where: { ranks[$0] == topRank && convIDs[$0] != prevConv }) {
+            return otherIdx
+        }
+        return 0
+    }
     private var highPriorityQueue: [ClientRequest] = []
     private var normalQueue: [ClientRequest] = []
     private var pendingSubmits = 0
@@ -1562,6 +1596,7 @@ final class BridgeDaemon {
         var confirmations = ConfirmationSchedule()
         var hasPins = false
         var lastJobWasCompletedRead = false
+        var lastJobWasHigh = false
         while true {
             condition.lock()
             if draining && highPriorityQueue.isEmpty && normalQueue.isEmpty {
@@ -1602,31 +1637,33 @@ final class BridgeDaemon {
             }
             let yieldCompletedForFairAllow = lastJobWasCompletedRead && allowPreemptsNormal && sinceAllow >= 2.0
             let leaseActive = lastActiveConvID != nil && consecutiveLocalityHits < 3 && consecutiveLocalityElapsedMs < 6000
-            if !highPriorityQueue.isEmpty {
-                let topRank = Self.highPriorityRank(highPriorityQueue[0].request.action)
-                if let preferredConv = lastActiveConvID, leaseActive, topRank > 0,
-                   let localHighIdx = highPriorityQueue.firstIndex(where: {
-                       Self.highPriorityRank($0.request.action) == topRank
-                       && $0.request.conversationID.map(canonicalKey) == preferredConv
-                   }) {
-                    nextJob = highPriorityQueue.remove(at: localHighIdx)
+            let topHighRank = highPriorityQueue.first.map { Self.highPriorityRank($0.request.action) } ?? 3
+            let distinctHighSessions = Set(highPriorityQueue.compactMap { $0.request.conversationID.map(canonicalKey) }).count
+            let yieldHighForFairAllow = !draining && !highPriorityQueue.isEmpty && Self.shouldYieldHighPriorityForAllow(
+                topRank: topHighRank,
+                lastJobWasHigh: lastJobWasHigh,
+                sinceAllow: sinceAllow,
+                allowNeedsWindow: allowNeedsWindow,
+                diagAllow: diagAllow,
+                distinctHighSessions: distinctHighSessions,
+                hasPins: hasPins,
+                backoffRemaining: backoffRemaining
+            )
+            if !highPriorityQueue.isEmpty && !yieldHighForFairAllow {
+                let ranks = highPriorityQueue.map { Self.highPriorityRank($0.request.action) }
+                let convIDs = highPriorityQueue.map { $0.request.conversationID.map(canonicalKey) }
+                let pickIdx = Self.pickFairHighPriorityIndex(
+                    ranks: ranks,
+                    convIDs: convIDs,
+                    lastActiveConvID: lastActiveConvID,
+                    consecutiveLocalityHits: consecutiveLocalityHits
+                )
+                nextJob = highPriorityQueue.remove(at: pickIdx)
+                if nextJob?.request.conversationID.map(canonicalKey) == lastActiveConvID {
                     consecutiveLocalityHits += 1
-                } else if let prevConv = lastActiveConvID, !leaseActive, topRank > 0,
-                          let otherHighIdx = highPriorityQueue.firstIndex(where: {
-                              Self.highPriorityRank($0.request.action) == topRank
-                              && $0.request.conversationID.map(canonicalKey) != prevConv
-                          }) {
-                    nextJob = highPriorityQueue.remove(at: otherHighIdx)
+                } else {
                     consecutiveLocalityHits = 0
                     consecutiveLocalityElapsedMs = 0
-                } else {
-                    nextJob = highPriorityQueue.removeFirst()
-                    if nextJob?.request.conversationID.map(canonicalKey) == lastActiveConvID {
-                        consecutiveLocalityHits += 1
-                    } else {
-                        consecutiveLocalityHits = 0
-                        consecutiveLocalityElapsedMs = 0
-                    }
                 }
                 isHigh = true
                 isSubmit = nextJob?.request.action == "submit"
@@ -1698,6 +1735,7 @@ final class BridgeDaemon {
 
             if let job = nextJob {
                 lastJobWasCompletedRead = isCompletedRead
+                lastJobWasHigh = isHigh
                 let unbound = unboundMarker(job.request)
                 let allowDeadline: TimeInterval?
                 if job.request.action == "query" {
@@ -1834,6 +1872,7 @@ final class BridgeDaemon {
 
             let trusted = AXIsProcessTrusted()
             lastJobWasCompletedRead = false
+            lastJobWasHigh = false
             let kbAccess = CGPreflightPostEventAccess()
             let state = !trusted ? "accessibility_required" : (allow.paused ? "paused" : "running")
             if state != previousState {

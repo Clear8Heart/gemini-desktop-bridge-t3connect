@@ -79,18 +79,26 @@ precondition(rules.action(title: "允许一次", description: "", identifier: "t
 precondition(rules.action(title: "允许一次", description: "", identifier: "", enabled: true) == nil)
 precondition(rules.action(title: "允許一次", description: "", identifier: "tab_stop_允許一次", enabled: true) == nil)
 precondition(rules.action(title: "Allow once", description: "", identifier: "other-button", enabled: true) == nil)
-precondition(rules.action(title: "允许在此对话中使用", description: "", identifier: "", enabled: true) == nil)
-precondition(rules.action(title: "Allow for this chat", description: "", identifier: "tab_stop_Allow for this chat", enabled: true) == nil)
+precondition(rules.action(title: "允许在此对话中使用", description: "", identifier: "", enabled: true) == "允许在此对话中使用")
+precondition(rules.action(title: "Allow for this chat", description: "", identifier: "tab_stop_Allow for this chat", enabled: true) == "允许在此对话中使用")
+precondition(rules.action(title: "Allow in this chat", description: "", identifier: "confirm_chat", enabled: true) == "允许在此对话中使用")
 precondition(rules.isAllowOnceAnchor(title: "允许一次", description: "", identifier: "", enabled: true))
 precondition(rules.isAllowOnceAnchor(title: "Allow once", description: "", identifier: "tab_stop_Allow once", enabled: true))
-precondition(rules.isAllowOnceAnchor(title: "允许在此对话中使用", description: "", identifier: "", enabled: true))
+precondition(!rules.isAllowOnceAnchor(title: "允许在此对话中使用", description: "", identifier: "", enabled: true))
 precondition(!rules.isAllowOnceAnchor(title: "Allow once", description: "", identifier: "other-button", enabled: true))
 precondition(!rules.isAllowOnceAnchor(title: "始终允许", description: "", identifier: "", enabled: true))
+precondition(ConfirmationRules.actionPriority("始终允许") == 4)
+precondition(ConfirmationRules.actionPriority("允许在此对话中使用") == 3)
+precondition(ConfirmationRules.actionPriority("允许") == 2)
+precondition(ConfirmationRules.actionPriority("允许一次") == 0)
 precondition(selectPreferredConfirmationAction(["允许一次", "始终允许"]) == "始终允许")
 precondition(selectPreferredConfirmationAction(["始终允许", "允许一次"]) == "始终允许")
 precondition(selectPreferredConfirmationAction(["允许", "始终允许"]) == "始终允许")
+precondition(selectPreferredConfirmationAction(["允许在此对话中使用", "始终允许"]) == "始终允许")
+precondition(selectPreferredConfirmationAction(["允许", "允许在此对话中使用"]) == "允许在此对话中使用")
+precondition(selectPreferredConfirmationAction(["允许一次", "允许在此对话中使用"]) == "允许在此对话中使用")
 precondition(selectPreferredConfirmationAction(["允许一次"]) == nil)
-precondition(selectPreferredConfirmationAction(["允许在此对话中使用"]) == nil)
+precondition(selectPreferredConfirmationAction(["允许在此对话中使用"]) == "允许在此对话中使用")
 let customRules = ConfirmationRules(configuration: "ALLOW_NEEDLE=Custom approval")
 precondition(customRules.action(title: "", description: englishAllow, identifier: "tab_stop_Allow", enabled: true) == nil)
 precondition(customRules.action(title: "Always allow", description: "", identifier: "tab_stop_Always allow", enabled: true) == nil)
@@ -282,3 +290,30 @@ precondition(Gemini.classifyAXPressError(.failure, verifyEffect: false) == "ax_c
 precondition(Gemini.classifyAXPressError(.invalidUIElement, verifyEffect: true) == "ax_control_unavailable")
 precondition(Gemini.classifyAXPressError(.apiDisabled, verifyEffect: true) == "accessibility_required")
 precondition(Gemini.classifyAXPressError(.illegalArgument, verifyEffect: true) == "ax_press_failed")
+
+// Sensitive system dialog guard (Phase 1 modal cleanup)
+precondition(isSensitiveSystemDialog(texts: ["请输入系统密码以解锁钥匙串"]))
+precondition(isSensitiveSystemDialog(texts: ["Allow Gemini to access your Keychain?"]))
+precondition(isSensitiveSystemDialog(texts: ["需要辅助功能权限才能继续"]))
+precondition(!isSensitiveSystemDialog(texts: ["新功能介绍", "了解 Gemini 最新更新", "跳过"]))
+precondition(!isSensitiveSystemDialog(texts: ["What's new in Gemini", "Close"]))
+
+// Multi-session fairness & Allow interleaving (Phase 1 scheduling)
+precondition(BridgeDaemon.shouldYieldHighPriorityForAllow(
+    topRank: 2, lastJobWasHigh: true, sinceAllow: 2.2, allowNeedsWindow: false,
+    diagAllow: false, distinctHighSessions: 2, hasPins: true, backoffRemaining: 0
+))
+precondition(!BridgeDaemon.shouldYieldHighPriorityForAllow(
+    topRank: 0, lastJobWasHigh: true, sinceAllow: 5.0, allowNeedsWindow: true,
+    diagAllow: true, distinctHighSessions: 2, hasPins: true, backoffRemaining: 0
+), "stop (rank 0) must never be delayed for Allow scan")
+precondition(!BridgeDaemon.shouldYieldHighPriorityForAllow(
+    topRank: 2, lastJobWasHigh: false, sinceAllow: 3.0, allowNeedsWindow: true,
+    diagAllow: false, distinctHighSessions: 2, hasPins: true, backoffRemaining: 0
+))
+precondition(BridgeDaemon.pickFairHighPriorityIndex(
+    ranks: [2, 2], convIDs: ["c_a", "c_b"], lastActiveConvID: "c_a", consecutiveLocalityHits: 1
+) == 1, "Round-robin should rotate to another queued session after 1 hit")
+precondition(BridgeDaemon.pickFairHighPriorityIndex(
+    ranks: [1, 2], convIDs: ["c_a", "c_b"], lastActiveConvID: "c_a", consecutiveLocalityHits: 1
+) == 0, "Higher priority rank (answer-input) must not be bypassed by lower rank (submit)")

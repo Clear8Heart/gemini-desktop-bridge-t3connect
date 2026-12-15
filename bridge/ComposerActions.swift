@@ -3,9 +3,79 @@ import Carbon
 import ApplicationServices
 import CryptoKit
 
+private let sensitiveSystemDialogKeywords: [String] = [
+    "钥匙串", "密码", "辅助功能", "隐私", "安全", "授权", "权限", "登录", "双重认证", "验证码",
+    "keychain", "password", "passcode", "touch id", "accessibility", "privacy",
+    "security", "permission", "sign in", "authenticate", "two-factor", "2fa", "verification code",
+]
+
+func isSensitiveSystemDialog(texts: [String]) -> Bool {
+    for raw in texts {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        if sensitiveSystemDialogKeywords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+            return true
+        }
+    }
+    return false
+}
+
 extension Gemini {
+    @discardableResult
+    func dismissNonDestructiveDialog(in window: AXUIElement) -> Bool {
+        if let panel = openPanel() {
+            for _ in 0..<2 {
+                cancelOpenPanel(panel)
+                if openPanel() == nil { break }
+                sleepBriefly()
+            }
+            if openPanel() != nil { return false }
+        }
+        let dismissLabels = ["CancelButton", "CloseButton", "取消", "关闭", "Cancel", "Close", "跳过", "Skip", "稍后", "Not now", "Later"]
+        for _ in 0..<2 {
+            let controls = pickerControls(in: window)
+            guard let modal = controls.first(where: { $0.1 == "AXSheet" || $0.1 == "AXDialog" })?.0 else {
+                return true
+            }
+            let modalNodes = nodes(modal, skipSidebar: false, deadline: min(request.deadline, Date().timeIntervalSince1970 + 1.5))
+            var modalTexts: [String] = []
+            for el in modalNodes {
+                let role = label(el, "AXRole")
+                if ["AXStaticText", "AXHeading", "AXSheet", "AXDialog", "AXTextField", "AXButton"].contains(role) {
+                    modalTexts.append(contentsOf: labels(el))
+                }
+            }
+            if isSensitiveSystemDialog(texts: modalTexts) {
+                return false
+            }
+            if let dismissBtn = button(modalNodes, dismissLabels) {
+                _ = AXUIElementPerformAction(dismissBtn, "AXPress" as CFString)
+            } else {
+                _ = AXUIElementPerformAction(modal, "AXCancel" as CFString)
+            }
+            sleepBriefly()
+            let afterCancel = pickerControls(in: window)
+            if !afterCancel.contains(where: { $0.1 == "AXSheet" || $0.1 == "AXDialog" }) {
+                return true
+            }
+            if CGPreflightPostEventAccess() {
+                try? activateGemini()
+                try? key(53)
+                sleepBriefly()
+            }
+            let afterEsc = pickerControls(in: window)
+            if !afterEsc.contains(where: { $0.1 == "AXSheet" || $0.1 == "AXDialog" }) {
+                return true
+            }
+        }
+        return false
+    }
+
     func checkForSheet(_ items: [AXUIElement]) throws {
-        if items.contains(where: { label($0, "AXRole") == "AXSheet" }) {
+        if items.contains(where: { label($0, "AXRole") == "AXSheet" || label($0, "AXRole") == "AXDialog" }) {
+            if let main = mainWindow(), dismissNonDestructiveDialog(in: main) {
+                return
+            }
             throw BridgeError("gemini_dialog", "Gemini has an open dialog. Review it in Gemini, then query the same task.")
         }
     }
@@ -307,8 +377,12 @@ extension Gemini {
         guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
             throw BridgeError("file_not_found", "Attachment must be an existing regular file: \(path)")
         }
-        guard openPanel() == nil else {
-            throw BridgeError("gemini_dialog", "Close the existing file picker in Gemini and retry.")
+        if let existingPanel = openPanel() {
+            cancelOpenPanel(existingPanel)
+            sleepBriefly()
+            if openPanel() != nil {
+                throw BridgeError("gemini_dialog", "Close the existing file picker in Gemini and retry.")
+            }
         }
         let normalizedPath = url.resolvingSymlinksInPath().path
         let names = displayNames(for: normalizedPath)
@@ -988,11 +1062,14 @@ extension Gemini {
                 throw BridgeError("composer_busy", "Gemini is still running in the target conversation.")
             }
         }
-        if beforeControls.contains(where: { $0.1 == "AXSheet" }) {
-            throw BridgeError("gemini_dialog", "Gemini has an open dialog. Review it in Gemini, then query the same task.")
+        if beforeControls.contains(where: { $0.1 == "AXSheet" || $0.1 == "AXDialog" }) {
+            guard dismissNonDestructiveDialog(in: main) else {
+                throw BridgeError("gemini_dialog", "Gemini has an open dialog. Review it in Gemini, then query the same task.")
+            }
+            beforeControls = pickerControls(in: main)
         }
         let beforeTextAreas = beforeControls.compactMap { $0.1 == "AXTextArea" ? $0.0 : nil }
-        let originalInput: AXUIElement
+        var originalInput: AXUIElement
         if conversationMatches(), let immediateInput = composer(beforeTextAreas) {
             originalInput = immediateInput
         } else {
@@ -1001,23 +1078,42 @@ extension Gemini {
             }
         }
         func clearComposerDraft(_ targetInput: AXUIElement) throws {
-            _ = AXUIElementSetAttributeValue(targetInput, "AXValue" as CFString, "" as CFString)
-            if readComposerDraftState(targetInput, retries: 0).isBlank { return }
-            if CGPreflightPostEventAccess() {
-                try activateGemini()
-                let focusResult = AXUIElementSetAttributeValue(targetInput, "AXFocused" as CFString, kCFBooleanTrue)
-                sleepBriefly()
-                if focusResult == .success, (attr(targetInput, "AXFocused") as? Bool) == true {
-                    try key(0, flags: .maskCommand)
-                    try key(51)
+            for attempt in 0..<2 {
+                _ = AXUIElementSetAttributeValue(targetInput, "AXValue" as CFString, "" as CFString)
+                if readComposerDraftState(targetInput, retries: 0).isBlank { return }
+                if CGPreflightPostEventAccess() {
+                    try activateGemini()
+                    let focusResult = AXUIElementSetAttributeValue(targetInput, "AXFocused" as CFString, kCFBooleanTrue)
                     sleepBriefly()
+                    if focusResult == .success, (attr(targetInput, "AXFocused") as? Bool) == true {
+                        try key(0, flags: .maskCommand)
+                        try key(51)
+                        sleepBriefly()
+                    }
+                }
+                if readComposerDraftState(targetInput, retries: 1).isBlank { return }
+                if attempt == 0 { Thread.sleep(forTimeInterval: 0.25) }
+            }
+            throw BridgeError("draft_present", "Could not clear the existing draft in Gemini composer.")
+        }
+        func readDraftWithJitterRetry(_ targetInput: inout AXUIElement) throws -> ComposerDraftState {
+            let backoffs: [TimeInterval] = [0.25, 0.40]
+            for attempt in 0...backoffs.count {
+                let state = readComposerDraftState(targetInput)
+                switch state {
+                case .blank, .draft:
+                    return state
+                case .unreadable:
+                    if attempt == backoffs.count { return state }
+                    Thread.sleep(forTimeInterval: backoffs[attempt])
+                    if let refreshed = self.composer(self.pickerControls(in: main).compactMap { $0.1 == "AXTextArea" ? $0.0 : nil }) {
+                        targetInput = refreshed
+                    }
                 }
             }
-            guard readComposerDraftState(targetInput, retries: 1).isBlank else {
-                throw BridgeError("draft_present", "Could not clear the existing draft in Gemini composer.")
-            }
+            return readComposerDraftState(targetInput)
         }
-        switch readComposerDraftState(originalInput) {
+        switch try readDraftWithJitterRetry(&originalInput) {
         case .blank:
             break
         case .draft:
@@ -1147,21 +1243,71 @@ extension Gemini {
             try selectFolder(directory)
         }
         try checkTarget()
-        let model = request.model != nil ? try chooseModel(request.model!) : nil
         var applied: [String: Any] = [:]
-        if let model { applied["selected_model"] = model }
-        if let effort = request.effort {
-            let (menu, options) = try modelMenu()
-            defer { try? closePopover(menu) }
-            let targetModel = try model ?? selectedModel(in: options)
-            let choice = try effortOptions(in: menu, requested: effort).first?["value"] as? String
-            try closePopover(menu)
-            let verified = try readModelAndEffort()
-            guard let choice, verified.effort == choice, verified.model == targetModel else {
-                throw BridgeError("effort_not_selected", "Gemini did not retain the requested thinking level and model.")
+        let transientMenuCodes: Set<String> = [
+            "model_menu_missing", "model_selector_missing", "model_menu_unrecognized",
+            "effort_menu_missing", "effort_menu_unrecognized", "picker_still_open",
+        ]
+        var model: String? = nil
+        if let requestedModel = request.model {
+            var chosen: String? = nil
+            for attempt in 0..<3 {
+                do {
+                    chosen = try chooseModel(requestedModel)
+                    break
+                } catch let error as BridgeError where error.code == "model_unavailable" || error.code == "model_not_selected" {
+                    applied["model_fallback"] = true
+                    applied["requested_model"] = requestedModel
+                    if let current = try? readModelAndEffort() {
+                        applied["selected_model"] = current.model
+                    }
+                    break
+                } catch let error as BridgeError where transientMenuCodes.contains(error.code) {
+                    if attempt < 2 {
+                        if CGPreflightPostEventAccess() { try? key(53) }
+                        Thread.sleep(forTimeInterval: 0.25)
+                        _ = try? focusMainWindow()
+                        continue
+                    }
+                    applied["model_fallback"] = true
+                    applied["requested_model"] = requestedModel
+                    break
+                }
             }
-            if model == nil { applied["selected_model"] = targetModel }
-            applied["selected_effort"] = choice
+            model = chosen
+            if let model { applied["selected_model"] = model }
+        }
+        if let effort = request.effort {
+            for attempt in 0..<3 {
+                do {
+                    let (menu, options) = try modelMenu()
+                    defer { try? closePopover(menu) }
+                    let targetModel = try model ?? selectedModel(in: options)
+                    let choice = try effortOptions(in: menu, requested: effort).first?["value"] as? String
+                    try closePopover(menu)
+                    let verified = try readModelAndEffort()
+                    guard let choice, verified.effort == choice, verified.model == targetModel else {
+                        throw BridgeError("effort_not_selected", "Gemini did not retain the requested thinking level and model.")
+                    }
+                    if model == nil { applied["selected_model"] = targetModel }
+                    applied["selected_effort"] = choice
+                    break
+                } catch let error as BridgeError where ["effort_unavailable", "effort_not_selected", "model_unavailable"].contains(error.code) {
+                    applied["effort_fallback"] = true
+                    applied["requested_effort"] = effort
+                    break
+                } catch let error as BridgeError where transientMenuCodes.contains(error.code) {
+                    if attempt < 2 {
+                        if CGPreflightPostEventAccess() { try? key(53) }
+                        Thread.sleep(forTimeInterval: 0.25)
+                        _ = try? focusMainWindow()
+                        continue
+                    }
+                    applied["effort_fallback"] = true
+                    applied["requested_effort"] = effort
+                    break
+                }
+            }
         }
         let attachmentsStarted = callFolder.appendingPathComponent("attachments-started")
         var stagedAttachments: [(source: String, target: String)] = []
@@ -1187,12 +1333,13 @@ extension Gemini {
         guard let input = composer(items), attached, conversationMatches(), button(items, ["stop_button"]) == nil else {
             throw BridgeError("composer_changed", "Gemini no longer has the expected task composer and directory.")
         }
+        var mutableInput = input
         let initialText: String
-        switch readComposerDraftState(input) {
+        switch try readDraftWithJitterRetry(&mutableInput) {
         case .blank(let text):
             initialText = text
         case .draft:
-            try clearComposerDraft(input)
+            try clearComposerDraft(mutableInput)
             initialText = ""
         case .unreadable(let err):
             throw BridgeError("ax_control_unavailable", "Gemini did not expose the composer text before pasting (AX error \(err.rawValue)).")

@@ -1987,16 +1987,22 @@ class ServerTest(unittest.TestCase):
                                     ("conversation_not_selected", True), ("model_menu_missing", True),
                                     ("model_selector_missing", True), ("folder_control_missing", True),
                                     ("folder_menu_missing", True), ("folder_menu_still_open", True),
-                                    ("attachment_menu_missing", True), ("draft_present", False)):
+                                    ("attachment_menu_missing", True), ("draft_present", True),
+                                    ("conversation_deleted_or_missing", False)):
             for armed in (True, False, None):
                 with self.subTest(status=status, may_have_submitted=armed):
                     initial = {"status": status, "may_have_submitted": armed}
                     with mock.patch.object(server, "invoke", side_effect=[initial, {"status": "running"}]) as invoke, \
+                         mock.patch.object(server.bridge_gate, "is_screen_locked", return_value=False), \
+                         mock.patch.object(server.time, "sleep"), \
                          mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0)) as launch:
                         result = server.invoke_with_foreground_recovery("submit", 10, **conversation)
                     retry = recoverable and armed is False
                     self.assertEqual(invoke.call_count, 2 if retry else 1)
-                    self.assertEqual(launch.call_count, 1 if retry else 0)
+                    if retry:
+                        self.assertGreaterEqual(launch.call_count, 1)
+                    else:
+                        self.assertEqual(launch.call_count, 0)
                     self.assertEqual(result["status"], "running" if retry else status)
                     if retry:
                         self.assertEqual(invoke.call_args.kwargs, conversation)
@@ -2004,9 +2010,10 @@ class ServerTest(unittest.TestCase):
     def test_bound_submit_retries_up_to_three_times_and_stops_if_send_is_uncertain(self):
         window_missing = {"status": "model_menu_missing", "may_have_submitted": False}
         uncertain = {"status": "helper_timeout", "may_have_submitted": True}
-        for results, expected_attempts in (([window_missing] * 4, 4), ([window_missing, uncertain], 2)):
+        for results, expected_attempts in (([window_missing] * 5, 5), ([window_missing, uncertain], 2)):
             with self.subTest(expected_attempts=expected_attempts):
                 with mock.patch.object(server, "invoke", side_effect=results) as invoke, \
+                     mock.patch.object(server.time, "sleep"), \
                      mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0)) as launch:
                     result = server.invoke_with_foreground_recovery(
                         "submit", 30, conversationID="sidebar.conversation.example",
@@ -2361,6 +2368,7 @@ server.run_helper(folder, Path(sys.argv[3]))
             "bridge/SidebarNavigator.swift",
             "bridge/ComposerActions.swift",
             "bridge/ReplyExtractor.swift",
+            "bridge/BridgeDaemon.swift",
         )
         source = "\n".join((project / name).read_text(encoding="utf-8") for name in core_files)
         allow = (project / "bridge/AutomaticConfirmation.swift").read_text(encoding="utf-8")

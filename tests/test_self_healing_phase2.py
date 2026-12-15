@@ -1,0 +1,150 @@
+"""Phase 2 self-healing tests: retryable submit backoff, BridgeGate watchdog-restarting, tiered cooldowns, nudge, and screen-lock wake."""
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BRIDGE_DIR = Path(__file__).resolve().parents[1] / "bridge"
+if str(BRIDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(BRIDGE_DIR))
+
+import bridge_gate
+import gemini_watchdog
+import server
+
+
+class Phase2SelfHealingTests(unittest.TestCase):
+    def setUp(self):
+        bridge_gate.reset_caches()
+
+    def test_watchdog_restarting_marker_blocks_gate_until_cleared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            support = Path(tmp)
+            self.assertIsNone(bridge_gate.read_watchdog_restarting(support))
+            gemini_watchdog.write_restarting_marker("emergency_freeze", phase="restarting", expected_seconds=25.0, support_dir=support)
+            info = bridge_gate.read_watchdog_restarting(support)
+            self.assertIsNotNone(info)
+            self.assertEqual(info["phase"], "restarting")
+            self.assertEqual(info["reason"], "emergency_freeze")
+            # Stale marker (>90s old) is ignored
+            self.assertIsNone(bridge_gate.read_watchdog_restarting(support, now=info["started_at"] + 100.0))
+            gemini_watchdog.clear_restarting_marker(support_dir=support)
+            self.assertIsNone(bridge_gate.read_watchdog_restarting(support))
+
+    def test_watchdog_tiered_cooldowns_and_nudge(self):
+        proc = {"running": True, "pid": 1234, "cpu_percent": 150.0, "rss_mb": 900.0, "uptime_hours": 5.0, "overloaded": True}
+        ping = {"ax_consecutive_timeouts": 4, "ax_backoff_s": 0.0}
+        # First emergency restart at t=1000
+        state = {"consecutive_freeze": 1, "last_restart_at": 0.0, "consecutive_emergency_restarts": 0}
+        dec1 = gemini_watchdog.evaluate_watchdog(proc, ping, 0, False, 300, state, 1000.0)
+        self.assertEqual(dec1["action"], "restart")
+        self.assertEqual(dec1["state"]["consecutive_emergency_restarts"], 1)
+
+        # At t=1100 (100s < 180s emergency cooldown): blocked by cooldown
+        st2 = dict(dec1["state"], consecutive_freeze=2)
+        dec_cd = gemini_watchdog.evaluate_watchdog(proc, ping, 0, False, 300, st2, 1100.0)
+        self.assertEqual(dec_cd["action"], "noop")
+        self.assertEqual(dec_cd["reason"], "cooldown")
+
+        # At t=1200 (200s >= 180s emergency cooldown): allowed for 2nd emergency restart
+        dec2 = gemini_watchdog.evaluate_watchdog(proc, ping, 0, False, 300, st2, 1200.0)
+        self.assertEqual(dec2["action"], "restart")
+        self.assertEqual(dec2["state"]["consecutive_emergency_restarts"], 2)
+
+        # After 2 consecutive emergency restarts, emergency cooldown backs off to 600s
+        st3 = dict(dec2["state"], consecutive_freeze=2)
+        dec3_cd = gemini_watchdog.evaluate_watchdog(proc, ping, 0, False, 300, st3, 1500.0)
+        self.assertEqual(dec3_cd["action"], "noop")
+        self.assertEqual(dec3_cd["reason"], "cooldown")
+
+        # Nudge triggers emergency restart once cooldown elapsed
+        with tempfile.TemporaryDirectory() as tmp:
+            support = Path(tmp)
+            bridge_gate.write_watchdog_nudge(support, reason="window_unavailable")
+            nudge = gemini_watchdog.read_and_consume_nudge(support_dir=support)
+            self.assertIsNotNone(nudge)
+            self.assertEqual(nudge["reason"], "window_unavailable")
+            self.assertIsNone(gemini_watchdog.read_and_consume_nudge(support_dir=support))
+            dec_nudge = gemini_watchdog.evaluate_watchdog(
+                {"running": True, "pid": 1234, "cpu_percent": 5.0, "rss_mb": 300.0, "uptime_hours": 1.0, "overloaded": False},
+                {}, 1, False, 0, {"last_restart_at": 0.0}, 2000.0, nudge=nudge,
+            )
+            self.assertEqual(dec_nudge["action"], "restart")
+            self.assertEqual(dec_nudge["reason"], "emergency_nudge")
+
+    def test_pre_submit_retry_4x_backoff_and_screen_lock_short_circuit(self):
+        calls = []
+
+        def fake_invoke(action, budget, **kwargs):
+            calls.append(action)
+            if len(calls) < 4:
+                return {"status": "mode_missing", "may_have_submitted": False}
+            return {"status": "running", "turn_observed": True}
+
+        with mock.patch.object(server, "invoke", side_effect=fake_invoke), \
+             mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0)), \
+             mock.patch.object(server.time, "sleep"):
+            res = server.invoke_with_foreground_recovery("submit", 60, mode="task", message="hi")
+        self.assertEqual(res["status"], "running")
+        self.assertEqual(len(calls), 4)
+
+        # Screen lock short-circuit on window_unavailable
+        with mock.patch.object(server, "invoke", return_value={"status": "window_unavailable", "may_have_submitted": False}), \
+             mock.patch.object(bridge_gate, "wake_display_and_app", return_value={"woke": True, "opened": False, "screen_locked": True}):
+            res_locked = server.invoke_with_foreground_recovery("submit", 60, mode="task", message="hi")
+        self.assertEqual(res_locked["status"], "screen_locked")
+        self.assertIs(res_locked["may_have_submitted"], False)
+
+    def test_wait_for_mcp_registration_ready_respects_watchdog_marker_and_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            support = Path(tmp)
+            gemini_watchdog.write_restarting_marker("emergency_freeze", phase="restarting", expected_seconds=25.0, support_dir=support)
+            cancel = threading.Event()
+            cancel.set()
+            with mock.patch.object(server, "SUPPORT", support), \
+                 mock.patch.object(server, "_has_custom_local_mcp_servers", return_value=False):
+                waited_ms = server.wait_for_mcp_registration_ready(cancelled=cancel)
+            self.assertLess(waited_ms, 1000)
+
+    def test_app_unresponsive_and_watchdog_restarting_retried_and_files_default_unsafe(self):
+        # app_unresponsive must be in PRE_SUBMIT_RETRYABLE_STATUSES and trigger wake + retry
+        self.assertIn("app_unresponsive", server.PRE_SUBMIT_RETRYABLE_STATUSES)
+        self.assertIn("watchdog_restarting", server.PRE_SUBMIT_RETRYABLE_STATUSES)
+        calls = []
+
+        def fake_invoke(action, budget, **kwargs):
+            calls.append(action)
+            if len(calls) == 1:
+                return {"status": "app_unresponsive", "may_have_submitted": False}
+            return {"status": "running", "turn_observed": True}
+
+        with mock.patch.object(server, "invoke", side_effect=fake_invoke), \
+             mock.patch.object(bridge_gate, "wake_display_and_app", return_value={"woke": True, "opened": True, "screen_locked": False}), \
+             mock.patch.object(server.time, "sleep"):
+            res = server.invoke_with_foreground_recovery("submit", 60, mode="task", message="hi")
+        self.assertEqual(res["status"], "running")
+        self.assertEqual(len(calls), 2)
+
+        # When files are present and retry_safe is omitted, do not blindly replay submission
+        file_calls = []
+
+        def fake_file_invoke(action, budget, **kwargs):
+            file_calls.append(action)
+            return {"status": "composer_changed", "may_have_submitted": False}
+
+        with mock.patch.object(server, "invoke", side_effect=fake_file_invoke), \
+             mock.patch.object(server.time, "sleep"):
+            res_files = server.invoke_with_foreground_recovery(
+                "submit", 60, mode="task", message="hi", files=["/tmp/example.txt"]
+            )
+        self.assertEqual(res_files["status"], "composer_changed")
+        self.assertEqual(len(file_calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

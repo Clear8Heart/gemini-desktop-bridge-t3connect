@@ -3,6 +3,22 @@ import Carbon
 import ApplicationServices
 import CryptoKit
 
+func matchesBoundWindowTitle(
+    expectedID: String,
+    requestConversationID: String?,
+    requestConversationTitle: String?,
+    requestWindowTitle: String?,
+    actualWindowTitle: String
+) -> Bool {
+    guard canonicalConversationID(requestConversationID) == expectedID else { return false }
+    let rawExpected = (requestConversationTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let expected = !rawExpected.isEmpty
+        ? normalizedSidebarTitle(rawExpected)
+        : normalizedWindowTitle(requestWindowTitle ?? "")
+    let actual = normalizedWindowTitle(actualWindowTitle)
+    return !expected.isEmpty && !actual.isEmpty && actual == expected
+}
+
 extension Gemini {
     func isSettingsWindow(_ window: AXUIElement) -> Bool {
         nodes(window, skipSidebar: false, skipRows: true, deadline: request.deadline, interrupted: shouldYield).contains {
@@ -23,6 +39,9 @@ extension Gemini {
             throw BridgeError("window_unavailable", "Gemini did not expose its window controls.")
         }
         if controls.contains(where: { $0.1 == "AXSheet" || $0.1 == "AXDialog" }) {
+            if dismissNonDestructiveDialog(in: window) {
+                return
+            }
             throw BridgeError("gemini_dialog", "Gemini has an open dialog. Review it before continuing.")
         }
     }
@@ -278,11 +297,35 @@ extension Gemini {
     }
 
     func isSelected(_ id: String, in window: AXUIElement, target: AXUIElement? = nil,
-                            until: TimeInterval? = nil) -> Bool {
+                            until: TimeInterval? = nil, allowTitleFallback: Bool = false) -> Bool {
         guard !shouldYield(), Date().timeIntervalSince1970 < (until ?? request.deadline) else { return false }
         if let target, label(target, "AXIdentifier") != id { return false }
-        guard let selected = selectedConversation(window, until: until) else { return false }
-        return label(selected, "AXIdentifier") == id
+        if let selected = selectedConversation(window, until: until) {
+            return label(selected, "AXIdentifier") == id
+        }
+        guard allowTitleFallback, target == nil else { return false }
+        return matchesBoundWindowTitle(
+            expectedID: id,
+            requestConversationID: request.conversationID,
+            requestConversationTitle: request.conversationTitle,
+            requestWindowTitle: request.windowTitle,
+            actualWindowTitle: label(window)
+        )
+    }
+
+    @discardableResult
+    func scrollSidebarToTopIfScrolled(in main: AXUIElement) -> Bool {
+        guard searchView() == nil, let outline = sidebarOutline(main),
+              let scroll = asAXElement(attr(outline, "AXParent")), label(scroll, "AXRole") == "AXScrollArea",
+              let bar = asAXElement(attr(scroll, "AXVerticalScrollBar")),
+              let current = attr(bar, "AXValue") as? Double else { return false }
+        let minValue = attr(bar, "AXMinValue") as? Double ?? 0.0
+        guard current > minValue + 0.001 else { return false }
+        guard AXUIElementSetAttributeValue(bar, "AXValue" as CFString, NSNumber(value: minValue)) == .success else {
+            return false
+        }
+        sleepBriefly()
+        return true
     }
 
     func firstNode(in root: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false,
@@ -477,10 +520,19 @@ extension Gemini {
               let bar = asAXElement(attr(scroll, "AXVerticalScrollBar")) else { return nil }
         let until = min(request.deadline, Date().timeIntervalSince1970 + 4)
         let original = attr(bar, "AXValue") as? Double
+        let minValue = attr(bar, "AXMinValue") as? Double ?? 0.0
         var found: AXUIElement?
         defer {
             if found == nil, let original, !shouldYield() {
                 _ = AXUIElementSetAttributeValue(bar, "AXValue" as CFString, NSNumber(value: original))
+            }
+        }
+        if let original, original > minValue + 0.001 {
+            try yieldToSubmission()
+            if AXUIElementSetAttributeValue(bar, "AXValue" as CFString, NSNumber(value: minValue)) == .success {
+                sleepBriefly()
+                found = sidebarTask(id, in: main, until: until)
+                if let found { return found }
             }
         }
         let moreNames = ["显示更多会话", "查看更多会话", "Show more conversations", "Load more conversations",
@@ -545,21 +597,27 @@ extension Gemini {
         event.setParam(NSAppleEventDescriptor(string: urlStr), forKeyword: AEKeyword(keyDirectObject))
         let status = AESendMessage(event.aeDesc, nil, AESendMode(kAENoReply), kAEDefaultTimeout)
         guard status == noErr else { return false }
-        let expectedTitle = (request.conversationTitle ?? request.windowTitle?.replacingOccurrences(
-            of: "Gemini - ", with: ""
-        ))?.trimmingCharacters(in: .whitespacesAndNewlines)
         let matched: Bool = (try? waitFor("conversation_not_selected", "Gemini did not open the deep-linked conversation.", seconds: min(seconds, 6)) { () -> Bool? in
             guard let current = self.mainWindow(), CFEqual(current, window) else { return nil }
-            if self.isSelected(id, in: current) { return true }
-            if let expectedTitle, !expectedTitle.isEmpty {
-                let winTitle = label(current, "AXTitle")
-                if winTitle == "Gemini - \(expectedTitle)" || winTitle == expectedTitle {
-                    return true
-                }
-            }
+            if self.isSelected(id, in: current, allowTitleFallback: true) { return true }
             return nil
         }) ?? false
         return matched
+    }
+
+    func dismissOpenSearchIfNeeded() {
+        guard let search = searchView() else { return }
+        if let closeBtn = firstNode(in: search, skipSidebar: false, maxDepth: 8, deadline: min(request.deadline, Date().timeIntervalSince1970 + 1.0), {
+            label($0, "AXIdentifier") == "gemini_search_close_button" && label($0, "AXRole") == "AXButton"
+        }) {
+            _ = AXUIElementPerformAction(closeBtn, "AXPress" as CFString)
+            sleepBriefly()
+        }
+        if searchView() != nil, CGPreflightPostEventAccess() {
+            try? activateGemini()
+            try? key(53)
+            sleepBriefly()
+        }
     }
 
     func selectConversation(_ id: String, in window: AXUIElement? = nil, knownTarget: AXUIElement? = nil) throws {
@@ -568,18 +626,31 @@ extension Gemini {
         let code = "conversation_not_selected"
         func switchToTarget(in window: AXUIElement, seconds: TimeInterval) throws {
             try yieldToSubmission()
+            // Step 1: Close any stale search bar so sidebar inspection and search are unblocked.
+            dismissOpenSearchIfNeeded()
+            // Step 2: Check visible sidebar (scrolling back to top if scrolled down), deep link, full sidebar, and expand/scroll rescan.
             var target = knownTarget.flatMap { CFEqual(window, main) && label($0, "AXIdentifier") == id ? $0 : nil }
                 ?? sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 24 : nil)
+            if target == nil, scrollSidebarToTopIfScrolled(in: window) {
+                if isSelected(id, in: window) { return }
+                target = sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 24 : nil)
+            }
             if target == nil {
                 if openConversationDeepLink(id, in: window, seconds: seconds) { return }
-                if try selectFromSearch(id, in: window) { return }
                 target = sidebarTask(id, in: window)
                 if target == nil {
                     target = try revealSidebarTask(id, in: window)
                 }
+                // Step 3: Exact title search + conversationID verification.
+                if target == nil {
+                    if try selectFromSearch(id, in: window) { return }
+                }
             }
             guard let target else {
                 try yieldToSubmission()
+                if sidebarOutline(window) != nil {
+                    throw BridgeError("conversation_deleted_or_missing", "The bound conversation is no longer present in Gemini sidebar or search.")
+                }
                 throw BridgeError("conversation_not_found", "Gemini did not expose the bound task in the sidebar or search. Open the original task in Gemini Desktop.")
             }
             try yieldToSubmission()
@@ -725,9 +796,13 @@ extension Gemini {
             }
             sidebarStatus = SidebarTaskStatus(description: label(selected, "AXDescription"))
         } else if let expected = request.nativeConversationID {
-            let expectedTitle = normalizedSidebarTitle((request.conversationTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
-            let winTitle = normalizedWindowTitle(label(main))
-            guard !expectedTitle.isEmpty && !winTitle.isEmpty && winTitle == expectedTitle else {
+            guard matchesBoundWindowTitle(
+                expectedID: expected,
+                requestConversationID: request.conversationID,
+                requestConversationTitle: request.conversationTitle,
+                requestWindowTitle: request.windowTitle,
+                actualWindowTitle: label(main)
+            ) else {
                 throw BridgeError("conversation_not_selected", "Open the Gemini task and leave its sidebar visible.")
             }
             id = expected
@@ -825,7 +900,7 @@ extension Gemini {
         guard Date().timeIntervalSince1970 < request.deadline else {
             throw BridgeError("history_read_timeout", "Gemini took too long to expose this task's messages.")
         }
-        guard isSelected(id, in: main) else {
+        guard isSelected(id, in: main, allowTitleFallback: true) else {
             return ["status": "not_selected", "detail": "Gemini switched away from the bound task while it was being read."]
         }
         let status: String

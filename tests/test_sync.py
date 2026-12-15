@@ -994,6 +994,26 @@ class SyncRedesignTests(unittest.TestCase):
         self.assertEqual(emitted, ["补回的旧轮回复。", "新轮追踪回复。"])
         track_mock.assert_called_once()
 
+    def test_sync_diagnostic_distinguishes_non_transient_read_failure_from_busy(self):
+        out_not_selected = acp.Agent._format_sync_diagnostic_zh(
+            task_id="acp-1",
+            live_status="not_selected",
+            landed="unknown",
+            error_detail="Gemini switched away from the bound task while it was being read.",
+            cached_fallback=True,
+        )
+        self.assertIn("实时读取受阻，展示缓存快照", out_not_selected)
+        self.assertNotIn("当前窗口繁忙", out_not_selected)
+
+        out_busy = acp.Agent._format_sync_diagnostic_zh(
+            task_id="acp-2",
+            live_status="helper_busy",
+            landed="unknown",
+            error_detail="busy",
+            cached_fallback=True,
+        )
+        self.assertIn("当前窗口繁忙，展示缓存快照", out_busy)
+
 
 if __name__ == "__main__":
     unittest.main()

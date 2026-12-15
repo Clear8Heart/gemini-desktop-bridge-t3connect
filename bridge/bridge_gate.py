@@ -214,6 +214,100 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
     }
 
 
+def read_watchdog_restarting(support_dir: Path | None = None, now: float | None = None) -> dict | None:
+    """Read watchdog-restarting.json if present and not stale."""
+    now_ts = time.time() if now is None else float(now)
+    base = Path(support_dir) if support_dir is not None else (Path.home() / "Library/Application Support/Gemini Desktop Bridge")
+    marker = base / "watchdog-restarting.json"
+    if not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    started_at = float(data.get("started_at") or 0.0)
+    expected_ready_at = float(data.get("expected_ready_at") or (started_at + 30.0))
+    if started_at > 0 and (now_ts - started_at) > 90.0:
+        return None
+    if now_ts <= expected_ready_at + 15.0:
+        return data
+    return None
+
+
+def write_watchdog_nudge(support_dir: Path, reason: str, *, host_node: str | None = None) -> Path:
+    """Signal gemini_watchdog.py to perform an on-demand emergency check/restart."""
+    target = Path(support_dir) / "watchdog-nudge.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "ts": time.time(),
+        "reason": str(reason or "unknown"),
+    }
+    if host_node:
+        payload["host_node"] = host_node
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def is_screen_locked() -> bool:
+    """Best-effort macOS screen lock detection; fails open (False) on unsupported/error environments."""
+    try:
+        import subprocess
+        out = subprocess.run(
+            ["/usr/sbin/ioreg", "-n", "Root", "-d1"],
+            check=False, capture_output=True, text=True, timeout=1.5,
+        ).stdout
+        if '"CGSSessionScreenIsLocked" = Yes' in out or '"CGSSessionScreenIsLocked"=Yes' in out:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def wake_display_and_app(bundle_id: str = "com.google.GeminiMacOS", *, timeout: float = 4.0) -> dict:
+    """Wake display via caffeinate -u and open/activate Gemini app; report if screen is locked."""
+    import subprocess
+    woke = False
+    try:
+        subprocess.run(
+            ["/usr/bin/caffeinate", "-u", "-t", "5"],
+            check=False, capture_output=True, text=True, timeout=min(2.0, timeout),
+        )
+        woke = True
+    except Exception:
+        pass
+    locked = is_screen_locked()
+    opened = False
+    if not locked:
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/open", "-b", bundle_id],
+                check=False, capture_output=True, text=True, timeout=timeout,
+            )
+            opened = proc.returncode == 0
+        except Exception:
+            pass
+    return {"woke": woke, "opened": opened, "screen_locked": locked}
+
+
+def gate_max_wait_seconds(reason: str) -> float:
+    """Return cancellable wait budget for a given BridgeGate block reason."""
+    if reason == "watchdog_restarting":
+        return 60.0
+    if reason == "daemon_restarting":
+        return 45.0
+    if reason == "daemon_ax_backoff":
+        return 30.0
+    if reason == "post_relaunch_cooldown" or reason.startswith("cold_start_"):
+        return 45.0
+    if reason == "register_in_flight":
+        return 15.0
+    return 20.0
+
+
 def mcp_gate_block_reason(state, now, expect_custom_mcp):
     if not state:
         return None

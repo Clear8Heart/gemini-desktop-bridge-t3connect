@@ -49,4 +49,48 @@ precondition(!isNativeQuestionAnswerSummary("回答了 1 个问题"))
 precondition(!isNativeQuestionAnswerSummary("请修改回答了 1 个问题\n\n输出格式\nXML"))
 precondition(!isNativeQuestionAnswerSummary("请继续\n\n输出格式\nXML"))
 
+// Bound window-title fallback matching (for virtualized/scrolled-off or collapsed sidebar)
+precondition(matchesBoundWindowTitle(
+    expectedID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationTitle: "论文选题与实证方案优化",
+    requestWindowTitle: nil,
+    actualWindowTitle: "Gemini - 论文选题与实证方案优化"
+))
+precondition(matchesBoundWindowTitle(
+    expectedID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationID: "c_4088f92b0dcc824e",
+    requestConversationTitle: nil,
+    requestWindowTitle: "Gemini — 论文选题与实证方案优化",
+    actualWindowTitle: "Gemini - 论文选题与实证方案优化"
+))
+precondition(!matchesBoundWindowTitle(
+    expectedID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationID: "sidebar.conversation.c_other",
+    requestConversationTitle: "论文选题与实证方案优化",
+    requestWindowTitle: nil,
+    actualWindowTitle: "Gemini - 论文选题与实证方案优化"
+))
+precondition(!matchesBoundWindowTitle(
+    expectedID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationTitle: "论文选题与实证方案优化",
+    requestWindowTitle: nil,
+    actualWindowTitle: "Gemini"
+))
+precondition(!matchesBoundWindowTitle(
+    expectedID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationTitle: "新对话",
+    requestWindowTitle: nil,
+    actualWindowTitle: "Gemini - 新对话"
+))
+precondition(!matchesBoundWindowTitle(
+    expectedID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationID: "sidebar.conversation.c_4088f92b0dcc824e",
+    requestConversationTitle: "",
+    requestWindowTitle: nil,
+    actualWindowTitle: "Gemini - 论文选题与实证方案优化"
+))
+
 print("Sidebar status and question summary parsing passed")
