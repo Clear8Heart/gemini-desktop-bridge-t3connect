@@ -426,3 +426,7 @@ do {
     precondition(cache.keyboardAccess(now: 220.0, probe: { kbCalls += 1; return false }) == true)
     precondition(kbCalls == 2)
 }
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: false, configuredCooldown: 30) == 30)
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: false, configuredCooldown: 90) == 90)
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true, configuredCooldown: 30) == 240)
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true, configuredCooldown: 300) == 300)

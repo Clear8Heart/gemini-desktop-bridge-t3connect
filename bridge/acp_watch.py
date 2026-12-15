@@ -423,7 +423,7 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
             continue
         if st.get("running"):
             continue
-        thread = acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
+        thread = st.get("thread_id") or acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
         latest = latest_tasks.get(binding)
         if isinstance(latest, dict) and not latest.get("acp_delivered"):
             task_id = str(latest.get("task_id") or "")

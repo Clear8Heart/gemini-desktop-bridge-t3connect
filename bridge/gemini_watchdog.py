@@ -115,18 +115,19 @@ def trim_maclator_log(max_bytes=MAX_MACLATOR_LOG_BYTES):
             pass
 
 
-def scan_maclator_log_signals(prev_offset=0, log_path=MACLATOR_LOG_PATH, max_read=262144):
-    """Scan newly appended maclator log bytes for AttributeGraph cycles and EMFILE errors."""
+def scan_maclator_log_signals(prev_offset=0, log_path=None, max_read=262144):
+    """Scan newly appended maclator stderr log bytes for AttributeGraph cycles and EMFILE errors."""
+    target = Path(log_path) if log_path is not None else MACLATOR_STDERR_LOG_PATH
     try:
-        if not log_path.is_file():
+        if not target.is_file():
             return 0, 0, 0
-        size = log_path.stat().st_size
+        size = target.stat().st_size
         start = prev_offset if 0 <= prev_offset <= size else 0
         if size - start > max_read:
             start = size - max_read
         if size <= start:
             return 0, 0, size
-        with open(log_path, "rb") as f:
+        with open(target, "rb") as f:
             f.seek(start)
             chunk = f.read(size - start)
         cycles = chunk.count(b"AttributeGraph: cycle detected")
@@ -136,8 +137,8 @@ def scan_maclator_log_signals(prev_offset=0, log_path=MACLATOR_LOG_PATH, max_rea
         return 0, 0, prev_offset
 
 
-def count_new_attribute_graph_cycles(prev_offset=0, log_path=MACLATOR_LOG_PATH, max_read=262144):
-    """Count newly appended SwiftUI AttributeGraph cycle warnings in maclator log."""
+def count_new_attribute_graph_cycles(prev_offset=0, log_path=None, max_read=262144):
+    """Count newly appended SwiftUI AttributeGraph cycle warnings in maclator stderr log."""
     cycles, _, new_offset = scan_maclator_log_signals(prev_offset=prev_offset, log_path=log_path, max_read=max_read)
     return cycles, new_offset
 
@@ -555,13 +556,15 @@ def evaluate_watchdog(
 
     aged = uptime is not None and uptime >= cfg["max_uptime_hours"]
     is_maclator = proc.get("launcher") == "maclator"
-    rss_limit_mb = cfg["rss_rotate_mb"]
-    if (
-        is_maclator
-        and (policy is None or "rss_rotate_mb" not in policy)
-        and not os.environ.get("GEMINI_WATCHDOG_RSS_ROTATE_MB")
-    ):
-        rss_limit_mb = cfg["maclator_rss_rotate_mb"]
+    explicit_rss_override = bool(os.environ.get("GEMINI_WATCHDOG_RSS_ROTATE_MB")) or (
+        policy is not None
+        and "rss_rotate_mb" in policy
+        and (
+            policy["rss_rotate_mb"] != DEFAULT_POLICY["rss_rotate_mb"]
+            or "maclator_rss_rotate_mb" not in policy
+        )
+    )
+    rss_limit_mb = cfg["rss_rotate_mb"] if (not is_maclator or explicit_rss_override) else cfg["maclator_rss_rotate_mb"]
     bloated = uptime is not None and uptime >= cfg["rss_rotate_min_uptime_hours"] and rss_mb >= rss_limit_mb
     fd_bloated = open_fds is not None and int(open_fds) >= int(cfg["fd_rotate_threshold"])
     attr_graph_storm = (

@@ -458,6 +458,17 @@ final class BridgeDaemon {
         return entryStatus == .running
     }
 
+    /// Activity quiet window required before `idle_park` switches away from the active conversation.
+    /// Under maclator, switching away and back costs ~13-14s of AX selection and often stalls
+    /// AXWindows for several seconds, so keep active multi-turn sessions parked-in for 4 minutes.
+    static func idleParkSuppressWindowSeconds(
+        usesNativeLauncher: Bool,
+        configuredCooldown: TimeInterval
+    ) -> TimeInterval {
+        let floor: TimeInterval = usesNativeLauncher ? 240.0 : 30.0
+        return max(floor, configuredCooldown)
+    }
+
     /// Cooperative Allow-scan preemption budget for queries: preserves fast 4s preemption when an
     /// Allow button actually needs the window, while giving maclator background queries 16-22s so
     /// they do not abort mid-selection at 10s.
@@ -2146,7 +2157,11 @@ final class BridgeDaemon {
             if state == "running" {
                 let previousActions = allow.actionCount
                 condition.lock()
-                let suppressIdlePark = (Date().timeIntervalSince1970 - lastActivityTime < 30)
+                let idleParkWindow = Self.idleParkSuppressWindowSeconds(
+                    usesNativeLauncher: usesNativeLauncher,
+                    configuredCooldown: allow.rules.idleParkCooldownSeconds
+                )
+                let suppressIdlePark = (Date().timeIntervalSince1970 - lastActivityTime < idleParkWindow)
                     || !highPriorityQueue.isEmpty || !normalQueue.isEmpty || inFlightUI || inFlightQuery != nil
                 condition.unlock()
                 let snap = autoreleasepool { allow.scanCycle(priority: priorityLock, suppressIdlePark: suppressIdlePark) }

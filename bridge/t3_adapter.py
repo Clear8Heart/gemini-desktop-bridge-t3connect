@@ -14,12 +14,24 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 
 DEFAULT_T3_CLI = Path.home() / ".local/bin/t3"
 THREAD_PREFIX = "thread:provider:acpRegistry:provider-instance:gemini-desktop-bridge:native-thread:"
 BINDING_ID = re.compile(r"gemini-[a-f0-9]{24}")
 HANDOFF_DIFF_BYTES = 128 * 1024
+
+_RESOLVE_CACHE_LOCK = threading.Lock()
+_RESOLVE_CACHE: dict[tuple, tuple[float, str | None, bool]] = {}
+_RESOLVE_HIT_TTL_SECONDS = 300.0
+_RESOLVE_MISS_TTL_SECONDS = 60.0
+_RESOLVE_CACHE_MAX_ENTRIES = 512
+
+
+def reset_resolve_cache():
+    with _RESOLVE_CACHE_LOCK:
+        _RESOLVE_CACHE.clear()
 
 
 def format_t3_thread_history(heading, rows_by_role, budget):
@@ -171,53 +183,107 @@ def resolve_t3_thread_id(
     legacy_thread = THREAD_PREFIX + session
     database = userdata / "statev2.sqlite" if userdata is not None else None
     if database is not None and database.is_file():
+        db_key = str(database.resolve())
+        cache_key = (
+            db_key,
+            session,
+            stored_thread,
+            tuple(candidates or ()),
+            tuple(prefixes or ()),
+            tuple((task_ids or ())[:8]),
+        )
+        now = time.monotonic()
+        with _RESOLVE_CACHE_LOCK:
+            cached = _RESOLVE_CACHE.get(cache_key)
+            if cached is not None:
+                cached_at, cached_tid, is_hit = cached
+                ttl = _RESOLVE_HIT_TTL_SECONDS if is_hit else _RESOLVE_MISS_TTL_SECONDS
+                if (now - cached_at) < ttl:
+                    if is_hit and cached_tid:
+                        if persist and stored_thread != cached_tid and remember_fn is not None:
+                            remember_fn(session, cached_tid)
+                        return cached_tid
+                    return stored_thread or legacy_thread
         try:
             with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
-                for candidate_tid in (stored_thread, legacy_thread):
-                    if not candidate_tid:
-                        continue
-                    row = db.execute(
+                live_gemini_threads = [
+                    r[0]
+                    for r in db.execute(
                         "SELECT thread_id FROM orchestration_v2_projection_threads "
-                        "WHERE thread_id=? AND deleted_at IS NULL AND provider_instance_id='gemini-desktop-bridge'",
-                        (candidate_tid,),
-                    ).fetchone()
-                    if row:
-                        if persist and stored_thread != row[0] and remember_fn is not None:
-                            remember_fn(session, row[0])
-                        return row[0]
-                placeholders = ",".join("?" for _ in candidates)
-                row = db.execute(
-                    f"SELECT a.thread_id FROM orchestration_v2_projection_run_attempts a "
-                    f"JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id "
-                    f"WHERE a.provider='gemini-desktop-bridge' AND t.deleted_at IS NULL "
-                    f"AND json_extract(a.payload_json, '$.nativeThreadId') IN ({placeholders}) "
-                    f"ORDER BY a.rowid DESC LIMIT 1",
-                    candidates,
-                ).fetchone()
-                if not row and prefixes:
-                    like_clause = " OR ".join("json_extract(a.payload_json, '$.nativeThreadId') LIKE ?" for _ in prefixes)
-                    row = db.execute(
-                        f"SELECT a.thread_id FROM orchestration_v2_projection_run_attempts a "
-                        f"JOIN orchestration_v2_projection_threads t ON t.thread_id = a.thread_id "
-                        f"WHERE a.provider='gemini-desktop-bridge' AND t.deleted_at IS NULL "
-                        f"AND ({like_clause}) ORDER BY a.rowid DESC LIMIT 1",
-                        prefixes,
-                    ).fetchone()
-                if not row and task_ids:
-                    t_placeholders = ",".join("?" for _ in task_ids[:8])
-                    row = db.execute(
-                        f"SELECT ti.thread_id FROM orchestration_v2_projection_turn_items ti "
-                        f"JOIN orchestration_v2_projection_threads t ON t.thread_id = ti.thread_id "
-                        f"WHERE t.deleted_at IS NULL AND t.provider_instance_id='gemini-desktop-bridge' "
-                        f"AND ti.type='dynamic_tool' "
-                        f"AND json_extract(ti.payload_json, '$.nativeItemRef.nativeId') IN ({t_placeholders}) "
-                        f"ORDER BY ti.rowid DESC LIMIT 1",
-                        task_ids[:8],
-                    ).fetchone()
+                        "WHERE deleted_at IS NULL AND provider_instance_id='gemini-desktop-bridge'"
+                    ).fetchall()
+                ]
+                live_gemini_set = set(live_gemini_threads)
+                for candidate_tid in (stored_thread, legacy_thread):
+                    if candidate_tid and candidate_tid in live_gemini_set:
+                        with _RESOLVE_CACHE_LOCK:
+                            if len(_RESOLVE_CACHE) >= _RESOLVE_CACHE_MAX_ENTRIES:
+                                _RESOLVE_CACHE.clear()
+                            _RESOLVE_CACHE[cache_key] = (now, candidate_tid, True)
+                        if persist and stored_thread != candidate_tid and remember_fn is not None:
+                            remember_fn(session, candidate_tid)
+                        return candidate_tid
+
+                row = None
+                if live_gemini_threads:
+                    # Scope fallback lookups to live gemini-desktop-bridge threads so SQLite uses
+                    # thread_id indexes instead of full-scanning 1GB+ turn_items / run_attempts.
+                    chunk_size = 400
+                    if candidates:
+                        placeholders = ",".join("?" for _ in candidates)
+                        for i in range(0, len(live_gemini_threads), chunk_size):
+                            chunk = live_gemini_threads[i:i + chunk_size]
+                            t_ph = ",".join("?" for _ in chunk)
+                            hit = db.execute(
+                                f"SELECT thread_id, rowid FROM orchestration_v2_projection_run_attempts "
+                                f"WHERE thread_id IN ({t_ph}) AND provider='gemini-desktop-bridge' "
+                                f"AND json_extract(payload_json, '$.nativeThreadId') IN ({placeholders}) "
+                                f"ORDER BY rowid DESC LIMIT 1",
+                                (*chunk, *candidates),
+                            ).fetchone()
+                            if hit and (row is None or hit[1] > row[1]):
+                                row = hit
+                    if not row and prefixes:
+                        like_clause = " OR ".join("json_extract(payload_json, '$.nativeThreadId') LIKE ?" for _ in prefixes)
+                        for i in range(0, len(live_gemini_threads), chunk_size):
+                            chunk = live_gemini_threads[i:i + chunk_size]
+                            t_ph = ",".join("?" for _ in chunk)
+                            hit = db.execute(
+                                f"SELECT thread_id, rowid FROM orchestration_v2_projection_run_attempts "
+                                f"WHERE thread_id IN ({t_ph}) AND provider='gemini-desktop-bridge' "
+                                f"AND ({like_clause}) ORDER BY rowid DESC LIMIT 1",
+                                (*chunk, *prefixes),
+                            ).fetchone()
+                            if hit and (row is None or hit[1] > row[1]):
+                                row = hit
+                    if not row and task_ids:
+                        t_ids = task_ids[:8]
+                        t_placeholders = ",".join("?" for _ in t_ids)
+                        for i in range(0, len(live_gemini_threads), chunk_size):
+                            chunk = live_gemini_threads[i:i + chunk_size]
+                            th_ph = ",".join("?" for _ in chunk)
+                            hit = db.execute(
+                                f"SELECT thread_id, rowid FROM orchestration_v2_projection_turn_items "
+                                f"WHERE thread_id IN ({th_ph}) AND type='dynamic_tool' "
+                                f"AND json_extract(payload_json, '$.nativeItemRef.nativeId') IN ({t_placeholders}) "
+                                f"ORDER BY rowid DESC LIMIT 1",
+                                (*chunk, *t_ids),
+                            ).fetchone()
+                            if hit and (row is None or hit[1] > row[1]):
+                                row = hit
                 if row:
-                    if persist and stored_thread != row[0] and remember_fn is not None:
-                        remember_fn(session, row[0])
-                    return row[0]
+                    resolved_tid = row[0]
+                    with _RESOLVE_CACHE_LOCK:
+                        if len(_RESOLVE_CACHE) >= _RESOLVE_CACHE_MAX_ENTRIES:
+                            _RESOLVE_CACHE.clear()
+                        _RESOLVE_CACHE[cache_key] = (now, resolved_tid, True)
+                    if persist and stored_thread != resolved_tid and remember_fn is not None:
+                        remember_fn(session, resolved_tid)
+                    return resolved_tid
+                with _RESOLVE_CACHE_LOCK:
+                    if len(_RESOLVE_CACHE) >= _RESOLVE_CACHE_MAX_ENTRIES:
+                        _RESOLVE_CACHE.clear()
+                    _RESOLVE_CACHE[cache_key] = (now, None, False)
         except (OSError, sqlite3.Error):
             pass
     return stored_thread or legacy_thread

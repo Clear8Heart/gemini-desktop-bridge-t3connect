@@ -506,6 +506,106 @@ class Phase2SelfHealingTests(unittest.TestCase):
             self.assertFalse((upd_cur / "update.dmg").exists())
             self.assertTrue((upd_new / "update.dmg").exists())
 
+    def test_watchdog_load_policy_honors_maclator_rss_and_scans_stderr_log(self):
+        idle_ping = {"ax_consecutive_timeouts": 0, "ui_busy": False, "queued": 0}
+        proc_maclator = {
+            "running": True, "pid": 28042, "overloaded": False,
+            "cpu_percent": 5.0, "rss_mb": 1466.1, "uptime_hours": 1.5, "launcher": "maclator",
+        }
+        with mock.patch.dict(os.environ, {"GEMINI_WATCHDOG_MACLATOR_RSS_ROTATE_MB": "1800", "GEMINI_WATCHDOG_RSS_MIN_UPTIME_HOURS": "1.0"}, clear=False):
+            os.environ.pop("GEMINI_WATCHDOG_RSS_ROTATE_MB", None)
+            pol = gemini_watchdog.load_policy()
+            d_ok = gemini_watchdog.evaluate_watchdog(proc_maclator, idle_ping, 0, False, 300.0, {}, now=5000.0, policy=pol)
+            self.assertEqual(d_ok["action"], "noop")
+            self.assertEqual(d_ok["reason"], "healthy")
+
+            d_high = gemini_watchdog.evaluate_watchdog(
+                dict(proc_maclator, rss_mb=1850.0), idle_ping, 0, False, 300.0, {}, now=5000.0, policy=pol,
+            )
+            self.assertEqual(d_high["action"], "restart")
+            self.assertEqual(d_high["reason"], "idle_rotation_memory")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout_log = Path(tmp) / "maclator-gemini.log"
+            stderr_log = Path(tmp) / "maclator-gemini.stderr.log"
+            stdout_log.write_text("clean stdout\n", encoding="utf-8")
+            stderr_log.write_text(
+                "=== AttributeGraph: cycle detected through attribute 1 ===\n"
+                "=== AttributeGraph: cycle detected through attribute 2 ===\n"
+                "Too many open files\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(gemini_watchdog, "MACLATOR_LOG_PATH", stdout_log), \
+                 mock.patch.object(gemini_watchdog, "MACLATOR_STDERR_LOG_PATH", stderr_log):
+                cycles, emfile, offset = gemini_watchdog.scan_maclator_log_signals(0)
+            self.assertEqual(cycles, 2)
+            self.assertEqual(emfile, 1)
+            self.assertGreater(offset, 0)
+
+    def test_t3_adapter_resolve_thread_id_uses_indexed_gemini_threads_and_ttl_cache(self):
+        import sqlite3
+        import t3_adapter
+
+        t3_adapter.reset_resolve_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            userdata = Path(tmp)
+            db_path = userdata / "statev2.sqlite"
+            con = sqlite3.connect(str(db_path))
+            con.execute(
+                "CREATE TABLE orchestration_v2_projection_threads "
+                "(thread_id TEXT PRIMARY KEY, provider_instance_id TEXT, deleted_at TEXT)"
+            )
+            con.execute(
+                "CREATE TABLE orchestration_v2_projection_run_attempts "
+                "(thread_id TEXT, provider TEXT, payload_json TEXT)"
+            )
+            con.execute(
+                "CREATE TABLE orchestration_v2_projection_turn_items "
+                "(thread_id TEXT, type TEXT, payload_json TEXT)"
+            )
+            con.execute(
+                "INSERT INTO orchestration_v2_projection_threads VALUES "
+                "('t-gem-1', 'gemini-desktop-bridge', NULL), ('t-other', 'codex', NULL)"
+            )
+            con.execute(
+                "INSERT INTO orchestration_v2_projection_turn_items VALUES "
+                "('t-gem-1', 'dynamic_tool', '{\"nativeItemRef\":{\"nativeId\":\"acp-hit-1\"}}'), "
+                "('t-other', 'dynamic_tool', '{\"nativeItemRef\":{\"nativeId\":\"acp-other\"}}')"
+            )
+            con.commit()
+            con.close()
+
+            binding = "gemini-111111111111111111111111"
+            remembered = []
+
+            def collect_hit(_s):
+                return (None, ["c_nomatch"], [], ["acp-hit-1"])
+
+            tid = t3_adapter.resolve_t3_thread_id(
+                binding, persist=True, userdata=userdata,
+                collect_candidates_fn=collect_hit,
+                remember_fn=lambda s, t: remembered.append((s, t)),
+            )
+            self.assertEqual(tid, "t-gem-1")
+            self.assertEqual(remembered, [(binding, "t-gem-1")])
+
+            # Miss is cached in-process so repeated watch-daemon polls do not re-open SQLite
+            binding_miss = "gemini-222222222222222222222222"
+
+            def collect_miss(_s):
+                return (None, ["c_none"], [], ["acp-missing"])
+
+            with mock.patch.object(t3_adapter.sqlite3, "connect", wraps=sqlite3.connect) as conn_spy:
+                r1 = t3_adapter.resolve_t3_thread_id(
+                    binding_miss, persist=False, userdata=userdata, collect_candidates_fn=collect_miss,
+                )
+                r2 = t3_adapter.resolve_t3_thread_id(
+                    binding_miss, persist=False, userdata=userdata, collect_candidates_fn=collect_miss,
+                )
+            self.assertEqual(r1, t3_adapter.THREAD_PREFIX + binding_miss)
+            self.assertEqual(r2, r1)
+            self.assertEqual(conn_spy.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
