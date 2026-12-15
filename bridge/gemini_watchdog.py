@@ -364,16 +364,25 @@ def evaluate_watchdog(
         next_state["consecutive_fd_critical"] = 0
 
     health_status = (daemon_health or {}).get("status")
+    last_action_status = str((daemon_ping or {}).get("last_action_status") or "")
+    last_action_ms = int((daemon_ping or {}).get("last_action_ms") or 0)
+    ax_backoff_s = float((daemon_ping or {}).get("ax_backoff_s") or 0.0)
+    stalled_statuses = {"helper_busy", "sidebar_waiting", "helper_timeout", "ui_deadline"}
+
     is_unresponsive = health_status == "app_unresponsive"
     if is_unresponsive:
         next_state["consecutive_unresponsive"] = int(next_state.get("consecutive_unresponsive", 0)) + 1
+    elif bool(proc.get("overloaded")) and (
+        last_action_status in stalled_statuses or ax_backoff_s > 0.0 or ax_timeouts > 0
+    ):
+        # A single lucky probe during a sustained overloaded/UI-deadline storm should decay,
+        # not wipe the unresponsive counter back to 0.
+        next_state["consecutive_unresponsive"] = max(0, int(next_state.get("consecutive_unresponsive", 0)) - 1)
     else:
         next_state["consecutive_unresponsive"] = 0
 
-    last_action_status = str((daemon_ping or {}).get("last_action_status") or "")
-    last_action_ms = int((daemon_ping or {}).get("last_action_ms") or 0)
     is_stalled_busy = bool(proc.get("overloaded")) and (
-        (last_action_status in {"helper_busy", "sidebar_waiting", "helper_timeout"}
+        (last_action_status in stalled_statuses
          and last_action_ms >= int(cfg["stalled_busy_action_ms"]))
         or ax_timeouts >= 2
     )
@@ -393,7 +402,6 @@ def evaluate_watchdog(
         next_state["consecutive_emergency_restarts"] = 0
         consec_emerg = 0
 
-    ax_backoff_s = float((daemon_ping or {}).get("ax_backoff_s") or 0.0)
     is_maclator = str(proc.get("launcher") or "native") == "maclator"
     protected_window = ax_backoff_s > 0.0 or (is_maclator and active_task_count > 0)
 
@@ -474,13 +482,17 @@ def evaluate_watchdog(
 
     # Trigger B3: sustained app_unresponsive from BridgeDaemon health probe
     if next_state["consecutive_unresponsive"] >= int(cfg["unresponsive_consecutive_ticks"]):
+        sustained_unresponsive_override = (
+            bool(proc.get("overloaded"))
+            and next_state["consecutive_unresponsive"] >= hard_freeze_override_ticks
+        )
         return _emergency_restart(
             "emergency_unresponsive",
             (
                 f"health={health_status} fds={open_fds} "
                 f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB uptime={proc.get('uptime_hours')}h"
             ),
-            allow_in_protected=sustained_hard_deadlock,
+            allow_in_protected=(sustained_hard_deadlock or sustained_unresponsive_override),
         )
 
     # Trigger B4: overloaded Gemini/maclator stuck in stalled busy loop

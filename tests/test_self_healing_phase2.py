@@ -267,6 +267,59 @@ class Phase2SelfHealingTests(unittest.TestCase):
         self.assertLess(0, maintain_idx)
         self.assertEqual(calls[-1][:2], ["/bin/launchctl", "bootstrap"])
 
+    def test_watchdog_breaks_deadlock_on_overloaded_unresponsive_and_ui_deadline(self):
+        maclator_wedged = {
+            "running": True, "pid": 36902, "launcher": "maclator",
+            "cpu_percent": 103.5, "rss_mb": 940.0, "uptime_hours": 1.4, "overloaded": True,
+        }
+        # 1) ui_deadline counts as stalled_busy and breaks protected_window at hard_freeze_override_ticks
+        deadline_ping = {
+            "ui_busy": True, "queued": 2, "ax_consecutive_timeouts": 0, "ax_backoff_s": 0.0,
+            "last_action_status": "ui_deadline", "last_action_ms": 12974,
+        }
+        state = {}
+        for tick in range(4):
+            res = gemini_watchdog.evaluate_watchdog(
+                maclator_wedged, deadline_ping, 3, False, None, state, 60000 + tick * 60,
+                daemon_health={"status": "ready"},
+            )
+            state = res["state"]
+            if tick >= 2:
+                self.assertEqual(res["action"], "defer")
+                self.assertEqual(res["reason"], "active_task_or_ax_backoff")
+        res5 = gemini_watchdog.evaluate_watchdog(
+            maclator_wedged, deadline_ping, 3, False, None, state, 60000 + 4 * 60,
+            daemon_health={"status": "ready"},
+        )
+        self.assertEqual(res5["action"], "restart")
+        self.assertEqual(res5["reason"], "emergency_stalled_ui")
+
+        # 2) Single lucky 'ready' probe during overloaded ui_deadline storm decays unresponsive by 1, not 0,
+        #    and sustained overloaded app_unresponsive breaks protected_window even when consecutive_freeze == 0.
+        unresp = {"status": "app_unresponsive"}
+        ready = {"status": "ready"}
+        mild_ping = {
+            "ui_busy": True, "queued": 1, "ax_consecutive_timeouts": 0, "ax_backoff_s": 0.0,
+            "last_action_status": "ui_deadline", "last_action_ms": 4000,  # below stalled_busy_action_ms
+        }
+        st = {}
+        for tick in range(3):
+            r = gemini_watchdog.evaluate_watchdog(maclator_wedged, mild_ping, 3, False, None, st, 70000 + tick * 60, daemon_health=unresp)
+            st = r["state"]
+        self.assertEqual(st["consecutive_unresponsive"], 3)
+        # Lucky single ready probe during overloaded ui_deadline storm decays 3 -> 2
+        r_lucky = gemini_watchdog.evaluate_watchdog(maclator_wedged, mild_ping, 3, False, None, st, 70180, daemon_health=ready)
+        self.assertEqual(r_lucky["state"]["consecutive_unresponsive"], 2)
+        st = r_lucky["state"]
+        # 3 more unresponsive ticks reach 5 -> breaks protected_window via emergency_unresponsive
+        for i in range(2):
+            r = gemini_watchdog.evaluate_watchdog(maclator_wedged, mild_ping, 3, False, None, st, 70240 + i * 60, daemon_health=unresp)
+            st = r["state"]
+            self.assertEqual(r["action"], "defer")
+        r_break = gemini_watchdog.evaluate_watchdog(maclator_wedged, mild_ping, 3, False, None, st, 70360, daemon_health=unresp)
+        self.assertEqual(r_break["action"], "restart")
+        self.assertEqual(r_break["reason"], "emergency_unresponsive")
+
 
 if __name__ == "__main__":
     unittest.main()
