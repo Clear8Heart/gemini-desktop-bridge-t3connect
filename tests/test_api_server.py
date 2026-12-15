@@ -329,3 +329,42 @@ class BridgeProtocolTest(unittest.TestCase):
                 bridge_server.SUPPORT = orig_support
                 if orig_db is not None:
                     bridge_server.DB = orig_db
+
+    def test_bind_http_server_retries_on_eaddrnotavail(self):
+        import errno as _errno
+
+        attempts = {"n": 0}
+        sentinel = object()
+
+        def fake_server_cls(addr, handler):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise OSError(_errno.EADDRNOTAVAIL, "Can't assign requested address")
+            return sentinel
+
+        stop_ev = threading.Event()
+        srv = api_server._bind_http_server(
+            "100.64.0.1",
+            8765,
+            api_server.GeminiApiHandler,
+            stop_ev,
+            server_cls=fake_server_cls,
+            initial_delay=0.01,
+            max_delay=0.02,
+        )
+        self.assertIs(srv, sentinel)
+        self.assertEqual(attempts["n"], 3)
+
+        # Stops cleanly when stop_event is already set
+        stop_ev.set()
+        self.assertIsNone(
+            api_server._bind_http_server(
+                "100.64.0.1",
+                8765,
+                api_server.GeminiApiHandler,
+                stop_ev,
+                server_cls=fake_server_cls,
+                initial_delay=0.01,
+                max_delay=0.02,
+            )
+        )

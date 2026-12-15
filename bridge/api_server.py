@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import errno
 import hmac
 import json
 import os
@@ -899,6 +900,41 @@ class GeminiApiHandler(BaseHTTPRequestHandler):
                 }, timeout=5.0)
 
 
+def _bind_http_server(
+    host: str,
+    port: int,
+    handler_cls: type[BaseHTTPRequestHandler],
+    stop_event: threading.Event,
+    *,
+    server_cls=ThreadingHTTPServer,
+    initial_delay: float = 1.0,
+    max_delay: float = 15.0,
+) -> ThreadingHTTPServer | None:
+    """Bind ThreadingHTTPServer, waiting with exponential backoff when a specific IP is not yet assigned (Errno 49)."""
+    server_cls.allow_reuse_address = True
+    delay = max(0.05, float(initial_delay))
+    warned = False
+    while not stop_event.is_set():
+        try:
+            srv = server_cls((host, port), handler_cls)
+            if warned:
+                print(f"gemini-api-server bound to {host}:{port} after waiting for interface", flush=True)
+            return srv
+        except OSError as exc:
+            if exc.errno != errno.EADDRNOTAVAIL:
+                raise
+            if not warned:
+                print(
+                    f"gemini-api-server waiting for address {host}:{port} ({exc}); retrying with backoff",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                warned = True
+            stop_event.wait(delay)
+            delay = min(float(max_delay), delay * 2.0)
+    return None
+
+
 def run_server(host: str, port: int, sock_path: Path, key_file: Path, sessions_file: Path) -> None:
     keys = load_or_create_keys(key_file)
     state = ApiState(
@@ -912,14 +948,21 @@ def run_server(host: str, port: int, sock_path: Path, key_file: Path, sessions_f
         pass
 
     BoundHandler.state = state
-    ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((host, port), BoundHandler)
+    stop_event = threading.Event()
+    server_box: list[ThreadingHTTPServer] = []
 
     def _shutdown(signum, _frame):
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        stop_event.set()
+        if server_box:
+            threading.Thread(target=server_box[0].shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+
+    server = _bind_http_server(host, port, BoundHandler, stop_event)
+    if server is None:
+        return
+    server_box.append(server)
 
     print(
         f"gemini-api-server listening on http://{host}:{port} "

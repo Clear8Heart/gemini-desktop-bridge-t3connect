@@ -472,7 +472,7 @@ extension Gemini {
         )
         if !recovering, request.action == "query", request.mode == "task", let taskMarker = request.marker {
             let recoveryPrefix = String(taskMarker.dropLast()) + " recovery "
-            for index in rows.indices.reversed() {
+            for index in rows.indices.suffix(12).reversed() {
                 try yieldToSubmission()
                 guard Date().timeIntervalSince1970 < deadline else { return waiting }
                 guard let heading = headingForRow(index),
@@ -490,8 +490,8 @@ extension Gemini {
         if promptIndex != nil {
             indices = []
         } else if fromTail {
-            if request.recoverUniquePrompt != true && rows.count > 24 {
-                indices = Array(rows.indices.suffix(24).reversed())
+            if request.recoverUniquePrompt != true && rows.count > 16 {
+                indices = Array(rows.indices.suffix(16).reversed())
             } else {
                 indices = Array(rows.indices.reversed())
             }
