@@ -4,7 +4,7 @@
 // invocations on start_process / interact_with_process / read_file(isUrl), returning a
 // ready-to-use `task` call template to the agent.
 
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -441,25 +441,188 @@ function sha256File(filePath) {
   return hash.digest('hex')
 }
 
+const EXIT_PIPE_DRAIN_GRACE_MS = 250
+
+function killProcessTree(child, signal = 'SIGTERM') {
+  if (!child || !child.pid) return
+  try {
+    if (!IS_WIN) {
+      process.kill(-child.pid, signal)
+      return
+    }
+  } catch {
+    // Fall back to direct child kill when process group already exited.
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // Already exited.
+  }
+}
+
 function execFileAsync(command, args, options) {
+  const timeoutMs = Math.max(0, Number(options?.timeout || 0))
+  const maxBuffer = Math.max(64 * 1024, Number(options?.maxBuffer || 4 * 1024 * 1024))
+  const externalSignal = options?.signal || null
+
   return new Promise((resolvePromise, rejectPromise) => {
-    execFile(command, args, options, (error, stdout, stderr) => {
-      if (!error) {
-        return resolvePromise({ code: 0, stdout: String(stdout || ''), stderr: String(stderr || '') })
+    if (externalSignal?.aborted) {
+      return rejectPromise(new TaskRefused('客户端连接已中断，任务已取消'))
+    }
+    let settled = false
+    let timedOut = false
+    let aborted = false
+    let killEscalationTimer = null
+    let timeoutTimer = null
+    let exitDrainTimer = null
+    let stdoutBytes = 0
+    let stderrBytes = 0
+    let stdoutTruncated = false
+    let stderrTruncated = false
+    const stdoutChunks = []
+    const stderrChunks = []
+
+    const child = spawn(command, args, {
+      cwd: options?.cwd,
+      env: options?.env,
+      detached: !IS_WIN,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: options?.windowsHide !== false,
+    })
+
+    const cleanupTimers = () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      if (killEscalationTimer) clearTimeout(killEscalationTimer)
+      if (exitDrainTimer) clearTimeout(exitDrainTimer)
+      timeoutTimer = null
+      killEscalationTimer = null
+      exitDrainTimer = null
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onAbort)
       }
-      if (error.code === 'ENOENT') {
-        return rejectPromise(new TaskRefused(`任务依赖的可执行文件不存在: ${command}`))
+    }
+
+    const terminateTree = () => {
+      killProcessTree(child, 'SIGTERM')
+      if (!killEscalationTimer) {
+        killEscalationTimer = setTimeout(() => {
+          killProcessTree(child, 'SIGKILL')
+        }, 1500)
+        killEscalationTimer.unref()
       }
-      if (error.killed && (error.signal === 'SIGTERM' || error.signal === 'SIGKILL')) {
-        return rejectPromise(new TaskRefused(`任务超时（${Math.round((options.timeout || 0) / 1000)}s）`))
+    }
+
+    const finish = (err, exitCode) => {
+      if (settled) return
+      settled = true
+      cleanupTimers()
+      if (err) {
+        return rejectPromise(err)
       }
-      const exitCode = typeof error.code === 'number' ? error.code : 1
-      return resolvePromise({ code: exitCode, stdout: String(stdout || ''), stderr: String(stderr || '') })
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8')
+        + (stdoutTruncated ? '\n...[stdout 超过缓冲区上限已截断]' : '')
+      const stderr = Buffer.concat(stderrChunks).toString('utf8')
+        + (stderrTruncated ? '\n...[stderr 超过缓冲区上限已截断]' : '')
+      return resolvePromise({ code: typeof exitCode === 'number' ? exitCode : 1, stdout, stderr })
+    }
+
+    const onAbort = () => {
+      if (settled) return
+      aborted = true
+      terminateTree()
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      finish(new TaskRefused('客户端连接已中断，任务已取消'))
+    }
+
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onAbort()
+        return
+      }
+      externalSignal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        if (settled) return
+        timedOut = true
+        terminateTree()
+        setTimeout(() => {
+          if (!settled) {
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+            finish(new TaskRefused(`任务超时（${Math.round(timeoutMs / 1000)}s）`))
+          }
+        }, 300).unref()
+      }, timeoutMs)
+      timeoutTimer.unref()
+    }
+
+    child.stdout?.on('data', chunk => {
+      if (stdoutTruncated) return
+      if (stdoutBytes + chunk.length > maxBuffer) {
+        const keep = Math.max(0, maxBuffer - stdoutBytes)
+        if (keep > 0) stdoutChunks.push(chunk.subarray(0, keep))
+        stdoutBytes = maxBuffer
+        stdoutTruncated = true
+        return
+      }
+      stdoutChunks.push(chunk)
+      stdoutBytes += chunk.length
+    })
+
+    child.stderr?.on('data', chunk => {
+      if (stderrTruncated) return
+      if (stderrBytes + chunk.length > maxBuffer) {
+        const keep = Math.max(0, maxBuffer - stderrBytes)
+        if (keep > 0) stderrChunks.push(chunk.subarray(0, keep))
+        stderrBytes = maxBuffer
+        stderrTruncated = true
+        return
+      }
+      stderrChunks.push(chunk)
+      stderrBytes += chunk.length
+    })
+
+    child.on('error', error => {
+      if (error?.code === 'ENOENT') {
+        return finish(new TaskRefused(`任务依赖的可执行文件不存在: ${command}`))
+      }
+      return finish(error)
+    })
+
+    // Protect against detached background grandchildren keeping stdout/stderr FDs open
+    // after the main shell has already exited (which would otherwise hang MCP until timeout).
+    child.on('exit', code => {
+      if (settled) return
+      if (timedOut) {
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        return finish(new TaskRefused(`任务超时（${Math.round(timeoutMs / 1000)}s）`))
+      }
+      if (aborted) return
+      exitDrainTimer = setTimeout(() => {
+        if (settled) return
+        child.stdout?.destroy()
+        child.stderr?.destroy()
+        finish(null, code ?? 0)
+      }, EXIT_PIPE_DRAIN_GRACE_MS)
+      exitDrainTimer.unref()
+    })
+
+    child.on('close', code => {
+      if (settled) return
+      if (timedOut) {
+        return finish(new TaskRefused(`任务超时（${Math.round(timeoutMs / 1000)}s）`))
+      }
+      if (aborted) return
+      finish(null, code ?? 0)
     })
   })
 }
 
-export async function runTask(taskId, given, { env = process.env, cwd = null, registryPath = null } = {}) {
+export async function runTask(taskId, given, { env = process.env, cwd = null, registryPath = null, signal = null } = {}) {
   const reg = loadRegistry(registryPath)
   const spec = reg.tasks?.[taskId]
   if (!spec || typeof spec !== 'object') {
@@ -509,6 +672,7 @@ export async function runTask(taskId, given, { env = process.env, cwd = null, re
     timeout: timeoutSec * 1000,
     maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
+    signal,
   })
 
   const payload = { ok: code === 0, task: taskId, exit: code }

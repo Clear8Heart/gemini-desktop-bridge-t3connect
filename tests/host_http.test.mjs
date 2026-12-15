@@ -194,6 +194,15 @@ test('host.mjs: loads host-config.json (port, tokenFile, mirrorEndpointDirs) and
 
     const health = await rawRequest(freePort, 'GET', '/health')
     assert.equal(health.status, 200)
+    assert.match(String(health.headers['keep-alive'] || ''), /timeout=65/)
+    const healthJson = JSON.parse(health.data)
+    assert.equal(healthJson.ok, true)
+    assert.equal(typeof healthJson.pid, 'number')
+    assert.equal(typeof healthJson.inflightCalls, 'number')
+    assert.equal(typeof healthJson.bridge?.commanderConnected, 'boolean')
+
+    const healthz = await rawRequest(freePort, 'GET', '/healthz')
+    assert.equal(healthz.status, 200)
 
     // Explicit env GTB_PORT=0 overrides host-config.json port
     const altDir = join(dir, 'alt')

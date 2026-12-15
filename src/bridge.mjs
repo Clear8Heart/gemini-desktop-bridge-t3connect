@@ -226,6 +226,51 @@ export function loadShellEnv() {
 let client = null
 let connecting = null
 let closed = false
+let reconnectCount = 0
+let lastConnectedAt = null
+let lastBridgeError = null
+
+const IDEMPOTENT_COMMANDER_TOOLS = new Set([
+  'read_file',
+  'read_multiple_files',
+  'list_directory',
+  'get_file_info',
+  'start_search',
+  'get_more_search_results',
+  'get_config',
+  'list_sessions',
+  'list_processes',
+  'read_process_output',
+  'get_usage_stats',
+  'get_recent_tool_calls',
+])
+
+function isTransportBrokenError(error) {
+  const code = String(error?.code || '')
+  const msg = String(error?.message || error || '')
+  if (code === 'EPIPE' || code === 'ECONNRESET' || code === 'ERR_STREAM_DESTROYED' || code === -32000) {
+    return true
+  }
+  return /\b(?:not connected|connection closed|transport(?:\s+is)?\s+closed|broken pipe|epipe|econnreset|eof)\b/i.test(msg)
+}
+
+async function resetClient(target = null) {
+  const current = target || client
+  if (!current) return
+  if (client === current) client = null
+  await current.close().catch(() => {})
+}
+
+export function getBridgeHealth() {
+  return {
+    commanderConnected: Boolean(client),
+    connecting: Boolean(connecting),
+    closed,
+    reconnectCount,
+    lastConnectedAt,
+    lastError: lastBridgeError,
+  }
+}
 
 async function connect() {
   if (closed) throw new Error('bridge closed')
@@ -242,12 +287,28 @@ async function connect() {
     stderr: 'inherit',
   })
   const next = new Client({ name: 'gemini-terminal-bridge', version: '1.1.0' })
-  transport.onclose = () => { if (client === next) client = null }
+  const dropIfCurrent = reason => {
+    if (reason) lastBridgeError = String(reason?.message || reason).slice(0, 200)
+    if (client === next) client = null
+  }
+  transport.onclose = () => dropIfCurrent(null)
+  transport.onerror = err => {
+    console.error(`[gemini-terminal-bridge] desktop-commander transport error: ${err?.message || err}`)
+    dropIfCurrent(err)
+  }
+  next.onclose = () => dropIfCurrent(null)
+  next.onerror = err => {
+    console.error(`[gemini-terminal-bridge] desktop-commander client error: ${err?.message || err}`)
+    dropIfCurrent(err)
+  }
   await next.connect(transport)
   if (closed) {
     await next.close().catch(() => {})
     throw new Error('bridge closed')
   }
+  if (lastConnectedAt !== null) reconnectCount += 1
+  lastConnectedAt = Date.now()
+  lastBridgeError = null
   client = next
   console.error('[gemini-terminal-bridge] desktop-commander started')
   return next
@@ -259,15 +320,45 @@ async function getClient() {
   return connecting
 }
 
+async function listToolsWithRecovery(params) {
+  const first = await getClient()
+  try {
+    return await first.listTools(params)
+  } catch (error) {
+    if (!isTransportBrokenError(error) || closed) throw error
+    lastBridgeError = String(error?.message || error).slice(0, 200)
+    console.error(`[gemini-terminal-bridge] listTools transport broken (${lastBridgeError}); reconnecting`)
+    await resetClient(first)
+    return await (await getClient()).listTools(params)
+  }
+}
+
+async function callCommanderWithRecovery(params) {
+  const toolName = String(params?.name || '')
+  const first = await getClient()
+  try {
+    return await first.callTool(params, undefined, { timeout: 10 * 60 * 1000 })
+  } catch (error) {
+    if (!isTransportBrokenError(error) || closed) throw error
+    lastBridgeError = String(error?.message || error).slice(0, 200)
+    console.error(`[gemini-terminal-bridge] callTool(${toolName}) transport broken (${lastBridgeError}); resetting child`)
+    await resetClient(first)
+    if (IDEMPOTENT_COMMANDER_TOOLS.has(toolName)) {
+      return await (await getClient()).callTool(params, undefined, { timeout: 10 * 60 * 1000 })
+    }
+    throw error
+  }
+}
+
 // Per-request MCP server that forwards tool listing and calls to the long-lived child,
 // exposes the bundled `task` tool directly, and intercepts high-risk commands with a `task` template.
-export function createBridgeServer() {
+export function createBridgeServer({ signal = null } = {}) {
   const server = new Server(
     { name: 'desktop-commander', version: '1.1.0' },
     { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS },
   )
   server.setRequestHandler(ListToolsRequestSchema, async request => {
-    const result = await (await getClient()).listTools(request.params)
+    const result = await listToolsWithRecovery(request.params)
     return appendEgoBridgeTools(appendT3BridgeTools(appendTaskTool(result)))
   })
   server.setRequestHandler(CallToolRequestSchema, async request => {
@@ -299,7 +390,7 @@ export function createBridgeServer() {
         response = await handleEgoBridgeToolCall(params.name, params.arguments, { env })
       } else if (params.name === 'task') {
         const env = await loadShellEnv()
-        response = await handleTaskToolCall(params.arguments, { env })
+        response = await handleTaskToolCall(params.arguments, { env, signal })
       } else if (params.name === 'start_process') {
         const fallbackEgo = parseStartProcessEgoCommand(params.arguments?.command)
         if (fallbackEgo) {
@@ -322,14 +413,14 @@ export function createBridgeServer() {
               }
             } else {
               const env = await loadShellEnv()
-              response = await handleTaskToolCall(fallbackTask.args, { env })
+              response = await handleTaskToolCall(fallbackTask.args, { env, signal })
             }
           }
         }
       }
       if (!response) {
         const blocked = interceptToolCall(params.name, params.arguments)
-        response = blocked || await (await getClient()).callTool(params, undefined, { timeout: 10 * 60 * 1000 })
+        response = blocked || await callCommanderWithRecovery(params)
       }
       void recordToolEvent({
         phase: 'end',

@@ -7,7 +7,7 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { closeBridge, createBridgeServer, loadShellEnv, warmBridge } from './bridge.mjs'
+import { closeBridge, createBridgeServer, getBridgeHealth, loadShellEnv, warmBridge } from './bridge.mjs'
 import { createEgoMcpServer } from './ego_mcp_bridge.mjs'
 import { createT3McpServer } from './t3_mcp_bridge.mjs'
 
@@ -121,6 +121,9 @@ async function readBody(request) {
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined
 }
 
+const startedAtMs = Date.now()
+let inflightCalls = 0
+
 const http = createServer(async (request, response) => {
   let pathname
   try {
@@ -128,8 +131,16 @@ const http = createServer(async (request, response) => {
   } catch {
     return void response.writeHead(400).end()
   }
-  if (pathname === '/health') {
-    response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"ok":true,"routes":["/mcp/terminal","/mcp/t3","/mcp/ego"]}')
+  if (pathname === '/health' || pathname === '/healthz') {
+    const body = JSON.stringify({
+      ok: true,
+      pid: process.pid,
+      uptimeSec: Math.round((Date.now() - startedAtMs) / 1000),
+      inflightCalls,
+      routes: ['/mcp/terminal', '/mcp/t3', '/mcp/ego'],
+      bridge: getBridgeHealth(),
+    })
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(body)
     return
   }
   let route = null
@@ -169,13 +180,27 @@ const http = createServer(async (request, response) => {
 
   // Stateless HTTP wrapper around the long-lived Desktop Commander child,
   // the dynamic T3 Code MCP bridge, or the multi-host Ego Lite MCP bridge.
+  const abortController = new AbortController()
   const server = route === 't3'
     ? createT3McpServer()
     : route === 'ego'
       ? createEgoMcpServer({ envProvider: loadShellEnv })
-      : createBridgeServer()
+      : createBridgeServer({ signal: abortController.signal })
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
-  response.on('close', () => { transport.close(); server.close() })
+  inflightCalls += 1
+  let cleanedUp = false
+  const cleanup = () => {
+    if (cleanedUp) return
+    cleanedUp = true
+    inflightCalls = Math.max(0, inflightCalls - 1)
+    if (!response.writableEnded) {
+      abortController.abort(new Error('HTTP client disconnected'))
+    }
+    transport.close()
+    server.close()
+  }
+  response.on('close', cleanup)
+  response.on('finish', cleanup)
   try {
     await server.connect(transport)
     await transport.handleRequest(request, response, await readBody(request))
@@ -184,9 +209,17 @@ const http = createServer(async (request, response) => {
       response.writeHead(400, { 'Content-Type': 'application/json' })
       response.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: error.message }, id: null }))
     }
+  } finally {
+    if (response.writableEnded) cleanup()
   }
 })
 http.requestTimeout = 16 * 60 * 1000 // allow long terminal commands and tasks (max 900s)
+http.keepAliveTimeout = 65 * 1000 // stay above URLSession / HTTP/1.1 client idle pool reuse window
+http.headersTimeout = 70 * 1000
+http.on('connection', socket => {
+  socket.setKeepAlive(true, 15_000)
+  socket.setNoDelay(true)
+})
 
 await new Promise((resolve, reject) => {
   http.once('error', reject)

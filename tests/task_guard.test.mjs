@@ -219,4 +219,31 @@ describe('parseStartProcessTaskCommand (old-session fallback)', () => {
     assert.ok(res?.isError)
     assert.match(res.content[0].text, /gtb-task \{"task":"sh\.exec"/)
   })
+
+  it('does not hang when a shell command spawns a background grandchild inheriting stdio', async () => {
+    if (process.platform === 'win32') return
+    const cmd = 'sleep 6 & echo bg_started'
+    const b64 = Buffer.from(cmd, 'utf8').toString('base64')
+    const t0 = Date.now()
+    const res = await handleTaskToolCall({ task: 'sh.exec', body: b64, timeout: 10 })
+    const elapsed = Date.now() - t0
+    assert.equal(res.isError, undefined)
+    const parsed = JSON.parse(res.content[0].text)
+    assert.equal(parsed.ok, true)
+    assert.match(parsed.out, /bg_started/)
+    assert.ok(elapsed < 2500, `expected fast return after shell exit, took ${elapsed}ms`)
+  })
+
+  it('aborts running sh.exec promptly when AbortSignal fires', async () => {
+    if (process.platform === 'win32') return
+    const controller = new AbortController()
+    const b64 = Buffer.from('sleep 30', 'utf8').toString('base64')
+    const t0 = Date.now()
+    setTimeout(() => controller.abort(new Error('client closed')), 150)
+    const res = await handleTaskToolCall({ task: 'sh.exec', body: b64, timeout: 30 }, { signal: controller.signal })
+    const elapsed = Date.now() - t0
+    assert.equal(res.isError, true)
+    assert.match(res.content[0].text, /客户端连接已中断/)
+    assert.ok(elapsed < 2500, `expected prompt abort, took ${elapsed}ms`)
+  })
 })
