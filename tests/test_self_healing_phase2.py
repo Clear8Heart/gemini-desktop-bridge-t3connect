@@ -330,6 +330,67 @@ class Phase2SelfHealingTests(unittest.TestCase):
         self.assertEqual(r_shadow["action"], "restart")
         self.assertEqual(r_shadow["reason"], "emergency_freeze")
 
+    def test_maintain_offline_chat_store_vacuums_bloated_db_with_cadence_and_disk_guard(self):
+        import sqlite3
+        from collections import namedtuple
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Gemini"
+            user_dir = root / "user1"
+            user_dir.mkdir(parents=True)
+            db_path = user_dir / "ChatInfo2.store"
+            stamp_path = Path(tmp) / "watchdog-vacuum.json"
+            logs = []
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("CREATE TABLE blob_t (id INTEGER PRIMARY KEY, payload BLOB);")
+            payload = b"x" * 65536
+            conn.executemany("INSERT INTO blob_t (payload) VALUES (?);", [(payload,) for _ in range(30)])
+            conn.commit()
+            conn.execute("DELETE FROM blob_t WHERE id > 1;")
+            conn.commit()
+            conn.close()
+
+            bloated_size = db_path.stat().st_size
+            self.assertGreater(bloated_size, 500_000)
+
+            # 1) Low disk space skips VACUUM safely.
+            with mock.patch.object(gemini_watchdog, "log_line", side_effect=logs.append), \
+                 mock.patch.object(gemini_watchdog.shutil, "disk_usage", return_value=DiskUsage(10**9, 10**9 - 1000, 1000)):
+                gemini_watchdog.maintain_offline_chat_store(
+                    min_wal_bytes=10**9, cache_root=root,
+                    policy={"vacuum_min_mb": 0.1, "vacuum_interval_days": 7.0},
+                    now=1_000_000.0, stamp_path=stamp_path,
+                )
+            self.assertTrue(any("SQLITE_VACUUM_SKIP" in l and "low_disk_space" in l for l in logs))
+            self.assertFalse(stamp_path.exists())
+
+            # 2) Sufficient free space runs VACUUM, shrinks DB, and writes timestamp stamp.
+            logs.clear()
+            with mock.patch.object(gemini_watchdog, "log_line", side_effect=logs.append), \
+                 mock.patch.object(gemini_watchdog.shutil, "disk_usage", return_value=DiskUsage(10**10, 10**9, 9 * 10**9)):
+                gemini_watchdog.maintain_offline_chat_store(
+                    min_wal_bytes=10**9, cache_root=root,
+                    policy={"vacuum_min_mb": 0.1, "vacuum_interval_days": 7.0},
+                    now=1_000_000.0, stamp_path=stamp_path,
+                )
+            self.assertTrue(any("SQLITE_VACUUM " in l for l in logs))
+            self.assertLess(db_path.stat().st_size, bloated_size // 2)
+            self.assertTrue(stamp_path.is_file())
+
+            # 3) Second run within 7 days is rate-limited (no VACUUM).
+            logs.clear()
+            with mock.patch.object(gemini_watchdog, "log_line", side_effect=logs.append), \
+                 mock.patch.object(gemini_watchdog.shutil, "disk_usage", return_value=DiskUsage(10**10, 10**9, 9 * 10**9)):
+                gemini_watchdog.maintain_offline_chat_store(
+                    min_wal_bytes=10**9, cache_root=root,
+                    policy={"vacuum_min_mb": 0.01, "vacuum_interval_days": 7.0},
+                    now=1_000_000.0 + 3 * 86400.0, stamp_path=stamp_path,
+                )
+            self.assertFalse(any("SQLITE_VACUUM " in l for l in logs))
+
 
 if __name__ == "__main__":
     unittest.main()

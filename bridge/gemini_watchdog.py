@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -52,6 +53,8 @@ DEFAULT_POLICY = {
     "stalled_busy_action_ms": 8000,
     "stalled_busy_consecutive_ticks": 3,
     "target_nice": 0,
+    "vacuum_min_mb": 200.0,
+    "vacuum_interval_days": 7.0,
 }
 
 
@@ -75,6 +78,8 @@ def load_policy():
         "GEMINI_WATCHDOG_HARD_FREEZE_OVERRIDE_TICKS": ("hard_freeze_override_ticks", int),
         "GEMINI_WATCHDOG_COOLDOWN_S": ("cooldown_s", float),
         "GEMINI_WATCHDOG_TARGET_NICE": ("target_nice", int),
+        "GEMINI_WATCHDOG_VACUUM_MIN_MB": ("vacuum_min_mb", float),
+        "GEMINI_WATCHDOG_VACUUM_INTERVAL_DAYS": ("vacuum_interval_days", float),
     }
     for env_key, (policy_key, cast) in env_map.items():
         raw = os.environ.get(env_key)
@@ -602,26 +607,100 @@ def evaluate_watchdog(
     }
 
 
-def maintain_offline_chat_store(min_wal_bytes=1024 * 1024):
-    """Safely checkpoint ChatInfo2.store WAL only while Gemini.app is fully stopped."""
-    cache_root = Path.home() / "Library/Caches/com.google.GeminiMacOS/Gemini"
-    if not cache_root.is_dir():
+def vacuum_state_path():
+    return server.SUPPORT / "watchdog-vacuum.json"
+
+
+def _load_vacuum_stamps(path=None):
+    target = Path(path) if path else vacuum_state_path()
+    if not target.is_file():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_vacuum_stamps(stamps, path=None):
+    target = Path(path) if path else vacuum_state_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(stamps, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def maintain_offline_chat_store(
+    min_wal_bytes=1024 * 1024,
+    *,
+    cache_root=None,
+    policy=None,
+    now=None,
+    stamp_path=None,
+):
+    """Safely checkpoint ChatInfo2.store WAL and run low-frequency VACUUM on bloated DBs while Gemini.app is stopped."""
+    root = Path(cache_root) if cache_root else (Path.home() / "Library/Caches/com.google.GeminiMacOS/Gemini")
+    if not root.is_dir():
         return
-    for db_path in cache_root.glob("*/ChatInfo2.store"):
+    cfg = {**DEFAULT_POLICY, **(load_policy() if policy is None else policy)}
+    vacuum_min_mb = float(cfg.get("vacuum_min_mb") or 0.0)
+    vacuum_interval_s = max(0.0, float(cfg.get("vacuum_interval_days") or 7.0)) * 86400.0
+    now_ts = time.time() if now is None else float(now)
+    stamps = _load_vacuum_stamps(stamp_path) if vacuum_min_mb > 0.0 else {}
+    stamps_dirty = False
+
+    for db_path in root.glob("*/ChatInfo2.store"):
         wal_path = Path(str(db_path) + "-wal")
         try:
-            if not wal_path.is_file() or wal_path.stat().st_size < min_wal_bytes:
-                continue
-            prev_mb = wal_path.stat().st_size / (1024 * 1024)
-            conn = sqlite3.connect(str(db_path), timeout=2.0)
-            try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            finally:
-                conn.close()
-            new_mb = wal_path.stat().st_size / (1024 * 1024) if wal_path.is_file() else 0.0
-            log_line(f"WAL_CHECKPOINT path={db_path} prev_wal_mb={prev_mb:.2f} new_wal_mb={new_mb:.2f}")
+            if wal_path.is_file() and wal_path.stat().st_size >= min_wal_bytes:
+                prev_mb = wal_path.stat().st_size / (1024 * 1024)
+                conn = sqlite3.connect(str(db_path), timeout=2.0)
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                finally:
+                    conn.close()
+                new_mb = wal_path.stat().st_size / (1024 * 1024) if wal_path.is_file() else 0.0
+                log_line(f"WAL_CHECKPOINT path={db_path} prev_wal_mb={prev_mb:.2f} new_wal_mb={new_mb:.2f}")
         except Exception as exc:
             log_line(f"WAL_CHECKPOINT_SKIP path={db_path} err={exc}")
+
+        if vacuum_min_mb <= 0.0 or not db_path.is_file():
+            continue
+        try:
+            db_size = db_path.stat().st_size
+            if db_size < int(vacuum_min_mb * 1024 * 1024):
+                continue
+            stamp_key = str(db_path)
+            last_vacuum = float(stamps.get(stamp_key) or 0.0)
+            if last_vacuum > 0.0 and (now_ts - last_vacuum) < vacuum_interval_s:
+                continue
+            free_bytes = shutil.disk_usage(db_path.parent).free
+            required_free = int(db_size * 2.5)
+            if free_bytes < required_free:
+                log_line(
+                    f"SQLITE_VACUUM_SKIP path={db_path} reason=low_disk_space "
+                    f"free_mb={free_bytes / (1024 * 1024):.1f} need_mb={required_free / (1024 * 1024):.1f}"
+                )
+                continue
+            prev_db_mb = db_size / (1024 * 1024)
+            conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.execute("VACUUM;")
+            finally:
+                conn.close()
+            new_db_mb = db_path.stat().st_size / (1024 * 1024)
+            stamps[stamp_key] = now_ts
+            stamps_dirty = True
+            log_line(f"SQLITE_VACUUM path={db_path} prev_mb={prev_db_mb:.2f} new_mb={new_db_mb:.2f}")
+        except Exception as exc:
+            log_line(f"SQLITE_VACUUM_SKIP path={db_path} err={exc}")
+
+    if stamps_dirty:
+        try:
+            _save_vacuum_stamps(stamps, stamp_path)
+        except OSError as exc:
+            log_line(f"SQLITE_VACUUM_STAMP_ERR err={exc}")
 
 
 def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
