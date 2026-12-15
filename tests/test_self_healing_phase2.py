@@ -320,6 +320,16 @@ class Phase2SelfHealingTests(unittest.TestCase):
         self.assertEqual(r_break["action"], "restart")
         self.assertEqual(r_break["reason"], "emergency_unresponsive")
 
+        # 3) If freeze_ticks >= 2 AND unresponsive_ticks >= 5 while overloaded, Trigger B1 must NOT
+        #    shadow Trigger B3 with defer (caught in live win-mac log at freeze=2, unresponsive=6).
+        freeze_ping = {"ui_busy": True, "queued": 1, "ax_consecutive_timeouts": 3, "ax_backoff_s": 2.0}
+        r_shadow = gemini_watchdog.evaluate_watchdog(
+            maclator_wedged, freeze_ping, 3, False, None,
+            {"consecutive_freeze": 1, "consecutive_unresponsive": 5}, 80000, daemon_health=unresp,
+        )
+        self.assertEqual(r_shadow["action"], "restart")
+        self.assertEqual(r_shadow["reason"], "emergency_freeze")
+
 
 if __name__ == "__main__":
     unittest.main()

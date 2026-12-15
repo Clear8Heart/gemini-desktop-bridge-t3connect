@@ -453,9 +453,16 @@ def evaluate_watchdog(
         )
 
     hard_freeze_override_ticks = int(cfg["hard_freeze_override_ticks"])
-    sustained_hard_deadlock = (
-        next_state["consecutive_freeze"] >= hard_freeze_override_ticks
+    sustained_unresponsive_override = (
+        bool(proc.get("overloaded"))
         and next_state["consecutive_unresponsive"] >= hard_freeze_override_ticks
+    )
+    sustained_hard_deadlock = (
+        (
+            next_state["consecutive_freeze"] >= hard_freeze_override_ticks
+            and next_state["consecutive_unresponsive"] >= hard_freeze_override_ticks
+        )
+        or sustained_unresponsive_override
     )
 
     # Trigger B1: sustained hard UI freeze (overloaded + consecutive AX IPC timeouts)
@@ -482,17 +489,13 @@ def evaluate_watchdog(
 
     # Trigger B3: sustained app_unresponsive from BridgeDaemon health probe
     if next_state["consecutive_unresponsive"] >= int(cfg["unresponsive_consecutive_ticks"]):
-        sustained_unresponsive_override = (
-            bool(proc.get("overloaded"))
-            and next_state["consecutive_unresponsive"] >= hard_freeze_override_ticks
-        )
         return _emergency_restart(
             "emergency_unresponsive",
             (
                 f"health={health_status} fds={open_fds} "
                 f"cpu={proc.get('cpu_percent')}% rss={proc.get('rss_mb')}MB uptime={proc.get('uptime_hours')}h"
             ),
-            allow_in_protected=(sustained_hard_deadlock or sustained_unresponsive_override),
+            allow_in_protected=sustained_hard_deadlock,
         )
 
     # Trigger B4: overloaded Gemini/maclator stuck in stalled busy loop
