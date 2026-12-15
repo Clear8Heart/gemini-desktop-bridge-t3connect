@@ -202,6 +202,21 @@ struct SidebarEntry {
     let description: String
 }
 
+struct WindowParkDirective: Equatable {
+    let allowPark: Bool
+    let reason: String
+    let requireStreamingOnly: Bool
+    let cooldownSeconds: TimeInterval
+
+    static func suppress(reason: String = "suppressed") -> WindowParkDirective {
+        WindowParkDirective(allowPark: false, reason: reason, requireStreamingOnly: true, cooldownSeconds: .infinity)
+    }
+
+    static func streamingDefault(cooldown: TimeInterval) -> WindowParkDirective {
+        WindowParkDirective(allowPark: true, reason: "streaming_default", requireStreamingOnly: true, cooldownSeconds: cooldown)
+    }
+}
+
 struct SidebarSnapshot {
     let entries: [String: SidebarEntry]
     let selectedID: String?
@@ -209,15 +224,17 @@ struct SidebarSnapshot {
     let windowFound: Bool
     let isFullScan: Bool
     let isTransientSkip: Bool
+    let parkedTo: String?
 
     init(entries: [String: SidebarEntry], selectedID: String?, updatedAt: TimeInterval,
-         windowFound: Bool, isFullScan: Bool = true, isTransientSkip: Bool = false) {
+         windowFound: Bool, isFullScan: Bool = true, isTransientSkip: Bool = false, parkedTo: String? = nil) {
         self.entries = entries
         self.selectedID = selectedID
         self.updatedAt = updatedAt
         self.windowFound = windowFound
         self.isFullScan = isFullScan
         self.isTransientSkip = isTransientSkip
+        self.parkedTo = parkedTo
     }
 
     static let empty = SidebarSnapshot(entries: [:], selectedID: nil, updatedAt: 0, windowFound: false)
@@ -228,7 +245,14 @@ struct SidebarSnapshot {
         guard windowFound else { return isTransientSkip ? previous : .empty }
         if isFullScan { return self }
         var mergedEntries = previous.entries
-        if let newSelected = selectedID {
+        if parkedTo == "new_chat" {
+            for (key, old) in mergedEntries where old.selected {
+                mergedEntries[key] = SidebarEntry(
+                    id: old.id, status: old.status, selected: false,
+                    title: old.title, description: old.description
+                )
+            }
+        } else if let newSelected = selectedID {
             for (key, old) in mergedEntries where old.selected && key != newSelected {
                 mergedEntries[key] = SidebarEntry(
                     id: old.id, status: old.status, selected: false,
@@ -241,11 +265,12 @@ struct SidebarSnapshot {
         }
         return SidebarSnapshot(
             entries: mergedEntries,
-            selectedID: selectedID ?? previous.selectedID,
+            selectedID: parkedTo == "new_chat" ? nil : (selectedID ?? previous.selectedID),
             updatedAt: updatedAt,
             windowFound: true,
             isFullScan: false,
-            isTransientSkip: false
+            isTransientSkip: false,
+            parkedTo: parkedTo
         )
     }
 
@@ -352,9 +377,12 @@ func selectIdleParkCandidate(entries: [String: SidebarEntry], tracked: Set<Strin
                              preferredID: String, selectedStatus: SidebarTaskStatus,
                              geminiActive: Bool, hasPendingSwitch: Bool,
                              hasFlagged: Bool, elapsedSincePark: TimeInterval,
-                             cooldown: TimeInterval) -> String? {
+                             cooldown: TimeInterval,
+                             requireStreamingOnly: Bool = true) -> String? {
     guard !geminiActive, !hasPendingSwitch, !hasFlagged,
-          selectedStatus == .running, elapsedSincePark >= cooldown else { return nil }
+          (!requireStreamingOnly || selectedStatus == .running),
+          selectedStatus != .attention, selectedStatus != .failed,
+          elapsedSincePark >= cooldown else { return nil }
     if let preferred = canonicalConversationID(preferredID),
        let entry = entries[preferred], !entry.selected,
        entry.status == .unlabelled || entry.status == .ready {
@@ -1368,7 +1396,7 @@ final class AutomaticConfirmation {
     }
 
     @discardableResult
-    func scanCycle(priority: Int32, suppressIdlePark: Bool = false) -> SidebarSnapshot {
+    func scanCycle(priority: Int32, suppressIdlePark: Bool = false, parkDirective: WindowParkDirective? = nil) -> SidebarSnapshot {
         if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
             pendingSwitch = nil
         }
@@ -1460,8 +1488,14 @@ final class AutomaticConfirmation {
         if let pending = pendingSwitch, !windows.contains(pending.window) { pendingSwitch = nil }
         var combinedEntries: [String: SidebarEntry] = [:]
         var activeSelectedID: String?
+        var parkedTo: String?
         var sawSidebar = false
         var allWindowsFullyInspected = true
+        let effectiveParkDirective = parkDirective ?? (
+            suppressIdlePark
+                ? .suppress(reason: "suppressed")
+                : .streamingDefault(cooldown: rules.idleParkCooldownSeconds)
+        )
         for window in windows {
             guard !interrupted() else {
                 allWindowsFullyInspected = false
@@ -1539,19 +1573,30 @@ final class AutomaticConfirmation {
             if !rotate && switchToFlagged(in: outline, window: window, candidates: inspected.flagged, geminiActive: app.isActive) {
                 break
             }
-            if rules.idleParkEnabled, !suppressIdlePark, !app.isActive, pendingSwitch == nil, inspected.flagged.isEmpty,
-               let currentSession = session, selectedStatus != .attention, selectedStatus != .failed {
+            if rules.idleParkEnabled, effectiveParkDirective.allowPark, !app.isActive, pendingSwitch == nil, inspected.flagged.isEmpty,
+               let currentSession = session, selectedStatus != .attention, selectedStatus != .failed,
+               (!effectiveParkDirective.requireStreamingOnly || selectedStatus == .running) {
                 let now = ProcessInfo.processInfo.systemUptime
-                let elapsed = lastIdleParkAt == 0 ? rules.idleParkCooldownSeconds : (now - lastIdleParkAt)
-                if elapsed >= rules.idleParkCooldownSeconds, !hasUnsentDraftOrDialog(window), !interrupted() {
+                let minParkInterval = effectiveParkDirective.cooldownSeconds
+                let elapsed = lastIdleParkAt == 0 ? minParkInterval : (now - lastIdleParkAt)
+                if elapsed >= minParkInterval, !hasUnsentDraftOrDialog(window), !interrupted() {
                     let preferNewChat = rules.idleParkConversationID.isEmpty
                         || rules.idleParkConversationID.lowercased() == "new_chat"
                     if preferNewChat, let newChatBtn = findNewChatButton(in: window) {
                         let outcome = AXUIElementPerformAction(newChatBtn, "AXPress" as CFString)
                         lastIdleParkAt = ProcessInfo.processInfo.systemUptime
                         recordPressOutcome(outcome, isAllowConfirm: false)
-                        log("Allow idle_park from=\(currentSession) to=new_chat AXPress=\(outcome.rawValue)")
-                        if outcome == .cannotComplete {
+                        log("Allow idle_park reason=\(effectiveParkDirective.reason) from=\(currentSession) to=new_chat AXPress=\(outcome.rawValue)")
+                        if outcome == .success {
+                            parkedTo = "new_chat"
+                            activeSelectedID = nil
+                            if let old = combinedEntries[currentSession] {
+                                combinedEntries[currentSession] = SidebarEntry(
+                                    id: old.id, status: old.status, selected: false,
+                                    title: old.title, description: old.description
+                                )
+                            }
+                        } else if outcome == .cannotComplete {
                             recordAXTimeout(reason: "AXPress_park=-25204")
                         }
                         break
@@ -1564,13 +1609,29 @@ final class AutomaticConfirmation {
                         hasPendingSwitch: pendingSwitch != nil,
                         hasFlagged: !inspected.flagged.isEmpty,
                         elapsedSincePark: elapsed,
-                        cooldown: rules.idleParkCooldownSeconds
+                        cooldown: minParkInterval,
+                        requireStreamingOnly: effectiveParkDirective.requireStreamingOnly
                     ), let targetButton = inspected.buttons[targetID], targetButton.enabled != false {
                         let outcome = AXUIElementPerformAction(targetButton.element, "AXPress" as CFString)
                         lastIdleParkAt = ProcessInfo.processInfo.systemUptime
                         recordPressOutcome(outcome, isAllowConfirm: false)
-                        log("Allow idle_park from=\(currentSession) to=\(targetID) AXPress=\(outcome.rawValue)")
-                        if outcome == .cannotComplete {
+                        log("Allow idle_park reason=\(effectiveParkDirective.reason) from=\(currentSession) to=\(targetID) AXPress=\(outcome.rawValue)")
+                        if outcome == .success {
+                            parkedTo = targetID
+                            activeSelectedID = targetID
+                            if let old = combinedEntries[currentSession] {
+                                combinedEntries[currentSession] = SidebarEntry(
+                                    id: old.id, status: old.status, selected: false,
+                                    title: old.title, description: old.description
+                                )
+                            }
+                            if let dst = combinedEntries[targetID] {
+                                combinedEntries[targetID] = SidebarEntry(
+                                    id: dst.id, status: dst.status, selected: true,
+                                    title: dst.title, description: dst.description
+                                )
+                            }
+                        } else if outcome == .cannotComplete {
                             recordAXTimeout(reason: "AXPress_park=-25204")
                         }
                         break
@@ -1590,7 +1651,7 @@ final class AutomaticConfirmation {
         let isFull = allWindowsFullyInspected && !combinedEntries.isEmpty
         return SidebarSnapshot(entries: combinedEntries, selectedID: activeSelectedID,
                                updatedAt: Date().timeIntervalSince1970, windowFound: true,
-                               isFullScan: isFull)
+                               isFullScan: isFull, parkedTo: parkedTo)
     }
 
     private func findNewChatButton(in window: AXUIElement) -> AXUIElement? {

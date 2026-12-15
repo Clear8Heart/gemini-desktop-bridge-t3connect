@@ -426,7 +426,81 @@ do {
     precondition(cache.keyboardAccess(now: 220.0, probe: { kbCalls += 1; return false }) == true)
     precondition(kbCalls == 2)
 }
-precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: false, configuredCooldown: 30) == 30)
-precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: false, configuredCooldown: 90) == 90)
-precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true, configuredCooldown: 30) == 240)
-precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true, configuredCooldown: 300) == 300)
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: false, configuredCooldown: 30) == 180)
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: false, configuredCooldown: 240) == 240)
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true, configuredCooldown: 30) == 300)
+precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true, configuredCooldown: 400) == 400)
+
+do {
+    // 1. Streaming + Zero-AX healthy + idle queue -> fast streaming offload (5s maclator / 8s native)
+    let pStream = BridgeDaemon.decideWindowPark(
+        idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 240,
+        hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
+        selectedConvID: "sidebar.conversation.c_1", selectedStatus: .running,
+        walStreamingFresh: true, zeroAXMonitoringHealthy: true,
+        secondsSinceLastActivity: 6.0, secondsSinceLastSubmit: 6.0
+    )
+    precondition(pStream.allowPark && pStream.reason == "streaming_offload" && pStream.requireStreamingOnly)
+
+    // 2. Streaming within 5s settle grace -> wait briefly for submit confirmation
+    let pSettle = BridgeDaemon.decideWindowPark(
+        idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 240,
+        hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
+        selectedConvID: "sidebar.conversation.c_1", selectedStatus: .running,
+        walStreamingFresh: true, zeroAXMonitoringHealthy: true,
+        secondsSinceLastActivity: 2.0, secondsSinceLastSubmit: 2.0
+    )
+    precondition(!pSettle.allowPark && pSettle.reason == "streaming_settle")
+
+    // 3. Streaming while another session has a due watch poll or queued work -> skip new_chat detour
+    let pBusy = BridgeDaemon.decideWindowPark(
+        idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 240,
+        hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: true,
+        selectedConvID: "sidebar.conversation.c_1", selectedStatus: .running,
+        walStreamingFresh: true, zeroAXMonitoringHealthy: true,
+        secondsSinceLastActivity: 20.0, secondsSinceLastSubmit: 20.0
+    )
+    precondition(!pBusy.allowPark && pBusy.reason == "scheduler_busy")
+
+    // 4. Idle/ready conversation within 5m on maclator -> hold Window Lease (no 14s re-select penalty!)
+    let pLease = BridgeDaemon.decideWindowPark(
+        idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 30,
+        hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
+        selectedConvID: "sidebar.conversation.c_1", selectedStatus: .ready,
+        walStreamingFresh: false, zeroAXMonitoringHealthy: true,
+        secondsSinceLastActivity: 90.0, secondsSinceLastSubmit: 90.0
+    )
+    precondition(!pLease.allowPark && pLease.reason == "lease_held_idle")
+
+    // 5. Idle/ready conversation cold for >= 5m on maclator -> cold_idle_reclaim
+    let pCold = BridgeDaemon.decideWindowPark(
+        idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 30,
+        hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
+        selectedConvID: "sidebar.conversation.c_1", selectedStatus: .ready,
+        walStreamingFresh: false, zeroAXMonitoringHealthy: true,
+        secondsSinceLastActivity: 310.0, secondsSinceLastSubmit: 310.0
+    )
+    precondition(pCold.allowPark && pCold.reason == "cold_idle_reclaim" && !pCold.requireStreamingOnly)
+
+    // 6. Attention/failed conversation -> never park away
+    let pAttn = BridgeDaemon.decideWindowPark(
+        idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 30,
+        hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
+        selectedConvID: "sidebar.conversation.c_1", selectedStatus: .attention,
+        walStreamingFresh: false, zeroAXMonitoringHealthy: true,
+        secondsSinceLastActivity: 600.0, secondsSinceLastSubmit: 600.0
+    )
+    precondition(!pAttn.allowPark && pAttn.reason == "needs_attention")
+
+    // 7. SidebarSnapshot.merged clears selection when parkedTo == "new_chat"
+    let prevSnap = SidebarSnapshot(
+        entries: ["sidebar.conversation.c_1": SidebarEntry(id: "sidebar.conversation.c_1", status: .running, selected: true, title: "T", description: "")],
+        selectedID: "sidebar.conversation.c_1", updatedAt: 100, windowFound: true, isFullScan: true
+    )
+    let parkSnap = SidebarSnapshot(
+        entries: [:], selectedID: nil, updatedAt: 105, windowFound: true, isFullScan: false, parkedTo: "new_chat"
+    )
+    let mergedSnap = parkSnap.merged(over: prevSnap)
+    precondition(mergedSnap.selectedID == nil)
+    precondition(mergedSnap.entries["sidebar.conversation.c_1"]?.selected == false)
+}

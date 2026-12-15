@@ -209,6 +209,31 @@ final class BridgeDaemon {
         let totalBytes: Int64
     }
 
+    /// Returns true if another watched session (other than `selectedConvID`) is already due or
+    /// about to become due within `lookahead` seconds and is not WAL-streaming-gated.
+    private func hasOtherDueWatchJobLocked(now: TimeInterval, excluding selectedConvID: String?, lookahead: TimeInterval = 3.0) -> Bool {
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        for entry in watchedSessions.values {
+            guard entry.expiresAt > now, entry.sampleRequest != nil else { continue }
+            if let sel = selectedConvID, entry.convID == sel { continue }
+            let isDirty = chatStoreDirtyConvs.contains(entry.convID)
+            if !isDirty,
+               let growthAt = chatStoreLastBytesGrowthAt[entry.convID],
+               uptimeNow - growthAt < 2.0 {
+                let sbStatus = latestSidebar.entries[entry.convID]?.status
+                if sbStatus == nil || sbStatus == .running || sbStatus == .unlabelled {
+                    continue
+                }
+            }
+            let baseInterval = watchPollInterval(priority: entry.priority)
+            let interval = isDirty ? min(baseInterval, 0.5) : baseInterval
+            if (now - entry.lastPolledAt) + lookahead >= interval {
+                return true
+            }
+        }
+        return false
+    }
+
     private func nextDueWatchJobLocked(now: TimeInterval, accelerated: Bool = false) -> ClientRequest? {
         watchedSessions = watchedSessions.filter { $0.value.expiresAt > now }
         let uptimeNow = ProcessInfo.processInfo.systemUptime
@@ -458,15 +483,87 @@ final class BridgeDaemon {
         return entryStatus == .running
     }
 
-    /// Activity quiet window required before `idle_park` switches away from the active conversation.
+    /// Activity quiet window required before cold-parking an idle/completed conversation.
     /// Under maclator, switching away and back costs ~13-14s of AX selection and often stalls
-    /// AXWindows for several seconds, so keep active multi-turn sessions parked-in for 4 minutes.
+    /// AXWindows for several seconds, so keep idle multi-turn sessions leased for 5 minutes.
     static func idleParkSuppressWindowSeconds(
         usesNativeLauncher: Bool,
         configuredCooldown: TimeInterval
     ) -> TimeInterval {
-        let floor: TimeInterval = usesNativeLauncher ? 240.0 : 30.0
+        let floor: TimeInterval = usesNativeLauncher ? 300.0 : 180.0
         return max(floor, configuredCooldown)
+    }
+
+    /// Unified scheduler policy for Window Parking:
+    /// 1. Never park while other sessions have queued work, in-flight UI/queries, or a due WatchHub poll.
+    /// 2. While the displayed session is actively streaming (`.running` or WAL growing) and Zero-AX
+    ///    monitoring (`ChatStoreWatcher` / diagnostic watcher) is healthy, proactively park to `new_chat`
+    ///    after a brief post-submit settle window (5s maclator / 8s native) to cut SwiftUI/AttributeGraph/GPU redraws.
+    /// 3. While the displayed session is idle/completed, hold the Window Lease for multi-turn locality
+    ///    (5m maclator / 3m native) and only cold-park after true inactivity.
+    static func decideWindowPark(
+        idleParkEnabled: Bool,
+        usesNativeLauncher: Bool,
+        configuredCooldown: TimeInterval,
+        hasQueuedWork: Bool,
+        inFlightUI: Bool,
+        inFlightQuery: Bool,
+        hasOtherDueWatchJob: Bool,
+        selectedConvID: String?,
+        selectedStatus: SidebarTaskStatus?,
+        walStreamingFresh: Bool,
+        zeroAXMonitoringHealthy: Bool,
+        secondsSinceLastActivity: TimeInterval,
+        secondsSinceLastSubmit: TimeInterval
+    ) -> WindowParkDirective {
+        guard idleParkEnabled else { return .suppress(reason: "disabled") }
+        guard !hasQueuedWork && !inFlightUI && !inFlightQuery && !hasOtherDueWatchJob else {
+            return .suppress(reason: "scheduler_busy")
+        }
+        guard let selectedConvID, !selectedConvID.isEmpty else {
+            return .suppress(reason: "already_parked")
+        }
+        if selectedStatus == .attention || selectedStatus == .failed {
+            return .suppress(reason: "needs_attention")
+        }
+        let isStreaming = (selectedStatus == .running) || walStreamingFresh
+        if isStreaming {
+            if zeroAXMonitoringHealthy {
+                let settleGrace: TimeInterval = usesNativeLauncher ? 5.0 : 8.0
+                if secondsSinceLastActivity >= settleGrace && secondsSinceLastSubmit >= settleGrace {
+                    return WindowParkDirective(
+                        allowPark: true,
+                        reason: "streaming_offload",
+                        requireStreamingOnly: true,
+                        cooldownSeconds: settleGrace
+                    )
+                }
+                return .suppress(reason: "streaming_settle")
+            }
+            let fallbackWindow = max(30.0, configuredCooldown)
+            if secondsSinceLastActivity >= fallbackWindow && secondsSinceLastSubmit >= fallbackWindow {
+                return WindowParkDirective(
+                    allowPark: true,
+                    reason: "streaming_offload_no_wal",
+                    requireStreamingOnly: true,
+                    cooldownSeconds: fallbackWindow
+                )
+            }
+            return .suppress(reason: "streaming_wait_no_wal")
+        }
+        let coldIdleWindow = idleParkSuppressWindowSeconds(
+            usesNativeLauncher: usesNativeLauncher,
+            configuredCooldown: configuredCooldown
+        )
+        if secondsSinceLastActivity >= coldIdleWindow {
+            return WindowParkDirective(
+                allowPark: true,
+                reason: "cold_idle_reclaim",
+                requireStreamingOnly: false,
+                cooldownSeconds: coldIdleWindow
+            )
+        }
+        return .suppress(reason: "lease_held_idle")
     }
 
     /// Cooperative Allow-scan preemption budget for queries: preserves fast 4s preemption when an
@@ -530,6 +627,9 @@ final class BridgeDaemon {
     private var allowActionVersion: UInt64 = 0
     private var lastScrollRevealAt: [String: TimeInterval] = [:]
     private var lastActivityTime: TimeInterval = 0
+    private var lastSubmitAt: TimeInterval = 0
+    private var lastParkedAt: TimeInterval = 0
+    private var lastParkReason: String = ""
     private var lastAction: String = ""
     private var lastActionStatus: String = ""
     private var lastActionMs: Int = 0
@@ -1586,6 +1686,10 @@ final class BridgeDaemon {
             if let leaseConv = lastActiveConvID {
                 result["window_lease_conv"] = leaseConv
             }
+            result["window_parked"] = (lastActiveConvID == nil && latestSidebar.windowFound)
+            if !lastParkReason.isEmpty {
+                result["last_park_reason"] = lastParkReason
+            }
             if let selectedConv = latestSidebar.selectedID ?? lastActiveConvID {
                 result["last_selected_conversation_id"] = selectedConv
             }
@@ -2048,6 +2152,9 @@ final class BridgeDaemon {
                 lastActionStatus = result["status"] as? String ?? ""
                 lastActionMs = jobElapsedMs
                 lastActionAt = Date().timeIntervalSince1970
+                if job.request.action == "submit" {
+                    lastSubmitAt = lastActionAt
+                }
                 if piggybackedConfirm {
                     allowActionVersion = allow.actionCount
                 }
@@ -2156,15 +2263,35 @@ final class BridgeDaemon {
             }
             if state == "running" {
                 let previousActions = allow.actionCount
+                let wallNow = Date().timeIntervalSince1970
+                let uptimeNow = ProcessInfo.processInfo.systemUptime
                 condition.lock()
-                let idleParkWindow = Self.idleParkSuppressWindowSeconds(
+                let selectedConv = latestSidebar.selectedID.map(canonicalKey) ?? lastActiveConvID
+                let selectedStatus = selectedConv.flatMap { latestSidebar.entries[$0]?.status }
+                let walStreamingFresh: Bool = {
+                    guard let conv = selectedConv, let growthAt = chatStoreLastBytesGrowthAt[conv] else { return false }
+                    return (uptimeNow - growthAt) < 8.0
+                }()
+                let zeroAXHealthy = (lastChatStoreAliveAt > 0 && (uptimeNow - lastChatStoreAliveAt) < 120.0)
+                    || (lastDiagnosticLogAliveAt > 0 && (uptimeNow - lastDiagnosticLogAliveAt) < 60.0)
+                let otherDueWatch = hasOtherDueWatchJobLocked(now: wallNow, excluding: selectedConv)
+                let parkDirective = Self.decideWindowPark(
+                    idleParkEnabled: allow.rules.idleParkEnabled,
                     usesNativeLauncher: usesNativeLauncher,
-                    configuredCooldown: allow.rules.idleParkCooldownSeconds
+                    configuredCooldown: allow.rules.idleParkCooldownSeconds,
+                    hasQueuedWork: !highPriorityQueue.isEmpty || !normalQueue.isEmpty,
+                    inFlightUI: inFlightUI,
+                    inFlightQuery: inFlightQuery != nil,
+                    hasOtherDueWatchJob: otherDueWatch,
+                    selectedConvID: selectedConv,
+                    selectedStatus: selectedStatus,
+                    walStreamingFresh: walStreamingFresh,
+                    zeroAXMonitoringHealthy: zeroAXHealthy,
+                    secondsSinceLastActivity: lastActivityTime > 0 ? max(0, wallNow - lastActivityTime) : .infinity,
+                    secondsSinceLastSubmit: lastSubmitAt > 0 ? max(0, wallNow - lastSubmitAt) : .infinity
                 )
-                let suppressIdlePark = (Date().timeIntervalSince1970 - lastActivityTime < idleParkWindow)
-                    || !highPriorityQueue.isEmpty || !normalQueue.isEmpty || inFlightUI || inFlightQuery != nil
                 condition.unlock()
-                let snap = autoreleasepool { allow.scanCycle(priority: priorityLock, suppressIdlePark: suppressIdlePark) }
+                let snap = autoreleasepool { allow.scanCycle(priority: priorityLock, parkDirective: parkDirective) }
                 lastAllowScanAt = ProcessInfo.processInfo.systemUptime
                 let allowActions = allow.actionCount
                 let madeProgress = allowActions != previousActions
@@ -2179,13 +2306,22 @@ final class BridgeDaemon {
                 }
                 if snap.windowFound {
                     latestSidebar = snap.merged(over: latestSidebar)
-                    if let selectedID = snap.selectedID {
+                    if let parkedTarget = snap.parkedTo {
+                        lastParkedAt = ProcessInfo.processInfo.systemUptime
+                        lastParkReason = parkDirective.reason
+                        lastActiveConvID = (parkedTarget == "new_chat") ? nil : canonicalKey(parkedTarget)
+                        consecutiveLocalityHits = 0
+                        consecutiveLocalityElapsedMs = 0
+                    } else if let selectedID = snap.selectedID {
                         lastActiveConvID = canonicalKey(selectedID)
+                    } else if snap.isFullScan {
+                        lastActiveConvID = nil
                     }
                     sidebarVersion &+= 1
                     notifyClients = true
                 } else if !snap.isTransientSkip && latestSidebar.windowFound {
                     latestSidebar = .empty
+                    lastActiveConvID = nil
                     recentQueryResults.removeAll()
                     notifyClients = true
                 }
@@ -2223,6 +2359,13 @@ final class BridgeDaemon {
                 sleepSecs = usesNativeLauncher ? (diagHealthyPost ? 2.5 : 0.40) : (diagHealthyPost ? 1.0 : 0.25)
             } else {
                 sleepSecs = usesNativeLauncher ? 2.5 : 1.5
+            }
+            let uptimePost = ProcessInfo.processInfo.systemUptime
+            let postParkSettle = lastParkedAt > 0
+                ? max(0.0, (usesNativeLauncher ? 4.0 : 1.5) - (uptimePost - lastParkedAt))
+                : 0.0
+            if postParkSettle > 0 {
+                sleepSecs = max(sleepSecs, postParkSettle)
             }
             if postBackoff > 0 {
                 sleepSecs = max(sleepSecs, postBackoff)
