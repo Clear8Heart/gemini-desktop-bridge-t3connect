@@ -624,7 +624,7 @@ final class AutomaticConfirmation {
         var previous = ""
         var ticks = 0
         while true {
-            let trusted = AXIsProcessTrusted()
+            let trusted = cachedAXIsProcessTrusted()
             let state = !trusted ? "accessibility_required" : (paused ? "paused" : "running")
             if state != previous {
                 try respond(["status": state, "pid": getpid()], to: support.appendingPathComponent("allow-state.json"))
@@ -1429,6 +1429,11 @@ final class AutomaticConfirmation {
         AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 3.5 : 1.0)
         var rawWindows: CFTypeRef?
         let windowsErr = AXUIElementCopyAttributeValue(root, "AXWindows" as CFString, &rawWindows)
+        if windowsErr == .apiDisabled {
+            TCCPermissionCache.shared.invalidateAX()
+            pendingSwitch = nil
+            return .transientSkip
+        }
         if windowsErr == .cannotComplete {
             if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
                 pendingSwitch = nil

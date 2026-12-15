@@ -392,3 +392,37 @@ precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: true, isBound:
 precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: false, isBound: true) == nil)
 precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: true, isBound: false) == nil)
 precondition(Gemini.snapshotRowLimit(explicitLimit: 5, running: true, isBound: true) == 5)
+precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: false, isBound: true, usesNativeLauncher: true, allowScrollReveal: false) == 24)
+precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: false, isBound: true, usesNativeLauncher: true, allowScrollReveal: true) == nil)
+precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: false, isBound: false, usesNativeLauncher: true, allowScrollReveal: false) == nil)
+precondition(Gemini.snapshotRowLimit(explicitLimit: nil, running: true, isBound: true, usesNativeLauncher: true, allowScrollReveal: true) == 12)
+
+do {
+    let cache = TCCPermissionCache(positiveTTL: 30.0, negativeTTL: 2.0)
+    var axCalls = 0
+    var kbCalls = 0
+    var axRet = true
+    var kbRet = false
+    precondition(cache.axTrusted(now: 100.0, probe: { axCalls += 1; return axRet }) == true)
+    precondition(cache.axTrusted(now: 115.0, probe: { axCalls += 1; return false }) == true)
+    precondition(axCalls == 1)
+    precondition(cache.axTrusted(now: 131.0, probe: { axCalls += 1; return axRet }) == true)
+    precondition(axCalls == 2)
+    cache.invalidateAX()
+    axRet = false
+    precondition(cache.axTrusted(now: 132.0, probe: { axCalls += 1; return axRet }) == false)
+    precondition(axCalls == 3)
+    precondition(cache.axTrusted(now: 133.0, probe: { axCalls += 1; return true }) == false)
+    precondition(axCalls == 3)
+    precondition(cache.axTrusted(now: 134.5, probe: { axCalls += 1; return true }) == true)
+    precondition(axCalls == 4)
+
+    precondition(cache.keyboardAccess(now: 200.0, probe: { kbCalls += 1; return kbRet }) == false)
+    precondition(cache.keyboardAccess(now: 201.0, probe: { kbCalls += 1; return true }) == false)
+    precondition(kbCalls == 1)
+    kbRet = true
+    precondition(cache.keyboardAccess(now: 202.5, probe: { kbCalls += 1; return kbRet }) == true)
+    precondition(kbCalls == 2)
+    precondition(cache.keyboardAccess(now: 220.0, probe: { kbCalls += 1; return false }) == true)
+    precondition(kbCalls == 2)
+}

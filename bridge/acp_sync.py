@@ -819,7 +819,7 @@ class SyncMixin:
                 session,
                 follow_sidebar=True,
                 select_bound=True,
-                budget=25,
+                budget=40,
                 wait_seconds=4,
                 allow_scroll_reveal=True,
             )
@@ -829,7 +829,7 @@ class SyncMixin:
                     session,
                     follow_sidebar=True,
                     select_bound=True,
-                    budget=25,
+                    budget=40,
                     wait_seconds=4,
                 )
             except Exception:  # noqa: BLE001
@@ -2094,7 +2094,7 @@ class SyncMixin:
             if session:
                 live, is_cached, probe_error = self._probe_native_task_live(
                     session,
-                    budget=15,
+                    budget=35,
                     use_watch_first=False,
                     follow_sidebar=True,
                     select_bound=True,
@@ -2234,7 +2234,7 @@ class SyncMixin:
                 return follow_up or delivered
             live, is_cached, probe_error = self._probe_native_task_live(
                 session,
-                budget=15,
+                budget=35,
                 use_watch_first=False,
                 follow_sidebar=True,
                 select_bound=True,

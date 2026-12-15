@@ -364,7 +364,7 @@ final class Gemini {
             throw BridgeError("ui_deadline", "The desktop operation ran out of time.")
         }
         try checkCancellation()
-        guard app.isActive, CGPreflightPostEventAccess() else {
+        guard app.isActive, cachedCGPreflightPostEventAccess() else {
             throw BridgeError(
                 "keyboard_unavailable",
                 "Gemini must be active and the bridge must have keyboard event permission."
@@ -402,7 +402,7 @@ final class Gemini {
     func key(_ code: CGKeyCode, flags: CGEventFlags = [],
                      tap: CGEventTapLocation = .cghidEventTap) throws {
         try checkCancellation()
-        guard Date().timeIntervalSince1970 < request.deadline, app.isActive, CGPreflightPostEventAccess() else {
+        guard Date().timeIntervalSince1970 < request.deadline, app.isActive, cachedCGPreflightPostEventAccess() else {
             throw BridgeError("keyboard_unavailable", "Gemini must be active and the bridge must have keyboard event permission.")
         }
         for down in [true, false] {
@@ -479,7 +479,7 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
             throw BridgeError("submission_cancelled", "Gemini submission cancelled before sending.")
         }
         try checkSubmissionCancellation(in: callFolder)
-        guard AXIsProcessTrusted() else {
+        guard cachedAXIsProcessTrusted() else {
             throw BridgeError("accessibility_required", "Enable Gemini Desktop Bridge in System Settings → Privacy & Security → Accessibility.")
         }
         guard Date().timeIntervalSince1970 < request.deadline else {
@@ -490,7 +490,7 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
         defer { activeGemini?.restoreFocusIfNeeded() }
         if request.action == "health" {
             result = nativeHealth(deadline: request.deadline)
-            result["keyboard_events"] = CGPreflightPostEventAccess()
+            result["keyboard_events"] = cachedCGPreflightPostEventAccess()
             result["allow"] = AutomaticConfirmation.status(in: supportURL)
         } else {
             let gemini = try Gemini(request, armedURL: armedURL, yieldCheck: yieldCheck, cancelCheck: cancelCheck)

@@ -1,6 +1,7 @@
 """Phase 2 self-healing tests: retryable submit backoff, BridgeGate watchdog-restarting, tiered cooldowns, nudge, and screen-lock wake."""
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -390,6 +391,120 @@ class Phase2SelfHealingTests(unittest.TestCase):
                     now=1_000_000.0 + 3 * 86400.0, stamp_path=stamp_path,
                 )
             self.assertFalse(any("SQLITE_VACUUM " in l for l in logs))
+
+    def test_maintain_offline_chat_store_prunes_coredata_history_and_rolls_back_on_error(self):
+        import sqlite3
+        from collections import namedtuple
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Gemini"
+            user_dir = root / "user1"
+            user_dir.mkdir(parents=True)
+            db_path = user_dir / "ChatInfo2.store"
+            stamp_path = Path(tmp) / "watchdog-vacuum.json"
+            logs = []
+
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("CREATE TABLE ZCHATMESSAGESTOREDMODEL (Z_PK INTEGER PRIMARY KEY, ZTEXT TEXT);")
+            conn.execute("CREATE TABLE Z_PRIMARYKEY (Z_ENT INTEGER PRIMARY KEY, Z_NAME VARCHAR, Z_MAX INTEGER);")
+            conn.execute("CREATE TABLE ATRANSACTION (Z_PK INTEGER PRIMARY KEY, ZTIMESTAMP FLOAT, ZAUTHOR VARCHAR);")
+            conn.execute("CREATE TABLE ACHANGE (Z_PK INTEGER PRIMARY KEY, ZTRANSACTIONID INTEGER, ZCOLUMNS BLOB);")
+            conn.execute("CREATE INDEX ACHANGE_ZTRANSACTIONID_INDEX ON ACHANGE (ZTRANSACTIONID);")
+            conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES (1, 'hello'), (2, 'world');")
+            conn.execute("INSERT INTO Z_PRIMARYKEY VALUES (16002, 'TRANSACTION', 600);")
+            blob = b"y" * 2048
+            conn.executemany("INSERT INTO ATRANSACTION VALUES (?, ?, NULL);", [(i, float(i)) for i in range(1, 601)])
+            conn.executemany("INSERT INTO ACHANGE VALUES (?, ?, ?);", [(i, i, blob) for i in range(1, 601)])
+            conn.commit()
+            conn.close()
+
+            orig_size = db_path.stat().st_size
+            self.assertGreater(orig_size, 1_000_000)
+
+            with mock.patch.object(gemini_watchdog, "log_line", side_effect=logs.append), \
+                 mock.patch.object(gemini_watchdog.shutil, "disk_usage", return_value=DiskUsage(10**10, 10**9, 9 * 10**9)):
+                gemini_watchdog.maintain_offline_chat_store(
+                    min_wal_bytes=10**9, cache_root=root,
+                    policy={
+                        "history_prune_min_rows": 100,
+                        "history_keep_rows": 20,
+                        "history_prune_interval_days": 1.0,
+                        "vacuum_min_mb": 200.0,
+                    },
+                    now=2_000_000.0, stamp_path=stamp_path,
+                )
+
+            self.assertTrue(any("SQLITE_HISTORY_PRUNE " in l and "deleted_tx=580" in l for l in logs))
+            self.assertLess(db_path.stat().st_size, orig_size // 4)
+            self.assertFalse(db_path.with_name("ChatInfo2.store.pre-prune.bak").exists())
+
+            conn = sqlite3.connect(str(db_path))
+            self.assertEqual(conn.execute("SELECT count(*) FROM ATRANSACTION").fetchone()[0], 20)
+            self.assertEqual(conn.execute("SELECT count(*) FROM ACHANGE").fetchone()[0], 20)
+            self.assertEqual(conn.execute("SELECT count(*) FROM ZCHATMESSAGESTOREDMODEL").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT Z_MAX FROM Z_PRIMARYKEY WHERE Z_ENT=16002").fetchone()[0], 600)
+            conn.close()
+
+            # Second pass within cooldown does not prune again
+            logs.clear()
+            with mock.patch.object(gemini_watchdog, "log_line", side_effect=logs.append), \
+                 mock.patch.object(gemini_watchdog.shutil, "disk_usage", return_value=DiskUsage(10**10, 10**9, 9 * 10**9)):
+                gemini_watchdog.maintain_offline_chat_store(
+                    min_wal_bytes=10**9, cache_root=root,
+                    policy={"history_prune_min_rows": 10, "history_keep_rows": 5, "history_prune_interval_days": 1.0},
+                    now=2_000_000.0 + 3600.0, stamp_path=stamp_path,
+                )
+            self.assertFalse(any("SQLITE_HISTORY_PRUNE " in l for l in logs))
+
+    def test_cleanup_gemini_caches_respects_age_keep_count_and_installed_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            caches = Path(tmp) / "Caches"
+            support = Path(tmp) / "Support"
+            perf = caches / "PerformanceLogs"
+            crash = support / "Crashpad" / "completed"
+            upd_old = caches / "Updates" / "1.153.4.1690"
+            upd_cur = caches / "Updates" / "1.156.8.1774"
+            upd_new = caches / "Updates" / "1.160.0.1800"
+            for d in (perf, crash, upd_old, upd_cur, upd_new):
+                d.mkdir(parents=True)
+
+            now = 1_800_000_000.0
+            old_ts = now - 10 * 86400.0
+            fresh_ts = now - 1 * 86400.0
+
+            # 7 old perf logs: newest 5 kept, oldest 2 deleted
+            for i in range(7):
+                f = perf / f"diagnostic_{i}.json"
+                f.write_bytes(b"a" * 1000)
+                os.utime(f, (old_ts + i * 10, old_ts + i * 10))
+            old_dmp = crash / "old.dmp"
+            old_dmp.write_bytes(b"d" * 2000)
+            os.utime(old_dmp, (old_ts, old_ts))
+            fresh_dmp = crash / "fresh.dmp"
+            fresh_dmp.write_bytes(b"d" * 2000)
+            os.utime(fresh_dmp, (fresh_ts, fresh_ts))
+
+            for d in (upd_old, upd_cur, upd_new):
+                (d / "update.dmg").write_bytes(b"u" * 4096)
+
+            with mock.patch.object(gemini_watchdog, "log_line"):
+                res = gemini_watchdog.cleanup_gemini_caches(
+                    caches_root=caches,
+                    support_root=support,
+                    installed_version="1.156.8.1774",
+                    policy={"cache_cleanup_max_age_days": 7.0, "cache_cleanup_keep_perf_logs": 5},
+                    now=now,
+                )
+
+            self.assertEqual(res["removed_files"], 5)  # 2 perf + 1 old dmp + 2 dmgs (old & cur)
+            self.assertEqual(len(list(perf.glob("*.json"))), 5)
+            self.assertFalse(old_dmp.exists())
+            self.assertTrue(fresh_dmp.exists())
+            self.assertFalse((upd_old / "update.dmg").exists())
+            self.assertFalse((upd_cur / "update.dmg").exists())
+            self.assertTrue((upd_new / "update.dmg").exists())
 
 
 if __name__ == "__main__":

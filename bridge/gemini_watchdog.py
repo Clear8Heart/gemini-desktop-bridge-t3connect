@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import signal
@@ -55,6 +56,11 @@ DEFAULT_POLICY = {
     "target_nice": 0,
     "vacuum_min_mb": 200.0,
     "vacuum_interval_days": 7.0,
+    "history_prune_min_rows": 50000,
+    "history_keep_rows": 5000,
+    "history_prune_interval_days": 1.0,
+    "cache_cleanup_max_age_days": 7.0,
+    "cache_cleanup_keep_perf_logs": 5,
 }
 
 
@@ -80,6 +86,11 @@ def load_policy():
         "GEMINI_WATCHDOG_TARGET_NICE": ("target_nice", int),
         "GEMINI_WATCHDOG_VACUUM_MIN_MB": ("vacuum_min_mb", float),
         "GEMINI_WATCHDOG_VACUUM_INTERVAL_DAYS": ("vacuum_interval_days", float),
+        "GEMINI_WATCHDOG_HISTORY_PRUNE_MIN_ROWS": ("history_prune_min_rows", int),
+        "GEMINI_WATCHDOG_HISTORY_KEEP_ROWS": ("history_keep_rows", int),
+        "GEMINI_WATCHDOG_HISTORY_PRUNE_INTERVAL_DAYS": ("history_prune_interval_days", float),
+        "GEMINI_WATCHDOG_CACHE_CLEANUP_MAX_AGE_DAYS": ("cache_cleanup_max_age_days", float),
+        "GEMINI_WATCHDOG_CACHE_CLEANUP_KEEP_PERF_LOGS": ("cache_cleanup_keep_perf_logs", int),
     }
     for env_key, (policy_key, cast) in env_map.items():
         raw = os.environ.get(env_key)
@@ -630,6 +641,215 @@ def _save_vacuum_stamps(stamps, path=None):
     os.replace(tmp, target)
 
 
+def _parse_version_tuple(raw):
+    if not raw:
+        return None
+    parts = re.findall(r"\d+", str(raw))
+    if not parts:
+        return None
+    try:
+        return tuple(int(p) for p in parts)
+    except ValueError:
+        return None
+
+
+def _detect_installed_gemini_version(app_path=GEMINI_APP_PATH, native_plist=None):
+    """Detect the active Gemini.app CFBundleShortVersionString (preferring maclator bundle if configured)."""
+    candidates = []
+    plist_file = Path(native_plist) if native_plist else (Path.home() / "Library/LaunchAgents/local.gemini.native.plist")
+    if plist_file.is_file():
+        try:
+            with plist_file.open("rb") as fh:
+                agent = plistlib.load(fh)
+            for arg in agent.get("ProgramArguments") or []:
+                s = str(arg)
+                marker = "/Contents/MacOS/"
+                if marker in s and ".app" in s:
+                    bundle = Path(s.split(marker, 1)[0])
+                    if bundle.is_dir():
+                        candidates.append(bundle)
+        except Exception:
+            pass
+    if app_path:
+        candidates.append(Path(app_path))
+    for bundle in candidates:
+        info = bundle / "Contents/Info.plist"
+        if info.is_file():
+            try:
+                with info.open("rb") as fh:
+                    pl = plistlib.load(fh)
+                ver = pl.get("CFBundleShortVersionString") or pl.get("CFBundleVersion")
+                if ver:
+                    return str(ver)
+            except Exception:
+                pass
+    return None
+
+
+def cleanup_gemini_caches(
+    *,
+    caches_root=None,
+    support_root=None,
+    installed_version=None,
+    policy=None,
+    now=None,
+):
+    """Safely prune stale Gemini.app MetricKit logs, old Crashpad dumps, and already-installed update DMGs."""
+    c_root = Path(caches_root) if caches_root else (Path.home() / "Library/Caches/com.google.GeminiMacOS")
+    s_root = Path(support_root) if support_root else (Path.home() / "Library/Application Support/com.google.GeminiMacOS")
+    cfg = {**DEFAULT_POLICY, **(load_policy() if policy is None else policy)}
+    max_age_s = max(0.0, float(cfg.get("cache_cleanup_max_age_days") or 7.0)) * 86400.0
+    keep_perf = max(0, int(cfg.get("cache_cleanup_keep_perf_logs") if cfg.get("cache_cleanup_keep_perf_logs") is not None else 5))
+    now_ts = time.time() if now is None else float(now)
+    removed_files = 0
+    freed_bytes = 0
+
+    perf_dir = c_root / "PerformanceLogs"
+    if perf_dir.is_dir():
+        try:
+            perf_files = sorted(
+                (p for p in perf_dir.glob("*.json") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for p in perf_files[keep_perf:]:
+                try:
+                    st = p.stat()
+                    if (now_ts - st.st_mtime) >= max_age_s:
+                        p.unlink()
+                        removed_files += 1
+                        freed_bytes += st.st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    crash_dir = s_root / "Crashpad" / "completed"
+    if crash_dir.is_dir():
+        try:
+            for p in crash_dir.glob("*.dmp"):
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                    if (now_ts - st.st_mtime) >= max_age_s:
+                        p.unlink()
+                        removed_files += 1
+                        freed_bytes += st.st_size
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    updates_dir = c_root / "Updates"
+    active_ver = installed_version if installed_version is not None else _detect_installed_gemini_version()
+    active_tuple = _parse_version_tuple(active_ver)
+    if updates_dir.is_dir() and active_tuple is not None:
+        try:
+            for ver_dir in updates_dir.iterdir():
+                if not ver_dir.is_dir():
+                    continue
+                ver_tuple = _parse_version_tuple(ver_dir.name)
+                if ver_tuple is None or ver_tuple > active_tuple:
+                    continue
+                dmg = ver_dir / "update.dmg"
+                if dmg.is_file():
+                    try:
+                        sz = dmg.stat().st_size
+                        dmg.unlink()
+                        removed_files += 1
+                        freed_bytes += sz
+                    except OSError:
+                        pass
+                try:
+                    if not any(ver_dir.iterdir()):
+                        ver_dir.rmdir()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    if removed_files > 0:
+        log_line(f"CACHE_CLEANUP removed_files={removed_files} freed_mb={freed_bytes / (1024 * 1024):.2f}")
+    return {"removed_files": removed_files, "freed_bytes": freed_bytes}
+
+
+def _prune_persistent_history_and_vacuum(db_path, *, keep_rows, min_rows):
+    """Offline CoreData/SwiftData ATRANSACTION/ACHANGE history prune + VACUUM with atomic backup/rollback."""
+    prev_size = db_path.stat().st_size
+    conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "ATRANSACTION" not in tables or "ACHANGE" not in tables:
+            return {"pruned": False, "reason": "no_history_tables"}
+        tx_count = int(conn.execute("SELECT count(*) FROM ATRANSACTION").fetchone()[0] or 0)
+        if tx_count < min_rows or tx_count <= keep_rows:
+            return {"pruned": False, "reason": "below_threshold", "tx_count": tx_count}
+        cutoff_row = conn.execute(
+            "SELECT Z_PK FROM ATRANSACTION ORDER BY Z_PK DESC LIMIT 1 OFFSET ?",
+            (keep_rows,),
+        ).fetchone()
+        if not cutoff_row or cutoff_row[0] is None:
+            return {"pruned": False, "reason": "no_cutoff", "tx_count": tx_count}
+        cutoff_pk = int(cutoff_row[0])
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        conn.close()
+
+    free_bytes = shutil.disk_usage(db_path.parent).free
+    required_free = int(prev_size * 3.0)
+    if free_bytes < required_free:
+        return {
+            "pruned": False,
+            "reason": "low_disk_space",
+            "free_mb": free_bytes / (1024 * 1024),
+            "need_mb": required_free / (1024 * 1024),
+        }
+
+    bak_path = db_path.with_name(db_path.name + ".pre-prune.bak")
+    shutil.copy2(db_path, bak_path)
+    conn = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE;")
+        del_changes = conn.execute("DELETE FROM ACHANGE WHERE ZTRANSACTIONID <= ?", (cutoff_pk,)).rowcount
+        del_tx = conn.execute("DELETE FROM ATRANSACTION WHERE Z_PK <= ?", (cutoff_pk,)).rowcount
+        conn.execute("COMMIT;")
+        conn.execute("VACUUM;")
+        chk = conn.execute("PRAGMA quick_check(1);").fetchone()
+        if not chk or chk[0] != "ok":
+            raise sqlite3.DatabaseError(f"quick_check failed: {chk}")
+        kept_tx = int(conn.execute("SELECT count(*) FROM ATRANSACTION").fetchone()[0] or 0)
+        conn.close()
+        conn = None
+        bak_path.unlink(missing_ok=True)
+        new_size = db_path.stat().st_size
+        return {
+            "pruned": True,
+            "deleted_tx": del_tx,
+            "deleted_changes": del_changes,
+            "kept_tx": kept_tx,
+            "prev_mb": prev_size / (1024 * 1024),
+            "new_mb": new_size / (1024 * 1024),
+        }
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if bak_path.is_file():
+            os.replace(bak_path, db_path)
+        return {"pruned": False, "reason": "restored_on_error", "err": str(exc)}
+
+
 def maintain_offline_chat_store(
     min_wal_bytes=1024 * 1024,
     *,
@@ -638,15 +858,18 @@ def maintain_offline_chat_store(
     now=None,
     stamp_path=None,
 ):
-    """Safely checkpoint ChatInfo2.store WAL and run low-frequency VACUUM on bloated DBs while Gemini.app is stopped."""
+    """Safely checkpoint ChatInfo2.store WAL, prune bloated CoreData history, and VACUUM while Gemini.app is stopped."""
     root = Path(cache_root) if cache_root else (Path.home() / "Library/Caches/com.google.GeminiMacOS/Gemini")
     if not root.is_dir():
         return
     cfg = {**DEFAULT_POLICY, **(load_policy() if policy is None else policy)}
     vacuum_min_mb = float(cfg.get("vacuum_min_mb") or 0.0)
     vacuum_interval_s = max(0.0, float(cfg.get("vacuum_interval_days") or 7.0)) * 86400.0
+    prune_min_rows = int(cfg.get("history_prune_min_rows") or 0)
+    prune_keep_rows = max(1, int(cfg.get("history_keep_rows") or 5000))
+    prune_interval_s = max(0.0, float(cfg.get("history_prune_interval_days") or 1.0)) * 86400.0
     now_ts = time.time() if now is None else float(now)
-    stamps = _load_vacuum_stamps(stamp_path) if vacuum_min_mb > 0.0 else {}
+    stamps = _load_vacuum_stamps(stamp_path) if (vacuum_min_mb > 0.0 or prune_min_rows > 0) else {}
     stamps_dirty = False
 
     for db_path in root.glob("*/ChatInfo2.store"):
@@ -664,7 +887,39 @@ def maintain_offline_chat_store(
         except Exception as exc:
             log_line(f"WAL_CHECKPOINT_SKIP path={db_path} err={exc}")
 
-        if vacuum_min_mb <= 0.0 or not db_path.is_file():
+        if not db_path.is_file():
+            continue
+
+        pruned_and_vacuumed = False
+        if prune_min_rows > 0:
+            prune_key = f"prune:{db_path}"
+            last_prune = float(stamps.get(prune_key) or 0.0)
+            if last_prune <= 0.0 or (now_ts - last_prune) >= prune_interval_s:
+                try:
+                    res = _prune_persistent_history_and_vacuum(
+                        db_path, keep_rows=prune_keep_rows, min_rows=prune_min_rows,
+                    )
+                    if res.get("pruned"):
+                        pruned_and_vacuumed = True
+                        stamps[prune_key] = now_ts
+                        stamps[str(db_path)] = now_ts
+                        stamps_dirty = True
+                        log_line(
+                            f"SQLITE_HISTORY_PRUNE path={db_path} deleted_tx={res['deleted_tx']} "
+                            f"deleted_changes={res['deleted_changes']} kept_tx={res['kept_tx']} "
+                            f"prev_mb={res['prev_mb']:.2f} new_mb={res['new_mb']:.2f}"
+                        )
+                    elif res.get("reason") == "low_disk_space":
+                        log_line(
+                            f"SQLITE_HISTORY_PRUNE_SKIP path={db_path} reason=low_disk_space "
+                            f"free_mb={res['free_mb']:.1f} need_mb={res['need_mb']:.1f}"
+                        )
+                    elif res.get("reason") == "restored_on_error":
+                        log_line(f"SQLITE_HISTORY_PRUNE_RESTORED path={db_path} err={res.get('err')}")
+                except Exception as exc:
+                    log_line(f"SQLITE_HISTORY_PRUNE_SKIP path={db_path} err={exc}")
+
+        if pruned_and_vacuumed or vacuum_min_mb <= 0.0:
             continue
         try:
             db_size = db_path.stat().st_size
@@ -791,6 +1046,14 @@ def run_once(*, dry_run=False, verbose=False):
     }
     if not dry_run:
         trim_maclator_log()
+        try:
+            stamps = _load_vacuum_stamps()
+            if (now - float(stamps.get("cache_cleanup") or 0.0)) >= 86400.0:
+                cleanup_gemini_caches(policy=policy, now=now)
+                stamps["cache_cleanup"] = now
+                _save_vacuum_stamps(stamps)
+        except Exception:
+            pass
         if not proc.get("running"):
             maintain_offline_chat_store()
         if proc.get("running") and proc.get("pid") and decision["action"] != "restart":
@@ -842,7 +1105,12 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="Print JSON output")
     parser.add_argument("--verbose", action="store_true", help="Log every check even when noop")
     parser.add_argument("--status", action="store_true", help="Show current watchdog state")
+    parser.add_argument("--cleanup-caches", action="store_true", help="Safely prune stale Gemini caches (online-safe)")
     args = parser.parse_args(argv)
+    if args.cleanup_caches:
+        res = cleanup_gemini_caches()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     if args.status:
         payload = {
             "paused": STOP_FILE.exists(),

@@ -540,7 +540,7 @@ extension Gemini {
             if let recent = matchingRow() {
                 target = recent
             } else {
-                guard !title.isEmpty, CGPreflightPostEventAccess() else { return nil }
+                guard !title.isEmpty, cachedCGPreflightPostEventAccess() else { return nil }
                 try activateGemini()
                 guard isFocused(field), label(field, "AXValue").isEmpty else { return nil }
                 ownedText = title
@@ -694,7 +694,7 @@ extension Gemini {
             _ = AXUIElementPerformAction(closeBtn, "AXPress" as CFString)
             sleepBriefly()
         }
-        if searchView() != nil, CGPreflightPostEventAccess() {
+        if searchView() != nil, cachedCGPreflightPostEventAccess() {
             try? activateGemini()
             try? key(53)
             sleepBriefly()
@@ -860,10 +860,19 @@ extension Gemini {
     }
 
     /// Bound snapshots taken while a conversation is still generating only need a recent tail
-    /// window to check progress and overlap with stored history; full history is read once idle.
-    static func snapshotRowLimit(explicitLimit: Int?, running: Bool, isBound: Bool) -> Int? {
+    /// window to check progress and overlap with stored history. Under maclator, routine bound
+    /// snapshots (without explicit deep-read `allowScrollReveal`) also cap at the last 24 rows so
+    /// 80+ turn transcripts do not blow past AX deadlines; deep gap reads pass `allowScrollReveal`.
+    static func snapshotRowLimit(
+        explicitLimit: Int?,
+        running: Bool,
+        isBound: Bool,
+        usesNativeLauncher: Bool = false,
+        allowScrollReveal: Bool = false
+    ) -> Int? {
         if let explicitLimit { return explicitLimit }
         if running && isBound { return 12 }
+        if usesNativeLauncher && isBound && !allowScrollReveal { return 24 }
         return nil
     }
 
@@ -926,7 +935,9 @@ extension Gemini {
         let effectiveLimit = Self.snapshotRowLimit(
             explicitLimit: request.limit,
             running: running,
-            isBound: request.conversationID != nil
+            isBound: request.conversationID != nil,
+            usesNativeLauncher: usesNativeLauncher,
+            allowScrollReveal: request.allowScrollReveal == true
         )
         let count = effectiveLimit.map { min(rows.count, max(1, $0)) } ?? rows.count
         for (row, _) in rows.suffix(count) {

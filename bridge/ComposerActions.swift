@@ -58,7 +58,7 @@ extension Gemini {
             if !afterCancel.contains(where: { $0.1 == "AXSheet" || $0.1 == "AXDialog" }) {
                 return true
             }
-            if CGPreflightPostEventAccess() {
+            if cachedCGPreflightPostEventAccess() {
                 try? activateGemini()
                 try? key(53)
                 sleepBriefly()
@@ -218,7 +218,7 @@ extension Gemini {
             }
             sleepBriefly()
             if nodes(panel).contains(where: { CFEqual($0, sheet) }),
-               app.isActive, CGPreflightPostEventAccess() {
+               app.isActive, cachedCGPreflightPostEventAccess() {
                 _ = AXUIElementPerformAction(panel, "AXRaise" as CFString)
                 sleepBriefly()
                 let sheetFocused = nodes(sheet).contains { element in
@@ -638,7 +638,7 @@ extension Gemini {
                     retryStage = 2
                     if let menuBtn = findMenuBarNewChat() {
                         _ = try? self.press(menuBtn, verifyEffect: false)
-                    } else if CGPreflightPostEventAccess() {
+                    } else if cachedCGPreflightPostEventAccess() {
                         try? self.activateGemini()
                         try? self.key(45, flags: .maskCommand)
                     }
@@ -1081,7 +1081,7 @@ extension Gemini {
             for attempt in 0..<2 {
                 _ = AXUIElementSetAttributeValue(targetInput, "AXValue" as CFString, "" as CFString)
                 if readComposerDraftState(targetInput, retries: 0).isBlank { return }
-                if CGPreflightPostEventAccess() {
+                if cachedCGPreflightPostEventAccess() {
                     try activateGemini()
                     let focusResult = AXUIElementSetAttributeValue(targetInput, "AXFocused" as CFString, kCFBooleanTrue)
                     sleepBriefly()
@@ -1264,7 +1264,7 @@ extension Gemini {
                     break
                 } catch let error as BridgeError where transientMenuCodes.contains(error.code) {
                     if attempt < 2 {
-                        if CGPreflightPostEventAccess() { try? key(53) }
+                        if cachedCGPreflightPostEventAccess() { try? key(53) }
                         Thread.sleep(forTimeInterval: 0.25)
                         _ = try? focusMainWindow()
                         continue
@@ -1302,7 +1302,7 @@ extension Gemini {
                         break
                     } catch let error as BridgeError where transientMenuCodes.contains(error.code) {
                         if attempt < 2 {
-                            if CGPreflightPostEventAccess() { try? key(53) }
+                            if cachedCGPreflightPostEventAccess() { try? key(53) }
                             Thread.sleep(forTimeInterval: 0.25)
                             _ = try? focusMainWindow()
                             continue
@@ -1571,7 +1571,7 @@ extension Gemini {
         let send: AXUIElement
         if stagedAttachments.isEmpty {
             let detail = "Gemini did not enable Submit for the current draft."
-            let canPaste = CGPreflightPostEventAccess()
+            let canPaste = cachedCGPreflightPostEventAccess()
             var cachedSend = button(beforeControls.map(\.0), ["send_button"])
             func enabledSubmit() -> AXUIElement? {
                 if let fast = cachedSend, (attr(fast, "AXEnabled") as? Bool) == true {

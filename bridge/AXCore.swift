@@ -7,6 +7,81 @@ let geminiID = "com.google.GeminiMacOS"
 let nativeLauncher = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("bin/launch-gemini-native")
 let usesNativeLauncher = FileManager.default.isExecutableFile(atPath: nativeLauncher.path)
 
+final class TCCPermissionCache {
+    static let shared = TCCPermissionCache()
+    private let lock = NSLock()
+    private var axValue: Bool?
+    private var axCheckedAt: TimeInterval = 0
+    private var kbValue: Bool?
+    private var kbCheckedAt: TimeInterval = 0
+    private let positiveTTL: TimeInterval
+    private let negativeTTL: TimeInterval
+
+    init(positiveTTL: TimeInterval = 30.0, negativeTTL: TimeInterval = 2.0) {
+        self.positiveTTL = positiveTTL
+        self.negativeTTL = negativeTTL
+    }
+
+    func axTrusted(
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        forceRefresh: Bool = false,
+        probe: () -> Bool = { AXIsProcessTrusted() }
+    ) -> Bool {
+        lock.lock()
+        if !forceRefresh, let cached = axValue {
+            let ttl = cached ? positiveTTL : negativeTTL
+            if now >= axCheckedAt && (now - axCheckedAt) < ttl {
+                lock.unlock()
+                return cached
+            }
+        }
+        lock.unlock()
+        let fresh = probe()
+        lock.lock()
+        axValue = fresh
+        axCheckedAt = now
+        lock.unlock()
+        return fresh
+    }
+
+    func keyboardAccess(
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        forceRefresh: Bool = false,
+        probe: () -> Bool = { CGPreflightPostEventAccess() }
+    ) -> Bool {
+        lock.lock()
+        if !forceRefresh, let cached = kbValue {
+            let ttl = cached ? positiveTTL : negativeTTL
+            if now >= kbCheckedAt && (now - kbCheckedAt) < ttl {
+                lock.unlock()
+                return cached
+            }
+        }
+        lock.unlock()
+        let fresh = probe()
+        lock.lock()
+        kbValue = fresh
+        kbCheckedAt = now
+        lock.unlock()
+        return fresh
+    }
+
+    func invalidateAX() {
+        lock.lock()
+        axValue = nil
+        axCheckedAt = 0
+        lock.unlock()
+    }
+}
+
+func cachedAXIsProcessTrusted(forceRefresh: Bool = false) -> Bool {
+    TCCPermissionCache.shared.axTrusted(forceRefresh: forceRefresh)
+}
+
+func cachedCGPreflightPostEventAccess(forceRefresh: Bool = false) -> Bool {
+    TCCPermissionCache.shared.keyboardAccess(forceRefresh: forceRefresh)
+}
+
 func canonicalConversationID(_ raw: String?) -> String? {
     guard let raw, !raw.isEmpty else { return nil }
     if raw.hasPrefix("sidebar.conversation.") { return raw }
@@ -55,7 +130,7 @@ func isFocusedComposer(role: String?, focused: Bool?, enabled: Bool?, sameWindow
 }
 
 func nativeHealth(deadline: TimeInterval) -> [String: Any] {
-    guard AXIsProcessTrusted() else { return ["status": "accessibility_required"] }
+    guard cachedAXIsProcessTrusted() else { return ["status": "accessibility_required"] }
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
         return ["status": "app_not_running"]
     }
@@ -174,14 +249,18 @@ func checkSubmissionCancellation(in folder: URL) throws {
 
 func batchAttrs(_ item: AXUIElement, _ keys: [String]) -> [Any]? {
     var raw: CFArray?
-    guard AXUIElementCopyMultipleAttributeValues(item, keys as CFArray, [], &raw) == .success,
+    let err = AXUIElementCopyMultipleAttributeValues(item, keys as CFArray, [], &raw)
+    if err == .apiDisabled { TCCPermissionCache.shared.invalidateAX() }
+    guard err == .success,
           let values = raw as? [Any], values.count == keys.count else { return nil }
     return values
 }
 
 func attr(_ item: AXUIElement, _ key: String) -> AnyObject? {
     var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(item, key as CFString, &value) == .success else { return nil }
+    let err = AXUIElementCopyAttributeValue(item, key as CFString, &value)
+    if err == .apiDisabled { TCCPermissionCache.shared.invalidateAX() }
+    guard err == .success else { return nil }
     return value
 }
 

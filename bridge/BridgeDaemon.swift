@@ -846,7 +846,7 @@ final class BridgeDaemon {
                 observer = nil
                 appElement = nil
                 observedPID = 0
-                if livePID > 0, AXIsProcessTrusted() {
+                if livePID > 0, cachedAXIsProcessTrusted() {
                     var newObs: AXObserver?
                     if AXObserverCreate(livePID, callback, &newObs) == .success, let obs = newObs {
                         let elem = AXUIElementCreateApplication(livePID)
@@ -1545,11 +1545,11 @@ final class BridgeDaemon {
             }
         }
         if request.action == "health" || request.action == "ping" {
-            let state = !AXIsProcessTrusted() ? "accessibility_required" : (allow.paused ? "paused" : "running")
+            let state = !cachedAXIsProcessTrusted() ? "accessibility_required" : (allow.paused ? "paused" : "running")
             pending = frame.remainder
             var result: [String: Any] = request.action == "health"
                 ? nativeHealth(deadline: request.deadline) : ["status": "ready"]
-            result["keyboard_events"] = CGPreflightPostEventAccess()
+            result["keyboard_events"] = cachedCGPreflightPostEventAccess()
             result["allow"] = state
             result["daemon"] = true
             result["pid"] = getpid()
@@ -1629,7 +1629,7 @@ final class BridgeDaemon {
             }
             return sendJSON(result, to: fd)
         }
-        guard AXIsProcessTrusted() else {
+        guard cachedAXIsProcessTrusted() else {
             _ = sendJSON([
                 "status": "accessibility_required",
                 "detail": "Enable Gemini Desktop Bridge in System Settings → Privacy & Security → Accessibility.",
@@ -1638,7 +1638,7 @@ final class BridgeDaemon {
             ], to: fd)
             return false
         }
-        if requiresKeyboardEvents(request) && !CGPreflightPostEventAccess() {
+        if requiresKeyboardEvents(request) && !cachedCGPreflightPostEventAccess() {
             _ = sendJSON([
                 "status": "keyboard_events_unavailable_in_daemon",
                 "detail": "Bridge daemon lacks keyboard event access; falling back to helper app.",
@@ -2130,10 +2130,10 @@ final class BridgeDaemon {
                 continue
             }
 
-            let trusted = AXIsProcessTrusted()
+            let trusted = cachedAXIsProcessTrusted()
             lastJobWasCompletedRead = false
             lastJobWasHigh = false
-            let kbAccess = CGPreflightPostEventAccess()
+            let kbAccess = cachedCGPreflightPostEventAccess()
             let state = !trusted ? "accessibility_required" : (allow.paused ? "paused" : "running")
             if state != previousState {
                 try? respond([
