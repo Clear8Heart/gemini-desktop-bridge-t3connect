@@ -5,10 +5,11 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { closeBridge, createBridgeServer, getBridgeHealth, loadShellEnv, warmBridge } from './bridge.mjs'
 import { createEgoMcpServer } from './ego_mcp_bridge.mjs'
+import { isAuthorizedSource, parseAllowedPeers, resolvePeerBindAddress } from './peer_net.mjs'
 import { createT3McpServer } from './t3_mcp_bridge.mjs'
 
 const IS_WIN = process.platform === 'win32'
@@ -48,6 +49,14 @@ const PORT = envPort !== undefined && envPort !== ''
   ? Number(envPort)
   : Number(fileConfig.port || 0)
 const TOKEN_FILE = expandHome(process.env.GTB_TOKEN_FILE) || expandHome(fileConfig.tokenFile)
+const PEER_BIND_SPEC = process.env.GTB_PEER_BIND !== undefined
+  ? process.env.GTB_PEER_BIND
+  : (fileConfig.peerBind || '')
+const ALLOWED_PEERS = parseAllowedPeers(
+  process.env.GTB_ALLOWED_PEERS !== undefined
+    ? process.env.GTB_ALLOWED_PEERS
+    : (fileConfig.allowedPeers || [])
+)
 const MIRROR_ENDPOINT_DIRS = Array.from(new Set(
   (Array.isArray(fileConfig.mirrorEndpointDirs) ? fileConfig.mirrorEndpointDirs : [])
     .map(expandHome)
@@ -91,11 +100,8 @@ const token = await loadOrCreateToken()
 const tokenBuf = Buffer.from(token)
 const expected = Buffer.from('Bearer ' + token)
 
-function isLocalNoOrigin(request) {
-  const remote = request.socket.remoteAddress
-  return (remote === '127.0.0.1' || remote === '::ffff:127.0.0.1' || remote === '::1')
-    && !request.headers.origin // browsers always send Origin; MCP clients never do
-    && !request.headers['sec-fetch-site']
+function isAllowedNoOrigin(request) {
+  return isAuthorizedSource(request, ALLOWED_PEERS)
 }
 
 function constantTimeEq(a, b) {
@@ -103,11 +109,11 @@ function constantTimeEq(a, b) {
 }
 
 function authorizedHeader(request) {
-  return isLocalNoOrigin(request) && constantTimeEq(Buffer.from(request.headers.authorization || ''), expected)
+  return isAllowedNoOrigin(request) && constantTimeEq(Buffer.from(request.headers.authorization || ''), expected)
 }
 
 function authorizedPathToken(request, candidate) {
-  return isLocalNoOrigin(request) && constantTimeEq(Buffer.from(candidate || ''), tokenBuf)
+  return isAllowedNoOrigin(request) && constantTimeEq(Buffer.from(candidate || ''), tokenBuf)
 }
 
 async function readBody(request) {
@@ -123,8 +129,19 @@ async function readBody(request) {
 
 const startedAtMs = Date.now()
 let inflightCalls = 0
+let activePeerBind = ''
 
-const http = createServer(async (request, response) => {
+function configureServerTimeouts(srv) {
+  srv.requestTimeout = 16 * 60 * 1000 // allow long terminal commands and tasks (max 900s)
+  srv.keepAliveTimeout = 65 * 1000 // stay above URLSession / HTTP/1.1 client idle pool reuse window
+  srv.headersTimeout = 70 * 1000
+  srv.on('connection', socket => {
+    socket.setKeepAlive(true, 15_000)
+    socket.setNoDelay(true)
+  })
+}
+
+async function handleHttpRequest(request, response) {
   let pathname
   try {
     pathname = new URL(request.url || '/', 'http://127.0.0.1').pathname
@@ -132,11 +149,14 @@ const http = createServer(async (request, response) => {
     return void response.writeHead(400).end()
   }
   if (pathname === '/health' || pathname === '/healthz') {
+    if (!isAllowedNoOrigin(request)) return void response.writeHead(403).end()
     const body = JSON.stringify({
       ok: true,
+      host: hostname(),
       pid: process.pid,
       uptimeSec: Math.round((Date.now() - startedAtMs) / 1000),
       inflightCalls,
+      peerBind: activePeerBind || null,
       routes: ['/mcp/terminal', '/mcp/t3', '/mcp/ego'],
       bridge: getBridgeHealth(),
     })
@@ -212,14 +232,10 @@ const http = createServer(async (request, response) => {
   } finally {
     if (response.writableEnded) cleanup()
   }
-})
-http.requestTimeout = 16 * 60 * 1000 // allow long terminal commands and tasks (max 900s)
-http.keepAliveTimeout = 65 * 1000 // stay above URLSession / HTTP/1.1 client idle pool reuse window
-http.headersTimeout = 70 * 1000
-http.on('connection', socket => {
-  socket.setKeepAlive(true, 15_000)
-  socket.setNoDelay(true)
-})
+}
+
+const http = createServer(handleHttpRequest)
+configureServerTimeouts(http)
 
 await new Promise((resolve, reject) => {
   http.once('error', reject)
@@ -245,12 +261,57 @@ for (const dir of ALL_ENDPOINT_DIRS) {
   await writeEndpointFile(dir, payload)
 }
 console.error(`[gemini-terminal-bridge] listening on 127.0.0.1:${port}`)
+
+let peerHttp = null
+let peerRetryTimer = null
+
+async function startPeerListener() {
+  if (!PEER_BIND_SPEC || ALLOWED_PEERS.size === 0 || peerHttp || stopping) return
+  let bindIp = ''
+  try {
+    bindIp = resolvePeerBindAddress(PEER_BIND_SPEC)
+  } catch (err) {
+    console.error(`[gemini-terminal-bridge] peer listener disabled: ${err.message}`)
+    return
+  }
+  if (!bindIp) {
+    console.error('[gemini-terminal-bridge] Tailscale IPv4 not detected yet; will retry peer bind in 10s')
+    peerRetryTimer = setTimeout(() => {
+      peerRetryTimer = null
+      void startPeerListener()
+    }, 10_000)
+    peerRetryTimer.unref()
+    return
+  }
+  const srv = createServer(handleHttpRequest)
+  configureServerTimeouts(srv)
+  try {
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject)
+      srv.listen(port, bindIp, resolve)
+    })
+    peerHttp = srv
+    activePeerBind = `${bindIp}:${port}`
+    console.error(`[gemini-terminal-bridge] Tailscale peer listener on ${activePeerBind} (allowed=${Array.from(ALLOWED_PEERS).join(',')})`)
+  } catch (err) {
+    console.error(`[gemini-terminal-bridge] peer bind on ${bindIp}:${port} failed: ${err.message}; retrying in 15s`)
+    try { srv.close() } catch {}
+    peerRetryTimer = setTimeout(() => {
+      peerRetryTimer = null
+      void startPeerListener()
+    }, 15_000)
+    peerRetryTimer.unref()
+  }
+}
+
+void startPeerListener()
 warmBridge()
 
 let stopping = false
 async function stop() {
   if (stopping) return
   stopping = true
+  if (peerRetryTimer) clearTimeout(peerRetryTimer)
   for (const dir of ALL_ENDPOINT_DIRS) {
     const endpointFile = join(dir, 'endpoint.json')
     try {
@@ -259,6 +320,9 @@ async function stop() {
     } catch {}
   }
   await closeBridge()
+  if (peerHttp) {
+    try { peerHttp.close() } catch {}
+  }
   http.close(() => process.exit(0))
   setTimeout(() => process.exit(0), 1000).unref()
 }
