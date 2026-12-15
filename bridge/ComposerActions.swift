@@ -745,7 +745,7 @@ extension Gemini {
             [missing, "model_selector_missing"].contains(error.code) {
             try activateGemini()
             let main = try focusMainWindow()
-            if let id = request.nativeConversationID, !isSelected(id, in: main) {
+            if let id = request.nativeConversationID, !isSelected(id, in: main, allowTitleFallback: true) {
                 throw BridgeError("composer_changed", "Gemini switched tasks before the model picker could reopen.")
             }
             popover = try openModelPicker()
@@ -1034,7 +1034,7 @@ extension Gemini {
         func conversationMatches(until: TimeInterval? = nil) -> Bool {
             guard mainWindow().map({ CFEqual($0, main) }) == true else { return false }
             if let id = request.nativeConversationID {
-                return isSelected(id, in: main, until: until)
+                return isSelected(id, in: main, until: until, allowTitleFallback: true)
             }
             if let marker = request.continueMarker {
                 return hasMarker(marker, until: until)
@@ -1572,13 +1572,17 @@ extension Gemini {
         if stagedAttachments.isEmpty {
             let detail = "Gemini did not enable Submit for the current draft."
             let canPaste = CGPreflightPostEventAccess()
+            var cachedSend = button(beforeControls.map(\.0), ["send_button"])
             func enabledSubmit() -> AXUIElement? {
-                guard let control = button(self.pickerElements(in: main), ["send_button"]),
-                      (attr(control, "AXEnabled") as? Bool) == true else { return nil }
-                return control
+                if let fast = cachedSend, (attr(fast, "AXEnabled") as? Bool) == true {
+                    return fast
+                }
+                guard let control = button(self.pickerElements(in: main), ["send_button"]) else { return nil }
+                cachedSend = control
+                return (attr(control, "AXEnabled") as? Bool) == true ? control : nil
             }
             do {
-                send = try waitFor("composer_not_ready", detail, seconds: canPaste ? (usesNativeLauncher ? 2.0 : 1.0) : 20, enabledSubmit)
+                send = try waitFor("composer_not_ready", detail, seconds: canPaste ? (usesNativeLauncher ? 0.8 : 0.6) : 20, enabledSubmit)
             } catch let error as BridgeError where error.code == "composer_not_ready" && canPaste {
                 // Some composers update AXValue before Gemini processes the text edit.
                 try pasteDraft(replacingBridgeDraft: true)

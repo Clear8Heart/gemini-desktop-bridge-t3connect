@@ -166,6 +166,64 @@ class Phase2SelfHealingTests(unittest.TestCase):
         self.assertTrue(res_ok["opened"])
         self.assertIn(["/usr/bin/caffeinate", "-u", "-t", "1"], seen_cmds)
 
+    def test_watchdog_startup_grace_and_proactive_fd_rotation(self):
+        # Cold-start uptime=0.0h should enter startup_grace instead of counting toward emergency_freeze
+        proc_cold = {"running": True, "pid": 1234, "overloaded": True, "cpu_percent": 105.0, "rss_mb": 600.0, "uptime_hours": 0.0, "launcher": "maclator"}
+        ping_wedged = {"ax_consecutive_timeouts": 5, "ui_busy": False, "queued": 0}
+        d_cold = gemini_watchdog.evaluate_watchdog(
+            proc_cold, ping_wedged, 0, False, 300.0, {"consecutive_freeze": 1}, now=1000.0,
+            daemon_health={"status": "app_unresponsive"},
+        )
+        self.assertEqual(d_cold["action"], "noop")
+        self.assertEqual(d_cold["reason"], "startup_grace")
+        self.assertEqual(d_cold["state"]["consecutive_freeze"], 0)
+
+        # Idle proactive FD rotation triggers at 1500 FDs (before 3500 emergency kill)
+        proc_fd = {"running": True, "pid": 1234, "overloaded": False, "cpu_percent": 5.0, "rss_mb": 700.0, "uptime_hours": 1.5, "launcher": "maclator"}
+        d_fd = gemini_watchdog.evaluate_watchdog(
+            proc_fd, {"ax_consecutive_timeouts": 0, "ui_busy": False, "queued": 0},
+            0, False, 300.0, {}, now=5000.0, open_fds=1600,
+        )
+        self.assertEqual(d_fd["action"], "restart")
+        self.assertEqual(d_fd["reason"], "idle_rotation_fd_leak")
+
+    def test_watchdog_maclator_rss_baseline_and_override(self):
+        idle_ping = {"ax_consecutive_timeouts": 0, "ui_busy": False, "queued": 0}
+        # 1600MB on maclator is normal baseline -> healthy, no rotation
+        proc_maclator_normal = {
+            "running": True, "pid": 1234, "overloaded": False,
+            "cpu_percent": 5.0, "rss_mb": 1600.0, "uptime_hours": 3.0, "launcher": "maclator",
+        }
+        d_normal = gemini_watchdog.evaluate_watchdog(
+            proc_maclator_normal, idle_ping, 0, False, 300.0, {}, now=5000.0,
+        )
+        self.assertEqual(d_normal["action"], "noop")
+        self.assertEqual(d_normal["reason"], "healthy")
+
+        # 2500MB on maclator exceeds maclator_rss_rotate_mb (2400MB) -> idle_rotation_memory
+        proc_maclator_high = dict(proc_maclator_normal, rss_mb=2500.0)
+        d_high = gemini_watchdog.evaluate_watchdog(
+            proc_maclator_high, idle_ping, 0, False, 300.0, {}, now=5000.0,
+        )
+        self.assertEqual(d_high["action"], "restart")
+        self.assertEqual(d_high["reason"], "idle_rotation_memory")
+
+        # Explicit policy override on rss_rotate_mb still applies to maclator
+        d_override = gemini_watchdog.evaluate_watchdog(
+            proc_maclator_normal, idle_ping, 0, False, 300.0, {}, now=5000.0,
+            policy={"rss_rotate_mb": 1500.0},
+        )
+        self.assertEqual(d_override["action"], "restart")
+        self.assertEqual(d_override["reason"], "idle_rotation_memory")
+
+        # Native launcher keeps 1200MB threshold
+        proc_native_high = dict(proc_maclator_normal, launcher="native", rss_mb=1300.0)
+        d_native = gemini_watchdog.evaluate_watchdog(
+            proc_native_high, idle_ping, 0, False, 300.0, {}, now=5000.0,
+        )
+        self.assertEqual(d_native["action"], "restart")
+        self.assertEqual(d_native["reason"], "idle_rotation_memory")
+
 
 if __name__ == "__main__":
     unittest.main()

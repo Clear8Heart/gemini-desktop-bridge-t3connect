@@ -292,6 +292,71 @@ final class BridgeDaemon {
         return false
     }
 
+    static func canConfirmSubmitViaChatStore(
+        baselineUserTurns: Int,
+        baselineAssistantTurns: Int,
+        currentUserTurns: Int,
+        currentAssistantTurns: Int,
+        sidebarStatus: SidebarTaskStatus?
+    ) -> Bool {
+        guard currentUserTurns > baselineUserTurns,
+              currentAssistantTurns == baselineAssistantTurns else {
+            return false
+        }
+        if let sb = sidebarStatus, sb.hasResult || sb == .attention || sb == .failed {
+            return false
+        }
+        return true
+    }
+
+    private func confirmBoundSubmitViaChatStore(
+        result: [String: Any],
+        rawConvID: String,
+        deadline: TimeInterval,
+        isCancelled: () -> Bool
+    ) -> [String: Any] {
+        let convID = canonicalKey(rawConvID)
+        guard !convID.isEmpty else { return result }
+        let maxWait = min(1.5, max(0.0, deadline - Date().timeIntervalSince1970 - 1.0))
+        guard maxWait > 0.05 else { return result }
+        let waitEnd = Date().timeIntervalSince1970 + maxWait
+        condition.lock()
+        defer { condition.unlock() }
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        guard lastChatStoreAliveAt > 0, (uptimeNow - lastChatStoreAliveAt) < 120.0,
+              let initialBaseline = submitBaselineTurns[convID],
+              (uptimeNow - initialBaseline.recordedAt) < 120.0 else {
+            return result
+        }
+        let baselineRecordedAt = initialBaseline.recordedAt
+        while true {
+            if draining || isCancelled() { return result }
+            guard let baseline = submitBaselineTurns[convID],
+                  baseline.recordedAt == baselineRecordedAt else {
+                return result
+            }
+            if let summary = chatStoreSummaries[convID],
+               Self.canConfirmSubmitViaChatStore(
+                baselineUserTurns: baseline.userTurns,
+                baselineAssistantTurns: baseline.assistantTurns,
+                currentUserTurns: summary.userTurns,
+                currentAssistantTurns: summary.assistantTurns,
+                sidebarStatus: latestSidebar.entries[convID]?.status
+               ) {
+                submitBaselineTurns.removeValue(forKey: convID)
+                var upgraded = result
+                upgraded["status"] = "running"
+                upgraded["phase"] = "wal_delivery_confirmed"
+                upgraded["turn_observed"] = true
+                return upgraded
+            }
+            let remaining = waitEnd - Date().timeIntervalSince1970
+            if remaining <= 0 { return result }
+            let slice = Date(timeIntervalSinceNow: min(0.10, remaining))
+            condition.wait(until: slice)
+        }
+    }
+
     static func pickFairHighPriorityIndex(
         ranks: [Int],
         convIDs: [String?],
@@ -1584,7 +1649,19 @@ final class BridgeDaemon {
         }
         condition.unlock()
 
-        let result = job.wait()
+        var result = job.wait()
+        if isSubmit,
+           let rawConvID = request.conversationID,
+           (result["status"] as? String) == "submission_unknown",
+           (result["phase"] as? String) == "verifying_delivery",
+           !job.isCancelled() {
+            result = confirmBoundSubmitViaChatStore(
+                result: result,
+                rawConvID: rawConvID,
+                deadline: request.deadline,
+                isCancelled: { job.isCancelled() }
+            )
+        }
         let sent = sendJSON(result, to: fd)
         return sent && !job.isCancelled() && !isSubmit && !job.hasUnreadBytes
     }

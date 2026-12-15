@@ -19,6 +19,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 import server
 import acp
+import acp_errors
 
 
 class ServerTest(unittest.TestCase):
@@ -32,9 +33,12 @@ class ServerTest(unittest.TestCase):
         self.file_b = self.work_dir / "b.pdf"
         self.file_b.write_bytes(b"%PDF-test")
         self.patch_support = mock.patch.object(server, "SUPPORT", self.support)
+        self.patch_diag = mock.patch.object(acp_errors, "DIAGNOSTIC_LOG_PATH", self.support / "diagnostics.jsonl")
         self.patch_support.start()
+        self.patch_diag.start()
 
     def tearDown(self):
+        self.patch_diag.stop()
         self.patch_support.stop()
         self.tmp.cleanup()
 
@@ -4290,7 +4294,20 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         self.assertTrue(maclator["overloaded"])
         self.assertEqual(maclator["launcher"], "maclator")
         self.assertEqual(maclator["pid"], 32650)
-        self.assertEqual(maclator["warnings"], ["high_cpu", "high_memory"])
+        # 1609 MB is normal baseline under maclator (warn>=2400, overloaded>=2800), only high_cpu triggers here
+        self.assertEqual(maclator["warnings"], ["high_cpu"])
+
+        maclator_baseline = doctor.check_gemini_process(
+            "32650 5.0 1647488 41:12 /Users/layuncheng/bin/maclator --sysroot /Users/layuncheng/maclator-sysroot/24G90__Mac14,2 --gpu /Users/layuncheng/maclator-test/Gemini.app/Contents/MacOS/Gemini\n"
+        )
+        self.assertFalse(maclator_baseline["overloaded"])
+        self.assertEqual(maclator_baseline["warnings"], [])
+
+        maclator_bloated = doctor.check_gemini_process(
+            "32650 5.0 2969600 02:30:00 /Users/layuncheng/bin/maclator --sysroot /Users/layuncheng/maclator-sysroot/24G90__Mac14,2 --gpu /Users/layuncheng/maclator-test/Gemini.app/Contents/MacOS/Gemini\n"
+        )
+        self.assertTrue(maclator_bloated["overloaded"])
+        self.assertEqual(maclator_bloated["warnings"], ["high_memory"])
 
     def test_gemini_watchdog_policy(self):
         import gemini_watchdog as wd

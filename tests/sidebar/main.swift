@@ -107,4 +107,41 @@ precondition(preferredDeepLinkTransport(usesNativeLauncher: false, hasApplicatio
 precondition(preferredDeepLinkTransport(usesNativeLauncher: true, hasApplicationURL: true) == .appleEventOnly)
 precondition(preferredDeepLinkTransport(usesNativeLauncher: true, hasApplicationURL: false) == .appleEventOnly)
 
+// In-place ChatStore WAL submit delivery confirmation helper
+precondition(BridgeDaemon.canConfirmSubmitViaChatStore(
+    baselineUserTurns: 3, baselineAssistantTurns: 3,
+    currentUserTurns: 4, currentAssistantTurns: 3,
+    sidebarStatus: .running
+))
+precondition(BridgeDaemon.canConfirmSubmitViaChatStore(
+    baselineUserTurns: 3, baselineAssistantTurns: 3,
+    currentUserTurns: 4, currentAssistantTurns: 3,
+    sidebarStatus: nil
+))
+precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+    baselineUserTurns: 3, baselineAssistantTurns: 3,
+    currentUserTurns: 3, currentAssistantTurns: 3,
+    sidebarStatus: .running
+))
+precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+    baselineUserTurns: 3, baselineAssistantTurns: 3,
+    currentUserTurns: 4, currentAssistantTurns: 4,
+    sidebarStatus: .running
+))
+precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+    baselineUserTurns: 3, baselineAssistantTurns: 3,
+    currentUserTurns: 4, currentAssistantTurns: 3,
+    sidebarStatus: .ready
+))
+precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+    baselineUserTurns: 3, baselineAssistantTurns: 3,
+    currentUserTurns: 4, currentAssistantTurns: 3,
+    sidebarStatus: .attention
+))
+precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+    baselineUserTurns: 3, baselineAssistantTurns: 3,
+    currentUserTurns: 4, currentAssistantTurns: 3,
+    sidebarStatus: .failed
+))
+
 print("Sidebar status and question summary parsing passed")

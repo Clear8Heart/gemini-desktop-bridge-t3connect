@@ -678,7 +678,7 @@ extension Gemini {
             sent = sendDeepLinkAppleEventIfPermitted(url)
         }
         guard sent else { return false }
-        let matched: Bool = (try? waitFor("conversation_not_selected", "Gemini did not open the deep-linked conversation.", seconds: min(seconds, 5.0)) { () -> Bool? in
+        let matched: Bool = (try? waitFor("conversation_not_selected", "Gemini did not open the deep-linked conversation.", seconds: min(seconds, 2.5)) { () -> Bool? in
             guard let current = self.mainWindow(), CFEqual(current, window) else { return nil }
             if self.isSelected(id, in: current, allowTitleFallback: true) { return true }
             return nil
@@ -715,15 +715,18 @@ extension Gemini {
             // Step 3: If not in the visible rows, jump directly in-app via deep link before touching the sidebar scrollbar.
             if target == nil {
                 if openConversationDeepLink(id, in: window, seconds: seconds) { return }
-                if scrollSidebarToTopIfScrolled(in: window) {
-                    if isSelected(id, in: window) { return }
-                    target = sidebarTask(id, in: window, maxRows: 24)
-                }
-                if target == nil {
-                    target = sidebarTask(id, in: window)
-                }
-                if target == nil {
-                    target = try revealSidebarTask(id, in: window)
+                let hasSidebar = sidebarOutline(window) != nil
+                if hasSidebar {
+                    if scrollSidebarToTopIfScrolled(in: window) {
+                        if isSelected(id, in: window) { return }
+                        target = sidebarTask(id, in: window, maxRows: 24)
+                    }
+                    if target == nil {
+                        target = sidebarTask(id, in: window)
+                    }
+                    if target == nil {
+                        target = try revealSidebarTask(id, in: window)
+                    }
                 }
                 // Step 4: Exact title search + conversationID verification.
                 if target == nil {
@@ -850,7 +853,7 @@ extension Gemini {
             throw BridgeError("invalid_request", "Select requires an open Gemini window and a conversation ID.")
         }
         try selectTaskForTracking(id, in: main)
-        guard isSelected(id, in: main) else {
+        guard isSelected(id, in: main, allowTitleFallback: true) else {
             throw BridgeError("conversation_not_selected", "Gemini did not confirm the requested task.")
         }
         return ["status": "ready", "conversation_id": id]

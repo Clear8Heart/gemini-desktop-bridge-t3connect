@@ -29,11 +29,13 @@ MAX_LOG_BYTES = 2 * 1024 * 1024
 DEFAULT_POLICY = {
     "max_uptime_hours": 18.0,
     "rss_rotate_mb": 1200.0,
-    "rss_rotate_min_uptime_hours": 4.0,
-    "fd_rotate_threshold": 2000,
+    "maclator_rss_rotate_mb": 2400.0,
+    "rss_rotate_min_uptime_hours": 2.0,
+    "fd_rotate_threshold": 1500,
     "fd_emergency_threshold": 3500,
     "fd_emergency_consecutive_ticks": 2,
     "unresponsive_consecutive_ticks": 3,
+    "startup_grace_seconds": 45.0,
     "attr_graph_cycle_rotate": 500,
     "attr_graph_min_cpu": 80.0,
     "attr_graph_min_uptime_hours": 0.5,
@@ -63,10 +65,12 @@ def load_policy():
     env_map = {
         "GEMINI_WATCHDOG_MAX_UPTIME_HOURS": ("max_uptime_hours", float),
         "GEMINI_WATCHDOG_RSS_ROTATE_MB": ("rss_rotate_mb", float),
+        "GEMINI_WATCHDOG_MACLATOR_RSS_ROTATE_MB": ("maclator_rss_rotate_mb", float),
         "GEMINI_WATCHDOG_RSS_MIN_UPTIME_HOURS": ("rss_rotate_min_uptime_hours", float),
         "GEMINI_WATCHDOG_FD_ROTATE": ("fd_rotate_threshold", int),
         "GEMINI_WATCHDOG_FD_EMERGENCY": ("fd_emergency_threshold", int),
         "GEMINI_WATCHDOG_UNRESPONSIVE_TICKS": ("unresponsive_consecutive_ticks", int),
+        "GEMINI_WATCHDOG_STARTUP_GRACE_S": ("startup_grace_seconds", float),
         "GEMINI_WATCHDOG_HARD_FREEZE_OVERRIDE_TICKS": ("hard_freeze_override_ticks", int),
         "GEMINI_WATCHDOG_COOLDOWN_S": ("cooldown_s", float),
         "GEMINI_WATCHDOG_TARGET_NICE": ("target_nice", int),
@@ -326,6 +330,21 @@ def evaluate_watchdog(
         next_state["consecutive_unresponsive"] = 0
         return {"action": "noop", "reason": "not_running", "state": next_state}
 
+    # Post-launch warmup grace: avoid false emergency_freeze during cold-start AX/UI init (e.g. maclator uptime=0.0h).
+    uptime_hours = proc.get("uptime_hours")
+    startup_grace_s = float(cfg.get("startup_grace_seconds") or 0.0)
+    if (
+        startup_grace_s > 0.0
+        and uptime_hours is not None
+        and float(uptime_hours) * 3600.0 < startup_grace_s
+        and int(emfile_errors) == 0
+        and not (isinstance(nudge, dict) and nudge.get("reason"))
+    ):
+        next_state["consecutive_freeze"] = 0
+        next_state["consecutive_unresponsive"] = 0
+        next_state["consecutive_stalled_busy"] = 0
+        return {"action": "noop", "reason": "startup_grace", "state": next_state}
+
     ax_timeouts = int((daemon_ping or {}).get("ax_consecutive_timeouts") or 0)
     is_wedged = bool(proc.get("overloaded")) and ax_timeouts >= int(cfg["freeze_ax_timeouts"])
     if is_wedged:
@@ -502,7 +521,15 @@ def evaluate_watchdog(
         next_state["consecutive_idle_high_cpu"] = 0
 
     aged = uptime is not None and uptime >= cfg["max_uptime_hours"]
-    bloated = uptime is not None and uptime >= cfg["rss_rotate_min_uptime_hours"] and rss_mb >= cfg["rss_rotate_mb"]
+    is_maclator = proc.get("launcher") == "maclator"
+    rss_limit_mb = cfg["rss_rotate_mb"]
+    if (
+        is_maclator
+        and (policy is None or "rss_rotate_mb" not in policy)
+        and not os.environ.get("GEMINI_WATCHDOG_RSS_ROTATE_MB")
+    ):
+        rss_limit_mb = cfg["maclator_rss_rotate_mb"]
+    bloated = uptime is not None and uptime >= cfg["rss_rotate_min_uptime_hours"] and rss_mb >= rss_limit_mb
     fd_bloated = open_fds is not None and int(open_fds) >= int(cfg["fd_rotate_threshold"])
     attr_graph_storm = (
         uptime is not None

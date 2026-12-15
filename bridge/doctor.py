@@ -297,14 +297,16 @@ def check_gemini_process(ps_output=None):
         except ValueError:
             continue
         uptime_hours = parse_etime_hours(etime_s)
+        rss_warn_mb = 2400.0 if is_maclator else 1200.0
+        rss_overload_mb = 2800.0 if is_maclator else 1500.0
         warnings = []
         if cpu_percent >= 80.0:
             warnings.append("high_cpu")
-        if rss_mb >= 1200.0:
+        if rss_mb >= rss_warn_mb:
             warnings.append("high_memory")
         if uptime_hours is not None and uptime_hours >= 24.0:
             warnings.append("long_uptime")
-        overloaded = cpu_percent >= 80.0 or rss_mb >= 1500.0
+        overloaded = cpu_percent >= 80.0 or rss_mb >= rss_overload_mb
         return {
             "running": True,
             "pid": pid,
