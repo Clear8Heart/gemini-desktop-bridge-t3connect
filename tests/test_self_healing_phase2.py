@@ -224,6 +224,49 @@ class Phase2SelfHealingTests(unittest.TestCase):
         self.assertEqual(d_native["action"], "restart")
         self.assertEqual(d_native["reason"], "idle_rotation_memory")
 
+    def test_trim_maclator_log_trims_both_stdout_and_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_log = Path(tmp) / "maclator-gemini.log"
+            err_log = Path(tmp) / "maclator-gemini.stderr.log"
+            out_log.write_bytes(b"a" * 2048)
+            err_log.write_bytes(b"b" * 2048)
+            with (
+                mock.patch.object(gemini_watchdog, "MACLATOR_LOG_PATH", out_log),
+                mock.patch.object(gemini_watchdog, "MACLATOR_STDERR_LOG_PATH", err_log),
+                mock.patch.object(gemini_watchdog, "log_line"),
+            ):
+                gemini_watchdog.trim_maclator_log(max_bytes=1024)
+            self.assertEqual(out_log.stat().st_size, 0)
+            self.assertEqual(err_log.stat().st_size, 0)
+
+    def test_restart_gemini_maclator_bootouts_before_offline_maintenance(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            res = mock.Mock()
+            res.returncode = 0
+            return res
+
+        def fake_kill(pid, sig):
+            calls.append(("kill", pid, sig))
+            if sig == 0:
+                raise ProcessLookupError()
+
+        with (
+            mock.patch.object(gemini_watchdog.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(gemini_watchdog.os, "kill", side_effect=fake_kill),
+            mock.patch.object(gemini_watchdog, "maintain_offline_chat_store", side_effect=lambda: calls.append("maintain")),
+            mock.patch.object(gemini_watchdog.time, "sleep"),
+        ):
+            gemini_watchdog.restart_gemini(12345, launcher="maclator")
+
+        self.assertEqual(calls[0][:2], ["/bin/launchctl", "bootout"])
+        self.assertIn("maintain", calls)
+        maintain_idx = calls.index("maintain")
+        self.assertLess(0, maintain_idx)
+        self.assertEqual(calls[-1][:2], ["/bin/launchctl", "bootstrap"])
+
 
 if __name__ == "__main__":
     unittest.main()

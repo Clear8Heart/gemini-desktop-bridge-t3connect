@@ -57,6 +57,7 @@ DEFAULT_POLICY = {
 
 
 MACLATOR_LOG_PATH = Path("/tmp/maclator-gemini.log")
+MACLATOR_STDERR_LOG_PATH = Path("/tmp/maclator-gemini.stderr.log")
 MAX_MACLATOR_LOG_BYTES = 50 * 1024 * 1024
 
 
@@ -86,15 +87,16 @@ def load_policy():
 
 
 def trim_maclator_log(max_bytes=MAX_MACLATOR_LOG_BYTES):
-    try:
-        if MACLATOR_LOG_PATH.exists():
-            size = MACLATOR_LOG_PATH.stat().st_size
-            if size > max_bytes:
-                with open(MACLATOR_LOG_PATH, "r+b") as f:
-                    f.truncate(0)
-                log_line(f"TRIM_LOG path={MACLATOR_LOG_PATH} prev_mb={size / (1024 * 1024):.1f}")
-    except OSError:
-        pass
+    for path in (MACLATOR_LOG_PATH, MACLATOR_STDERR_LOG_PATH):
+        try:
+            if path.exists():
+                size = path.stat().st_size
+                if size > max_bytes:
+                    with open(path, "r+b") as f:
+                        f.truncate(0)
+                    log_line(f"TRIM_LOG path={path} prev_mb={size / (1024 * 1024):.1f}")
+        except OSError:
+            pass
 
 
 def scan_maclator_log_signals(prev_offset=0, log_path=MACLATOR_LOG_PATH, max_read=262144):
@@ -611,6 +613,14 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
     """Gracefully terminate Gemini.app and relaunch it (native or maclator LaunchAgent)."""
     native_plist = Path.home() / "Library/LaunchAgents/local.gemini.native.plist"
     is_maclator = launcher == "maclator" or (native_plist.is_file() and not Path(app_path).exists())
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/local.gemini.native"
+    if is_maclator:
+        # Bootout first so KeepAlive (SuccessfulExit=false) does not respawn mid-WAL-checkpoint.
+        subprocess.run(
+            ["/bin/launchctl", "bootout", service],
+            check=False, capture_output=True, timeout=15,
+        )
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -637,10 +647,15 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
     maintain_offline_chat_store()
     time.sleep(1.0)
     if is_maclator:
-        subprocess.run(
-            ["/bin/launchctl", "kickstart", "-k", f"gui/{os.getuid()}/local.gemini.native"],
-            check=False, timeout=15,
+        boot = subprocess.run(
+            ["/bin/launchctl", "bootstrap", domain, str(native_plist)],
+            check=False, capture_output=True, timeout=15,
         )
+        if boot.returncode != 0:
+            subprocess.run(
+                ["/bin/launchctl", "kickstart", "-k", service],
+                check=False, capture_output=True, timeout=15,
+            )
         return
     subprocess.run(["/usr/bin/open", "-g", "-a", app_path], check=False, timeout=10)
 
