@@ -93,4 +93,18 @@ precondition(!matchesBoundWindowTitle(
     actualWindowTitle: "Gemini - 论文选题与实证方案优化"
 ))
 
+// Deep-link URL formatting and transport selection
+precondition(conversationDeepLinkHexID(from: "sidebar.conversation.c_4088f92b0dcc824e") == "4088f92b0dcc824e")
+precondition(conversationDeepLinkHexID(from: "c_4088f92b0dcc824e") == "4088f92b0dcc824e")
+precondition(conversationDeepLinkHexID(from: "4088f92b0dcc824e") == "4088f92b0dcc824e")
+precondition(conversationDeepLinkHexID(from: "sidebar.conversation.") == nil)
+precondition(conversationDeepLinkHexID(from: "c_") == nil)
+precondition(conversationDeepLinkHexID(from: "bad/path") == nil)
+precondition(conversationDeepLinkURL(for: "sidebar.conversation.c_4088f92b0dcc824e")?.absoluteString == "googlegemini://conversation/4088f92b0dcc824e")
+precondition(conversationDeepLinkURL(for: "") == nil)
+precondition(preferredDeepLinkTransport(usesNativeLauncher: false, hasApplicationURL: true) == .workspaceWithAppleEventFallback)
+precondition(preferredDeepLinkTransport(usesNativeLauncher: false, hasApplicationURL: false) == .appleEventOnly)
+precondition(preferredDeepLinkTransport(usesNativeLauncher: true, hasApplicationURL: true) == .appleEventOnly)
+precondition(preferredDeepLinkTransport(usesNativeLauncher: true, hasApplicationURL: false) == .appleEventOnly)
+
 print("Sidebar status and question summary parsing passed")

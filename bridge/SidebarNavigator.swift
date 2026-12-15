@@ -19,6 +19,57 @@ func matchesBoundWindowTitle(
     return !expected.isEmpty && !actual.isEmpty && actual == expected
 }
 
+enum DeepLinkTransport: Equatable {
+    case workspaceWithAppleEventFallback
+    case appleEventOnly
+}
+
+func preferredDeepLinkTransport(usesNativeLauncher: Bool, hasApplicationURL: Bool) -> DeepLinkTransport {
+    if !usesNativeLauncher && hasApplicationURL {
+        return .workspaceWithAppleEventFallback
+    }
+    return .appleEventOnly
+}
+
+func conversationDeepLinkHexID(from id: String) -> String? {
+    var raw = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    if raw.hasPrefix("sidebar.conversation.") {
+        raw = String(raw.dropFirst("sidebar.conversation.".count))
+    }
+    if raw.hasPrefix("c_") {
+        raw = String(raw.dropFirst(2))
+    }
+    guard !raw.isEmpty,
+          raw.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" }) else {
+        return nil
+    }
+    return raw
+}
+
+func conversationDeepLinkURL(for id: String) -> URL? {
+    guard let hexID = conversationDeepLinkHexID(from: id) else { return nil }
+    return URL(string: "googlegemini://conversation/\(hexID)")
+}
+
+private final class WorkspaceOpenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var succeeded = false
+
+    func complete(error: Error?) {
+        lock.lock()
+        succeeded = (error == nil)
+        finished = true
+        lock.unlock()
+    }
+
+    func state() -> (finished: Bool, succeeded: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (finished, succeeded)
+    }
+}
+
 extension Gemini {
     func isSettingsWindow(_ window: AXUIElement) -> Bool {
         nodes(window, skipSidebar: false, skipRows: true, deadline: request.deadline, interrupted: shouldYield).contains {
@@ -569,24 +620,37 @@ extension Gemini {
     }
 
     func conversationHexID(from id: String) -> String? {
-        var raw = id
-        if raw.hasPrefix("sidebar.conversation.") {
-            raw = String(raw.dropFirst("sidebar.conversation.".count))
-        }
-        if raw.hasPrefix("c_") {
-            raw = String(raw.dropFirst(2))
-        }
-        guard !raw.isEmpty,
-              raw.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" }) else {
-            return nil
-        }
-        return raw
+        conversationDeepLinkHexID(from: id)
     }
 
-    func openConversationDeepLink(_ id: String, in window: AXUIElement, seconds: TimeInterval) -> Bool {
-        guard let hexID = conversationHexID(from: id) else { return false }
-        let urlStr = "googlegemini://conversation/\(hexID)"
+    private func openURLSilentlyViaWorkspace(_ url: URL, applicationURL: URL) -> Bool {
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = false
+        cfg.hides = false
+        cfg.addsToRecentItems = false
+        let box = WorkspaceOpenBox()
+        NSWorkspace.shared.open([url], withApplicationAt: applicationURL, configuration: cfg) { _, error in
+            box.complete(error: error)
+        }
+        let deadline = min(request.deadline, Date().timeIntervalSince1970 + 2.0)
+        while Date().timeIntervalSince1970 < deadline {
+            if shouldYield() { return false }
+            let status = box.state()
+            if status.finished { return status.succeeded }
+            sleepBriefly()
+        }
+        return false
+    }
+
+    private func sendDeepLinkAppleEventIfPermitted(_ url: URL) -> Bool {
         let target = NSAppleEventDescriptor(processIdentifier: app.processIdentifier)
+        let permission = AEDeterminePermissionToAutomateTarget(
+            target.aeDesc,
+            AEEventClass(kInternetEventClass),
+            AEEventID(kAEGetURL),
+            false
+        )
+        guard permission == noErr else { return false }
         let event = NSAppleEventDescriptor(
             eventClass: AEEventClass(kInternetEventClass),
             eventID: AEEventID(kAEGetURL),
@@ -594,10 +658,27 @@ extension Gemini {
             returnID: AEReturnID(kAutoGenerateReturnID),
             transactionID: AETransactionID(kAnyTransactionID)
         )
-        event.setParam(NSAppleEventDescriptor(string: urlStr), forKeyword: AEKeyword(keyDirectObject))
+        event.setParam(NSAppleEventDescriptor(string: url.absoluteString), forKeyword: AEKeyword(keyDirectObject))
         let status = AESendMessage(event.aeDesc, nil, AESendMode(kAENoReply), kAEDefaultTimeout)
-        guard status == noErr else { return false }
-        let matched: Bool = (try? waitFor("conversation_not_selected", "Gemini did not open the deep-linked conversation.", seconds: min(seconds, 6)) { () -> Bool? in
+        return status == noErr
+    }
+
+    func openConversationDeepLink(_ id: String, in window: AXUIElement, seconds: TimeInterval) -> Bool {
+        guard let url = conversationDeepLinkURL(for: id) else { return false }
+        let appURL = app.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: geminiID)
+        let sent: Bool
+        switch preferredDeepLinkTransport(usesNativeLauncher: usesNativeLauncher, hasApplicationURL: appURL != nil) {
+        case .workspaceWithAppleEventFallback:
+            if let appURL, openURLSilentlyViaWorkspace(url, applicationURL: appURL) {
+                sent = true
+            } else {
+                sent = sendDeepLinkAppleEventIfPermitted(url)
+            }
+        case .appleEventOnly:
+            sent = sendDeepLinkAppleEventIfPermitted(url)
+        }
+        guard sent else { return false }
+        let matched: Bool = (try? waitFor("conversation_not_selected", "Gemini did not open the deep-linked conversation.", seconds: min(seconds, 5.0)) { () -> Bool? in
             guard let current = self.mainWindow(), CFEqual(current, window) else { return nil }
             if self.isSelected(id, in: current, allowTitleFallback: true) { return true }
             return nil
@@ -628,20 +709,23 @@ extension Gemini {
             try yieldToSubmission()
             // Step 1: Close any stale search bar so sidebar inspection and search are unblocked.
             dismissOpenSearchIfNeeded()
-            // Step 2: Check visible sidebar (scrolling back to top if scrolled down), deep link, full sidebar, and expand/scroll rescan.
+            // Step 2: Fast check of currently visible sidebar rows without scrolling or full outline walk.
             var target = knownTarget.flatMap { CFEqual(window, main) && label($0, "AXIdentifier") == id ? $0 : nil }
-                ?? sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 24 : nil)
-            if target == nil, scrollSidebarToTopIfScrolled(in: window) {
-                if isSelected(id, in: window) { return }
-                target = sidebarTask(id, in: window, maxRows: usesNativeLauncher ? 24 : nil)
-            }
+                ?? sidebarTask(id, in: window, maxRows: 24)
+            // Step 3: If not in the visible rows, jump directly in-app via deep link before touching the sidebar scrollbar.
             if target == nil {
                 if openConversationDeepLink(id, in: window, seconds: seconds) { return }
-                target = sidebarTask(id, in: window)
+                if scrollSidebarToTopIfScrolled(in: window) {
+                    if isSelected(id, in: window) { return }
+                    target = sidebarTask(id, in: window, maxRows: 24)
+                }
+                if target == nil {
+                    target = sidebarTask(id, in: window)
+                }
                 if target == nil {
                     target = try revealSidebarTask(id, in: window)
                 }
-                // Step 3: Exact title search + conversationID verification.
+                // Step 4: Exact title search + conversationID verification.
                 if target == nil {
                     if try selectFromSearch(id, in: window) { return }
                 }

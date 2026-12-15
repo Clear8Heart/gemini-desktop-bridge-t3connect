@@ -1428,7 +1428,7 @@ extension Gemini {
                 visible = selected
                 alreadySelected = true
             } else {
-                let rowLimit = usesNativeLauncher ? 24 : (request.allowUnlabelledLookup == false ? 16 : nil)
+                let rowLimit = usesNativeLauncher ? 24 : (request.allowUnlabelledLookup == false ? 16 : 24)
                 visible = sidebarTask(conversationID, in: main, maxRows: rowLimit)
             }
             try yieldToSubmission()

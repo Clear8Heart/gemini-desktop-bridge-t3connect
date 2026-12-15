@@ -10,5 +10,6 @@
     <key>CFBundleIconFile</key><string>GeminiDesktopBridge</string>
     <key>LSUIElement</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSAppleEventsUsageDescription</key><string>Gemini Desktop Bridge sends conversation deep links directly to Gemini Desktop when switching sessions.</string>
 </dict>
 </plist>
