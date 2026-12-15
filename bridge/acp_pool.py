@@ -2763,7 +2763,8 @@ class ACPPoolRouter:
         if known_bid and known_bid in (probe.get("active_bindings") or []):
             return False
         matched = probe.get("matched_session") if isinstance(probe.get("matched_session"), dict) else {}
-        if matched.get("has_pending_turn") or matched.get("latest_status") in {
+        latest_status = matched.get("latest_status") or matched.get("task_status")
+        if matched.get("has_pending_turn") or latest_status in {
             "running", "task_failed", "not_submitted", "timed_out", "submission_unknown", "attention_required"
         }:
             return False

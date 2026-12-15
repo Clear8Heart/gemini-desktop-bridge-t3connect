@@ -718,6 +718,27 @@ def node_status(*, with_bindings=False, find_session=None):
                         if robin_id:
                             match_set.add(_add_sidebar_prefix(robin_id))
                         if lookup_key_set & match_set:
+                            latest_task_status = None
+                            has_pending_turn = len(conv.get("messages") or []) > len(conv.get("sync_cursor") or [])
+                            if bid and "task" in tables:
+                                trow = db.execute(
+                                    "SELECT item FROM task WHERE json_extract(item, '$.binding_id')=? "
+                                    "ORDER BY COALESCE(json_extract(item, '$.updated_at'), json_extract(item, '$.created_at'), 0) DESC, rowid DESC LIMIT 1",
+                                    (bid,),
+                                ).fetchone()
+                                if trow is not None:
+                                    try:
+                                        titem = json.loads(trow[0])
+                                        latest_task_status = titem.get("status")
+                                        if latest_task_status in {
+                                            "running", "task_failed", "not_submitted",
+                                            "timed_out", "submission_unknown", "attention_required",
+                                        }:
+                                            has_pending_turn = True
+                                        elif latest_task_status and not titem.get("acp_delivered"):
+                                            has_pending_turn = True
+                                    except ValueError:
+                                        pass
                             matched_session = {
                                 "found": True,
                                 "binding_id": bid,
@@ -726,6 +747,9 @@ def node_status(*, with_bindings=False, find_session=None):
                                 "title": conv.get("title") or "",
                                 "updated_at": float(conv.get("updated_at") or 0.0),
                                 "acp_session": None,
+                                "task_status": latest_task_status,
+                                "latest_status": latest_task_status,
+                                "has_pending_turn": has_pending_turn,
                             }
             if find_session and matched_session is None and "task" in tables and lookup_keys:
                 placeholders = ",".join("?" for _ in lookup_keys)
@@ -745,6 +769,7 @@ def node_status(*, with_bindings=False, find_session=None):
                         robin_id = uuid_to_robin.get(raw_cid) or raw_cid or None
                         title = ""
                         conv_updated = 0.0
+                        unsynced_msgs = False
                         if bid and "conversation" in tables:
                             crow = db.execute("SELECT item FROM conversation WHERE id=?", (bid,)).fetchone()
                             if crow:
@@ -752,6 +777,16 @@ def node_status(*, with_bindings=False, find_session=None):
                                 title = cdata.get("title") or ""
                                 robin_id = cdata.get("robin_conversation_id") or robin_id
                                 conv_updated = float(cdata.get("updated_at") or 0.0)
+                                unsynced_msgs = len(cdata.get("messages") or []) > len(cdata.get("sync_cursor") or [])
+                        latest_task_status = task_item.get("status")
+                        has_pending_turn = bool(
+                            unsynced_msgs
+                            or latest_task_status in {
+                                "running", "task_failed", "not_submitted",
+                                "timed_out", "submission_unknown", "attention_required",
+                            }
+                            or (latest_task_status and not task_item.get("acp_delivered"))
+                        )
                         matched_session = {
                             "found": True,
                             "binding_id": bid,
@@ -765,7 +800,9 @@ def node_status(*, with_bindings=False, find_session=None):
                                 or 0.0
                             ),
                             "acp_session": task_item.get("acp_session"),
-                            "task_status": task_item.get("status"),
+                            "task_status": latest_task_status,
+                            "latest_status": latest_task_status,
+                            "has_pending_turn": has_pending_turn,
                         }
                     except ValueError:
                         pass

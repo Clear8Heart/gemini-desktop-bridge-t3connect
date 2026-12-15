@@ -664,6 +664,7 @@ class SyncMixin:
             sub_dict = submitted if isinstance(submitted, dict) else {}
             temp_binding_id = (rec or {}).get("binding_id") or sub_dict.get("binding_id")
             new_conv_id = (rec or {}).get("conversation_id") or sub_dict.get("conversation_id")
+            new_robin_id = (rec or {}).get("robin_conversation_id") or sub_dict.get("robin_conversation_id")
             new_title = (
                 (rec or {}).get("window_title")
                 or sub_dict.get("window_title")
@@ -677,10 +678,15 @@ class SyncMixin:
                     temp_conv = None
                 if temp_conv:
                     new_conv_id = new_conv_id or temp_conv.get("conversation_id")
+                    new_robin_id = new_robin_id or temp_conv.get("robin_conversation_id")
                     if not new_title:
                         new_title = (temp_conv.get("title") or "").strip()
             if new_conv_id and new_conv_id != stored.get("conversation_id"):
                 stored["conversation_id"] = new_conv_id
+                if new_robin_id and new_robin_id != stored.get("robin_conversation_id"):
+                    stored["robin_conversation_id"] = new_robin_id
+                else:
+                    stored.pop("robin_conversation_id", None)
                 if new_title and new_title != "Gemini Task":
                     stored["title"] = new_title
                 stored["updated_at"] = time.time()

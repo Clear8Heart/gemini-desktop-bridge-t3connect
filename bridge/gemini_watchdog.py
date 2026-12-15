@@ -798,7 +798,9 @@ def _prune_persistent_history_and_vacuum(db_path, *, keep_rows, min_rows):
         if not cutoff_row or cutoff_row[0] is None:
             return {"pruned": False, "reason": "no_cutoff", "tx_count": tx_count}
         cutoff_pk = int(cutoff_row[0])
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        if ckpt and int(ckpt[0] or 0) != 0:
+            return {"pruned": False, "reason": "wal_busy"}
     finally:
         conn.close()
 
@@ -849,6 +851,11 @@ def _prune_persistent_history_and_vacuum(db_path, *, keep_rows, min_rows):
             except Exception:
                 pass
         if bak_path.is_file():
+            for sidecar_suffix in ("-wal", "-shm"):
+                try:
+                    Path(str(db_path) + sidecar_suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
             os.replace(bak_path, db_path)
         return {"pruned": False, "reason": "restored_on_error", "err": str(exc)}
 

@@ -251,6 +251,40 @@ final class BridgeDaemon {
         return trimmed
     }
 
+    /// Appends raw bytes into `remainder`, extracts all newline-terminated lines, and decodes
+    /// each complete line as UTF-8 so multi-byte characters split across fixed read buffers are
+    /// never corrupted into U+FFFD.
+    static func consumeCompleteUTF8Lines(
+        remainder: inout [UInt8],
+        chunk: ArraySlice<UInt8>,
+        maxRemainderBytes: Int = 8192
+    ) -> [String] {
+        if !chunk.isEmpty {
+            remainder.append(contentsOf: chunk)
+        }
+        var lines: [String] = []
+        var lineStart = 0
+        for idx in remainder.indices {
+            if remainder[idx] == 0x0A {
+                var lineEnd = idx
+                if lineEnd > lineStart && remainder[lineEnd - 1] == 0x0D {
+                    lineEnd -= 1
+                }
+                if lineEnd > lineStart {
+                    lines.append(String(decoding: remainder[lineStart..<lineEnd], as: UTF8.self))
+                }
+                lineStart = idx + 1
+            }
+        }
+        if lineStart > 0 {
+            remainder.removeFirst(lineStart)
+        }
+        if remainder.count > maxRemainderBytes {
+            remainder.removeAll(keepingCapacity: true)
+        }
+        return lines
+    }
+
     static func parseDiagnosticProgressLine(_ line: String) -> DiagnosticProgressSignal? {
         if let range = line.range(of: "[ClientTools] Executing function call (") {
             let tail = line[range.upperBound...]
@@ -899,9 +933,9 @@ final class BridgeDaemon {
             .appendingPathComponent(".local/share/gemini-mcp/terminal-bridge/tool-events.jsonl").path
         var currentPath = ""
         var currentOffset: off_t = 0
-        var diagLineRemainder = ""
+        var diagLineRemainder: [UInt8] = []
         var mcpEventsOffset: off_t = -1
-        var mcpLineRemainder = ""
+        var mcpLineRemainder: [UInt8] = []
         var lastDirScanAt: TimeInterval = 0
         var chatStorePath: String?
         var lastChatStoreStamp: (Int64, Int64) = (0, 0)
@@ -942,7 +976,7 @@ final class BridgeDaemon {
                             currentPath = newest.path
                             var st = stat()
                             currentOffset = (stat(currentPath, &st) == 0) ? st.st_size : 0
-                            diagLineRemainder = ""
+                            diagLineRemainder.removeAll(keepingCapacity: true)
                         }
                     }
                 }
@@ -952,11 +986,11 @@ final class BridgeDaemon {
             if stat(mcpEventsPath, &mcpSt) == 0 {
                 if mcpEventsOffset < 0 {
                     mcpEventsOffset = mcpSt.st_size
-                    mcpLineRemainder = ""
+                    mcpLineRemainder.removeAll(keepingCapacity: true)
                 } else {
                     if mcpSt.st_size < mcpEventsOffset {
                         mcpEventsOffset = 0
-                        mcpLineRemainder = ""
+                        mcpLineRemainder.removeAll(keepingCapacity: true)
                     }
                     if mcpSt.st_size > mcpEventsOffset {
                         let mfd = open(mcpEventsPath, O_RDONLY | O_NOFOLLOW)
@@ -970,10 +1004,10 @@ final class BridgeDaemon {
                                     if n <= 0 { break }
                                     mcpEventsOffset += off_t(n)
                                     totalRead += n
-                                    let combined = mcpLineRemainder + String(decoding: chunk[..<n], as: UTF8.self)
-                                    var lines = combined.split(separator: "\n", omittingEmptySubsequences: false)
-                                    mcpLineRemainder = lines.popLast().map(String.init) ?? ""
-                                    if mcpLineRemainder.count > 4096 { mcpLineRemainder = "" }
+                                    let lines = Self.consumeCompleteUTF8Lines(
+                                        remainder: &mcpLineRemainder,
+                                        chunk: chunk[..<n]
+                                    )
                                     for rawLine in lines where !rawLine.isEmpty {
                                         if let data = String(rawLine).data(using: .utf8),
                                            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1019,7 +1053,7 @@ final class BridgeDaemon {
                 if stat(currentPath, &st) == 0 {
                     if st.st_size < currentOffset {
                         currentOffset = 0
-                        diagLineRemainder = ""
+                        diagLineRemainder.removeAll(keepingCapacity: true)
                     }
                     if st.st_size > currentOffset {
                         let fd = open(currentPath, O_RDONLY | O_NOFOLLOW)
@@ -1035,21 +1069,20 @@ final class BridgeDaemon {
                                     if n <= 0 { break }
                                     currentOffset += off_t(n)
                                     totalRead += n
-                                    let text = String(decoding: chunk[..<n], as: UTF8.self)
-                                    if text.contains("DesktopToolServiceImpl") || text.contains("handleSessionRequest") {
-                                        allowSignal = true
-                                    }
-                                    if text.contains("isMessageTreeCompleted=true") ||
-                                        text.contains("removePollingConversation") ||
-                                        text.contains("syncGoalStatusFromProcessingStates") {
-                                        completionSignal = true
-                                    }
-                                    let combined = diagLineRemainder + text
-                                    var lines = combined.split(separator: "\n", omittingEmptySubsequences: false)
-                                    diagLineRemainder = lines.popLast().map(String.init) ?? ""
-                                    if diagLineRemainder.count > 4096 { diagLineRemainder = "" }
+                                    let lines = Self.consumeCompleteUTF8Lines(
+                                        remainder: &diagLineRemainder,
+                                        chunk: chunk[..<n]
+                                    )
                                     for rawLine in lines where !rawLine.isEmpty {
-                                        if let sig = Self.parseDiagnosticProgressLine(String(rawLine)) {
+                                        if rawLine.contains("DesktopToolServiceImpl") || rawLine.contains("handleSessionRequest") {
+                                            allowSignal = true
+                                        }
+                                        if rawLine.contains("isMessageTreeCompleted=true") ||
+                                            rawLine.contains("removePollingConversation") ||
+                                            rawLine.contains("syncGoalStatusFromProcessingStates") {
+                                            completionSignal = true
+                                        }
+                                        if let sig = Self.parseDiagnosticProgressLine(rawLine) {
                                             progressSignals.append(sig)
                                         }
                                     }
@@ -1120,7 +1153,7 @@ final class BridgeDaemon {
                 } else {
                     currentPath = ""
                     currentOffset = 0
-                    diagLineRemainder = ""
+                    diagLineRemainder.removeAll(keepingCapacity: true)
                 }
             }
             if let storePath = chatStorePath {

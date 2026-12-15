@@ -4,9 +4,11 @@
 import argparse
 import base64
 import fnmatch
+import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -318,18 +320,71 @@ def main():
     return 0
 
 
-def serve_http(host, port):
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def _normalize_host_header(raw_host):
+    host = (raw_host or "").strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[:end + 1] if end != -1 else host
+    return host.split(":", 1)[0]
+
+
+def create_http_server(host, port, *, token=None, allow_non_local=False):
+    bound_host = (host or "127.0.0.1").strip()
+    is_loopback = bound_host.lower() in LOOPBACK_HOSTS
+    if not is_loopback and not allow_non_local:
+        raise ValueError(f"Refusing to bind non-loopback host {bound_host!r} without allow_non_local=True")
+    resolved_token = token if token is not None else os.environ.get("GEMINI_TOOLS_HTTP_TOKEN")
+    if not resolved_token:
+        if not is_loopback:
+            raise ValueError("Explicit token is required when binding non-loopback host")
+        resolved_token = secrets.token_urlsafe(32)
+    allowed_hosts = set(LOOPBACK_HOSTS)
+    if bound_host and bound_host != "0.0.0.0" and bound_host != "::":
+        allowed_hosts.add(bound_host.lower())
+
     class Handler(BaseHTTPRequestHandler):
+        def _check_security(self):
+            if self.headers.get("Origin") is not None:
+                self.send_error(403, "Cross-origin browser requests are forbidden")
+                return False
+            req_host = _normalize_host_header(self.headers.get("Host"))
+            if req_host and req_host not in allowed_hosts:
+                self.send_error(403, "Invalid Host header")
+                return False
+            auth = self.headers.get("Authorization") or ""
+            if not auth.startswith("Bearer ") or not hmac.compare_digest(auth[7:].strip(), resolved_token):
+                self.send_error(401, "Unauthorized")
+                return False
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                self.send_error(415, "Content-Type must be application/json")
+                return False
+            return True
+
         def do_POST(self):
             if self.path.rstrip("/") != "/mcp":
                 self.send_error(404)
+                return
+            if not self._check_security():
+                return
+            if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+                self.send_error(400, "A single Content-Length header is required")
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 if length < 0 or length > MAX_HTTP_BODY:
                     self.send_error(413 if length > MAX_HTTP_BODY else 400)
                     return
-                payload = json.loads(self.rfile.read(length) or b"{}")
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    self.send_error(400)
+                    return
+                payload = json.loads(raw or b"{}")
             except (ValueError, OSError):
                 self.send_error(400)
                 return
@@ -356,8 +411,19 @@ def serve_http(host, port):
         def log_message(self, *args):
             pass
 
-    server = ThreadingHTTPServer((host, port), Handler)
-    print(f"gemini-local-tools listening on http://{host}:{port}/mcp", file=sys.stderr, flush=True)
+    server = ThreadingHTTPServer((bound_host, port), Handler)
+    server.auth_token = resolved_token
+    return server
+
+
+def serve_http(host, port, *, token=None, allow_non_local=False):
+    server = create_http_server(host, port, token=token, allow_non_local=allow_non_local)
+    token_hint = "configured" if (token or os.environ.get("GEMINI_TOOLS_HTTP_TOKEN")) else "ephemeral"
+    print(
+        f"gemini-local-tools listening on http://{host}:{port}/mcp (auth={token_hint})",
+        file=sys.stderr,
+        flush=True,
+    )
     server.serve_forever()
     return 0
 
@@ -367,7 +433,9 @@ if __name__ == "__main__":
     parser.add_argument("--http", action="store_true", help="Serve streamable HTTP instead of stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9333)
+    parser.add_argument("--token", default=None, help="Bearer token for HTTP mode (or set GEMINI_TOOLS_HTTP_TOKEN)")
+    parser.add_argument("--allow-non-local", action="store_true", help="Allow binding non-loopback host (requires explicit token)")
     options = parser.parse_args()
     if options.http:
-        sys.exit(serve_http(options.host, options.port))
+        sys.exit(serve_http(options.host, options.port, token=options.token, allow_non_local=options.allow_non_local))
     sys.exit(main())
