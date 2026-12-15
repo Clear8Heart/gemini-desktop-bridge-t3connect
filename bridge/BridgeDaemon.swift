@@ -317,7 +317,8 @@ final class BridgeDaemon {
     ) -> [String: Any] {
         let convID = canonicalKey(rawConvID)
         guard !convID.isEmpty else { return result }
-        let maxWait = min(1.5, max(0.0, deadline - Date().timeIntervalSince1970 - 1.0))
+        let walWaitCap: TimeInterval = usesNativeLauncher ? 3.5 : 1.5
+        let maxWait = min(walWaitCap, max(0.0, deadline - Date().timeIntervalSince1970 - 1.0))
         guard maxWait > 0.05 else { return result }
         let waitEnd = Date().timeIntervalSince1970 + maxWait
         condition.lock()
@@ -371,6 +372,77 @@ final class BridgeDaemon {
             return otherIdx
         }
         return 0
+    }
+
+    /// Window-lease stickiness: on maclator a single conversation switch takes ~10-12s, so a 6s
+    /// elapsed cap evicts a freshly-loaded conversation on its very first timeout/yield and causes
+    /// infinite ping-pong thrashing between queued sessions.
+    static func isWindowLeaseActive(
+        hasLastActive: Bool,
+        usesNativeLauncher: Bool,
+        consecutiveHits: Int,
+        consecutiveElapsedMs: Int,
+        lastActionIncomplete: Bool
+    ) -> Bool {
+        guard hasLastActive else { return false }
+        let baseElapsedMs = usesNativeLauncher ? 26_000 : 6_000
+        if consecutiveHits < 3 && consecutiveElapsedMs < baseElapsedMs {
+            return true
+        }
+        if usesNativeLauncher && lastActionIncomplete && consecutiveHits < 2 && consecutiveElapsedMs < 35_000 {
+            return true
+        }
+        return false
+    }
+
+    /// Per-query execution slice budget: ensures maclator queries (especially cross-session
+    /// switches and verifying_delivery) can complete ~11s selection + ~5s AX read without
+    /// hitting ui_deadline at 12s whenever another session is queued.
+    static func querySliceSeconds(
+        usesNativeLauncher: Bool,
+        otherSessionWaiting: Bool,
+        sameAsLastActive: Bool,
+        verifyDelivery: Bool
+    ) -> TimeInterval {
+        guard usesNativeLauncher else {
+            return otherSessionWaiting ? 6.0 : 10.0
+        }
+        if sameAsLastActive {
+            return otherSessionWaiting ? 14.0 : 20.0
+        }
+        if verifyDelivery {
+            return otherSessionWaiting ? 24.0 : 28.0
+        }
+        return otherSessionWaiting ? 20.0 : 28.0
+    }
+
+    /// Cooperative Allow-scan preemption budget for queries: preserves fast 4s preemption when an
+    /// Allow button actually needs the window, while giving maclator background queries 16-22s so
+    /// they do not abort mid-selection at 10s.
+    static func queryAllowDeadlineSeconds(
+        usesNativeLauncher: Bool,
+        isCompletedRead: Bool,
+        verifyDelivery: Bool,
+        allowNeedsWindow: Bool,
+        hasPins: Bool,
+        isUnbound: Bool
+    ) -> TimeInterval {
+        if allowNeedsWindow {
+            return usesNativeLauncher ? 4.0 : 1.0
+        }
+        if isCompletedRead {
+            return usesNativeLauncher ? 18.0 : 8.0
+        }
+        if verifyDelivery {
+            return usesNativeLauncher ? 22.0 : 4.5
+        }
+        if hasPins && isUnbound {
+            return usesNativeLauncher ? 16.0 : 3.5
+        }
+        if hasPins {
+            return usesNativeLauncher ? 16.0 : 4.0
+        }
+        return usesNativeLauncher ? 20.0 : 3.5
     }
     private var highPriorityQueue: [ClientRequest] = []
     private var normalQueue: [ClientRequest] = []
@@ -1713,7 +1785,14 @@ final class BridgeDaemon {
                 completedQueryIndex = nil
             }
             let yieldCompletedForFairAllow = lastJobWasCompletedRead && allowPreemptsNormal && sinceAllow >= 2.0
-            let leaseActive = lastActiveConvID != nil && consecutiveLocalityHits < 3 && consecutiveLocalityElapsedMs < 6000
+            let lastActionIncomplete = ["ui_deadline", "helper_busy", "conversation_not_found"].contains(lastActionStatus)
+            let leaseActive = Self.isWindowLeaseActive(
+                hasLastActive: lastActiveConvID != nil,
+                usesNativeLauncher: usesNativeLauncher,
+                consecutiveHits: consecutiveLocalityHits,
+                consecutiveElapsedMs: consecutiveLocalityElapsedMs,
+                lastActionIncomplete: lastActionIncomplete
+            )
             let topHighRank = highPriorityQueue.first.map { Self.highPriorityRank($0.request.action) } ?? 3
             let distinctHighSessions = Set(highPriorityQueue.compactMap { $0.request.conversationID.map(canonicalKey) }).count
             let yieldHighForFairAllow = !draining && !highPriorityQueue.isEmpty && Self.shouldYieldHighPriorityForAllow(
@@ -1816,19 +1895,15 @@ final class BridgeDaemon {
                 let unbound = unboundMarker(job.request)
                 let allowDeadline: TimeInterval?
                 if job.request.action == "query" {
-                    if isCompletedRead {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 10.0 : 8.0)
-                    } else if job.request.verifyDelivery == true && !allowNeedsWindow {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 4.5)
-                    } else if hasPins && unbound != nil {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 10.0 : 3.5)
-                    } else if allowNeedsWindow {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 4.0 : 1.0)
-                    } else if hasPins {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 10.0 : 4.0)
-                    } else {
-                        allowDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 12.0 : 3.5)
-                    }
+                    let allowBudget = Self.queryAllowDeadlineSeconds(
+                        usesNativeLauncher: usesNativeLauncher,
+                        isCompletedRead: isCompletedRead,
+                        verifyDelivery: job.request.verifyDelivery == true,
+                        allowNeedsWindow: allowNeedsWindow,
+                        hasPins: hasPins,
+                        isUnbound: unbound != nil
+                    )
+                    allowDeadline = ProcessInfo.processInfo.systemUptime + allowBudget
                 } else {
                     allowDeadline = nil
                 }
@@ -2095,16 +2170,18 @@ final class BridgeDaemon {
         condition.lock()
         let otherSessionWaiting = highPriorityQueue.contains(where: { $0.request.conversationID.map(canonicalKey) != jobConvKey })
             || normalQueue.contains(where: { $0.request.conversationID.map(canonicalKey) != jobConvKey })
+        let sameAsLastActive = jobConvKey != nil && jobConvKey == lastActiveConvID
         condition.unlock()
         let sliceNow = Date().timeIntervalSince1970
         let maxSliceSeconds: TimeInterval?
         switch effectiveRequest.action {
         case "query", "snapshot", "select":
-            if usesNativeLauncher {
-                maxSliceSeconds = otherSessionWaiting ? 12.0 : 20.0
-            } else {
-                maxSliceSeconds = otherSessionWaiting ? 6.0 : 10.0
-            }
+            maxSliceSeconds = Self.querySliceSeconds(
+                usesNativeLauncher: usesNativeLauncher,
+                otherSessionWaiting: otherSessionWaiting,
+                sameAsLastActive: sameAsLastActive,
+                verifyDelivery: effectiveRequest.verifyDelivery == true
+            )
         case "submit":
             if (effectiveRequest.files ?? []).isEmpty {
                 if usesNativeLauncher {

@@ -317,3 +317,40 @@ precondition(BridgeDaemon.pickFairHighPriorityIndex(
 precondition(BridgeDaemon.pickFairHighPriorityIndex(
     ranks: [1, 2], convIDs: ["c_a", "c_b"], lastActiveConvID: "c_a", consecutiveLocalityHits: 1
 ) == 0, "Higher priority rank (answer-input) must not be bypassed by lower rank (submit)")
+
+// Maclator window lease, query slice, and Allow preemption budgets (anti ping-pong)
+precondition(BridgeDaemon.isWindowLeaseActive(
+    hasLastActive: true, usesNativeLauncher: true, consecutiveHits: 0, consecutiveElapsedMs: 12_500, lastActionIncomplete: true
+), "Maclator must keep lease for 1 follow-up read after a 12.5s switch timeout instead of ping-ponging")
+precondition(BridgeDaemon.isWindowLeaseActive(
+    hasLastActive: true, usesNativeLauncher: true, consecutiveHits: 1, consecutiveElapsedMs: 28_000, lastActionIncomplete: true
+), "Maclator incomplete recovery lease should allow 1 follow-up up to 35s")
+precondition(!BridgeDaemon.isWindowLeaseActive(
+    hasLastActive: true, usesNativeLauncher: true, consecutiveHits: 2, consecutiveElapsedMs: 28_000, lastActionIncomplete: true
+), "Maclator lease must still yield fairly after 2 hits to prevent starvation")
+precondition(!BridgeDaemon.isWindowLeaseActive(
+    hasLastActive: true, usesNativeLauncher: false, consecutiveHits: 0, consecutiveElapsedMs: 6_500, lastActionIncomplete: true
+), "Native host keeps the tight 6s lease cap")
+
+precondition(BridgeDaemon.querySliceSeconds(
+    usesNativeLauncher: true, otherSessionWaiting: true, sameAsLastActive: false, verifyDelivery: true
+) == 24.0)
+precondition(BridgeDaemon.querySliceSeconds(
+    usesNativeLauncher: true, otherSessionWaiting: true, sameAsLastActive: false, verifyDelivery: false
+) == 20.0)
+precondition(BridgeDaemon.querySliceSeconds(
+    usesNativeLauncher: true, otherSessionWaiting: true, sameAsLastActive: true, verifyDelivery: true
+) == 14.0)
+precondition(BridgeDaemon.querySliceSeconds(
+    usesNativeLauncher: false, otherSessionWaiting: true, sameAsLastActive: false, verifyDelivery: true
+) == 6.0)
+
+precondition(BridgeDaemon.queryAllowDeadlineSeconds(
+    usesNativeLauncher: true, isCompletedRead: false, verifyDelivery: true, allowNeedsWindow: false, hasPins: true, isUnbound: false
+) == 22.0)
+precondition(BridgeDaemon.queryAllowDeadlineSeconds(
+    usesNativeLauncher: true, isCompletedRead: false, verifyDelivery: true, allowNeedsWindow: true, hasPins: true, isUnbound: false
+) == 4.0, "Urgent Allow confirmation must still preempt maclator queries within 4s")
+precondition(BridgeDaemon.queryAllowDeadlineSeconds(
+    usesNativeLauncher: false, isCompletedRead: false, verifyDelivery: true, allowNeedsWindow: false, hasPins: true, isUnbound: false
+) == 4.5)
