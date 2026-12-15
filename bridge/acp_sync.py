@@ -755,6 +755,181 @@ class SyncMixin:
             next_cmd="原 Gemini 会话已无法在侧边栏/搜索中定位。请发送 `/sync retry` 在新会话中重建并接续，或直接发送新消息。",
         )
 
+    def _bridge_live_attention_required(
+        self,
+        session,
+        latest,
+        live,
+        *,
+        cancelled,
+        emit=None,
+        acp_session=None,
+        title=None,
+        cached_msgs=None,
+    ):
+        live_dict = live if isinstance(live, dict) else {}
+        live_msgs = live_dict.get("messages") or cached_msgs or []
+        has_bridgeable_card = bool(
+            live_dict.get("phase") == "user_input_required"
+            or live_dict.get("input_question")
+            or (latest and latest.get("phase") == "user_input_required")
+            or (latest and latest.get("status") in _acp().TRACKING_STATES)
+        )
+        if latest and latest.get("task_id") and getattr(self, "elicitation_supported", False) and has_bridgeable_card:
+            outcome, payload = self._poll_task_with_elicitation(
+                acp_session or session,
+                latest["task_id"],
+                cancelled,
+                emit=emit,
+                binding=session,
+            )
+            if outcome == "completed":
+                return payload
+            if outcome == "cancelled":
+                return None
+            if isinstance(payload, dict) and payload.get("detail"):
+                return self._format_sync_diagnostic_zh(
+                    title=title,
+                    task_id=latest.get("task_id"),
+                    live_status=payload.get("status") or "attention_required",
+                    landed="unknown",
+                    tail_preview=self._tail_preview_from_messages(live_msgs),
+                    error_detail=payload.get("detail"),
+                    next_cmd="请在 Gemini 窗口处理确认/输入卡片后再发 `/sync`。",
+                )
+        return self._format_sync_diagnostic_zh(
+            title=title,
+            task_id=latest.get("task_id") if latest else None,
+            live_status="attention_required",
+            landed="unknown",
+            tail_preview=self._tail_preview_from_messages(live_msgs),
+            error_detail=live_dict.get("detail") or "Gemini 当前正在等待系统或窗口确认。",
+            next_cmd="请在 Gemini 窗口处理确认/输入卡片后再发 `/sync`。",
+        )
+
+    def _deep_read_history_gap(self, session, item, live_messages, is_history_gap, *, cancelled):
+        landed = self._prompt_landed_in_history(item, live_messages, partial_tail=is_history_gap)
+        if landed is not None or not is_history_gap or not session:
+            return landed, live_messages, is_history_gap
+        if cancelled and cancelled.is_set():
+            return landed, live_messages, is_history_gap
+        deep_live = None
+        try:
+            deep_live = _acp().server.read_conversation(
+                session,
+                follow_sidebar=True,
+                select_bound=True,
+                budget=25,
+                wait_seconds=4,
+                allow_scroll_reveal=True,
+            )
+        except TypeError:
+            try:
+                deep_live = _acp().server.read_conversation(
+                    session,
+                    follow_sidebar=True,
+                    select_bound=True,
+                    budget=25,
+                    wait_seconds=4,
+                )
+            except Exception:  # noqa: BLE001
+                deep_live = None
+        except Exception:  # noqa: BLE001
+            deep_live = None
+        if isinstance(deep_live, dict):
+            deep_status, deep_msgs, deep_gap = self._effective_live_state(deep_live, live_messages)
+            if deep_status in {"ready", "running", "task_failed"}:
+                live_messages = deep_msgs
+                is_history_gap = deep_gap
+                landed = self._prompt_landed_in_history(item, live_messages, partial_tail=is_history_gap)
+        if landed is None and item and live_messages:
+            prompt_norm = " ".join(((item.get("prompt_text") or item.get("acp_first_prompt") or "")).split())
+            if len(prompt_norm) >= 60:
+                head = prompt_norm[:40]
+                tail = prompt_norm[-40:]
+                for msg in live_messages:
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        norm_msg = " ".join((msg.get("text") or "").split())
+                        if head in norm_msg and tail in norm_msg:
+                            landed = True
+                            break
+        return landed, live_messages, is_history_gap
+
+    def _handoff_busy_sync_to_watch(self, session, latest, *, title=None, cached_msgs=None, error_detail=None, is_retry=False):
+        if session and self.ensure_background_watch(session):
+            return "Gemini 窗口当前繁忙，已转入后台自动同步，窗口空闲后会自动推送最新结果。"
+        return self._format_sync_diagnostic_zh(
+            title=title,
+            task_id=latest.get("task_id") if latest else None,
+            live_status="helper_busy",
+            landed="unknown",
+            tail_preview=self._tail_preview_from_messages(cached_msgs or []),
+            error_detail=error_detail,
+            next_cmd=(
+                "已自动重试 2 次读取仍受阻。请稍后再试 `/sync retry` 或 `/sync status`。"
+                if is_retry
+                else "已自动重试 2 次读取仍受阻。请稍后再试 `/sync` 或发送 `/sync status`。"
+            ),
+            cached_fallback=True,
+        )
+
+    def _claim_or_resend_unconfirmed_first_turn(self, task_id, item, cancelled, *, pending=None, emit=None, acp_session=None):
+        result = None
+        try:
+            result = _acp().server.get_result(task_id, force_lookup=True, cancelled=cancelled, budget=20)
+        except (_acp().server.BridgeBusy, OSError, ValueError, RuntimeError, sqlite3.Error):
+            result = None
+        if cancelled and cancelled.is_set():
+            return None
+        with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+            rec = _acp().server.read_task(db, task_id) or dict(item)
+            if isinstance(result, dict) and result.get("status") == "completed":
+                delivered = self.deliver_reply(db, rec, result, emit)
+                self._advance_sync_cursor(rec.get("binding_id") or result.get("binding_id"))
+                return delivered
+            claimed_binding = rec.get("binding_id") or (result.get("binding_id") if isinstance(result, dict) else None)
+            claimed_conv = rec.get("conversation_id") or (result.get("conversation_id") if isinstance(result, dict) else None)
+        if claimed_binding or claimed_conv:
+            outcome, payload = self._poll_task_with_elicitation(
+                acp_session or claimed_binding or pending,
+                task_id,
+                cancelled,
+                emit=emit,
+                binding=claimed_binding,
+            )
+            if outcome == "completed":
+                return payload
+            if outcome == "cancelled":
+                return None
+            return self._format_sync_diagnostic_zh(
+                task_id=task_id,
+                live_status=payload.get("status") if isinstance(payload, dict) else "task_failed",
+                landed=True,
+                error_detail=(payload.get("detail") or payload.get("code")) if isinstance(payload, dict) else str(payload),
+                next_cmd="已认领首轮会话但尚未完成，可发送 `/sync` 或 `/sync retry` 继续。",
+            )
+        has_payload = bool((item.get("prompt_text") or item.get("acp_first_prompt") or "").strip())
+        res_status = result.get("status") if isinstance(result, dict) else None
+        if has_payload and res_status in {"task_failed", "not_submitted"}:
+            return self._auto_resend_or_continue(
+                None,
+                None,
+                item,
+                mode="resend",
+                cancelled=cancelled,
+                emit=emit,
+                pending=pending,
+                title=item.get("window_title"),
+                acp_session=acp_session,
+            )
+        return self._format_sync_diagnostic_zh(
+            task_id=task_id,
+            live_status="conversation_not_found",
+            landed="unknown",
+            error_detail="未能确认首轮消息是否落地，且尚未识别出对应会话。",
+            next_cmd="可发送 `/sync retry` 重新发送首轮消息，或直接发送新的完整请求。",
+        )
+
     def _auto_resend_or_continue(
         self,
         session,
@@ -1136,16 +1311,19 @@ class SyncMixin:
                     self.update(acp_session, {
                         "sessionUpdate": "tool_call_update",
                         **tool,
-                        "title": "Gemini 正在等待人工确认或输入",
+                        "title": "Gemini 正在等待确认或输入",
                         "status": "completed",
                     })
-                return self._format_sync_diagnostic_zh(
+                with _acp().server.read_journal() as db:
+                    latest_rec = _acp().latest_acp_task(db, binding_id)
+                return self._bridge_live_attention_required(
+                    binding_id,
+                    latest_rec,
+                    live,
+                    cancelled=cancelled,
+                    emit=emit,
+                    acp_session=acp_session,
                     title=(live.get("title") if isinstance(live, dict) else None) or title,
-                    live_status=live_status,
-                    landed="unknown",
-                    tail_preview=self._tail_preview_from_messages((live.get("messages") or []) if isinstance(live, dict) else []),
-                    error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
-                    next_cmd="请在 Gemini 窗口完成确认/输入后发送 `/sync`。",
                 )
             interval = 5.0
         if acp_session:
@@ -1262,27 +1440,26 @@ class SyncMixin:
         if cancelled and cancelled.is_set():
             return None
         if read_err is not None and not isinstance(live, dict):
-            return self._format_sync_diagnostic_zh(
+            return self._handoff_busy_sync_to_watch(
+                session,
+                latest,
                 title=title,
-                task_id=latest.get("task_id") if latest else None,
-                live_status="helper_busy",
-                landed="unknown",
-                tail_preview=self._tail_preview_from_messages(cached_msgs),
+                cached_msgs=cached_msgs,
                 error_detail=read_err,
-                next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync` 或发送 `/sync status`。",
-                cached_fallback=True,
+                is_retry=False,
             )
         live_status, live_messages, is_history_gap = self._effective_live_state(live, cached_msgs)
         live_title = (live.get("title") if isinstance(live, dict) else None) or title
         if live_status == "attention_required":
-            return self._format_sync_diagnostic_zh(
+            return self._bridge_live_attention_required(
+                session,
+                latest,
+                live,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
                 title=live_title,
-                task_id=latest.get("task_id") if latest else None,
-                live_status=live_status,
-                landed="unknown",
-                tail_preview=self._tail_preview_from_messages(live_messages),
-                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
-                next_cmd="请在 Gemini 窗口处理确认/输入卡片后再发 `/sync`。",
+                cached_msgs=cached_msgs,
             )
         if live_status == "conversation_not_found":
             return self._handle_missing_conversation(
@@ -1325,7 +1502,9 @@ class SyncMixin:
                 is_history_gap=is_history_gap,
             )
         if latest and not latest.get("acp_delivered") and latest.get("status") != "released":
-            landed = self._prompt_landed_in_history(latest, live_messages, partial_tail=is_history_gap)
+            landed, live_messages, is_history_gap = self._deep_read_history_gap(
+                session, latest, live_messages, is_history_gap, cancelled=cancelled
+            )
             has_payload = bool((latest.get("prompt_text") or latest.get("acp_first_prompt") or "").strip())
             if latest["status"] in {"not_submitted", "task_failed", "submission_unknown", "timed_out"} and landed is False and has_payload:
                 return self._auto_resend_or_continue(
@@ -1439,27 +1618,26 @@ class SyncMixin:
         if cancelled and cancelled.is_set():
             return None
         if read_err is not None and not isinstance(live, dict):
-            return self._format_sync_diagnostic_zh(
+            return self._handoff_busy_sync_to_watch(
+                session,
+                latest,
                 title=title,
-                task_id=latest.get("task_id"),
-                live_status="helper_busy",
-                landed="unknown",
-                tail_preview=self._tail_preview_from_messages(cached_msgs),
+                cached_msgs=cached_msgs,
                 error_detail=read_err,
-                next_cmd="已自动重试 2 次读取仍受阻。请稍后再试 `/sync retry` 或 `/sync status`。",
-                cached_fallback=True,
+                is_retry=True,
             )
         live_status, live_messages, is_history_gap = self._effective_live_state(live, cached_msgs)
         live_title = (live.get("title") if isinstance(live, dict) else None) or title
         if live_status == "attention_required":
-            return self._format_sync_diagnostic_zh(
+            return self._bridge_live_attention_required(
+                session,
+                latest,
+                live,
+                cancelled=cancelled,
+                emit=emit,
+                acp_session=acp_session,
                 title=live_title,
-                task_id=latest.get("task_id"),
-                live_status=live_status,
-                landed="unknown",
-                tail_preview=self._tail_preview_from_messages(live_messages),
-                error_detail=(live.get("detail") if isinstance(live, dict) else None) or "Gemini 当前正在等待人工确认或输入。",
-                next_cmd="请在 Gemini 窗口处理确认/输入卡片后再试 `/sync`。",
+                cached_msgs=cached_msgs,
             )
         if live_status == "conversation_not_found":
             return self._handle_missing_conversation(
@@ -1903,15 +2081,14 @@ class SyncMixin:
                 and not item.get("binding_id")
                 and not item.get("conversation_id")
             ):
-                return self._format_sync_diagnostic_zh(
-                    task_id=task_id,
-                    live_status="conversation_not_found",
-                    landed="unknown",
-                    error_detail="未能确认首轮消息是否落地，且尚未识别出对应会话。",
-                    next_cmd="可发送 `/sync retry` 重新发送首轮消息，或直接发送新的完整请求。",
-                )
+                unconfirmed_first_turn = True
             elif not _acp().server.unconfirmed_bound_failure(item):
                 _acp().server.resume_tracking(db, item, recheck_failure=True)
+
+        if locals().get("unconfirmed_first_turn"):
+            return self._claim_or_resend_unconfirmed_first_turn(
+                task_id, item, cancelled, pending=pending, emit=emit, acp_session=acp_session
+            )
 
         if item["status"] == "not_submitted":
             if session:
@@ -1977,7 +2154,9 @@ class SyncMixin:
                     )
                 is_gap = bool(live.get("history_gap"))
                 live_msgs = live.get("messages") or []
-                landed = self._prompt_landed_in_history(item, live_msgs, partial_tail=is_gap)
+                landed, live_msgs, is_gap = self._deep_read_history_gap(
+                    session, item, live_msgs, is_gap, cancelled=cancelled
+                )
                 if landed is True:
                     if self._is_interrupted_error_turn(item, live_msgs):
                         return self._auto_resend_or_continue(

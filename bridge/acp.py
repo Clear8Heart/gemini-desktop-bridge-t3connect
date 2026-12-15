@@ -1736,7 +1736,7 @@ class Agent(acp_sync.SyncMixin):
                         assistant_delta = [m for m in delta if m.get("role") == "assistant"]
                         if assistant_delta:
                             unsynced_reply = "\n\n".join(
-                                "**Gemini (auto-synced prior reply)**\n\n" + m.get("markdown", m["text"])
+                                "**Gemini（已自动补同步上一轮回复）**\n\n" + m.get("markdown", m["text"])
                                 for m in assistant_delta
                             )
                 diverged, div_detail = detect_t3_divergence(binding, stored)
@@ -1782,7 +1782,12 @@ class Agent(acp_sync.SyncMixin):
                 with server.journal(wait_seconds=2) as db:
                     item = server.read_task(db, undelivered_task_id)
                     if item and item.get("status") == "completed" and not item.get("acp_delivered") and item.get("reply"):
-                        self.deliver_reply(db, item, item, lambda text: self.text(session, "assistant", text))
+                        self.deliver_reply(
+                            db,
+                            item,
+                            item,
+                            lambda text: self.text(session, "assistant", f"**Gemini（已自动补同步上一轮回复）**\n\n{text}"),
+                        )
             except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
                 pass
             return True
@@ -2365,9 +2370,14 @@ class Agent(acp_sync.SyncMixin):
             waiting_for_binding = False
             transient_retries = 0
             rebind_attempted = False
+            orig_rehome_binding = None
+            rehome_acp_session = None
             while True:
                 try:
-                    first_task = {"acp_session": pending} if not binding else {"queue_bound": True}
+                    if rehome_acp_session:
+                        first_task = {"acp_session": rehome_acp_session}
+                    else:
+                        first_task = {"acp_session": pending} if not binding else {"queue_bound": True}
                     result = server.call("gemini_submit_task", args, handoff_items=items, cancelled=cancelled, **first_task)
                     if result.get("code") == server.NATIVE_BINDING_PENDING:
                         if not waiting_for_binding:
@@ -2395,6 +2405,8 @@ class Agent(acp_sync.SyncMixin):
                         and not cancelled.is_set()
                     ):
                         rebind_attempted = True
+                        orig_rehome_binding = binding
+                        rehome_acp_session = f"rehome-{orig_rehome_binding}-{uuid.uuid4().hex[:8]}"
                         acp_errors.record_diagnostic(
                             task_id=task_id,
                             phase="submit",
@@ -2466,7 +2478,11 @@ class Agent(acp_sync.SyncMixin):
                 return ("cancelled", binding, None)
             if result["status"] in {"busy", "not_submitted"}:
                 raise ValueError(result.get("detail", "Gemini did not submit the prompt."))
-            binding = binding or result.get("binding_id")
+            if orig_rehome_binding:
+                self._rehome_binding_from_submission(orig_rehome_binding, result, task_id)
+                binding = orig_rehome_binding
+            else:
+                binding = binding or result.get("binding_id")
             if binding:
                 remember_t3_thread(binding, acp_session=session, allow_env=True)
             try:

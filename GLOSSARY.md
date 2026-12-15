@@ -48,6 +48,14 @@ _Avoid_: tool follow-up chain, agent loop
 An internal recovery path executed automatically by the bridge—transparent to the user—to resolve a transient UI, scheduling, synchronization, or process fault without surfacing an error or asking the user to intervene.
 _Avoid_: user fallback, error prompt, manual workaround
 
+**Conversation Re-homing**:
+Automatically opening a fresh **Native Task** (carrying compact recent context when prior replies exist) and re-pointing the existing **ACP Thread** binding to it when the original **Native Task** is missing from the sidebar/search or unreachable on a locked node in a multi-node pool.
+_Avoid_: session reset, blind resend
+
+**Pre-flight Sync**:
+The lightweight reconciliation run automatically right before submitting a new user prompt in an **ACP Thread**, flushing any undelivered prior reply past the **Sync Cursor** and re-homing a missing **Native Task** so the user does not need a separate `/sync` turn.
+_Avoid_: pre-check, prompt hook
+
 **Hard Blocker**:
-An unrecoverable external boundary (such as expired login, missing macOS Accessibility permission, locked screen, or a system security/keychain dialog) where the bridge must not auto-override and may surface at most one concise, plain-language action sentence to the **ACP Thread**.
+An unrecoverable external boundary (such as expired login, missing macOS Accessibility permission, a system security/keychain dialog, or a locked screen on a single-host setup with no healthy failover node) where the bridge must not auto-override and may surface at most one concise, plain-language action sentence to the **ACP Thread**.
 _Avoid_: fatal error, verbose error message, troubleshooting guide

@@ -1200,6 +1200,175 @@ class SyncRedesignTests(unittest.TestCase):
         with server.read_journal() as db:
             self.assertEqual(server.binding(db, bid)["conversation_id"], "sidebar.conversation.c_rehomed_retry")
 
+    def test_sync_attention_required_bridges_elicitation_and_hard_blocks_os_dialog(self):
+        bid = self._seed_binding(conv_id="sidebar.conversation.c_attn_1", title="交互卡片测试")
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-attn-1",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_attn_1",
+                "mode": "task",
+                "status": "attention_required",
+                "phase": "user_input_required",
+                "prompt_text": "帮我部署",
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+
+        agent = acp.Agent()
+        agent.elicitation_supported = True
+        live_card = {
+            "status": "attention_required",
+            "phase": "user_input_required",
+            "input_question": "确认部署到生产环境？",
+            "title": "交互卡片测试",
+            "messages": [],
+        }
+        with (
+            mock.patch.object(server, "read_conversation", return_value=live_card),
+            mock.patch.object(agent, "_poll_task_with_elicitation", return_value=("completed", "已确认并部署完成")) as poll_mock,
+        ):
+            res = agent.sync(bid, threading.Event(), acp_session=bid)
+        self.assertEqual(res, "已确认并部署完成")
+        poll_mock.assert_called_once()
+
+        # Non-bridgeable OS dialog (no active card, task not in TRACKING_STATES) stays Hard Blocker.
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-attn-os",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_attn_1",
+                "mode": "task",
+                "status": "completed",
+                "acp_delivered": True,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+        live_os = {"status": "attention_required", "detail": "macOS Keychain dialog", "messages": []}
+        with (
+            mock.patch.object(server, "read_conversation", return_value=live_os),
+            mock.patch.object(agent, "_poll_task_with_elicitation") as poll_mock2,
+        ):
+            diag = agent.sync(bid, threading.Event(), acp_session=bid)
+        self.assertIn("等待处理/确认", diag)
+        poll_mock2.assert_not_called()
+
+    def test_sync_first_turn_submission_unconfirmed_claims_or_resends(self):
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-first-unc-1",
+                "acp_session": "pending-sess-1",
+                "mode": "task",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "prompt_text": "首轮未确认消息",
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+        agent = acp.Agent()
+        # Case A: force_lookup claims & completes directly
+        with mock.patch.object(
+            server,
+            "get_result",
+            return_value={"task_id": "acp-first-unc-1", "status": "completed", "reply": "首轮已认领完成"},
+        ) as gr_mock:
+            res = agent.sync_task(None, "acp-first-unc-1", threading.Event(), pending="pending-sess-1")
+        self.assertEqual(res, "首轮已认领完成")
+        gr_mock.assert_called_once()
+        self.assertTrue(gr_mock.call_args.kwargs.get("force_lookup"))
+
+        # Case B: force_lookup confirms uncaptured & failed -> auto-resend once
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-first-unc-2",
+                "acp_session": "pending-sess-2",
+                "mode": "task",
+                "status": "task_failed",
+                "code": "submission_unconfirmed",
+                "prompt_text": "首轮补发消息",
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+        submitted = []
+
+        def fake_call(name, args, **kwargs):
+            submitted.append(dict(args))
+            return {"task_id": args["task_id"], "status": "completed", "reply": "首轮补发成功"}
+
+        with (
+            mock.patch.object(server, "get_result", return_value={"task_id": "acp-first-unc-2", "status": "task_failed"}),
+            mock.patch.object(server, "call", side_effect=fake_call),
+        ):
+            res2 = agent.sync_task(None, "acp-first-unc-2", threading.Event(), pending="pending-sess-2")
+        self.assertEqual(res2, "首轮补发成功")
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0]["message"], "首轮补发消息")
+
+    def test_sync_history_gap_deep_scroll_reveal_resolves_unknown(self):
+        bid = self._seed_binding(
+            conv_id="sidebar.conversation.c_gap_1",
+            title="长会话尾部缺口",
+            messages=[{"role": "user", "text": "旧问题"}, {"role": "assistant", "text": "旧回答"}],
+        )
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-gap-1",
+                "binding_id": bid,
+                "conversation_id": "sidebar.conversation.c_gap_1",
+                "mode": "task",
+                "status": "not_submitted",
+                "code": "window_unavailable",
+                "prompt_text": "新问题需要确认是否落地",
+                "cached_prior_matches": 0,
+                "acp_delivered": False,
+                "updated_at": time.time(),
+                "expires_at": time.time() + 300,
+            })
+
+        gap_snap = {
+            "status": "history_gap",
+            "live_status": "ready",
+            "live_visible_messages": [{"role": "assistant", "text": "旧回答"}],
+            "messages": [{"role": "user", "text": "旧问题"}, {"role": "assistant", "text": "旧回答"}],
+        }
+        full_snap = {
+            "status": "ready",
+            "messages": [{"role": "user", "text": "旧问题"}, {"role": "assistant", "text": "旧回答"}],
+        }
+        read_calls = []
+
+        def fake_read(*args, **kwargs):
+            read_calls.append(kwargs)
+            if kwargs.get("allow_scroll_reveal"):
+                return full_snap
+            return gap_snap
+
+        def fake_call(name, args, **kwargs):
+            return {"task_id": args["task_id"], "status": "completed", "reply": "深读确认未落后自动补发成功", "binding_id": bid}
+
+        agent = acp.Agent()
+        with (
+            mock.patch.object(server, "read_conversation", side_effect=fake_read),
+            mock.patch.object(server, "call", side_effect=fake_call),
+        ):
+            res = agent.sync(bid, threading.Event())
+        self.assertEqual(res, "深读确认未落后自动补发成功")
+        self.assertTrue(any(c.get("allow_scroll_reveal") for c in read_calls))
+
+    def test_sync_busy_handoffs_to_background_watch(self):
+        bid = self._seed_binding(conv_id="sidebar.conversation.c_busy_1", title="繁忙会话")
+        agent = acp.Agent()
+        with (
+            mock.patch.object(agent, "_read_conversation_with_retry", return_value=(None, "helper_busy")),
+            mock.patch.object(agent, "ensure_background_watch", return_value=True) as watch_mock,
+        ):
+            res = agent.sync(bid, threading.Event())
+        self.assertIn("已转入后台自动同步", res)
+        watch_mock.assert_called_once_with(bid)
+
 
 if __name__ == "__main__":
     unittest.main()

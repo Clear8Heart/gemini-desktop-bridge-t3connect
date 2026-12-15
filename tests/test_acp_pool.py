@@ -1038,6 +1038,52 @@ class ACPPoolTargetEnvironmentTest(unittest.TestCase):
             bad_json.write_text("{broken", encoding="utf-8")
             self.assertFalse(acp_pool._pool_hot_reload_syntax_ok([good_py, bad_json]))
 
+    def test_casual_sync_on_screen_locked_node_skips_unnecessary_failover_but_pending_allows_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = acp_pool.PoolStateStore(Path(folder) / "state.sqlite3")
+            cfg = acp_pool.PoolConfig(
+                nodes=[
+                    acp_pool.NodeConfig(id="win-mac", hosts=["win-mac"], is_local=False, label="WinMac 主力机"),
+                    acp_pool.NodeConfig(id="lamac", hosts=["local"], is_local=True, label="LAMac 备机"),
+                ],
+                allow_failover=True,
+            )
+            sid = "gemini-acp-session-locked-sync-1"
+            bid = "gemini-" + "c" * 24
+            store.record_sticky(acp_pool._sticky_keys_for(sid, binding_id=bid), "win-mac", binding_id=bid)
+
+            # Case 1: locked node with NO pending/failed turn -> short-circuit bare /sync without cloning
+            def probe_locked_clean(node, **_kw):
+                return {
+                    "node_id": node.id,
+                    "reachable": True,
+                    "ready": False,
+                    "block_reason": "screen_locked",
+                    "active_bindings": [],
+                    "matched_session": {"found": True, "binding_id": bid, "latest_status": "completed"},
+                }
+
+            sent = []
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=probe_locked_clean)
+            with mock.patch.object(acp_pool, "_send_json", side_effect=sent.append):
+                self.assertTrue(router._maybe_short_circuit_locked_casual_sync(99, sid))
+            self.assertTrue(any(m.get("id") == 99 and m.get("result", {}).get("stopReason") == "end_turn" for m in sent))
+            self.assertTrue(any("锁屏" in str(m) and "/sync retry" in str(m) for m in sent))
+
+            # Case 2: locked node WITH a failed/pending turn -> allow cross-node failover
+            def probe_locked_pending(node, **_kw):
+                return {
+                    "node_id": node.id,
+                    "reachable": True,
+                    "ready": False,
+                    "block_reason": "screen_locked",
+                    "active_bindings": [],
+                    "matched_session": {"found": True, "binding_id": bid, "latest_status": "task_failed"},
+                }
+
+            router2 = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=probe_locked_pending)
+            self.assertFalse(router2._maybe_short_circuit_locked_casual_sync(100, sid))
+
 
 if __name__ == "__main__":
     unittest.main()

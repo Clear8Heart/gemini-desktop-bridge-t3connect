@@ -2737,6 +2737,55 @@ class ACPPoolRouter:
             }
         return request
 
+    def _maybe_short_circuit_locked_casual_sync(self, req_id, session_id: str) -> bool:
+        """Avoid cloning an already-completed thread across nodes on a bare `/sync` when the sticky node is screen_locked."""
+        if not self.config.allow_failover:
+            return False
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        keys = _sticky_keys_for(session_id, thread_id=thread_id)
+        sticky = self.state.lookup_sticky(keys)
+        if not sticky:
+            return False
+        owner_id = sticky.get("node_id")
+        owner = self.config.node_by_id(owner_id) if owner_id else None
+        if owner is None:
+            return False
+        known_bid = sticky.get("binding_id") or (session_id if acp.BINDING_ID.fullmatch(session_id or "") else None)
+        probe = self.probe_fn(
+            owner,
+            with_bindings=False,
+            find_session=known_bid or session_id,
+            timeout=self.config.probe_timeout,
+            run_fn=self.run_fn,
+        )
+        if not isinstance(probe, dict) or probe.get("ready") or probe.get("block_reason") != "screen_locked":
+            return False
+        if known_bid and known_bid in (probe.get("active_bindings") or []):
+            return False
+        matched = probe.get("matched_session") if isinstance(probe.get("matched_session"), dict) else {}
+        if matched.get("has_pending_turn") or matched.get("latest_status") in {
+            "running", "task_failed", "not_submitted", "timed_out", "submission_unknown", "attention_required"
+        }:
+            return False
+        msg = (
+            f"绑定节点 {self._node_display(owner_id)} 当前处于锁屏状态，且未检测到待同步或失败轮次，"
+            "已跳过无谓的跨节点克隆；如需在备用节点重建并继续，请发送 `/sync retry` 或直接发送新消息。"
+        )
+        _send_json({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": msg},
+                },
+            },
+        })
+        _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        _pool_log(f"casual /sync on locked node {owner_id} skipped cross-node failover for {session_id}")
+        return True
+
     def handle_request(self, request: dict) -> None:
         if not isinstance(request, dict):
             _send_error(None, "Invalid request", -32600)
@@ -2915,9 +2964,15 @@ class ACPPoolRouter:
 
                 threading.Thread(target=self._run_guarded, args=(req_id, work_env_cmd), daemon=True).start()
                 return
+            sync_parsed = acp._parse_sync_command(env_text) if env_text else None
+        else:
+            sync_parsed = None
 
         def route_session_request():
             with self._session_lock(session_id):
+                if sync_parsed is not None and sync_parsed[0] == "sync" and req_id is not None:
+                    if self._maybe_short_circuit_locked_casual_sync(req_id, session_id):
+                        return
                 node_id = self.resolve_session_node(session_id, for_new=False)
                 node = self.config.node_by_id(node_id)
                 worker = self._get_worker(node_id)

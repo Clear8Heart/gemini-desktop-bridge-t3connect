@@ -933,7 +933,7 @@ def bind_conversation():
         return remember_conversation(db, snapshot)
 
 
-def read_conversation(binding_id, *, follow_sidebar=False, select_bound=False, budget=12, wait_seconds=0):
+def read_conversation(binding_id, *, follow_sidebar=False, select_bound=False, budget=12, wait_seconds=0, allow_scroll_reveal=False):
     with journal(wait_seconds=wait_seconds) as db:
         item = binding(db, binding_id)
     latest = item["messages"][-1] if item["messages"] else {}
@@ -941,6 +941,7 @@ def read_conversation(binding_id, *, follow_sidebar=False, select_bound=False, b
                       conversationTitle=item["title"],
                       **({"followSidebar": True} if follow_sidebar else {}),
                       **({"allowUnlabelledLookup": True} if select_bound else {}),
+                      **({"allowScrollReveal": True} if allow_scroll_reveal else {}),
                       **({"cachedReplyText": latest["text"]} if latest.get("markdown_source") == "copy" else {}))
     with journal(wait_seconds=4) as db:
         current = binding(db, binding_id)
