@@ -262,6 +262,7 @@ for (const dir of ALL_ENDPOINT_DIRS) {
 }
 console.error(`[gemini-terminal-bridge] listening on 127.0.0.1:${port}`)
 
+let stopping = false
 let peerHttp = null
 let peerRetryTimer = null
 
@@ -307,7 +308,6 @@ async function startPeerListener() {
 void startPeerListener()
 warmBridge()
 
-let stopping = false
 async function stop() {
   if (stopping) return
   stopping = true
