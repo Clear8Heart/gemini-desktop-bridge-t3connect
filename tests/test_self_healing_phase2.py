@@ -145,6 +145,27 @@ class Phase2SelfHealingTests(unittest.TestCase):
         self.assertEqual(res_files["status"], "composer_changed")
         self.assertEqual(len(file_calls), 1)
 
+    def test_wake_display_uses_1s_caffeinate_and_respects_cancelled(self):
+        cancel = threading.Event()
+        cancel.set()
+        with mock.patch("subprocess.run") as run_mock:
+            res = bridge_gate.wake_display_and_app(cancelled=cancel)
+        self.assertEqual(res, {"woke": False, "opened": False, "screen_locked": False})
+        run_mock.assert_not_called()
+
+        seen_cmds = []
+
+        def fake_run(cmd, **_kwargs):
+            seen_cmds.append(cmd)
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch.object(bridge_gate, "is_screen_locked", return_value=False):
+            res_ok = bridge_gate.wake_display_and_app(timeout=3.0)
+        self.assertTrue(res_ok["woke"])
+        self.assertTrue(res_ok["opened"])
+        self.assertIn(["/usr/bin/caffeinate", "-u", "-t", "1"], seen_cmds)
+
 
 if __name__ == "__main__":
     unittest.main()

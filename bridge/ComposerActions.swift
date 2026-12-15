@@ -1278,34 +1278,39 @@ extension Gemini {
             if let model { applied["selected_model"] = model }
         }
         if let effort = request.effort {
-            for attempt in 0..<3 {
-                do {
-                    let (menu, options) = try modelMenu()
-                    defer { try? closePopover(menu) }
-                    let targetModel = try model ?? selectedModel(in: options)
-                    let choice = try effortOptions(in: menu, requested: effort).first?["value"] as? String
-                    try closePopover(menu)
-                    let verified = try readModelAndEffort()
-                    guard let choice, verified.effort == choice, verified.model == targetModel else {
-                        throw BridgeError("effort_not_selected", "Gemini did not retain the requested thinking level and model.")
+            if applied["model_fallback"] as? Bool == true {
+                applied["effort_fallback"] = true
+                applied["requested_effort"] = effort
+            } else {
+                for attempt in 0..<3 {
+                    do {
+                        let (menu, options) = try modelMenu()
+                        defer { try? closePopover(menu) }
+                        let targetModel = try model ?? selectedModel(in: options)
+                        let choice = try effortOptions(in: menu, requested: effort).first?["value"] as? String
+                        try closePopover(menu)
+                        let verified = try readModelAndEffort()
+                        guard let choice, verified.effort == choice, verified.model == targetModel else {
+                            throw BridgeError("effort_not_selected", "Gemini did not retain the requested thinking level and model.")
+                        }
+                        if model == nil { applied["selected_model"] = targetModel }
+                        applied["selected_effort"] = choice
+                        break
+                    } catch let error as BridgeError where ["effort_unavailable", "effort_not_selected", "model_unavailable"].contains(error.code) {
+                        applied["effort_fallback"] = true
+                        applied["requested_effort"] = effort
+                        break
+                    } catch let error as BridgeError where transientMenuCodes.contains(error.code) {
+                        if attempt < 2 {
+                            if CGPreflightPostEventAccess() { try? key(53) }
+                            Thread.sleep(forTimeInterval: 0.25)
+                            _ = try? focusMainWindow()
+                            continue
+                        }
+                        applied["effort_fallback"] = true
+                        applied["requested_effort"] = effort
+                        break
                     }
-                    if model == nil { applied["selected_model"] = targetModel }
-                    applied["selected_effort"] = choice
-                    break
-                } catch let error as BridgeError where ["effort_unavailable", "effort_not_selected", "model_unavailable"].contains(error.code) {
-                    applied["effort_fallback"] = true
-                    applied["requested_effort"] = effort
-                    break
-                } catch let error as BridgeError where transientMenuCodes.contains(error.code) {
-                    if attempt < 2 {
-                        if CGPreflightPostEventAccess() { try? key(53) }
-                        Thread.sleep(forTimeInterval: 0.25)
-                        _ = try? focusMainWindow()
-                        continue
-                    }
-                    applied["effort_fallback"] = true
-                    applied["requested_effort"] = effort
-                    break
                 }
             }
         }

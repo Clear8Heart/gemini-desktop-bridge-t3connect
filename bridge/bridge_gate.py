@@ -267,21 +267,25 @@ def is_screen_locked() -> bool:
     return False
 
 
-def wake_display_and_app(bundle_id: str = "com.google.GeminiMacOS", *, timeout: float = 4.0) -> dict:
-    """Wake display via caffeinate -u and open/activate Gemini app; report if screen is locked."""
+def wake_display_and_app(bundle_id: str = "com.google.GeminiMacOS", *, timeout: float = 4.0, cancelled=None) -> dict:
+    """Wake display via caffeinate -u -t 1 and open/activate Gemini app; report if screen is locked."""
     import subprocess
+    if cancelled is not None and cancelled.is_set():
+        return {"woke": False, "opened": False, "screen_locked": False}
     woke = False
     try:
-        subprocess.run(
-            ["/usr/bin/caffeinate", "-u", "-t", "5"],
-            check=False, capture_output=True, text=True, timeout=min(2.0, timeout),
+        proc = subprocess.run(
+            ["/usr/bin/caffeinate", "-u", "-t", "1"],
+            check=False, capture_output=True, text=True, timeout=max(1.5, min(2.5, timeout)),
         )
-        woke = True
+        woke = proc.returncode == 0
     except Exception:
         pass
+    if cancelled is not None and cancelled.is_set():
+        return {"woke": woke, "opened": False, "screen_locked": False}
     locked = is_screen_locked()
     opened = False
-    if not locked:
+    if not locked and (cancelled is None or not cancelled.is_set()):
         try:
             proc = subprocess.run(
                 ["/usr/bin/open", "-b", bundle_id],

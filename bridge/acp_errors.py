@@ -143,9 +143,9 @@ _HARD_BLOCKER_PATTERNS = (
     ("accessibility_required", ("accessibility_required", "accessibility permission", "keyboard event permission", "辅助功能权限")),
     ("screen_locked", ("screen_locked", "screen is locked", "unlock the mac", "锁屏")),
     ("gemini_dialog", ("gemini_dialog", "open dialog", "file picker", "系统或应用弹窗", "未关闭的弹窗", "文件选择器")),
-    ("login_required", ("login_required", "sign in", "重新登录账号")),
+    ("login_required", ("login_required", "sign in to gemini", "please sign in", "重新登录账号")),
     ("account_unavailable", ("account_unavailable", "账号不可用")),
-    ("quota_exhausted", ("quota_exhausted", "quota", "rate limit", "额度已达上限")),
+    ("quota_exhausted", ("quota_exhausted", "quota exceeded", "usage limit reached", "rate limit exceeded", "额度已达上限")),
     ("user_input_required", ("user_input_required", "waiting for your answer", "等待你的交互输入")),
     ("submission_unconfirmed", ("submission_unconfirmed", "may have received the message", "could not verify the submitted turn", "可能已收到该消息")),
 )

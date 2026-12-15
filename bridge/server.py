@@ -596,7 +596,7 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
             break
         if status in {"window_unavailable", "app_unresponsive"}:
             unresponsive_streak += 1
-            wake_info = bridge_gate.wake_display_and_app(timeout=min(4.0, remaining))
+            wake_info = bridge_gate.wake_display_and_app(timeout=min(4.0, remaining), cancelled=cancelled)
             if wake_info.get("screen_locked"):
                 result = {
                     "status": "screen_locked",

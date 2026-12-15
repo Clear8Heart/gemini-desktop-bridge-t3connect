@@ -86,6 +86,12 @@ class Phase3And4SelfHealingTests(unittest.TestCase):
         self.assertEqual(entries[1]["code"], "helper_exited_without_response")
         self.assertEqual(entries[1]["recovery_action"], "suppress_internal_noise")
 
+        # Generic mentions of "quota" or "sign in" should not falsely trigger hard blockers
+        self.assertIsNone(acp_errors.detect_hard_blocker("Tool output mentioned quota field in JSON"))
+        self.assertIsNone(acp_errors.detect_hard_blocker("User asked about sign in page CSS"))
+        self.assertEqual(acp_errors.detect_hard_blocker("API quota exceeded for this account"), "quota_exhausted")
+        self.assertEqual(acp_errors.detect_hard_blocker("Please sign in to Gemini Desktop"), "login_required")
+
     def test_phase3_conversation_deleted_or_missing_auto_rebinds_with_handoff(self):
         old_binding = "gemini-aaaaaaaaaaaaaaaaaaaaaaaa"
         new_binding = "gemini-bbbbbbbbbbbbbbbbbbbbbbbb"
