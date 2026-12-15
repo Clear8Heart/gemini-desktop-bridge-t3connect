@@ -1369,6 +1369,96 @@ class SyncRedesignTests(unittest.TestCase):
         self.assertIn("已转入后台自动同步", res)
         watch_mock.assert_called_once_with(bid)
 
+    def test_strip_bridge_preambles_and_handoff_sanitization(self):
+        raw_user = (
+            "[本机工具] 使用原生 terminal MCP 执行日常命令\n"
+            "[Bridge file access] terminal MCP + t3-sudo\n"
+            "cwd (Gemini host): \"/Users/dee/Downloads\"\n"
+            "请帮我检查一下今天的构建日志\n"
+            "<tool_result name=\"run_command\">secret old output</tool_result>"
+        )
+        raw_assistant = (
+            "```tool_call\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"ls\"}}\n```\n"
+            "已经检查完日志，发现缺少依赖。"
+        )
+        self.assertEqual(acp._strip_bridge_preambles(raw_user), "请帮我检查一下今天的构建日志")
+        self.assertEqual(acp._strip_bridge_preambles(raw_assistant), "已经检查完日志，发现缺少依赖。")
+
+        rehome_msg = acp.Agent._build_rehome_handoff_message(
+            [
+                {"role": "user", "text": raw_user},
+                {"role": "assistant", "text": raw_assistant},
+            ],
+            {"prompt_text": raw_user},
+        )
+        self.assertNotIn("[本机工具]", rehome_msg)
+        self.assertNotIn("[Bridge file access]", rehome_msg)
+        self.assertNotIn("tool_call", rehome_msg)
+        self.assertNotIn("<tool_result", rehome_msg)
+        self.assertIn("请帮我检查一下今天的构建日志", rehome_msg)
+        self.assertIn("已经检查完日志，发现缺少依赖。", rehome_msg)
+
+        bid = self._seed_binding(
+            conv_id="sidebar.conversation.c_stale_clean",
+            title="清理测试",
+            messages=[
+                {"role": "user", "text": raw_user},
+                {"role": "assistant", "text": raw_assistant, "markdown": raw_assistant},
+            ],
+        )
+        stale_msg = acp.Agent._stale_binding_handoff(bid)
+        self.assertNotIn("[本机工具]", stale_msg)
+        self.assertNotIn("tool_call", stale_msg)
+        self.assertIn("已经检查完日志，发现缺少依赖。", stale_msg)
+
+    def test_leaked_tool_call_triggers_single_corrective_followup(self):
+        bid = self._seed_binding(conv_id="sidebar.conversation.c_leak_1", title="泄露测试")
+        agent = acp.Agent()
+        delivered = []
+        followup_calls = []
+
+        def fake_followup(session, args, cancelled, tool):
+            followup_calls.append(args)
+            return {
+                "task_id": args["task_id"],
+                "status": "completed",
+                "reply": "已改用原生 terminal MCP 完成排查。",
+                "reply_markdown": "已改用原生 terminal MCP 完成排查。",
+                "binding_id": bid,
+            }
+
+        leaked_reply = "```tool_call\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"ls\"}}\n```"
+        fake_first = {
+            "task_id": "acp-first-leaked",
+            "status": "completed",
+            "reply": leaked_reply,
+            "reply_markdown": leaked_reply,
+            "binding_id": bid,
+        }
+        with (
+            mock.patch.object(acp, "CHAT_TOOL_LOOP", False),
+            mock.patch.object(agent, "preflight_reconcile", return_value=True),
+            mock.patch.object(agent, "submit_tool_followup", side_effect=fake_followup),
+            mock.patch.object(agent, "_mark_internal_tool_turn_delivered") as mark_mock,
+            mock.patch.object(agent, "update"),
+            mock.patch.object(agent, "text", side_effect=lambda s, r, t: delivered.append(t)),
+            mock.patch.object(server, "call", return_value=fake_first),
+        ):
+            agent._execute_prompt_turn(
+                "sess-leak-1",
+                [{"type": "text", "text": "检查日志"}],
+                "检查日志",
+                "",
+                None,
+                "sess-leak-1",
+                None,
+                threading.Event(),
+            )
+        self.assertEqual(len(followup_calls), 1)
+        self.assertTrue(followup_calls[0]["continue_from_task_id"].startswith("acp-"))
+        mark_mock.assert_called_once()
+        self.assertTrue(any("原生 terminal MCP" in t for t in delivered))
+
 
 if __name__ == "__main__":
     unittest.main()

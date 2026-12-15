@@ -621,12 +621,13 @@ class SyncMixin:
 
     @staticmethod
     def _build_rehome_handoff_message(cached_messages, item):
-        original = ((item or {}).get("prompt_text") or (item or {}).get("acp_first_prompt") or "").strip()
+        strip_fn = _acp()._strip_bridge_preambles
+        original = strip_fn(((item or {}).get("prompt_text") or (item or {}).get("acp_first_prompt") or "").strip())
         history = [
             m for m in (cached_messages or [])
             if isinstance(m, dict)
             and m.get("role") in {"user", "assistant"}
-            and (m.get("text") or m.get("markdown") or "").strip()
+            and strip_fn(m.get("text") or m.get("markdown") or "")
         ]
         has_assistant = any(m.get("role") == "assistant" for m in history)
         if not has_assistant:
@@ -635,7 +636,9 @@ class SyncMixin:
         budget = 2400
         for msg in history[-6:]:
             role_label = "助手" if msg.get("role") == "assistant" else "用户"
-            text = " ".join((msg.get("text") or msg.get("markdown") or "").split())
+            text = " ".join(strip_fn(msg.get("text") or msg.get("markdown") or "").split())
+            if not text:
+                continue
             if len(text) > 450:
                 text = text[:447] + "..."
             entry = f"- {role_label}：{text}"

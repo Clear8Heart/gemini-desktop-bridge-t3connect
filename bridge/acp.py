@@ -1081,6 +1081,19 @@ _is_tool_result_user_message = acp_context._is_tool_result_user_message
 _strip_tool_call_blocks = acp_context._strip_tool_call_blocks
 
 
+def _strip_bridge_preambles(text: str) -> str:
+    """Strip Bridge-injected preambles, tool_result tags, and text-protocol tool_call blocks."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"(?is)<tool_result\b[^>]*>.*?</tool_result>", "", str(text))
+    cleaned = _strip_tool_call_blocks(cleaned)
+    cleaned = re.sub(r"(?m)^\s*\[本机工具\][^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*\[Bridge file access\][^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*cwd\s*\([^)]*\)\s*:[^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def handoff_history(context, session):
     return acp_context.handoff_history(context, session, acp_mod=sys.modules[__name__])
 
@@ -2493,7 +2506,7 @@ class Agent(acp_sync.SyncMixin):
         total = 0
         for msg in reversed(msgs[-max_turns:]):
             role = "User" if msg.get("role") == "user" else "Assistant"
-            text = (msg.get("markdown") or msg.get("text") or "").strip()
+            text = _strip_bridge_preambles(msg.get("markdown") or msg.get("text") or "")
             if not text:
                 continue
             entry = f"{role}: {text[:1000]}"
@@ -3067,6 +3080,31 @@ class Agent(acp_sync.SyncMixin):
                 result, binding, task_id = self.run_tool_loop(
                     session, task_id, result, binding, cancelled, tools_cwd, tool)
                 ran_tool_loop = (task_id != prev_tid)
+            elif local_tools is not None:
+                candidate_reply = result.get("reply_markdown") or result.get("reply") or ""
+                if (
+                    local_tools.parse_tool_calls(candidate_reply)
+                    and len(_strip_tool_call_blocks(candidate_reply).strip()) < 40
+                ):
+                    self._mark_internal_tool_turn_delivered(task_id)
+                    follow_id = "acp-" + uuid.uuid4().hex
+                    follow_message = (
+                        "文本协议的 ```tool_call 代码块已停用，不会被 Bridge 解析执行。"
+                        "请不要在回复中输出 ```tool_call JSON，改为直接调用已接入的原生 terminal MCP 工具"
+                        "（例如 task、start_process、read_file、write_file）完成上一步操作并给出最终答复。"
+                    )
+                    follow_args = {
+                        "task_id": follow_id,
+                        "message": follow_message,
+                        "timeout_seconds": server.MAX_TRACKING_SECONDS,
+                        "continue_from_task_id": task_id,
+                    }
+                    follow_result = self.submit_tool_followup(session, follow_args, cancelled, tool)
+                    if isinstance(follow_result, dict) and follow_result.get("status") == "completed":
+                        result = follow_result
+                        task_id = follow_id
+                        binding = binding or result.get("binding_id")
+                        ran_tool_loop = True
             raw_reply = result.get("reply_markdown", result.get("reply", ""))
             with self.state_lock:
                 turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""

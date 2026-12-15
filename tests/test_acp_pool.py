@@ -1157,6 +1157,128 @@ class ACPPoolTargetEnvironmentTest(unittest.TestCase):
             router2 = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=probe_locked_pending)
             self.assertFalse(router2._maybe_short_circuit_locked_casual_sync(100, sid))
 
+    def test_handle_worker_message_rewrites_failover_alias_session_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_config(td)
+            cfg.sync_on_complete = False
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store)
+            orig_sid = "12bed13a-805a-4e47-ab91-d14633a2a9b4"
+            alias_bid = "gemini-9155bbe610e5683d03d0386f"
+            router.session_failover_aliases[orig_sid] = alias_bid
+            router.session_bindings[orig_sid] = alias_bid
+            router.inflight_prompts[7] = ("lamac", orig_sid, alias_bid)
+            router.inflight_failover_meta[7] = {
+                "request": {},
+                "session_id": orig_sid,
+                "node_id": "lamac",
+                "binding_id": alias_bid,
+                "tried_nodes": ["lamac"],
+                "submitted_progress": False,
+            }
+            sent = []
+            with mock.patch.object(acp_pool, "_send_json", side_effect=sent.append):
+                router._handle_worker_message("lamac", {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": alias_bid,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "hello after failover"},
+                        },
+                    },
+                })
+                router._handle_worker_message("lamac", {
+                    "jsonrpc": "2.0",
+                    "id": 999,
+                    "method": "elicitation/create",
+                    "params": {"sessionId": alias_bid, "message": "confirm"},
+                })
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[0]["params"]["sessionId"], orig_sid)
+            self.assertEqual(sent[1]["params"]["sessionId"], orig_sid)
+            self.assertTrue(router.inflight_failover_meta[7]["submitted_progress"])
+
+    def test_post_prompt_sync_probes_failover_alias_binding(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_config(td)
+            cfg.sync_on_complete = True
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            orig_sid = "12bed13a-805a-4e47-ab91-d14633a2a9b4"
+            alias_bid = "gemini-9155bbe610e5683d03d0386f"
+            probed_sessions = []
+
+            def fake_probe(node, **kw):
+                probed_sessions.append(kw.get("find_session"))
+                return {
+                    "node_id": node.id,
+                    "reachable": True,
+                    "ready": True,
+                    "matched_session": {
+                        "found": True,
+                        "binding_id": alias_bid,
+                        "conversation_id": "sidebar.conversation.c_alias",
+                        "robin_conversation_id": "c_alias",
+                        "title": "Alias Session",
+                    },
+                }
+
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=fake_probe)
+            router.session_failover_aliases[orig_sid] = alias_bid
+            router._post_prompt_sync("lamac", orig_sid)
+            self.assertEqual(probed_sessions, [alias_bid])
+            sticky = store.lookup_sticky(acp_pool._sticky_keys_for(orig_sid))
+            self.assertIsNotNone(sticky)
+            self.assertEqual(sticky["binding_id"], alias_bid)
+            self.assertEqual(sticky["robin_conversation_id"], "c_alias")
+
+    def test_soft_fallback_notice_deduplicated_and_prompt_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = self._make_config(td)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            sid = "sess-dedup-1"
+            store.record_sticky(
+                acp_pool._sticky_keys_for(sid),
+                "win-mac",
+                preferred_node="win-mac",
+            )
+            win_ready = {"value": False}
+
+            def fake_probe(node, **_kw):
+                if node.id == "win-mac":
+                    return {
+                        "node_id": "win-mac",
+                        "reachable": True,
+                        "ready": win_ready["value"],
+                        "block_reason": None if win_ready["value"] else "screen_locked",
+                        "active_bindings": [],
+                    }
+                return {"node_id": "lamac", "reachable": True, "ready": True, "active_bindings": []}
+
+            thoughts = []
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=fake_probe)
+            with mock.patch.object(router, "_emit_thought", side_effect=lambda _s, t: thoughts.append(t)):
+                # Non-prompt RPCs (emit_notices=False) stay silent
+                self.assertEqual(router.resolve_session_node(sid, emit_notices=False), "lamac")
+                self.assertEqual(thoughts, [])
+                # First prompt turn emits fallback notice once
+                self.assertEqual(router.resolve_session_node(sid, emit_notices=True), "lamac")
+                self.assertEqual(len(thoughts), 1)
+                self.assertIn("首选工作环境", thoughts[0])
+                # Second prompt turn while still degraded suppresses duplicate notice
+                self.assertEqual(router.resolve_session_node(sid, emit_notices=True), "lamac")
+                self.assertEqual(len(thoughts), 1)
+                # Preferred node recovers -> emits recovery notice and clears dedup state
+                win_ready["value"] = True
+                self.assertEqual(router.resolve_session_node(sid, emit_notices=True), "win-mac")
+                self.assertEqual(len(thoughts), 2)
+                self.assertIn("已恢复就绪", thoughts[1])
+                # Later degradation emits again
+                win_ready["value"] = False
+                self.assertEqual(router.resolve_session_node(sid, emit_notices=True), "lamac")
+                self.assertEqual(len(thoughts), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
