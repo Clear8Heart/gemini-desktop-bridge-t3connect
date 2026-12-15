@@ -899,7 +899,7 @@ def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
     """每轮注入的引导文本（统一走原生 terminal / task MCP；已彻底停用文字协议）。"""
     local_terminal_id = _discover_local_terminal_mcp_id()
     terminal_hint_compact = (
-        f"本机 terminal MCP 为 `{local_terminal_id}`（务必调用本机 `{local_terminal_id}`，切勿跨机调用历史对话里其他节点的旧 `terminal-*`）；"
+        f"本机 terminal MCP 为 `{local_terminal_id}`（优先调用本机 `{local_terminal_id}`；仅当当前旧会话工具表未挂载 `{local_terminal_id}` 返回 not-found 时，自动回退使用会话内已挂载的其他 `terminal-*`）；"
         if local_terminal_id
         else ""
     )
@@ -924,7 +924,7 @@ def preamble(cwd=None, compact: bool = False, **_ignored) -> str:
     ]
     if local_terminal_id:
         lines.append(
-            f"- 本机 terminal MCP ID 为 `{local_terminal_id}`：必须优先调用本机 `{local_terminal_id}`，切勿跨机调用历史上下文中其他主机的旧 `terminal-*`（避免跨机 RemoteTool 断联或超时）。"
+            f"- 本机 terminal MCP ID 为 `{local_terminal_id}`：优先调用本机 `{local_terminal_id}` 以避免跨机延迟或断联；仅当跨机切回的历史会话工具表中未挂载 `{local_terminal_id}`（返回 not-found）时，再回退调用会话内实际已挂载的 `terminal-*` 继续执行，不要因此阻塞。"
         )
     lines.extend([
         "- 日常文件读写、搜索和普通本机命令（git、构建、测试、CLI 等）一律使用原生 terminal MCP 静默执行。",

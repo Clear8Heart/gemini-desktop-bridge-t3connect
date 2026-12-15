@@ -127,7 +127,7 @@ class AcpGoalTests(unittest.TestCase):
         store = acp_goal.GoalStore(self.support)
         default_goal = store.set_goal("gemini-t3-default", "默认轮次检查")
         self.assertEqual(default_goal["max_turns"], acp_goal.DEFAULT_MAX_TURNS)
-        self.assertEqual(acp_goal.DEFAULT_MAX_TURNS, 20)
+        self.assertEqual(acp_goal.DEFAULT_MAX_TURNS, 500)
         store.clear(["gemini-t3-default"])
 
         g = store.set_goal("gemini-t3-pending", "跑通全量测试", max_turns=3)
@@ -735,10 +735,10 @@ class AcpGoalTests(unittest.TestCase):
             agent.prompt("req-plan", binding, [{"type": "text", "text": "/goal 补齐实时进度"}], threading.Event())
 
         self.assertEqual(len(seen_prefixes), 2)
-        self.assertIn("Goal 第 1/20 轮", seen_prefixes[0])
-        self.assertIn("Goal 第 2/20 轮", seen_prefixes[1])
-        self.assertTrue(seen_badges[0].startswith("[Goal 第 1/20 轮"))
-        self.assertTrue(seen_badges[1].startswith("[Goal 第 2/20 轮"))
+        self.assertIn("Goal 第 1/500 轮", seen_prefixes[0])
+        self.assertIn("Goal 第 2/500 轮", seen_prefixes[1])
+        self.assertTrue(seen_badges[0].startswith("[Goal 第 1/500 轮"))
+        self.assertTrue(seen_badges[1].startswith("[Goal 第 2/500 轮"))
 
         plan_updates = [
             f["params"]["update"]
@@ -749,7 +749,7 @@ class AcpGoalTests(unittest.TestCase):
         self.assertGreaterEqual(len(plan_updates), 3)
         self.assertEqual(plan_updates[0]["entries"][0]["status"], "in_progress")
         self.assertEqual(plan_updates[-1]["entries"][0]["status"], "completed")
-        self.assertIn("2/20", plan_updates[-1]["entries"][1]["content"])
+        self.assertIn("2/500", plan_updates[-1]["entries"][1]["content"])
 
     def test_remote_tool_timeout_transient_retry_and_pool_t3_unwrap_and_preamble(self):
         import acp_context

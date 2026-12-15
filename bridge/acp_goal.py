@@ -21,7 +21,7 @@ MAX_OBJECTIVE_CHARS = 4000
 HARD_MAX_TURNS = 5000
 DEFAULT_MAX_TURNS = max(
     1,
-    min(HARD_MAX_TURNS, int(os.environ.get("GEMINI_BRIDGE_GOAL_MAX_TURNS", "20") or "20")),
+    min(HARD_MAX_TURNS, int(os.environ.get("GEMINI_BRIDGE_GOAL_MAX_TURNS", "500") or "500")),
 )
 STAGNANT_LIMIT = 2
 STAGNANT_SIMILARITY_THRESHOLD = 0.85
@@ -310,8 +310,9 @@ def build_continuation_prompt(
         prompt = (
             f"{header}\n"
             "Your previous turn encountered a transient tool/device connection error or timeout.\n"
-            "Before retrying: use THIS host's local `terminal-*` MCP server declared in `[本机工具]` above "
-            "(do NOT call a stale `terminal-*` ID from another host in earlier history), and for commands that may run >15s "
+            "Before retrying: prefer THIS host's local `terminal-*` MCP server declared in `[本机工具]` above "
+            "(only fall back to another `terminal-*` mounted in this conversation if the local one returns not-found), "
+            "and for commands that may run >15s "
             "(SSH, tests, builds, E2E) add `ConnectTimeout=8` or run them detached (`> /tmp/job.log 2>&1 </dev/null &`).\n"
             "Retry the interrupted step once now. If the required tool/device is still unreachable after retrying, "
             "report the exact error and end with `[GOAL_STATUS: BLOCKED: <concise reason>]`; otherwise continue normally.\n\n"
@@ -548,7 +549,7 @@ class GoalStore:
                     objective TEXT NOT NULL,
                     status TEXT NOT NULL,
                     iterations INTEGER NOT NULL DEFAULT 0,
-                    max_turns INTEGER NOT NULL DEFAULT 20,
+                    max_turns INTEGER NOT NULL DEFAULT 500,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     elapsed_seconds REAL NOT NULL DEFAULT 0.0,
