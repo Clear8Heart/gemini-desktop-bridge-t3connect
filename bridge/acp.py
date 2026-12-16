@@ -3849,7 +3849,10 @@ def _hot_reload_changed(paths, baseline):
 
 
 def _hot_reload_syntax_ok(paths):
+    self_path = Path(__file__).resolve()
     for p in paths:
+        if not p.exists() and p.resolve() != self_path:
+            continue
         try:
             source = p.read_text(encoding="utf-8")
             compile(source, str(p), "exec")

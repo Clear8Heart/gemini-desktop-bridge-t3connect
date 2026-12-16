@@ -527,7 +527,7 @@ def _strip_tool_call_blocks(text: str) -> str:
 
 
 _LEAKED_TOOL_CALL_RE = re.compile(
-    r"(?is)(?:`{3,4}tool_call\b|<tool_call>|(?m)^\s*(?:TOOL_CALL|tool_call)\s*:\s*\{)"
+    r"(?ims)(?:`{3,4}tool_call\b|<tool_call>|^\s*(?:TOOL_CALL|tool_call)\s*:\s*\{)"
 )
 
 
