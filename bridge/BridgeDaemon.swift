@@ -207,8 +207,11 @@ final class BridgeDaemon {
         var sampleRequest: Request?
     }
 
-    private func queryCacheTTL(terminal: Bool) -> TimeInterval {
+    private func queryCacheTTL(terminal: Bool, phase: String? = nil) -> TimeInterval {
         if usesNativeLauncher {
+            if !terminal && phase == "waiting_for_input" {
+                return 12.0
+            }
             return terminal ? 4.0 : 5.0
         }
         return terminal ? 2.0 : 2.5
@@ -478,10 +481,10 @@ final class BridgeDaemon {
         sidebarStatus: SidebarTaskStatus?
     ) -> Bool {
         guard currentUserTurns > baselineUserTurns,
-              currentAssistantTurns == baselineAssistantTurns else {
+              currentAssistantTurns >= baselineAssistantTurns else {
             return false
         }
-        if let sb = sidebarStatus, sb.hasResult || sb == .attention || sb == .failed {
+        if let sb = sidebarStatus, sb == .attention || sb == .failed {
             return false
         }
         return true
@@ -499,41 +502,54 @@ final class BridgeDaemon {
         let maxWait = min(walWaitCap, max(0.0, deadline - Date().timeIntervalSince1970 - 1.0))
         guard maxWait > 0.05 else { return result }
         let waitEnd = Date().timeIntervalSince1970 + maxWait
+        var confirmedLog: String?
+        var upgradedResult: [String: Any]?
         condition.lock()
-        defer { condition.unlock() }
         let uptimeNow = ProcessInfo.processInfo.systemUptime
-        guard lastChatStoreAliveAt > 0, (uptimeNow - lastChatStoreAliveAt) < 120.0,
-              let initialBaseline = submitBaselineTurns[convID],
-              (uptimeNow - initialBaseline.recordedAt) < 120.0 else {
-            return result
-        }
-        let baselineRecordedAt = initialBaseline.recordedAt
-        while true {
-            if draining || isCancelled() { return result }
-            guard let baseline = submitBaselineTurns[convID],
-                  baseline.recordedAt == baselineRecordedAt else {
-                return result
+        if lastChatStoreAliveAt > 0, (uptimeNow - lastChatStoreAliveAt) < 120.0,
+           let initialBaseline = submitBaselineTurns[convID],
+           (uptimeNow - initialBaseline.recordedAt) < 120.0 {
+            let baselineRecordedAt = initialBaseline.recordedAt
+            while true {
+                if draining || isCancelled() { break }
+                guard let baseline = submitBaselineTurns[convID],
+                      baseline.recordedAt == baselineRecordedAt else {
+                    break
+                }
+                if let summary = chatStoreSummaries[convID],
+                   Self.canConfirmSubmitViaChatStore(
+                    baselineUserTurns: baseline.userTurns,
+                    baselineAssistantTurns: baseline.assistantTurns,
+                    currentUserTurns: summary.userTurns,
+                    currentAssistantTurns: summary.assistantTurns,
+                    sidebarStatus: latestSidebar.entries[convID]?.status
+                   ) {
+                    submitBaselineTurns.removeValue(forKey: convID)
+                    if summary.assistantTurns > baseline.assistantTurns {
+                        chatStoreDirtyConvs.insert(convID)
+                        recentQueryResults.removeValue(forKey: convID)
+                        liveProgressSeq &+= 1
+                        condition.broadcast()
+                    }
+                    var upgraded = result
+                    upgraded["status"] = "running"
+                    upgraded["phase"] = "wal_delivery_confirmed"
+                    upgraded["turn_observed"] = true
+                    upgradedResult = upgraded
+                    confirmedLog = "BridgeDaemon wal_delivery_confirmed conv=\(convID) user_turns=\(baseline.userTurns)->\(summary.userTurns) assistant_turns=\(baseline.assistantTurns)->\(summary.assistantTurns)"
+                    break
+                }
+                let remaining = waitEnd - Date().timeIntervalSince1970
+                if remaining <= 0 { break }
+                let slice = Date(timeIntervalSinceNow: min(0.10, remaining))
+                condition.wait(until: slice)
             }
-            if let summary = chatStoreSummaries[convID],
-               Self.canConfirmSubmitViaChatStore(
-                baselineUserTurns: baseline.userTurns,
-                baselineAssistantTurns: baseline.assistantTurns,
-                currentUserTurns: summary.userTurns,
-                currentAssistantTurns: summary.assistantTurns,
-                sidebarStatus: latestSidebar.entries[convID]?.status
-               ) {
-                submitBaselineTurns.removeValue(forKey: convID)
-                var upgraded = result
-                upgraded["status"] = "running"
-                upgraded["phase"] = "wal_delivery_confirmed"
-                upgraded["turn_observed"] = true
-                return upgraded
-            }
-            let remaining = waitEnd - Date().timeIntervalSince1970
-            if remaining <= 0 { return result }
-            let slice = Date(timeIntervalSinceNow: min(0.10, remaining))
-            condition.wait(until: slice)
         }
+        condition.unlock()
+        if let confirmedLog {
+            allow.log(confirmedLog)
+        }
+        return upgradedResult ?? result
     }
 
     static func pickFairHighPriorityIndex(
@@ -667,7 +683,8 @@ final class BridgeDaemon {
         walStreamingFresh: Bool,
         zeroAXMonitoringHealthy: Bool,
         secondsSinceLastActivity: TimeInterval,
-        secondsSinceLastSubmit: TimeInterval
+        secondsSinceLastSubmit: TimeInterval,
+        verifyingDelivery: Bool = false
     ) -> WindowParkDirective {
         guard idleParkEnabled else { return .suppress(reason: "disabled") }
         guard !hasQueuedWork && !inFlightUI && !inFlightQuery && !hasOtherDueWatchJob else {
@@ -679,10 +696,13 @@ final class BridgeDaemon {
         if selectedStatus == .attention || selectedStatus == .failed {
             return .suppress(reason: "needs_attention")
         }
+        if verifyingDelivery {
+            return .suppress(reason: "verifying_delivery")
+        }
         let isStreaming = (selectedStatus == .running) || walStreamingFresh
         if isStreaming {
             if zeroAXMonitoringHealthy {
-                let settleGrace: TimeInterval = usesNativeLauncher ? 5.0 : 8.0
+                let settleGrace: TimeInterval = usesNativeLauncher ? 25.0 : 8.0
                 if secondsSinceLastActivity >= settleGrace && secondsSinceLastSubmit >= settleGrace {
                     return WindowParkDirective(
                         allowPark: true,
@@ -770,6 +790,8 @@ final class BridgeDaemon {
     private var chatStoreLastBytesGrowthAt: [String: TimeInterval] = [:]
     private var submitBaselineTurns: [String: (userTurns: Int, assistantTurns: Int, recordedAt: TimeInterval)] = [:]
     private var lastChatStoreAliveAt: TimeInterval = 0
+    private var lastChatStoreWriteAt: TimeInterval = 0
+    private var activeChatStorePath: String?
     private var liveToolState = LiveToolState()
     private var liveAppFlowStage: String = ""
     private var liveAppFlowAt: TimeInterval = 0
@@ -954,6 +976,85 @@ final class BridgeDaemon {
         return result
     }
 
+    private func readSingleChatStoreSummary(at storePath: String, rawConvID: String) -> ChatStoreSummary? {
+        let canon = canonicalKey(rawConvID)
+        let stripped = canon.hasPrefix("sidebar.conversation.")
+            ? String(canon.dropFirst("sidebar.conversation.".count))
+            : canon
+        var candidates: [String] = []
+        for cand in [rawConvID, canon, stripped] where !cand.isEmpty && !candidates.contains(cand) {
+            candidates.append(cand)
+        }
+        guard !candidates.isEmpty else { return nil }
+        var db: OpaquePointer?
+        let uri = "file:\(storePath)?mode=ro"
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let handle = db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(handle) }
+        sqlite3_busy_timeout(handle, 100)
+        let placeholders = Array(repeating: "?", count: candidates.count).joined(separator: ",")
+        let sql = """
+            WITH target_chat AS (
+                SELECT c.Z_PK, c.ZCHATUUID, c.ZLASTUPDATEDTIME
+                FROM ZCHATINFOSTOREDMODEL c
+                WHERE c.ZCHATUUID IN (\(placeholders)) OR c.ZROBINCONVERSATIONID IN (\(placeholders))
+                ORDER BY c.ZLASTUPDATEDTIME DESC
+                LIMIT 1
+            )
+            SELECT tc.ZLASTUPDATEDTIME,
+                   COUNT(m.Z_PK),
+                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 1 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(MAX(m.ZMESSAGEINDEX), -1),
+                   COALESCE(SUM(m.ZBYTESIZE), 0),
+                   COALESCE((SELECT m2.ZISUSERTURN FROM ZCHATMESSAGESTOREDMODEL m2
+                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
+                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0),
+                   COALESCE((SELECT m2.ZMESSAGEUUID FROM ZCHATMESSAGESTOREDMODEL m2
+                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
+                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), ''),
+                   COALESCE((SELECT m2.ZBYTESIZE FROM ZCHATMESSAGESTOREDMODEL m2
+                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
+                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0),
+                   COALESCE((SELECT m2.Z_OPT FROM ZCHATMESSAGESTOREDMODEL m2
+                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
+                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0)
+            FROM target_chat tc
+            LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON m.ZCHATUUID = tc.ZCHATUUID
+            GROUP BY tc.Z_PK;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(prepared) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var bindIdx: Int32 = 1
+        for _ in 0..<2 {
+            for cand in candidates {
+                sqlite3_bind_text(prepared, bindIdx, cand, -1, transient)
+                bindIdx += 1
+            }
+        }
+        guard sqlite3_step(prepared) == SQLITE_ROW else { return nil }
+        let latestUUID = sqlite3_column_text(prepared, 7).map { String(cString: $0) } ?? ""
+        return ChatStoreSummary(
+            updatedAt: sqlite3_column_double(prepared, 0),
+            totalMessages: Int(sqlite3_column_int64(prepared, 1)),
+            userTurns: Int(sqlite3_column_int64(prepared, 2)),
+            assistantTurns: Int(sqlite3_column_int64(prepared, 3)),
+            maxIndex: Int(sqlite3_column_int64(prepared, 4)),
+            totalBytes: sqlite3_column_int64(prepared, 5),
+            latestMsgIsUser: sqlite3_column_int64(prepared, 6) != 0,
+            latestMsgUUID: latestUUID,
+            latestMsgBytes: sqlite3_column_int64(prepared, 8),
+            latestMsgOpt: Int(sqlite3_column_int64(prepared, 9))
+        )
+    }
+
     private static func mcpToolMatches(diagnosticTool: String, mcpTool: String) -> Bool {
         guard !diagnosticTool.isEmpty, !mcpTool.isEmpty else { return false }
         if diagnosticTool == mcpTool { return true }
@@ -973,6 +1074,7 @@ final class BridgeDaemon {
         var lastDirScanAt: TimeInterval = 0
         var chatStorePath: String?
         var lastChatStoreStamp: (Int64, Int64) = (0, 0)
+        var lastChatStoreAliveRefreshAt: TimeInterval = 0
         var lastChatStoreMap: [String: ChatStoreSummary] = [:]
         var chatStoreSeeded = false
         var chunk = [UInt8](repeating: 0, count: 16384)
@@ -986,6 +1088,11 @@ final class BridgeDaemon {
                 lastDirScanAt = now
                 if chatStorePath == nil {
                     chatStorePath = discoverChatStorePath()
+                    if let foundPath = chatStorePath {
+                        condition.lock()
+                        activeChatStorePath = foundPath
+                        condition.unlock()
+                    }
                 }
                 if let entries = try? FileManager.default.contentsOfDirectory(
                     at: logsDir,
@@ -1128,6 +1235,7 @@ final class BridgeDaemon {
                             var wake = false
                             if allowSignal && !diagnosticAllowPending {
                                 diagnosticAllowPending = true
+                                recentQueryResults.removeAll()
                                 wake = true
                             }
                             if completionSignal && !diagnosticCompletionPending {
@@ -1201,7 +1309,12 @@ final class BridgeDaemon {
                 } else {
                     stamp = nil
                 }
-                if let stamp, stamp != lastChatStoreStamp {
+                if stamp == nil {
+                    chatStorePath = nil
+                    condition.lock()
+                    activeChatStorePath = nil
+                    condition.unlock()
+                } else if let stamp, stamp != lastChatStoreStamp {
                     lastChatStoreStamp = stamp
                     if let currentSummaries = readChatStoreSummaries(at: storePath) {
                         var changed: [String] = []
@@ -1228,8 +1341,10 @@ final class BridgeDaemon {
                         }
                         lastChatStoreMap = currentSummaries
                         let uptimeNow = ProcessInfo.processInfo.systemUptime
+                        lastChatStoreAliveRefreshAt = uptimeNow
                         condition.lock()
                         lastChatStoreAliveAt = uptimeNow
+                        lastChatStoreWriteAt = uptimeNow
                         chatStoreSummaries = currentSummaries
                         for convID in bytesGrew {
                             chatStoreLastBytesGrowthAt[convID] = uptimeNow
@@ -1248,6 +1363,14 @@ final class BridgeDaemon {
                             liveProgressSeq &+= 1
                             condition.broadcast()
                         }
+                        condition.unlock()
+                    }
+                } else if chatStoreSeeded {
+                    let uptimeNow = ProcessInfo.processInfo.systemUptime
+                    if uptimeNow - lastChatStoreAliveRefreshAt >= 15.0 {
+                        lastChatStoreAliveRefreshAt = uptimeNow
+                        condition.lock()
+                        lastChatStoreAliveAt = uptimeNow
                         condition.unlock()
                     }
                 }
@@ -2147,6 +2270,9 @@ final class BridgeDaemon {
                 (uptimeNow - lastDiagnosticLogAliveAt) < 60.0
             result["chat_store_active"] = lastChatStoreAliveAt > 0 &&
                 (uptimeNow - lastChatStoreAliveAt) < 120.0
+            if lastChatStoreWriteAt > 0 {
+                result["chat_store_write_age_s"] = ((uptimeNow - lastChatStoreWriteAt) * 10).rounded() / 10
+            }
             result["chat_store_tracked"] = chatStoreSummaries.count
             result["live_progress_seq"] = liveProgressSeq
             if liveToolState.phase == "running" && uptimeNow - liveToolState.updatedAt < 180.0 {
@@ -2313,7 +2439,8 @@ final class BridgeDaemon {
                    recent.identity == identity,
                    recent.sidebarFingerprint == sidebarFingerprint(for: convID),
                    recent.allowActionVersion == allowActionVersion {
-                    let cooldownSecs = queryCacheTTL(terminal: recent.terminal)
+                    let recentPhase = recent.payload["phase"] as? String
+                    let cooldownSecs = queryCacheTTL(terminal: recent.terminal, phase: recentPhase)
                     if now - recent.finishedAt < cooldownSecs {
                         if longPollSecs == 0 || recent.terminal || now >= pollUntil {
                             condition.unlock()
@@ -2561,6 +2688,7 @@ final class BridgeDaemon {
                 condition.unlock()
                 continue
             }
+            var submitPointQueryTarget: (storePath: String, rawConvID: String, convID: String)?
             if let job = nextJob {
                 inFlightUI = true
                 if isSubmit, let rawConvID = job.request.conversationID {
@@ -2573,6 +2701,9 @@ final class BridgeDaemon {
                         )
                     } else {
                         submitBaselineTurns.removeValue(forKey: convID)
+                        if let storePath = activeChatStorePath {
+                            submitPointQueryTarget = (storePath, rawConvID, convID)
+                        }
                     }
                 }
                 if job.request.action == "query", let rawConvID = job.request.conversationID, let identity = QueryIdentity(job.request) {
@@ -2584,6 +2715,19 @@ final class BridgeDaemon {
                 diagnosticAllowPending = false
             }
             condition.unlock()
+
+            if let target = submitPointQueryTarget,
+               let summary = readSingleChatStoreSummary(at: target.storePath, rawConvID: target.rawConvID) {
+                let uptimeNow = ProcessInfo.processInfo.systemUptime
+                condition.lock()
+                chatStoreSummaries[target.convID] = summary
+                submitBaselineTurns[target.convID] = (
+                    userTurns: summary.userTurns,
+                    assistantTurns: summary.assistantTurns,
+                    recordedAt: uptimeNow
+                )
+                condition.unlock()
+            }
 
             if let job = nextJob {
                 lastJobWasCompletedRead = isCompletedRead
@@ -2682,7 +2826,7 @@ final class BridgeDaemon {
                             watchedSessions[convID] = watched
                         }
                         if !piggybackedConfirm, let identity = QueryIdentity(job.request), isCacheable {
-                            recentQueryResults = recentQueryResults.filter { now - $0.value.finishedAt < 6.0 }
+                            recentQueryResults = recentQueryResults.filter { now - $0.value.finishedAt < 15.0 }
                             recentQueryResults[convID] = QueryCooldownEntry(
                                 identity: identity,
                                 finishedAt: now,
@@ -2748,6 +2892,10 @@ final class BridgeDaemon {
                 let zeroAXHealthy = (lastChatStoreAliveAt > 0 && (uptimeNow - lastChatStoreAliveAt) < 120.0)
                     || (lastDiagnosticLogAliveAt > 0 && (uptimeNow - lastDiagnosticLogAliveAt) < 60.0)
                 let otherDueWatch = hasOtherDueWatchJobLocked(now: wallNow, excluding: selectedConv)
+                let verifyingDelivery: Bool = {
+                    guard let conv = selectedConv, let base = submitBaselineTurns[conv] else { return false }
+                    return (uptimeNow - base.recordedAt) < 120.0
+                }()
                 let parkDirective = Self.decideWindowPark(
                     idleParkEnabled: allow.rules.idleParkEnabled,
                     usesNativeLauncher: usesNativeLauncher,
@@ -2761,7 +2909,8 @@ final class BridgeDaemon {
                     walStreamingFresh: walStreamingFresh,
                     zeroAXMonitoringHealthy: zeroAXHealthy,
                     secondsSinceLastActivity: lastActivityTime > 0 ? max(0, wallNow - lastActivityTime) : .infinity,
-                    secondsSinceLastSubmit: lastSubmitAt > 0 ? max(0, wallNow - lastSubmitAt) : .infinity
+                    secondsSinceLastSubmit: lastSubmitAt > 0 ? max(0, wallNow - lastSubmitAt) : .infinity,
+                    verifyingDelivery: verifyingDelivery
                 )
                 condition.unlock()
                 let snap = autoreleasepool { allow.scanCycle(priority: priorityLock, parkDirective: parkDirective) }

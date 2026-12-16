@@ -1463,6 +1463,53 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
     return result
 
 
+def _has_live_blocking_running_task(db, task_id, now):
+    """Return True if another non-expired running task is genuinely active and should block app-restart recovery."""
+    rows = db.execute(
+        "SELECT id, json_extract(item, '$.conversation_id') FROM task "
+        "WHERE id != ? AND json_extract(item, '$.expires_at') > ? "
+        "AND json_extract(item, '$.status') = 'running' "
+        "AND (coalesce(json_extract(item, '$.updated_at'), json_extract(item, '$.submitted_at'), 0) = 0 "
+        "OR coalesce(json_extract(item, '$.updated_at'), json_extract(item, '$.submitted_at'), 0) > ?)",
+        (task_id, now, now - 900),
+    ).fetchall()
+    if not rows:
+        return False
+    sb_statuses = None
+    if daemon_socket_path().exists():
+        try:
+            sb = invoke_daemon("sidebar-status", 2)
+        except Exception:
+            sb = None
+        if (
+            isinstance(sb, dict)
+            and sb.get("status") == "ready"
+            and sb.get("window_found")
+            and 0.0 <= float(sb.get("age_s") if sb.get("age_s") is not None else -1.0) < 15.0
+        ):
+            sb_statuses = {}
+            for entry in sb.get("entries") or ():
+                if not isinstance(entry, dict):
+                    continue
+                raw_id = str(entry.get("id") or "")
+                st = str(entry.get("status") or "")
+                if raw_id:
+                    sb_statuses[raw_id] = st
+                    sb_statuses[raw_id.split("sidebar.conversation.", 1)[-1]] = st
+    if sb_statuses is None:
+        return True
+    active_sidebar = {"running", "generating", "attention"}
+    for _other_id, conv_id in rows:
+        if not isinstance(conv_id, str) or not conv_id:
+            return True
+        canon = conv_id.split("sidebar.conversation.", 1)[-1]
+        sb_st = sb_statuses.get(conv_id) or sb_statuses.get(canon)
+        # Conservative fallback: only exempt a task when it is explicitly visible in sidebar and non-active.
+        if sb_st is None or sb_st in active_sidebar:
+            return True
+    return False
+
+
 def continue_native_turn(observed, recovery_tail, *, cancelled):
     task_id = observed["task_id"]
     if time.time() < observed.get("native_recovery_next", 0) or submission_pending():
@@ -1489,14 +1536,8 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
                     save(db, item)
                     return expose(item)
                 restart_native_recovery = os.environ.get("GEMINI_BRIDGE_ALLOW_APP_RESTART") == "1"
-                if restart_native_recovery and db.execute(
-                    "SELECT 1 FROM task WHERE id != ? AND json_extract(item, '$.expires_at') > ? "
-                    "AND json_extract(item, '$.status') = 'running' "
-                    "AND (coalesce(json_extract(item, '$.updated_at'), json_extract(item, '$.submitted_at'), 0) = 0 "
-                    "OR coalesce(json_extract(item, '$.updated_at'), json_extract(item, '$.submitted_at'), 0) > ?) LIMIT 1",
-                    (task_id, time.time(), time.time() - 900),
-                ).fetchone():
-                    now = time.time()
+                now = time.time()
+                if restart_native_recovery and _has_live_blocking_running_task(db, task_id, now):
                     starved_since = item.setdefault("native_recovery_starved_since", now)
                     if now - starved_since >= NATIVE_RECOVERY_STARVATION_SECONDS:
                         item.pop("native_recovery_starved_since", None)

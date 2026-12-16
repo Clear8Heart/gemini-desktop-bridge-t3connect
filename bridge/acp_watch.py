@@ -294,6 +294,14 @@ def update_watch_schedule(session, *, checked_at, next_check_at, changed_at=None
             )
 
 
+def _file_stat_sig(path):
+    try:
+        st = Path(path).stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
     """Compare Bridge Daemon sidebar-status with T3 Code native thread status for all visible bound conversations."""
     if acp_mod.remote_mode() or not server.daemon_socket_path().exists():
@@ -308,24 +316,49 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
     entries = sb.get("entries") or []
     if not entries:
         return
-    conv_to_binding = {}
-    with server.read_journal() as db:
-        if db is None:
-            return
-        rows = db.execute("SELECT id, item FROM conversation").fetchall()
-        for row in rows:
-            try:
-                data = json.loads(row[1])
-            except (TypeError, ValueError):
-                continue
-            cid = data.get("conversation_id")
-            if isinstance(cid, str) and cid:
-                conv_to_binding[cid] = row[0]
-                conv_to_binding[cid.split("sidebar.conversation.", 1)[-1]] = row[0]
     active_statuses = {"running", "generating", "attention"}
     prev_statuses = sidebar_state.setdefault("prev_status", {})
     dispatched_running = sidebar_state.setdefault("dispatched_running", set())
     cooldowns = sidebar_state.setdefault("cooldowns", {})
+    unimported = sidebar_state.setdefault("unimported_bindings", {})
+
+    sb_version = sb.get("version")
+    has_active_entry = any(str(e.get("status") or "") in active_statuses for e in entries)
+    has_prev_active = any(st in active_statuses for st in prev_statuses.values())
+    if (
+        sb_version is not None
+        and sb_version == sidebar_state.get("last_sidebar_version")
+        and not has_active_entry
+        and not has_prev_active
+    ):
+        return
+    sidebar_state["last_sidebar_version"] = sb_version
+
+    # Fast-exit before hitting SQLite if every visible sidebar entry is idle and was idle.
+    if not has_active_entry and not has_prev_active:
+        return
+
+    journal_sig = _file_stat_sig(server.SUPPORT / "tasks.sqlite3")
+    conv_to_binding = sidebar_state.get("conv_to_binding")
+    if conv_to_binding is None or journal_sig != sidebar_state.get("conv_to_binding_sig"):
+        conv_to_binding = {}
+        with server.read_journal() as db:
+            if db is None:
+                return
+            rows = db.execute("SELECT id, item FROM conversation").fetchall()
+            for row in rows:
+                try:
+                    data = json.loads(row[1])
+                except (TypeError, ValueError):
+                    continue
+                cid = data.get("conversation_id")
+                if isinstance(cid, str) and cid:
+                    conv_to_binding[cid] = row[0]
+                    conv_to_binding[cid.split("sidebar.conversation.", 1)[-1]] = row[0]
+        sidebar_state["conv_to_binding"] = conv_to_binding
+        sidebar_state["conv_to_binding_sig"] = journal_sig
+
+    statev2_sig = _file_stat_sig(acp_mod.t3_userdata() / "statev2.sqlite")
     for entry in entries:
         raw_id = str(entry.get("id") or "")
         canon_id = raw_id.split("sidebar.conversation.", 1)[-1]
@@ -339,11 +372,23 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
         was_active = prev in active_statuses
         if not is_active:
             dispatched_running.discard(binding)
+        # Gate: skip t3_status SQLite lookups for completely idle or already-dispatched bindings.
+        if not is_active and not was_active:
+            continue
+        if is_active and binding in dispatched_running:
+            continue
         if now < cooldowns.get(binding, 0.0):
+            continue
+        if statev2_sig is not None and unimported.get(binding) == statev2_sig:
             continue
         try:
             st = acp_mod.t3_status(binding)
-        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
+            unimported.pop(binding, None)
+        except ValueError as err:
+            if statev2_sig is not None and "Import this binding" in str(err):
+                unimported[binding] = statev2_sig
+            continue
+        except (OSError, sqlite3.Error, subprocess.SubprocessError):
             continue
         if st.get("running"):
             continue

@@ -443,25 +443,54 @@ precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true
 precondition(BridgeDaemon.idleParkSuppressWindowSeconds(usesNativeLauncher: true, configuredCooldown: 400) == 400)
 
 do {
-    // 1. Streaming + Zero-AX healthy + idle queue -> fast streaming offload (5s maclator / 8s native)
+    // 1. Streaming + Zero-AX healthy + idle queue -> streaming offload after 25s maclator / 8s native settle grace
     let pStream = BridgeDaemon.decideWindowPark(
         idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 240,
         hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
         selectedConvID: "sidebar.conversation.c_1", selectedStatus: .running,
         walStreamingFresh: true, zeroAXMonitoringHealthy: true,
-        secondsSinceLastActivity: 6.0, secondsSinceLastSubmit: 6.0
+        secondsSinceLastActivity: 26.0, secondsSinceLastSubmit: 26.0
     )
     precondition(pStream.allowPark && pStream.reason == "streaming_offload" && pStream.requireStreamingOnly)
 
-    // 2. Streaming within 5s settle grace -> wait briefly for submit confirmation
+    // 2. Streaming within 25s maclator settle grace -> wait for submit confirmation / initial turn settle
     let pSettle = BridgeDaemon.decideWindowPark(
         idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 240,
         hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
         selectedConvID: "sidebar.conversation.c_1", selectedStatus: .running,
         walStreamingFresh: true, zeroAXMonitoringHealthy: true,
-        secondsSinceLastActivity: 2.0, secondsSinceLastSubmit: 2.0
+        secondsSinceLastActivity: 12.0, secondsSinceLastSubmit: 12.0
     )
     precondition(!pSettle.allowPark && pSettle.reason == "streaming_settle")
+
+    // 2b. Verifying delivery -> always suppress parking even after settle grace
+    let pVerify = BridgeDaemon.decideWindowPark(
+        idleParkEnabled: true, usesNativeLauncher: true, configuredCooldown: 240,
+        hasQueuedWork: false, inFlightUI: false, inFlightQuery: false, hasOtherDueWatchJob: false,
+        selectedConvID: "sidebar.conversation.c_1", selectedStatus: .running,
+        walStreamingFresh: true, zeroAXMonitoringHealthy: true,
+        secondsSinceLastActivity: 30.0, secondsSinceLastSubmit: 30.0,
+        verifyingDelivery: true
+    )
+    precondition(!pVerify.allowPark && pVerify.reason == "verifying_delivery")
+
+    // 2c. Relaxed WAL submit confirmation accepts fast assistant reply too (but excludes attention/failed)
+    precondition(BridgeDaemon.canConfirmSubmitViaChatStore(
+        baselineUserTurns: 2, baselineAssistantTurns: 2,
+        currentUserTurns: 3, currentAssistantTurns: 2, sidebarStatus: .running
+    ))
+    precondition(BridgeDaemon.canConfirmSubmitViaChatStore(
+        baselineUserTurns: 2, baselineAssistantTurns: 2,
+        currentUserTurns: 3, currentAssistantTurns: 3, sidebarStatus: .ready
+    ))
+    precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+        baselineUserTurns: 2, baselineAssistantTurns: 2,
+        currentUserTurns: 3, currentAssistantTurns: 2, sidebarStatus: .attention
+    ))
+    precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+        baselineUserTurns: 2, baselineAssistantTurns: 2,
+        currentUserTurns: 2, currentAssistantTurns: 2, sidebarStatus: .running
+    ))
 
     // 3. Streaming while another session has a due watch poll or queued work -> skip new_chat detour
     let pBusy = BridgeDaemon.decideWindowPark(

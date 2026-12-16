@@ -123,12 +123,12 @@ precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
     currentUserTurns: 3, currentAssistantTurns: 3,
     sidebarStatus: .running
 ))
-precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+precondition(BridgeDaemon.canConfirmSubmitViaChatStore(
     baselineUserTurns: 3, baselineAssistantTurns: 3,
     currentUserTurns: 4, currentAssistantTurns: 4,
     sidebarStatus: .running
 ))
-precondition(!BridgeDaemon.canConfirmSubmitViaChatStore(
+precondition(BridgeDaemon.canConfirmSubmitViaChatStore(
     baselineUserTurns: 3, baselineAssistantTurns: 3,
     currentUserTurns: 4, currentAssistantTurns: 3,
     sidebarStatus: .ready

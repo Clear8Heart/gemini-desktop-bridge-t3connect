@@ -32,6 +32,9 @@ DEFAULT_POLICY = {
     "max_uptime_hours": 18.0,
     "rss_rotate_mb": 1200.0,
     "maclator_rss_rotate_mb": 2400.0,
+    "maclator_rss_hard_rotate_mb": 2200.0,
+    "bridge_busy_defer_override_ticks": 10,
+    "wal_quiet_seconds_for_override": 30.0,
     "rss_rotate_min_uptime_hours": 2.0,
     "fd_rotate_threshold": 1500,
     "fd_emergency_threshold": 3500,
@@ -77,6 +80,9 @@ def load_policy():
         "GEMINI_WATCHDOG_MAX_UPTIME_HOURS": ("max_uptime_hours", float),
         "GEMINI_WATCHDOG_RSS_ROTATE_MB": ("rss_rotate_mb", float),
         "GEMINI_WATCHDOG_MACLATOR_RSS_ROTATE_MB": ("maclator_rss_rotate_mb", float),
+        "GEMINI_WATCHDOG_MACLATOR_RSS_HARD_ROTATE_MB": ("maclator_rss_hard_rotate_mb", float),
+        "GEMINI_WATCHDOG_BRIDGE_BUSY_OVERRIDE_TICKS": ("bridge_busy_defer_override_ticks", int),
+        "GEMINI_WATCHDOG_WAL_QUIET_OVERRIDE_S": ("wal_quiet_seconds_for_override", float),
         "GEMINI_WATCHDOG_RSS_MIN_UPTIME_HOURS": ("rss_rotate_min_uptime_hours", float),
         "GEMINI_WATCHDOG_FD_ROTATE": ("fd_rotate_threshold", int),
         "GEMINI_WATCHDOG_FD_EMERGENCY": ("fd_emergency_threshold", int),
@@ -240,6 +246,7 @@ def load_state(path=None):
         "consecutive_freeze": 0, "consecutive_idle_high_cpu": 0,
         "consecutive_fd_critical": 0, "consecutive_unresponsive": 0,
         "consecutive_stalled_busy": 0,
+        "consecutive_bridge_busy_defer": 0,
         "consecutive_emergency_restarts": 0,
         "last_restart_kind": None,
         "last_restart_at": 0.0, "last_daemon_restart_at": 0.0, "last_reason": None,
@@ -256,6 +263,7 @@ def load_state(path=None):
                 "consecutive_fd_critical": int(data.get("consecutive_fd_critical", 0)),
                 "consecutive_unresponsive": int(data.get("consecutive_unresponsive", 0)),
                 "consecutive_stalled_busy": int(data.get("consecutive_stalled_busy", 0)),
+                "consecutive_bridge_busy_defer": int(data.get("consecutive_bridge_busy_defer", 0)),
                 "consecutive_emergency_restarts": int(data.get("consecutive_emergency_restarts", 0)),
                 "last_restart_kind": data.get("last_restart_kind"),
                 "last_restart_at": float(data.get("last_restart_at", 0.0)),
@@ -333,6 +341,7 @@ def evaluate_watchdog(
     proc, daemon_ping, active_task_count, frontmost_gemini, idle_seconds, state, now, policy=None,
     *, attr_graph_cycles=0, open_fds=None, emfile_errors=0, daemon_health=None, nudge=None,
     sidebar_running_count=0, daemon_binary_stale=False,
+    sidebar_window_found=False, wal_quiet_seconds=None, send_lock_held=False,
 ):
     """Pure decision function for whether Gemini.app or BridgeDaemon should be restarted."""
     cfg = {**DEFAULT_POLICY, **(policy or {})}
@@ -340,6 +349,7 @@ def evaluate_watchdog(
     next_state.setdefault("consecutive_freeze", 0)
     next_state.setdefault("consecutive_fd_critical", 0)
     next_state.setdefault("consecutive_unresponsive", 0)
+    next_state.setdefault("consecutive_bridge_busy_defer", 0)
     next_state.setdefault("consecutive_emergency_restarts", 0)
     next_state.setdefault("last_restart_kind", None)
     next_state.setdefault("last_restart_at", 0.0)
@@ -351,6 +361,7 @@ def evaluate_watchdog(
         next_state["consecutive_freeze"] = 0
         next_state["consecutive_fd_critical"] = 0
         next_state["consecutive_unresponsive"] = 0
+        next_state["consecutive_bridge_busy_defer"] = 0
         return {"action": "noop", "reason": "not_running", "state": next_state}
 
     # Post-launch warmup grace: avoid false emergency_freeze during cold-start AX/UI init (e.g. maclator uptime=0.0h).
@@ -649,18 +660,42 @@ def evaluate_watchdog(
     )
     idle_high_cpu = next_state["consecutive_idle_high_cpu"] >= int(cfg["idle_cpu_consecutive_ticks"])
     if not (aged or bloated or fd_bloated or attr_graph_storm or idle_high_cpu):
+        next_state["consecutive_bridge_busy_defer"] = 0
         return {"action": "noop", "reason": "healthy", "state": next_state}
 
+    busy_override_tag = ""
     if not is_bridge_idle:
-        return {
-            "action": "defer",
-            "reason": "bridge_busy",
-            "active_tasks": active_task_count,
-            "sidebar_running": sidebar_running,
-            "ui_busy": ui_busy,
-            "queued": queued,
-            "state": next_state,
-        }
+        next_state["consecutive_bridge_busy_defer"] = int(next_state.get("consecutive_bridge_busy_defer", 0)) + 1
+        hard_rss_limit = float(cfg.get("maclator_rss_hard_rotate_mb") or 2200.0)
+        override_ticks = int(cfg.get("bridge_busy_defer_override_ticks") or 10)
+        wal_quiet_min = float(cfg.get("wal_quiet_seconds_for_override") or 30.0)
+        hard_rss_breach = is_maclator and rss_mb >= hard_rss_limit
+        prolonged_defer = next_state["consecutive_bridge_busy_defer"] >= override_ticks
+        four_gates_safe = (
+            bool(sidebar_window_found)
+            and sidebar_running == 0
+            and not bool(send_lock_held)
+            and wal_quiet_seconds is not None
+            and float(wal_quiet_seconds) >= wal_quiet_min
+        )
+        if (hard_rss_breach or prolonged_defer) and four_gates_safe:
+            busy_override_tag = "hard_rss" if hard_rss_breach else "prolonged_defer"
+        else:
+            return {
+                "action": "defer",
+                "reason": "bridge_busy",
+                "active_tasks": active_task_count,
+                "sidebar_running": sidebar_running,
+                "sidebar_window_found": bool(sidebar_window_found),
+                "wal_quiet_seconds": wal_quiet_seconds,
+                "send_lock_held": bool(send_lock_held),
+                "consecutive_bridge_busy_defer": next_state["consecutive_bridge_busy_defer"],
+                "ui_busy": ui_busy,
+                "queued": queued,
+                "state": next_state,
+            }
+    else:
+        next_state["consecutive_bridge_busy_defer"] = 0
 
     if frontmost_gemini and (idle_seconds is None or idle_seconds < cfg["frontmost_idle_s"]):
         return {
@@ -685,12 +720,15 @@ def evaluate_watchdog(
     next_state["consecutive_idle_high_cpu"] = 0
     next_state["consecutive_fd_critical"] = 0
     next_state["consecutive_unresponsive"] = 0
+    next_state["consecutive_bridge_busy_defer"] = 0
+    override_suffix = f" busy_override={busy_override_tag} wal_quiet_s={wal_quiet_seconds}" if busy_override_tag else ""
     return {
         "action": "restart",
         "reason": reason,
         "detail": (
             f"cpu={cpu_pct}% rss={rss_mb}MB fds={open_fds} uptime={uptime}h "
             f"attr_graph_cycles={attr_graph_cycles} idle_high_cpu_ticks={state.get('consecutive_idle_high_cpu', 0) + (1 if idle_high_cpu else 0)}"
+            f"{override_suffix}"
         ),
         "state": next_state,
     }
@@ -1113,6 +1151,41 @@ def count_sidebar_running(sidebar_status=None):
     )
 
 
+def chat_store_wal_quiet_seconds(cache_root=None, *, now=None):
+    """Return seconds since the most recent ChatInfo2.store(-wal) write, or None if unreadable."""
+    root = Path(cache_root) if cache_root else (Path.home() / "Library/Caches/com.google.GeminiMacOS/Gemini")
+    if not root.is_dir():
+        return None
+    now_ts = time.time() if now is None else float(now)
+    latest_mtime = None
+    try:
+        for db_path in root.glob("*/ChatInfo2.store"):
+            wal_path = Path(str(db_path) + "-wal")
+            target = wal_path if wal_path.is_file() else db_path
+            try:
+                mtime = target.stat().st_mtime
+                if latest_mtime is None or mtime > latest_mtime:
+                    latest_mtime = mtime
+            except OSError:
+                pass
+    except OSError:
+        return None
+    if latest_mtime is None:
+        return None
+    return round(max(0.0, now_ts - latest_mtime), 1)
+
+
+def send_window_lock_held(support_dir=None):
+    """Return True if send-window.lock is currently held by an active submit/send operation."""
+    target = (Path(support_dir) if support_dir else server.SUPPORT) / "send-window.lock"
+    if not target.exists():
+        return False
+    try:
+        return bool(server.lock_is_held(target))
+    except Exception:
+        return True
+
+
 def is_bridge_daemon_binary_stale(daemon_ping, binary_path=None):
     """Return True if BridgeDaemon reports binary_stale or its on-disk binary is newer than the running process."""
     if isinstance(daemon_ping, dict) and daemon_ping.get("binary_stale"):
@@ -1165,7 +1238,9 @@ def run_once(*, dry_run=False, verbose=False):
     proc = doctor.check_gemini_process()
     daemon_ping = server.invoke_daemon("ping", 2) or {}
     daemon_health = (server.invoke_daemon("health", 5) or {}) if proc.get("running") else {}
-    sidebar_running_count = count_sidebar_running() if proc.get("running") else 0
+    sidebar_status = (server.invoke_daemon("sidebar-status", 2) or {}) if proc.get("running") else {}
+    sidebar_running_count = count_sidebar_running(sidebar_status) if proc.get("running") else 0
+    sidebar_window_found = bool(sidebar_status.get("status") == "ready" and sidebar_status.get("window_found"))
     daemon_binary_stale = is_bridge_daemon_binary_stale(daemon_ping)
     open_fds = count_open_fds(int(proc["pid"])) if proc.get("running") and proc.get("pid") else None
     tasks = doctor.check_tasks_and_events(limit_events=0)
@@ -1174,6 +1249,8 @@ def run_once(*, dry_run=False, verbose=False):
     idle_s = hid_idle_seconds() if frontmost else None
     prev_state = load_state()
     now = time.time()
+    wal_quiet_s = chat_store_wal_quiet_seconds(now=now) if proc.get("running") else None
+    send_lock = send_window_lock_held() if proc.get("running") else False
     policy = load_policy()
     new_cycles, new_emfile, new_offset = scan_maclator_log_signals(prev_state.get("attr_graph_log_offset", 0))
     total_cycles = int(prev_state.get("attr_graph_cycles", 0)) + new_cycles
@@ -1184,11 +1261,15 @@ def run_once(*, dry_run=False, verbose=False):
         policy=policy, attr_graph_cycles=total_cycles,
         open_fds=open_fds, emfile_errors=new_emfile, daemon_health=daemon_health, nudge=nudge,
         sidebar_running_count=sidebar_running_count, daemon_binary_stale=daemon_binary_stale,
+        sidebar_window_found=sidebar_window_found, wal_quiet_seconds=wal_quiet_s, send_lock_held=send_lock,
     )
     decision["gemini_process"] = proc
     decision["open_fds"] = open_fds
     decision["emfile_errors"] = new_emfile
     decision["sidebar_running_count"] = sidebar_running_count
+    decision["sidebar_window_found"] = sidebar_window_found
+    decision["wal_quiet_seconds"] = wal_quiet_s
+    decision["send_lock_held"] = send_lock
     decision["daemon_binary_stale"] = daemon_binary_stale
     decision["daemon_health_status"] = daemon_health.get("status")
     decision["daemon_ping"] = {
