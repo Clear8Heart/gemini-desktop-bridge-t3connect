@@ -592,3 +592,60 @@ do {
         sidebarRunningConvIDs: ["sidebar.conversation.c_1", "sidebar.conversation.c_2"]
     ))
 }
+
+// MARK: - Full-Access Confirmation Coverage Tests (A/B/C/D)
+do {
+    let r = ConfirmationRules()
+    // Fix A: Shift Command Return (Always allow) & Option Command Return (Allow for this chat)
+    precondition(r.action(title: "", description: "始终允许，键盘快捷键为 Shift Command Return", identifier: "", enabled: true) == "始终允许")
+    precondition(r.action(title: "", description: "Always allow, keyboard shortcut Shift Command Return", identifier: "", enabled: true) == "始终允许")
+    precondition(r.action(title: "", description: "允许在此对话中使用，键盘快捷键为 Option Command Return", identifier: "", enabled: true) == "允许在此对话中使用")
+    precondition(r.action(title: "", description: "Allow for this chat, keyboard shortcut Option Command Return", identifier: "", enabled: true) == "允许在此对话中使用")
+    precondition(r.action(title: "", description: "允许一次，键盘快捷键为 Command Return", identifier: "", enabled: true) == nil)
+
+    // Fix B: Split-button dropdown detection ("更多授权选项" / "More authorization options")
+    precondition(r.isSplitDropdownButton(title: "", description: "更多授权选项", identifier: "", enabled: true))
+    precondition(r.isSplitDropdownButton(title: "More authorization options", description: "", identifier: "app_consent_split_dropdown", enabled: true))
+    precondition(!r.isSplitDropdownButton(title: "更多授权选项", description: "", identifier: "other-button", enabled: true))
+    precondition(!r.isSplitDropdownButton(title: "更多授权选项", description: "", identifier: "", enabled: false))
+    precondition(!r.isSplitDropdownButton(title: "更多选项", description: "", identifier: "", enabled: true))
+
+    // Fix C: Plain Continue/Resume candidate, expanded denyCardLabels, and expanded idAllowed
+    precondition(r.isPlainContinueCandidate(title: "继续", description: "", identifier: "", enabled: true))
+    precondition(r.isPlainContinueCandidate(title: "Continue", description: "", identifier: "", enabled: true))
+    precondition(r.isPlainContinueCandidate(title: "Resume", description: "", identifier: "", enabled: true))
+    precondition(!r.isPlainContinueCandidate(title: "取消", description: "", identifier: "", enabled: true))
+    precondition(!r.isPlainContinueCandidate(title: "继续", description: "", identifier: "other-button", enabled: true))
+    precondition(r.action(title: "继续", description: "", identifier: "guardian_continue_button", enabled: true) == "继续")
+    precondition(r.action(title: "Continue", description: "", identifier: "consent_proceed_btn", enabled: true) == "继续")
+    precondition(r.action(title: "Resume", description: "", identifier: "agent_browser_resume", enabled: true) == "继续")
+    precondition(r.isDenyCardButton(title: "取消", description: "", identifier: ""))
+    precondition(r.isDenyCardButton(title: "Cancel", description: "", identifier: ""))
+    precondition(r.isDenyCardButton(title: "不用了", description: "", identifier: ""))
+    precondition(r.isDenyCardButton(title: "以后再说", description: "", identifier: ""))
+    precondition(r.isDenyCardButton(title: "Not now", description: "", identifier: "consent_not_now"))
+    precondition(r.isDenyCardButton(title: "拒绝", description: "", identifier: ""))
+
+    // Fix D: Whitelisted Full Access disclaimer sheets vs dangerous sheets
+    precondition(r.isWhitelistedFullAccessSheet(texts: [
+        "要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？",
+        "继续", "取消",
+    ]))
+    precondition(r.isWhitelistedFullAccessSheet(texts: [
+        "Allow Gemini to use network access for this chat?",
+        "Allow", "Cancel",
+    ]))
+    precondition(r.isWhitelistedFullAccessSheet(texts: [
+        "选择“始终允许”，即可让 Gemini 对此应用执行操作，而无需再次询问。",
+        "允许",
+    ]))
+    precondition(!r.isWhitelistedFullAccessSheet(texts: [
+        "要退出 Gemini 吗？", "退出", "取消",
+    ]))
+    precondition(!r.isWhitelistedFullAccessSheet(texts: [
+        "确定要删除此技能吗？此操作无法撤销。", "删除", "取消",
+    ]))
+    precondition(!r.isWhitelistedFullAccessSheet(texts: [
+        "要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？", "删除",
+    ]))
+}

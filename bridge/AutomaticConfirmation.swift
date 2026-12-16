@@ -6,12 +6,18 @@ struct ConfirmationRules {
     private static let allowShortcut = "，键盘快捷键为 Command Return"
     private static let allowShortcuts = [
         allowShortcut,
+        "，键盘快捷键为 Shift Command Return",
+        "，键盘快捷键为 Option Command Return",
         ", keyboard shortcut Command Return",
         ", keyboard shortcut is Command Return",
+        ", keyboard shortcut Shift Command Return",
+        ", keyboard shortcut is Shift Command Return",
+        ", keyboard shortcut Option Command Return",
+        ", keyboard shortcut is Option Command Return",
     ]
     private static let defaultAllow = "允许" + allowShortcut
     private static let allowLabels = ["允许", "允許", "Allow"]
-    private static let proceedLabels = ["继续", "繼續", "Continue"]
+    private static let proceedLabels = ["继续", "繼續", "Continue", "Resume"]
     private static let alwaysAllowLabels = [
         "Always allow", "Always Allow", "Allow always", "Allow Always",
         "Always allow this tool", "Allow always for this tool",
@@ -19,7 +25,22 @@ struct ConfirmationRules {
     ]
     private static let allowForChatLabels = ["Allow for this chat", "Allow in this chat", "允许在此对话中使用", "允許在此對話中使用"]
     private static let allowOnceLabels = ["Allow once", "Allow Once", "允许一次", "允許一次"]
-    private static let denyCardLabels = ["不允许", "不允許", "Don't Allow", "Don’t Allow", "Deny"]
+    private static let splitDropdownLabels = ["更多授权选项", "更多授權選項", "More authorization options"]
+    private static let denyCardLabels = [
+        "不允许", "不允許", "Don't Allow", "Don’t Allow", "Deny",
+        "拒绝", "拒絕", "Decline",
+        "取消", "Cancel",
+        "不用了", "No thanks",
+        "以后再说", "以後再說", "Not now",
+    ]
+    private static let fullAccessSheetMarkers = [
+        "要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？",
+        "Let Gemini use all files and folders on this Mac?",
+        "允许 Gemini 在此对话中访问网络吗？",
+        "Allow Gemini to use network access for this chat?",
+        "选择“始终允许”，即可让 Gemini 对此应用执行操作，而无需再次询问。",
+        "Select “Always allow” to let Gemini take action on this app without asking again.",
+    ]
 
     var allow = Self.defaultAllow
     var proceed = "继续，键盘快捷键为 Command Return"
@@ -79,6 +100,12 @@ struct ConfirmationRules {
             lowerID.contains("always") ||
             lowerID.contains("confirm") ||
             lowerID.contains("permission") ||
+            lowerID.contains("continue") ||
+            lowerID.contains("proceed") ||
+            lowerID.contains("consent") ||
+            lowerID.contains("approve") ||
+            lowerID.contains("guardian") ||
+            lowerID.contains("resume") ||
             lowerID.hasPrefix("tab_stop_") && (
                 labels.contains { lowerID == "tab_stop_" + $0.lowercased() || lowerID.hasPrefix("tab_stop_" + $0.lowercased()) }
             )
@@ -113,6 +140,26 @@ struct ConfirmationRules {
             || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowOnceLabels))
     }
 
+    func isSplitDropdownButton(title: String, description: String, identifier: String, enabled: Bool?) -> Bool {
+        guard allow == Self.defaultAllow, enabled == true else { return false }
+        let lowerID = identifier.lowercased()
+        let idAllowed = lowerID.isEmpty ||
+            lowerID.contains("allow") ||
+            lowerID.contains("consent") ||
+            lowerID.contains("confirm") ||
+            lowerID.contains("permission") ||
+            lowerID.contains("split") ||
+            lowerID.contains("dropdown") ||
+            lowerID.contains("more") ||
+            lowerID.contains("option") ||
+            lowerID.hasPrefix("tab_stop_")
+        guard idAllowed else { return false }
+        let candidates = [title, description].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return candidates.contains { text in
+            !text.isEmpty && Self.splitDropdownLabels.contains { $0.lowercased() == text }
+        }
+    }
+
     func isPlainAllowCandidate(title: String, description: String, identifier: String, enabled: Bool?) -> Bool {
         guard allow == Self.defaultAllow, enabled == true else { return false }
         let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,14 +172,40 @@ struct ConfirmationRules {
             || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowLabels, requireShortcut: false))
     }
 
+    func isPlainContinueCandidate(title: String, description: String, identifier: String, enabled: Bool?) -> Bool {
+        guard proceed == "继续" + Self.allowShortcut, enabled == true else { return false }
+        let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let denied = ["拒绝", "拒絕", "不允许", "不允許", "取消", "删除", "安装", "Don't Allow", "Don’t Allow",
+                      "Deny", "Cancel", "Delete", "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
+        let isDenied = denied.contains { name.localizedCaseInsensitiveContains($0) || detail.localizedCaseInsensitiveContains($0) }
+        guard !isDenied else { return false }
+        return Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.proceedLabels, requireShortcut: false)
+            || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.proceedLabels, requireShortcut: false))
+    }
+
+    func isWhitelistedFullAccessSheet(texts: [String]) -> Bool {
+        let forbidden = ["退出", "Quit", "删除", "Delete", "重置", "Reset", "注销", "Log out", "切换账号", "Switch account", "密码", "Password"]
+        for raw in texts {
+            if forbidden.contains(where: { raw.localizedCaseInsensitiveContains($0) }) { return false }
+        }
+        return texts.contains { raw in
+            Self.fullAccessSheetMarkers.contains { raw.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
     func isDenyCardButton(title: String, description: String, identifier: String) -> Bool {
         let lowerID = identifier.lowercased()
         let idAllowed = lowerID.isEmpty ||
             lowerID.contains("deny") ||
             lowerID.contains("cancel") ||
             lowerID.contains("decline") ||
+            lowerID.contains("reject") ||
+            lowerID.contains("not_now") ||
+            lowerID.contains("dismiss") ||
             lowerID.contains("confirm") ||
             lowerID.contains("permission") ||
+            lowerID.contains("consent") ||
             lowerID.hasPrefix("tab_stop_")
         guard idAllowed else { return false }
         let candidates = [title, description].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -862,6 +935,69 @@ final class AutomaticConfirmation {
         return false
     }
 
+    private func confirmWhitelistedSheet(in window: AXUIElement, session: String) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let children = attr(window, "AXChildren") as? [AXUIElement] else { return false }
+        let sheets = children.filter {
+            let role = label($0, "AXRole")
+            return role == "AXSheet" || role == "AXDialog"
+        }
+        guard !sheets.isEmpty else { return false }
+        let attrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXEnabled", "AXChildren"] as CFArray
+        for sheet in sheets {
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.35
+            var texts: [String] = []
+            var buttons: [(element: AXUIElement, action: String, priority: Int)] = []
+            var bfs: [(AXUIElement, Int)] = [(sheet, 0)]
+            var idx = 0
+            var visited = 0
+            while idx < bfs.count && visited < 120 && ProcessInfo.processInfo.systemUptime < deadline && !interrupted() {
+                let (node, depth) = bfs[idx]
+                idx += 1
+                visited += 1
+                var raw: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &raw) == .success,
+                      let fields = raw as? [Any], fields.count == 7,
+                      let role = fields[0] as? String else { continue }
+                let id = fields[1] as? String ?? ""
+                let title = fields[2] as? String ?? ""
+                let desc = fields[3] as? String ?? ""
+                let val = fields[4] as? String ?? ""
+                let enabled = fields[5] as? Bool
+                if role == "AXStaticText" || role == "AXHeading" {
+                    for t in [title, desc, val] where !t.isEmpty { texts.append(t) }
+                } else if role == "AXButton" {
+                    for t in [title, desc] where !t.isEmpty { texts.append(t) }
+                    if let act = rules.action(title: title, description: desc, identifier: id, enabled: enabled) {
+                        buttons.append((node, act, ConfirmationRules.actionPriority(act)))
+                    } else if rules.isPlainAllowCandidate(title: title, description: desc, identifier: id, enabled: enabled) {
+                        buttons.append((node, "允许", 2))
+                    } else if rules.isPlainContinueCandidate(title: title, description: desc, identifier: id, enabled: enabled) {
+                        buttons.append((node, "继续", 2))
+                    }
+                }
+                if depth < 8, let kids = fields[6] as? [AXUIElement], !kids.isEmpty {
+                    for child in kids.prefix(30) { bfs.append((child, depth + 1)) }
+                }
+            }
+            guard rules.isWhitelistedFullAccessSheet(texts: texts),
+                  let best = buttons.max(by: { $0.priority < $1.priority }) else { continue }
+            let key = "\(session)|sheet:\(best.action)"
+            guard now - (lastPress[key] ?? -.infinity) >= 1.5, !interrupted() else { continue }
+            lastPress[key] = now
+            AXUIElementSetMessagingTimeout(best.element, usesNativeLauncher ? 4.0 : 2.5)
+            let outcome = AXUIElementPerformAction(best.element, "AXPress" as CFString)
+            lastVisit[session] = ProcessInfo.processInfo.systemUptime
+            recordPressOutcome(outcome, isAllowConfirm: true)
+            if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_sheet=-25204") }
+            actionCount &+= 1
+            let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
+            log("Allow \(best.action) \(session) via=full_access_sheet AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
+            return true
+        }
+        return false
+    }
+
     private func scanConfirmation(in window: AXUIElement, outline: AXUIElement, session: String,
                                   status: SidebarTaskStatus, force: Bool, expectedTitle: String = "",
                                   allowBoundedFallback: Bool = true) -> Bool {
@@ -877,7 +1013,9 @@ final class AutomaticConfirmation {
         let recentBudget: TimeInterval = usesNativeLauncher ? 0.80 : 0.45
         let boundedBudget: TimeInterval = usesNativeLauncher ? 0.70 : 0.35
         let found = recentMessageRows(in: window, until: uptime + rowBudget)
-        guard !found.hasSheet else { return false }
+        if found.hasSheet {
+            return confirmWhitelistedSheet(in: window, session: session)
+        }
         if !found.rows.isEmpty {
             var recent = Scan(session: session, pending: found.rows.map { ($0, false) })
             if pressConfirmation(in: &recent, window: window, outline: outline, until: ProcessInfo.processInfo.systemUptime + recentBudget,
@@ -951,6 +1089,7 @@ final class AutomaticConfirmation {
 
     private var lastRetryDeferLog: TimeInterval = -.infinity
     private var lastSkipAllowOnceLog: [String: TimeInterval] = [:]
+    private var lastSplitDropdownAttempt: [String: TimeInterval] = [:]
     private var observedMaxRegTools: Int = 0
 
     private static func parseDiagnosticTimestamp(_ line: Substring) -> TimeInterval? {
@@ -1063,7 +1202,7 @@ final class AutomaticConfirmation {
         attrs: CFArray,
         skipRoles: Set<String>,
         now: TimeInterval
-    ) -> (best: (element: AXUIElement, action: String, priority: Int)?, siblingButtons: [String], hasDenySibling: Bool) {
+    ) -> (best: (element: AXUIElement, action: String, priority: Int)?, siblingButtons: [String], hasDenySibling: Bool, splitDropdown: AXUIElement?) {
         var searchRoot: AXUIElement?
         var cursor: AXUIElement = anchor
         let stopContainerRoles: Set<String> = [
@@ -1080,7 +1219,8 @@ final class AutomaticConfirmation {
         var siblingButtons: [String] = []
         var best: (element: AXUIElement, action: String, priority: Int)?
         var hasDenySibling = false
-        guard let rootNode = searchRoot else { return (nil, siblingButtons, false) }
+        var splitDropdown: AXUIElement?
+        guard let rootNode = searchRoot else { return (nil, siblingButtons, false, nil) }
         let cardDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 1.2 : 0.45)
         var bfs: [(AXUIElement, Int)] = [(rootNode, 0)]
         var bfsIdx = 0
@@ -1108,6 +1248,9 @@ final class AutomaticConfirmation {
                 if sibRole == "AXButton" && rules.isDenyCardButton(title: sibTitle, description: sibDesc, identifier: sibID) {
                     hasDenySibling = true
                 }
+                if splitDropdown == nil && rules.isSplitDropdownButton(title: sibTitle, description: sibDesc, identifier: sibID, enabled: sibEnabled) {
+                    splitDropdown = node
+                }
                 if sibRole == "AXButton",
                    let sibAction = rules.action(title: sibTitle, description: sibDesc,
                                                 identifier: sibID, enabled: sibEnabled) {
@@ -1115,7 +1258,7 @@ final class AutomaticConfirmation {
                     if now - (lastPress[sibKey] ?? -.infinity) < 0.6 { continue }
                     let sibPriority = ConfirmationRules.actionPriority(sibAction)
                     if sibPriority >= 4 {
-                        return ((node, sibAction, sibPriority), siblingButtons, hasDenySibling)
+                        return ((node, sibAction, sibPriority), siblingButtons, hasDenySibling, splitDropdown)
                     }
                     if best == nil || sibPriority > best!.priority {
                         best = (node, sibAction, sibPriority)
@@ -1128,7 +1271,102 @@ final class AutomaticConfirmation {
                 }
             }
         }
-        return (best, siblingButtons, hasDenySibling)
+        return (best, siblingButtons, hasDenySibling, splitDropdown)
+    }
+
+    private func pressPreferredFromSplitDropdown(
+        dropdown: AXUIElement,
+        session: String,
+        window: AXUIElement,
+        outline: AXUIElement,
+        expectedTitle: String
+    ) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - (lastSplitDropdownAttempt[session] ?? -.infinity) >= 4.0, !interrupted() else {
+            return false
+        }
+        guard windowMatchesTarget(window, outline: outline, session: session, expectedTitle: expectedTitle) else {
+            return false
+        }
+        lastSplitDropdownAttempt[session] = now
+        AXUIElementSetMessagingTimeout(dropdown, usesNativeLauncher ? 3.0 : 1.5)
+        var openOutcome = AXUIElementPerformAction(dropdown, "AXPress" as CFString)
+        if openOutcome == .actionUnsupported || openOutcome == .attributeUnsupported {
+            openOutcome = AXUIElementPerformAction(dropdown, "AXShowMenu" as CFString)
+        }
+        guard openOutcome == .success || openOutcome == .attributeUnsupported else {
+            return false
+        }
+        let menuAttrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXEnabled", "AXChildren"] as CFArray
+        let searchDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 0.65 : 0.45)
+        while ProcessInfo.processInfo.systemUptime < searchDeadline && !interrupted() {
+            Thread.sleep(forTimeInterval: 0.06)
+            var roots: [AXUIElement] = [dropdown, window]
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first {
+                let appRoot = AXUIElementCreateApplication(app.processIdentifier)
+                if let appChildren = attr(appRoot, "AXChildren") as? [AXUIElement] {
+                    for child in appChildren {
+                        let role = label(child, "AXRole")
+                        if role == "AXMenu" || role == "AXPopover" || role == "AXWindow" {
+                            roots.append(child)
+                        }
+                    }
+                }
+            }
+            var best: (element: AXUIElement, action: String, priority: Int)?
+            var bfs: [(AXUIElement, Int, Bool)] = roots.map { ($0, 0, false) }
+            var idx = 0
+            var visited = 0
+            while idx < bfs.count && visited < 160 && ProcessInfo.processInfo.systemUptime < searchDeadline && !interrupted() {
+                let (node, depth, inMenu) = bfs[idx]
+                idx += 1
+                visited += 1
+                var raw: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(node, menuAttrs, [], &raw) == .success,
+                      let fields = raw as? [Any], fields.count == 6,
+                      let role = fields[0] as? String else { continue }
+                let nowInMenu = inMenu || role == "AXMenu" || role == "AXPopover"
+                if nowInMenu && (role == "AXMenuItem" || role == "AXButton") {
+                    let id = fields[1] as? String ?? ""
+                    let title = fields[2] as? String ?? ""
+                    let desc = fields[3] as? String ?? ""
+                    let enabled = fields[4] as? Bool
+                    if let act = rules.action(title: title, description: desc, identifier: id, enabled: enabled) {
+                        let prio = ConfirmationRules.actionPriority(act)
+                        if prio >= 3 && (best == nil || prio > best!.priority) {
+                            best = (node, act, prio)
+                            if prio >= 4 { break }
+                        }
+                    }
+                }
+                if depth < 5, let kids = fields[5] as? [AXUIElement], !kids.isEmpty {
+                    let shouldDescend = nowInMenu || role == "AXWindow" || role == "AXButton" || role == "AXMenuButton" || role == "AXPopUpButton"
+                    if shouldDescend {
+                        for child in kids.prefix(25) {
+                            let childRole = nowInMenu ? "" : label(child, "AXRole")
+                            if nowInMenu || childRole == "AXMenu" || childRole == "AXPopover" {
+                                bfs.append((child, depth + 1, nowInMenu || childRole == "AXMenu" || childRole == "AXPopover"))
+                            }
+                        }
+                    }
+                }
+            }
+            if let chosen = best {
+                lastPress["\(session)|\(chosen.action)"] = ProcessInfo.processInfo.systemUptime
+                lastConfirmationSession = session
+                AXUIElementSetMessagingTimeout(chosen.element, usesNativeLauncher ? 4.0 : 2.5)
+                let outcome = AXUIElementPerformAction(chosen.element, "AXPress" as CFString)
+                lastVisit[session] = ProcessInfo.processInfo.systemUptime
+                recordPressOutcome(outcome, isAllowConfirm: true)
+                if outcome == .success { emptyVisitCount.removeValue(forKey: session) }
+                if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_dropdown=-25204") }
+                actionCount &+= 1
+                let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
+                log("Allow \(chosen.action) \(session) via=split_dropdown AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
+                return true
+            }
+        }
+        return false
     }
 
     private func pressConfirmation(in scan: inout Scan, window: AXUIElement, outline: AXUIElement, until: TimeInterval,
@@ -1196,7 +1434,8 @@ final class AutomaticConfirmation {
                 } else if rules.isAllowOnceAnchor(title: title, description: description,
                                                   identifier: identifier, enabled: enabled) {
                     // Never click "允许一次" — use it only as a read-only anchor to locate
-                    // "始终允许" (4), "允许在此对话中使用" (3), or "允许" (2) within the enclosing card.
+                    // "始终允许" (4), "允许在此对话中使用" (3), or "允许" (2) within the enclosing card,
+                    // or expand a split-button dropdown ("更多授权选项") to select P4/P3.
                     let cardScan = scanCardForPreferredConfirmation(
                         anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
                     )
@@ -1209,6 +1448,11 @@ final class AutomaticConfirmation {
                         if bestCandidate == nil || preferred.priority > bestCandidate!.priority {
                             bestCandidate = preferred
                         }
+                    } else if let dropdown = cardScan.splitDropdown,
+                              pressPreferredFromSplitDropdown(dropdown: dropdown, session: scan.session,
+                                                              window: window, outline: outline,
+                                                              expectedTitle: expectedTitle) {
+                        return true
                     } else if now - (lastSkipAllowOnceLog[scan.session] ?? -.infinity) >= 30.0 {
                         lastSkipAllowOnceLog[scan.session] = now
                         let summary = cardScan.siblingButtons.isEmpty ? "none" : cardScan.siblingButtons.joined(separator: "; ")
@@ -1217,7 +1461,7 @@ final class AutomaticConfirmation {
                 } else if rules.isPlainAllowCandidate(title: title, description: description,
                                                       identifier: identifier, enabled: enabled) {
                     // Gemini 1.156+ plain "允许"/"Allow" button without shortcut suffix or explicit AXIdentifier:
-                    // accept only when the enclosing card also contains a paired Deny/"不允许" button.
+                    // accept only when the enclosing card also contains a paired Deny/"不允许"/"取消" button.
                     let key = "\(scan.session)|允许"
                     if now - (lastPress[key] ?? -.infinity) >= 0.6 {
                         let cardScan = scanCardForPreferredConfirmation(
@@ -1236,6 +1480,32 @@ final class AutomaticConfirmation {
                         } else if cardScan.hasDenySibling {
                             if bestCandidate == nil || 2 > bestCandidate!.priority {
                                 bestCandidate = (item, "允许", 2)
+                                scanUntil = max(scanUntil, now + (usesNativeLauncher ? 0.35 : 0.15))
+                            }
+                        }
+                    }
+                } else if rules.isPlainContinueCandidate(title: title, description: description,
+                                                         identifier: identifier, enabled: enabled) {
+                    // Plain "继续"/"Continue"/"Resume" button without shortcut suffix or explicit AXIdentifier:
+                    // accept only when the enclosing card also contains a paired Deny/Cancel/Not-now button.
+                    let key = "\(scan.session)|继续"
+                    if now - (lastPress[key] ?? -.infinity) >= 0.6 {
+                        let cardScan = scanCardForPreferredConfirmation(
+                            anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
+                        )
+                        if let preferred = cardScan.best, preferred.priority >= 4 {
+                            return performConfirmationPress(element: preferred.element, action: preferred.action,
+                                                            session: scan.session, window: window, outline: outline,
+                                                            expectedTitle: expectedTitle, checkSheet: checkSheet)
+                        }
+                        if let preferred = cardScan.best, preferred.priority > 2 {
+                            if bestCandidate == nil || preferred.priority > bestCandidate!.priority {
+                                bestCandidate = preferred
+                                scanUntil = max(scanUntil, now + (usesNativeLauncher ? 0.35 : 0.15))
+                            }
+                        } else if cardScan.hasDenySibling {
+                            if bestCandidate == nil || 2 > bestCandidate!.priority {
+                                bestCandidate = (item, "继续", 2)
                                 scanUntil = max(scanUntil, now + (usesNativeLauncher ? 0.35 : 0.15))
                             }
                         }
