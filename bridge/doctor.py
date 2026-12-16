@@ -22,7 +22,7 @@ import bridge_gate
 import server
 import state_machine
 
-TRACKED_FILES = ("server.py", "acp.py", "remote_acp.py", "state_machine.py", "host_adapter.py", "bridge_gate.py", "doctor.py", "api_server.py", "gemini_watchdog.py")
+TRACKED_FILES = ("server.py", "model_driver.py", "acp.py", "acp_sync.py", "acp_pool.py", "pool_state.py", "pool_transport.py", "acp_skills.py", "policy_shim.py", "remote_acp.py", "state_machine.py", "host_adapter.py", "bridge_gate.py", "doctor.py", "gemini_watchdog.py")
 
 
 def file_hashes(directory):
@@ -188,12 +188,10 @@ def check_daemon_ping():
 
 
 def check_local_tools(code_dir=None):
-    """Verify local-tools server, policy shim, and task registry presence."""
+    """Verify slim M7 preamble module presence (legacy local tools_server/local_tools retired)."""
     base = Path(code_dir) if code_dir else Path(__file__).resolve().parent
-    tools_server = base / "tools_server.py"
     policy_shim = base / "policy_shim.py"
-    tasks_file = base / "tasks.json"
-    missing = [p.name for p in (tools_server, policy_shim, tasks_file) if not p.is_file()]
+    missing = [p.name for p in (policy_shim,) if not p.is_file()]
     return {"ok": len(missing) == 0, "missing": missing}
 
 

@@ -1,0 +1,623 @@
+"""M1b · Pool SSH/local transport, parallel node health probes, node selection, sync, and PoolWorker.
+
+Extracted from acp_pool.py (depends strictly downward on pool_state, remote_acp, acp).
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+import acp
+import remote_acp
+import pool_state
+from pool_state import (
+    DEFAULT_PROBE_TIMEOUT,
+    ENV_AUTO_VALUE,
+    NodeConfig,
+    PoolConfig,
+    PoolError,
+    PoolStateStore,
+    STDOUT_LOCK,
+    _UNSET,
+    _pool_log,
+)
+
+def _ssh_exec_args(node: NodeConfig, remote_cmd: str, *, connect_timeout: int = 5) -> list[str]:
+    host_spec = ",".join(node.hosts)
+    dummy = argparse.Namespace(
+        host=host_spec,
+        ssh=node.ssh,
+        port=node.port,
+        identity=node.identity,
+    )
+    chosen_host = remote_acp.choose_host(dummy, host_spec)
+    args = [
+        node.ssh,
+        "-T",
+        "-o", "RequestTTY=no",
+        "-o", "BatchMode=yes",
+        "-o", "LogLevel=ERROR",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ControlPersist=no",
+        "-o", f"ConnectTimeout={connect_timeout}",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "TCPKeepAlive=yes",
+    ]
+    if node.port is not None:
+        args.extend(["-p", str(node.port)])
+    if node.identity:
+        args.extend(["-i", node.identity])
+    args.extend([chosen_host, remote_cmd])
+    return args
+
+
+def _acp_cli_command(node: NodeConfig, cli_args: list[str], *, connect_timeout: int = 5) -> list[str]:
+    if node.is_local:
+        return [node.remote_python, node.local_acp_path(), *cli_args]
+    parts = [
+        "/usr/bin/env",
+        "PYTHONUNBUFFERED=1",
+        remote_acp.shell_path(node.remote_python),
+        remote_acp.shell_path(node.remote_acp),
+        *(remote_acp.shlex.quote(arg) for arg in cli_args),
+    ]
+    return _ssh_exec_args(node, " ".join(parts), connect_timeout=connect_timeout)
+
+
+def _acp_worker_command(node: NodeConfig) -> list[str]:
+    if node.is_local:
+        return [node.remote_python, node.local_acp_path()]
+    host_spec = ",".join(node.hosts)
+    opts = argparse.Namespace(
+        host=host_spec,
+        remote_acp=node.remote_acp,
+        remote_python=node.remote_python,
+        ssh=node.ssh,
+        port=node.port,
+        identity=node.identity,
+    )
+    opts.host = remote_acp.choose_host(opts, host_spec)
+    return remote_acp.ssh_arguments(opts)
+
+
+def probe_node(
+    node: NodeConfig,
+    *,
+    with_bindings: bool = False,
+    find_session: str | None = None,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    run_fn=subprocess.run,
+) -> dict:
+    """Query a node's fast non-intrusive --node-status JSON."""
+    cli = ["--node-status"]
+    if with_bindings:
+        cli.append("--with-bindings")
+    if find_session:
+        cli.extend(["--find-session", find_session])
+    cmd = _acp_cli_command(node, cli, connect_timeout=max(2, int(timeout)))
+    started = time.monotonic()
+    try:
+        done = run_fn(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+        if done.returncode != 0:
+            err = (done.stderr or done.stdout or f"exit={done.returncode}").strip()
+            return {
+                "node_id": node.id,
+                "is_local": node.is_local,
+                "reachable": False,
+                "ready": False,
+                "idle": False,
+                "load_score": None,
+                "latency_ms": latency_ms,
+                "error": err[:240],
+            }
+        data = json.loads(done.stdout.strip().splitlines()[-1])
+        data.update(
+            node_id=node.id,
+            is_local=node.is_local,
+            reachable=True,
+            latency_ms=latency_ms,
+        )
+        return data
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {
+            "node_id": node.id,
+            "is_local": node.is_local,
+            "reachable": False,
+            "ready": False,
+            "idle": False,
+            "load_score": None,
+            "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
+            "error": str(error)[:240],
+        }
+
+
+def probe_all_nodes(
+    nodes: list[NodeConfig],
+    *,
+    with_bindings: bool = False,
+    find_session: str | None = None,
+    timeout: float = DEFAULT_PROBE_TIMEOUT,
+    probe_fn=probe_node,
+) -> dict[str, dict]:
+    """Probe all pool nodes concurrently and return {node_id: status_dict}."""
+    results: dict[str, dict] = {}
+    if not nodes:
+        return results
+    with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+        futures = {
+            executor.submit(
+                probe_fn,
+                node,
+                with_bindings=with_bindings,
+                find_session=find_session,
+                timeout=timeout,
+            ): node.id
+            for node in nodes
+        }
+        for future in as_completed(futures):
+            node_id = futures[future]
+            try:
+                results[node_id] = future.result()
+            except Exception as error:  # noqa: BLE001
+                results[node_id] = {
+                    "node_id": node_id,
+                    "reachable": False,
+                    "ready": False,
+                    "idle": False,
+                    "load_score": None,
+                    "error": str(error)[:240],
+                }
+    return results
+
+
+def select_idle_node(
+    probes: dict[str, dict],
+    state_store: PoolStateStore,
+    *,
+    prefer_local: bool = False,
+    exclude_nodes: set[str] | tuple[str, ...] = (),
+) -> dict:
+    """Pick the best ready node for an unbound new session using exact 4D concurrency invariants.
+
+    Strict lexicographic order (only across `ready == True` nodes — never falls back to unready nodes):
+      1. `one_active_busy == False` and no inflight new-session lease (free `one_active` slot)
+      2. `send_window_busy == False` and `high_priority_depth == 0` (free submission critical section)
+      3. `runtime_kind == "native"` preferred over `"maclator"` (4s vs 20s captureWait)
+      4. `ui_busy == False`
+      5. Lowest `active_binding_count` (or fallback from `active_tasks`/`load_score`)
+      6. Lowest inflight allocation lease count
+      7. LRU (`last_assigned_at`) to spread concurrent sessions evenly
+      8. Optional `prefer_local`, then latency & node_id
+    """
+    excluded = set(exclude_nodes)
+    leases = state_store.active_lease_counts()
+    last_assigned = state_store.last_assigned_map()
+
+    ready_candidates = [
+        probe for node_id, probe in probes.items()
+        if node_id not in excluded
+        and probe.get("ready")
+        and int(probe.get("ax_consecutive_timeouts") or 0) < 3
+    ]
+    if ready_candidates:
+        def sort_key(p: dict):
+            nid = p["node_id"]
+            lease_count = leases.get(nid, 0)
+            one_active_busy = bool(p.get("one_active_busy"))
+            one_active_rank = 1 if (one_active_busy or lease_count > 0) else 0
+            send_busy = bool(p.get("send_window_busy")) or int(p.get("high_priority_depth") or 0) > 0
+            send_rank = 1 if send_busy else 0
+            runtime_kind = p.get("runtime_kind")
+            runtime_rank = 0 if runtime_kind == "native" else 1
+            ui_rank = 1 if p.get("ui_busy") else 0
+            if p.get("active_binding_count") is not None:
+                active_bindings = int(p["active_binding_count"])
+            elif p.get("active_tasks") is not None:
+                active_bindings = int(p["active_tasks"])
+            elif p.get("load_score") is not None:
+                active_bindings = max(0, int(p["load_score"]) // 40)
+            else:
+                active_bindings = 0 if p.get("idle") else 1
+            lru = last_assigned.get(nid, 0.0)
+            local_rank = 0 if (prefer_local and p.get("is_local")) else 1
+            latency = float(p.get("latency_ms") or 0.0)
+            return (
+                one_active_rank,
+                send_rank,
+                runtime_rank,
+                ui_rank,
+                active_bindings,
+                lease_count,
+                lru,
+                local_rank,
+                latency,
+                nid,
+            )
+
+        ready_candidates.sort(key=sort_key)
+        return ready_candidates[0]
+
+    summary = ", ".join(
+        f"{nid}({p.get('block_reason') or p.get('error') or ('excluded' if nid in excluded else 'not_ready')})"
+        for nid, p in sorted(probes.items())
+    )
+    raise PoolError(f"No ready Gemini Bridge node available: {summary}")
+
+
+def export_node_bindings(
+    node: NodeConfig,
+    *,
+    since: float = 0.0,
+    binding_id: str | None = None,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> list[dict]:
+    cli = ["--export-bindings"]
+    if since > 0:
+        cli.extend(["--since", str(since)])
+    if binding_id:
+        cli.extend(["--binding", binding_id])
+    cmd = _acp_cli_command(node, cli, connect_timeout=max(2, int(timeout)))
+    done = run_fn(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"export-bindings failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    payload = json.loads(done.stdout.strip().splitlines()[-1])
+    return payload.get("bindings") or []
+
+
+def import_node_bindings(
+    node: NodeConfig,
+    bindings: list[dict],
+    *,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> dict:
+    if not bindings:
+        return {"imported": 0, "updated": 0, "skipped": 0}
+    cmd = _acp_cli_command(node, ["--import-bindings"], connect_timeout=max(2, int(timeout)))
+    raw = json.dumps({"bindings": bindings}, ensure_ascii=False)
+    done = run_fn(cmd, input=raw, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"import-bindings failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def export_node_goals(
+    node: NodeConfig,
+    *,
+    scope: str | None = None,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> list[dict]:
+    cli = ["--export-goals"]
+    if scope:
+        cli.extend(["--scope", scope])
+    cmd = _acp_cli_command(node, cli, connect_timeout=max(2, int(timeout)))
+    done = run_fn(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"export-goals failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    payload = json.loads(done.stdout.strip().splitlines()[-1])
+    return payload.get("goals") or []
+
+
+def import_node_goals(
+    node: NodeConfig,
+    goals: list[dict],
+    *,
+    timeout: float = 8.0,
+    run_fn=subprocess.run,
+) -> dict:
+    if not goals:
+        return {"imported": 0, "updated": 0, "skipped": 0}
+    cmd = _acp_cli_command(node, ["--import-goals"], connect_timeout=max(2, int(timeout)))
+    raw = json.dumps({"goals": goals}, ensure_ascii=False)
+    done = run_fn(cmd, input=raw, capture_output=True, text=True, timeout=timeout)
+    if done.returncode != 0:
+        raise PoolError(f"import-goals failed on {node.id}: {(done.stderr or done.stdout).strip()[:200]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def push_sticky_to_peer(
+    peer: NodeConfig,
+    owner_node_id: str,
+    keys: list[str],
+    *,
+    binding_id: str | None = None,
+    conversation_id: str | None = None,
+    title: str | None = None,
+    preferred_node=_UNSET,
+    timeout: float = 5.0,
+    run_fn=subprocess.run,
+) -> None:
+    """Best-effort sync of a sticky route to a remote peer's pool-state.sqlite3."""
+    if peer.is_local or not keys:
+        return
+    pool_script = str(Path(peer.remote_acp).with_name("acp_pool.py"))
+    cli = ["--record-sticky", owner_node_id]
+    if binding_id:
+        cli.extend(["--binding-id", binding_id])
+    if conversation_id:
+        cli.extend(["--conversation-id", conversation_id])
+    if title:
+        cli.extend(["--title", title])
+    if preferred_node is not _UNSET:
+        cli.extend(["--preferred-node", preferred_node or ENV_AUTO_VALUE])
+    cli.extend(keys)
+    parts = [
+        "/usr/bin/env",
+        "PYTHONUNBUFFERED=1",
+        remote_acp.shell_path(peer.remote_python),
+        remote_acp.shell_path(pool_script),
+        *(remote_acp.shlex.quote(arg) for arg in cli),
+    ]
+    cmd = _ssh_exec_args(peer, " ".join(parts), connect_timeout=max(2, int(timeout)))
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        run_fn(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+
+
+def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
+    """Two-way same-account binding synchronization across all reachable pool nodes (canonicalized by robin_id)."""
+    merged: dict[str, dict] = {}
+    node_errors: dict[str, str] = {}
+    reachable_nodes: list[NodeConfig] = []
+
+    for node in config.nodes:
+        try:
+            items = export_node_bindings(node, run_fn=run_fn)
+            reachable_nodes.append(node)
+            for item in items:
+                bid = item.get("binding_id")
+                cid = item.get("conversation_id")
+                if not bid or not isinstance(cid, str) or not cid.strip():
+                    continue
+                cur = merged.get(bid)
+                if cur is None:
+                    merged[bid] = item
+                    continue
+                item_resolved = bool(item.get("robin_resolved"))
+                cur_resolved = bool(cur.get("robin_resolved"))
+                item_ts = float(item.get("updated_at") or 0.0)
+                cur_ts = float(cur.get("updated_at") or 0.0)
+                if (item_resolved, item_ts) > (cur_resolved, cur_ts):
+                    merged[bid] = item
+        except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
+            node_errors[node.id] = str(error)[:200]
+
+    all_bindings = list(merged.values())
+    results: dict[str, dict] = {}
+    for node in reachable_nodes:
+        try:
+            results[node.id] = import_node_bindings(node, all_bindings, run_fn=run_fn)
+        except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
+            node_errors[node.id] = str(error)[:200]
+
+    # Best-effort two-way sync of Goal records across all reachable nodes.
+    merged_goals: dict[str, dict] = {}
+    for node in reachable_nodes:
+        with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+            for goal in export_node_goals(node, run_fn=run_fn):
+                scope = goal.get("scope")
+                if not isinstance(scope, str) or not scope.strip():
+                    continue
+                cur = merged_goals.get(scope)
+                if cur is None:
+                    merged_goals[scope] = goal
+                    continue
+                inc_key = (float(goal.get("updated_at") or 0.0), int(goal.get("iterations") or 0))
+                cur_key = (float(cur.get("updated_at") or 0.0), int(cur.get("iterations") or 0))
+                if inc_key > cur_key:
+                    merged_goals[scope] = goal
+    all_goals = list(merged_goals.values())
+    synced_goals: dict[str, dict] = {}
+    if all_goals:
+        for node in reachable_nodes:
+            with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
+                synced_goals[node.id] = import_node_goals(node, all_goals, run_fn=run_fn)
+
+    return {
+        "total_bindings": len(all_bindings),
+        "synced_nodes": results,
+        "total_goals": len(all_goals),
+        "synced_goals": synced_goals,
+        "errors": node_errors,
+    }
+
+
+def _enrich_model_config_options(result: dict) -> dict:
+    """Backfill model options from local task_models() if a peer returned only the fallback entry."""
+    if not isinstance(result, dict):
+        return result
+    config_options = result.get("configOptions")
+    if not isinstance(config_options, list):
+        return result
+    for option in config_options:
+        if not isinstance(option, dict) or option.get("id") != "model":
+            continue
+        existing = option.get("options")
+        if not isinstance(existing, list) or len(existing) > 1:
+            continue
+        try:
+            local_models = acp.task_models()
+        except Exception:
+            local_models = {}
+        if not local_models:
+            continue
+        seen = {item.get("value") for item in existing if isinstance(item, dict)}
+        enriched = list(existing)
+        for model_id, model_info in local_models.items():
+            if model_id not in seen and isinstance(model_info, dict) and model_info.get("label"):
+                enriched.append({"value": model_id, "name": model_info["label"]})
+                seen.add(model_id)
+        option["options"] = enriched
+    return result
+
+
+def _send_json(payload: dict) -> None:
+    line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    with STDOUT_LOCK:
+        remote_acp.write_line(getattr(sys.stdout, "buffer", sys.stdout), line)
+
+
+def _send_error(request_id, message: str, code: int = -32000) -> None:
+    _send_json({"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}})
+
+
+class PoolWorker:
+    """Managed ACP child process (local or SSH) for a single pool node."""
+
+    def __init__(self, node: NodeConfig, router: "ACPPoolRouter", *, popen=subprocess.Popen):
+        self.node = node
+        self.router = router
+        self.popen = popen
+        self.lock = threading.RLock()
+        self.proc = None
+        self.alive = False
+        self.initialized = False
+        self._init_done = threading.Event()
+        self._init_id: str | None = None
+        self._init_error: str | None = None
+        self._pending_client_ids: set = set()
+        self._pending_internal: dict[str, tuple[threading.Event, list]] = {}
+
+    def ensure_started(self, init_request: dict | None) -> None:
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                proc = self.proc
+                need_init = not self.initialized and init_request is not None
+            else:
+                cmd = _acp_worker_command(self.node)
+                env = os.environ.copy()
+                env.update(self.node.extra_env)
+                proc = self.popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                self.proc = proc
+                self.alive = True
+                self.initialized = False
+                self._init_done.clear()
+                self._init_error = None
+                threading.Thread(target=self._stdout_loop, args=(proc,), daemon=True).start()
+                threading.Thread(target=self._stderr_loop, args=(proc,), daemon=True).start()
+                need_init = init_request is not None
+
+            if need_init:
+                internal_id = "pool-init-" + uuid.uuid4().hex
+                self._init_id = internal_id
+                payload = {**init_request, "id": internal_id}
+                self._write_locked(payload)
+        if need_init:
+            if not self._init_done.wait(timeout=15.0):
+                self.terminate()
+                raise PoolError(f"Timed out initializing Gemini Bridge node '{self.node.id}'.")
+            if self._init_error:
+                self.terminate()
+                raise PoolError(f"Node '{self.node.id}' initialize failed: {self._init_error}")
+
+    def _write_locked(self, payload: dict) -> None:
+        if self.proc is None or self.proc.stdin is None or self.proc.poll() is not None:
+            raise PoolError(f"Worker for node '{self.node.id}' is not running.")
+        encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        remote_acp.write_line(self.proc.stdin, encoded)
+
+    def send(self, payload: dict, *, track_client_id: bool = True) -> None:
+        with self.lock:
+            if track_client_id and "id" in payload and "method" in payload:
+                self._pending_client_ids.add(payload["id"])
+            self._write_locked(payload)
+
+    def call_sync(self, method: str, params: dict, *, timeout: float = 30.0) -> dict:
+        internal_id = "pool-call-" + uuid.uuid4().hex
+        event = threading.Event()
+        box: list = []
+        with self.lock:
+            self._pending_internal[internal_id] = (event, box)
+            self._write_locked({"jsonrpc": "2.0", "id": internal_id, "method": method, "params": params})
+        if not event.wait(timeout=timeout):
+            with self.lock:
+                self._pending_internal.pop(internal_id, None)
+            raise PoolError(f"Timed out waiting for {method} on node '{self.node.id}'.")
+        return box[0]
+
+    def _stdout_loop(self, proc) -> None:
+        try:
+            for raw in proc.stdout:
+                try:
+                    msg = json.loads(raw)
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                msg_id = msg.get("id")
+                is_response = ("result" in msg or "error" in msg) and "method" not in msg
+                with self.lock:
+                    if is_response and msg_id == self._init_id:
+                        self._init_id = None
+                        if "error" in msg:
+                            self._init_error = str((msg.get("error") or {}).get("message") or msg["error"])
+                        else:
+                            self.initialized = True
+                        self._init_done.set()
+                        continue
+                    if is_response and msg_id in self._pending_internal:
+                        ev, box = self._pending_internal.pop(msg_id)
+                        box.append(msg)
+                        ev.set()
+                        continue
+                    if is_response:
+                        self._pending_client_ids.discard(msg_id)
+                self.router._handle_worker_message(self.node.id, msg)
+        finally:
+            with self.lock:
+                self.alive = False
+                if not self._init_done.is_set():
+                    self._init_error = f"node '{self.node.id}' exited before initialize completed"
+                    self._init_done.set()
+                for ev, box in self._pending_internal.values():
+                    box.append({"error": {"code": -32000, "message": f"Node '{self.node.id}' disconnected."}})
+                    ev.set()
+                self._pending_internal.clear()
+                orphaned = list(self._pending_client_ids)
+                self._pending_client_ids.clear()
+            self.router._on_worker_exit(self.node.id, self, orphaned_ids=orphaned)
+
+    def _stderr_loop(self, proc) -> None:
+        dest = getattr(sys.stderr, "buffer", sys.stderr)
+        prefix = f"[pool:{self.node.id}] ".encode("utf-8")
+        for line in proc.stderr:
+            if isinstance(line, str):
+                line = line.encode("utf-8")
+            remote_acp.write_line(dest, prefix + line)
+
+    def terminate(self) -> None:
+        with self.lock:
+            proc = self.proc
+            self.proc = None
+            self.alive = False
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2)

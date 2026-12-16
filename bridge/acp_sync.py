@@ -8,6 +8,7 @@ import random
 import sqlite3
 import sys
 import threading
+import subprocess
 import time
 import uuid
 
@@ -52,8 +53,7 @@ def _acp():
     mod = sys.modules.get("acp")
     if mod is not None:
         return mod
-    import acp as _mod
-    return _mod
+    raise RuntimeError("acp_sync requires acp_sync.bind_acp_module(acp_mod) before use")
 
 
 class SyncMixin:
@@ -1489,6 +1489,37 @@ class SyncMixin:
         if latest and latest["status"] == "not_submitted" and not (latest.get("prompt_text") or latest.get("acp_first_prompt")):
             return self.report_failure(session, latest["task_id"], emit)
         if latest and latest["status"] in _acp().TRACKING_STATES and not latest.get("acp_track_detached") and _acp()._pid_alive(latest.get("acp_owner_pid")):
+            owner_pid = latest.get("acp_owner_pid")
+            can_takeover = False
+            if owner_pid and owner_pid != os.getpid():
+                # Take over immediately if owner was reparented to PID 1 (dead sshd)
+                # OR if an explicit remote SSH /sync arrived on a new connection after disconnect.
+                ppid_dead = False
+                try:
+                    out = subprocess.check_output(
+                        ["/bin/ps", "-o", "ppid=", "-p", str(int(owner_pid))],
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                        text=True,
+                    ).strip()
+                    if out.isdigit() and int(out) <= 1:
+                        ppid_dead = True
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+                if ppid_dead or os.environ.get("GEMINI_BRIDGE_REMOTE") == "1":
+                    can_takeover = True
+            if can_takeover:
+                try:
+                    with _acp().server.journal(wait_seconds=4) as db:
+                        rec = _acp().server.read_task(db, latest["task_id"])
+                        if rec and rec.get("status") in _acp().TRACKING_STATES and not rec.get("acp_delivered"):
+                            rec["acp_track_detached"] = True
+                            rec["acp_owner_pid"] = os.getpid()
+                            rec["acp_takeover_by"] = os.getpid()
+                            _acp().server.save(db, rec)
+                except (OSError, ValueError, sqlite3.Error, _acp().server.BridgeBusy):
+                    pass
+                return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
             return f"另一个进程仍在处理 `{latest['task_id']}`，请稍后再试 `/sync`。"
         title = (stored_snapshot or {}).get("title")
         cached_msgs = (stored_snapshot or {}).get("messages") or []
@@ -2086,6 +2117,9 @@ class SyncMixin:
         if item and item.get("acp_delivered"):
             return "这条 Gemini 回复已经投递过了。"
         if item:
+            takeover_pid = item.get("acp_takeover_by")
+            if takeover_pid and takeover_pid != os.getpid() and _acp()._pid_alive(takeover_pid):
+                return "" if emit else "这条 Gemini 回复已由新的 `/sync` 会话接管投递。"
             now = time.time()
             claimed_at = item.get("delivery_claimed_at")
             if claimed_at and now - claimed_at < _acp().DELIVERY_CLAIM_SECONDS:
@@ -2096,7 +2130,7 @@ class SyncMixin:
         try:
             text = _acp().reply_with_media(result)
             if _acp().acp_context.is_leaked_text_tool_call(
-                text, local_tools_mod=_acp().local_tools
+                text, local_tools_mod=None
             ):
                 text = (
                     "⚠️ 本轮 Gemini 输出了已停用的文本协议 `tool_call` 代码块而未调用原生 `terminal` MCP，"
@@ -2106,6 +2140,7 @@ class SyncMixin:
                 emit(text)
         except BaseException:
             if item:
+                item["acp_track_detached"] = True
                 item.pop("delivery_claimed_at", None)
                 item.pop("delivery_claimed_pid", None)
                 _acp().server.save(db, item)

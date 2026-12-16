@@ -38,6 +38,7 @@ _SYNC_STATUS_ZH = {
 SKILL_DIRS = (
     Path.home() / ".gemini" / "config" / "skills",
     Path.home() / ".config" / "magpie" / "library" / "skills",
+    Path.home() / ".local" / "share" / "cloud-skills-repo",
 )
 
 

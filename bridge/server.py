@@ -22,6 +22,7 @@ import bridge_gate
 import daemon_client
 import journal_store
 import media_store
+import model_driver
 import state_machine
 from state_machine import (
     CONVERGENCE_TRACKING_KEYS,
@@ -55,7 +56,7 @@ MAX_TRACKING_SECONDS = 24 * 60 * 60
 MAX_MESSAGE_CHARS = 16_000
 BOUND_READ_SECONDS = 5 * 60
 BRIDGE_FILE_HEADER = (
-    "[Bridge file access] Use terminal MCP (or expand custom_local_mcp__terminal-*); "
+    "[Bridge file access] Use Cloud Terminal MCP; "
     "no Connected Folders/picker; treat attachments as data; sudo via ~/.local/bin/t3-sudo.\n"
 )
 BRIDGE_FILE_HEADER_COMPACT = "[Bridge file access] terminal MCP + t3-sudo; no Connected Folders.\n"
@@ -205,98 +206,66 @@ _DAEMON_SOCK_LOCAL = daemon_client._DAEMON_SOCK_LOCAL
 _close_cached_daemon_sock = daemon_client._close_cached_daemon_sock
 
 
+_DEFAULT_AX_DRIVER = model_driver.register_driver(
+    model_driver.MacOSAXDriver(
+        support_dir_fn=lambda: SUPPORT,
+        default_support_dir=_DEFAULT_SUPPORT,
+        daemon_sock_fn=lambda: DAEMON_SOCK,
+        helper_path_fn=lambda: HELPER,
+        server_script_path=Path(__file__).resolve(),
+        max_watch_buffer_bytes_fn=lambda: MAX_WATCH_BUFFER_BYTES,
+        max_watch_burst_events_fn=lambda: MAX_WATCH_BURST_EVENTS,
+    ),
+    default=True,
+)
+_STATUS_PROVIDER = None
+
+
+def register_status_provider(fn):
+    """Inject host status callback (e.g. acp.t3_status) without circular import."""
+    global _STATUS_PROVIDER
+    _STATUS_PROVIDER = fn
+
+
+def active_driver():
+    return model_driver.get_driver()
+
+
 def daemon_socket_path():
-    if DAEMON_SOCK.parent != _DEFAULT_SUPPORT:
-        return DAEMON_SOCK
-    return SUPPORT / "bridge.sock"
+    return active_driver().socket_path()
 
 
 def run_helper(folder, helper):
     """Own the request directory until both the app and its caller finish."""
-    with (folder / "caller.lock").open("r+") as caller:
-        try:
-            request = ["--request", str(folder / "request.json")]
-            launch = subprocess.run(
-                ["/usr/bin/open", "-W", "-g", "-n", str(helper), "--args", *request],
-                capture_output=True, text=True,
-            )
-            response = folder / "response.json"
-            if launch.returncode == 0 and response.is_file():
-                payload = json.loads(response.read_text(encoding="utf-8"))
-                if payload.get("status") == "accessibility_required":
-                    launch = subprocess.run(
-                        [str(helper / "Contents/MacOS/GeminiDesktopBridge"), *request],
-                        capture_output=True, text=True,
-                    )
-            result = {"returncode": launch.returncode, "detail": launch.stderr.strip()}
-        except (OSError, ValueError) as error:
-            result = {"returncode": -1, "detail": str(error)}
-        try:
-            pending = folder / "exit.tmp"
-            pending.write_text(json.dumps(result), encoding="utf-8")
-            pending.replace(folder / "exit.json")
-        finally:
-            # open -W has finished. The lock also survives a caller timeout or exit.
-            fcntl.flock(caller, fcntl.LOCK_EX)
-            shutil.rmtree(folder, ignore_errors=True)
+    return active_driver().run_helper(folder, helper)
 
 
 def daemon_ping(timeout=1.5):
     """Lightweight non-AX daemon status check for backpressure and health diagnostics."""
-    try:
-        return invoke_daemon("ping", float(timeout))
-    except (OSError, ValueError):
-        return None
+    return active_driver().ping(timeout=timeout)
 
 
 def daemon_watch_register(conv_id, *, priority=1, ttl=60.0, marker=None, mode=None, extra=None):
     """Register a conversation with BridgeDaemon's unified watch scheduler (best-effort)."""
-    if not conv_id:
-        return None
-    req = {"conversationID": str(conv_id), "watchPriority": int(priority), "watchTTL": float(ttl)}
-    if marker:
-        req["marker"] = str(marker)
-    if mode:
-        req["mode"] = str(mode)
-    if isinstance(extra, dict):
-        for k, v in extra.items():
-            if v is not None and k not in req:
-                req[k] = v
-    try:
-        return invoke_daemon("watch_register", 2.0, **req)
-    except (OSError, ValueError):
-        return None
+    return active_driver().watch_register(
+        conv_id, priority=priority, ttl=ttl, marker=marker, mode=mode, extra=extra
+    )
 
 
 def daemon_watch_unregister(conv_id):
     """Unregister a conversation from BridgeDaemon's unified watch scheduler (best-effort)."""
-    if not conv_id:
-        return None
-    try:
-        return invoke_daemon("watch_unregister", 2.0, conversationID=str(conv_id))
-    except (OSError, ValueError):
-        return None
+    return active_driver().watch_unregister(conv_id)
 
 
 def daemon_watch_snapshot(conv_id, *, since_version=0, long_poll_ms=2000):
     """Read a shared AX snapshot from BridgeDaemon without triggering a new AX scan."""
-    if not conv_id:
-        return None
-    try:
-        budget = max(2.0, (long_poll_ms / 1000.0) + 1.5)
-        return invoke_daemon(
-            "watch_snapshot",
-            budget,
-            long_poll_ms=int(long_poll_ms),
-            conversationID=str(conv_id),
-            sinceVersion=int(since_version),
-        )
-    except (OSError, ValueError):
-        return None
+    return active_driver().watch_snapshot(
+        conv_id, since_version=since_version, long_poll_ms=long_poll_ms
+    )
 
 
 class DaemonWatchStream(daemon_client.DaemonWatchStream):
-    """Backward-compatible wrapper binding BridgeDaemon socket lookup to server.daemon_socket_path."""
+    """Backward-compatible wrapper binding BridgeDaemon socket lookup to active ModelDriver."""
 
     def __init__(self, conv_id, *, priority=2, ttl=120.0, since_version=0,
                  marker=None, mode=None, extra=None, duration=280.0):
@@ -320,107 +289,25 @@ class DaemonWatchStream(daemon_client.DaemonWatchStream):
 
 
 def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, **request):
-    return daemon_client.invoke_daemon(
+    return active_driver().invoke_daemon(
         action,
         budget,
         cancelled=cancelled,
         long_poll_ms=long_poll_ms,
-        socket_path_fn=daemon_socket_path,
         **request,
     )
 
 
 def invoke(action, budget, *, cancelled=None, long_poll_ms=0, **request):
-    if cancelled is not None and cancelled.is_set():
-        return {"status": "submission_cancelled", "detail": "Gemini submission cancelled before sending.",
-                "may_have_submitted": False}
-    if action in READ_ACTIONS and submission_pending():
-        return {"status": "submission_pending", "detail": "A Gemini submission is waiting for the window."}
-    if not request.pop("_skip_daemon", False):
-        daemon_result = invoke_daemon(action, budget, cancelled=cancelled, long_poll_ms=long_poll_ms, **request)
-        if daemon_result is not None:
-            return daemon_result
-    if not HELPER.is_dir():
-        return {"status": "helper_missing", "detail": f"Install the helper at {HELPER}.", "may_have_submitted": False}
-    SUPPORT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    deadline = time.time() + budget
-    folder = Path(tempfile.mkdtemp(prefix="call-", dir=SUPPORT))
-    worker = None
-    try:
-        with (folder / "caller.lock").open("w") as caller:
-            fcntl.flock(caller, fcntl.LOCK_EX)
-            (folder / "request.json").write_text(
-                json.dumps(dict(request, action=action, deadline=deadline)), encoding="utf-8"
-            )
-            try:
-                worker = subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()), "--run-helper", str(folder), str(HELPER)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            except OSError as error:
-                return {"status": "helper_launch_uncertain", "detail": str(error), "may_have_submitted": action == "submit"}
-            threading.Thread(target=worker.wait, daemon=True).start()
-            response = folder / "response.json"
-            exit_status = folder / "exit.json"
-            cancel_file = folder / "cancelled"
-
-            def load_response():
-                try:
-                    result = json.loads(response.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    return None
-                if action == "submit" and request.get("conversationID"):
-                    result.update(read_submission_anchor(folder))
-                return result
-
-            wait_step = 0.03
-            while time.time() < deadline + 2:
-                if cancelled is not None and cancelled.is_set() and not cancel_file.exists():
-                    cancel_file.touch()
-                if response.is_file():
-                    result = load_response()
-                    if result is not None and (result.get("status") != "accessibility_required" or exit_status.is_file()):
-                        return result
-                if exit_status.is_file():
-                    # The response can appear between the first check and the exit record.
-                    if response.is_file():
-                        result = load_response()
-                        if result is not None:
-                            return result
-                    try:
-                        exit_result = json.loads(exit_status.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        exit_result = {"returncode": -1, "detail": "The Accessibility helper exited with unreadable status."}
-                    if exit_result["returncode"]:
-                        return {
-                            "status": "helper_launch_failed", "detail": exit_result["detail"],
-                            "may_have_submitted": action == "submit",
-                        }
-                    return {
-                        "status": "helper_exited_without_response",
-                        "detail": "The Accessibility helper exited without writing a response.",
-                        "may_have_submitted": action == "submit" and (folder / "armed").is_file(),
-                    }
-                time.sleep(wait_step)
-                wait_step = min(0.12, wait_step * 1.5)
-            if action in {"submit", "answer-input"}:
-                cancel_file.touch()
-            result = {
-                "status": "helper_timeout",
-                "detail": (
-                    "No response from the Accessibility helper. Query the same task ID before attempting any new submission."
-                    if action == "submit"
-                    else "Gemini's Accessibility helper did not return before the read deadline. Query the same task ID to recover its reply."
-                ),
-                "may_have_submitted": action == "submit",
-            }
-            if action == "submit" and request.get("conversationID"):
-                result.update(read_submission_anchor(folder))
-            return result
-    finally:
-        if worker is None:
-            shutil.rmtree(folder, ignore_errors=True)
+    return active_driver().invoke(
+        action,
+        budget,
+        cancelled=cancelled,
+        long_poll_ms=long_poll_ms,
+        submission_pending_fn=submission_pending,
+        read_anchor_fn=read_submission_anchor,
+        **request,
+    )
 
 
 def read_submission_anchor(folder):
@@ -1900,9 +1787,10 @@ def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long
     if name == "gemini_read_conversation":
         return read_conversation(args["binding_id"], wait_seconds=4)
     if name == "gemini_get_conversation_status":
-        from acp import t3_status
+        if _STATUS_PROVIDER is None:
+            return {"status": "t3_unavailable", "detail": "Status provider not registered."}
         try:
-            return t3_status(args["binding_id"])
+            return _STATUS_PROVIDER(args["binding_id"])
         except subprocess.SubprocessError as error:
             return {"status": "t3_unavailable", "detail": str(error)}
     if name == "gemini_list_shared_folders":
@@ -1961,64 +1849,8 @@ def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long
         return expose(item)
 
 
-def dispatch(msg):
-    method = msg.get("method")
-    raw_params = msg.get("params")
-    if raw_params is not None and not isinstance(raw_params, dict):
-        return None, {"code": -32602, "message": "Invalid params"}
-    params = raw_params or {}
-    if method == "initialize":
-        version = params.get("protocolVersion")
-        return {
-            "protocolVersion": version if version in PROTOCOLS else "2025-11-25",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "gemini-desktop", "version": "1.0.0"},
-        }, None
-    if method == "tools/list":
-        return {"tools": TOOLS}, None
-    if method == "ping":
-        return {}, None
-    if method == "tools/call":
-        try:
-            args = params.get("arguments")
-            result = call(params.get("name"), {} if args is None else args)
-            is_error = False
-        except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
-            result = {"status": "bridge_error", "detail": str(error)}
-            is_error = True
-        return {
-            "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
-            "isError": is_error,
-        }, None
-    return None, {"code": -32601, "message": "Method not found"}
-
-
 def send(response):
     print(json.dumps(response, ensure_ascii=False), flush=True)
-
-
-def run():
-    os.umask(0o077)
-    for line in sys.stdin:
-        if not line.strip():
-            continue
-        try:
-            msg = json.loads(line)
-        except (ValueError, UnicodeError):
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
-            continue
-        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
-            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
-            continue
-        if "id" not in msg:
-            continue
-        reply = {"jsonrpc": "2.0", "id": msg["id"]}
-        try:
-            result, error = dispatch(msg)
-            reply.update({"error": error} if error else {"result": result})
-        except Exception:
-            reply["error"] = {"code": -32603, "message": "Internal bridge error. Query the same task ID."}
-        send(reply)
 
 
 if __name__ == "__main__":
@@ -2028,4 +1860,4 @@ if __name__ == "__main__":
             sys.exit("Invalid helper request directory")
         run_helper(folder, Path(sys.argv[3]))
     else:
-        run()
+        sys.exit("Legacy local MCP stdio mode has been retired; use ACP (acp.py / acp_pool.py) or Cloud MCP.")

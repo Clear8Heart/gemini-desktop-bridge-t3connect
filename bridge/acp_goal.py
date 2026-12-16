@@ -8,13 +8,17 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import signal
 import sqlite3
+import subprocess
+import tempfile
+import threading
 import time
 
 GOAL_COMMAND = {
     "name": "goal",
-    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal <目标> | status | list | steer <补充> | pause | resume [补充] | clear | complete | max <N>）",
-    "input": {"hint": "目标描述，或 status | list | steer <补充> | pause | resume [补充] | clear | complete | max <N>"},
+    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal [--verify \"<cmd>\"] <目标> | status | list | steer <补充> | verify <cmd|off> | pause | resume [补充] | clear | complete | max <N>）",
+    "input": {"hint": "[--verify \"<cmd>\"] 目标描述，或 status | list | steer <补充> | verify <cmd|off> | pause | resume | clear | complete | max <N>"},
 }
 
 MAX_OBJECTIVE_CHARS = 4000
@@ -92,6 +96,112 @@ def split_goal_attachments(text: str) -> tuple[str, str]:
     return (cleaned, suffix)
 
 
+_VERIFY_FLAG_RE = re.compile(
+    r"""^\s*--verify(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))\s*([\s\S]*)$"""
+)
+
+
+def extract_verify_flag(text: str) -> tuple[str, str]:
+    """Extract optional leading `--verify "<cmd>"` flag from a /goal objective string."""
+    if not isinstance(text, str):
+        return ("", "")
+    m = _VERIFY_FLAG_RE.match(text)
+    if not m:
+        return ("", text.strip())
+    cmd = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+    rem = (m.group(4) or "").strip()
+    return (cmd, rem)
+
+
+def _terminate_process_group(proc: subprocess.Popen, grace_seconds: float = 2.0) -> None:
+    """Terminate a process group cleanly (SIGTERM -> grace -> SIGKILL)."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        with contextlib.suppress(OSError):
+            proc.terminate()
+    deadline = time.monotonic() + max(0.1, grace_seconds)
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=1.0)
+
+
+def run_verify_command(
+    verify_cmd: str,
+    cwd: str | None = None,
+    *,
+    timeout: int = 120,
+    cancelled: threading.Event | None = None,
+) -> tuple[bool, int, str]:
+    """Run an objective verification command before accepting [GOAL_STATUS: COMPLETE]."""
+    cmd = (verify_cmd or "").strip()
+    if not cmd:
+        return (True, 0, "")
+    if cancelled is not None and cancelled.is_set():
+        return (False, 130, "Verification command cancelled.")
+    work_dir = cwd if (cwd and os.path.isdir(cwd)) else os.path.expanduser("~")
+    max_seconds = max(5, int(timeout))
+    try:
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as out_f:
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", cmd],
+                cwd=work_dir,
+                stdout=out_f,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + max_seconds
+            while proc.poll() is None:
+                if cancelled is not None and cancelled.is_set():
+                    _terminate_process_group(proc)
+                    return (False, 130, "Verification command cancelled.")
+                if time.monotonic() >= deadline:
+                    _terminate_process_group(proc)
+                    out_f.flush()
+                    out_f.seek(0)
+                    raw = out_f.read()
+                    return (False, 124, f"Verification command timed out after {max_seconds}s.\n{raw[-1000:]}".strip())
+                if cancelled is not None:
+                    cancelled.wait(0.2)
+                else:
+                    time.sleep(0.2)
+            out_f.flush()
+            out_f.seek(0)
+            out = (out_f.read() or "").strip()
+            if len(out) > 2000:
+                out = "...[truncated]\n" + out[-2000:]
+            return (proc.returncode == 0, int(proc.returncode), out)
+    except OSError as exc:
+        return (False, 127, f"Failed to execute verification command: {exc}")
+
+
+def build_verify_failed_prompt(goal: dict, verify_cmd: str, returncode: int, output: str) -> str:
+    """Build continuation prompt when the model claimed COMPLETE but --verify failed."""
+    next_turn = int(goal.get("iterations", 0)) + 1
+    max_turns = int(goal.get("max_turns", DEFAULT_MAX_TURNS))
+    obj = (goal.get("objective") or "").strip()
+    if len(obj) > COMPACT_OBJECTIVE_CHARS:
+        obj = " ".join(obj.split())[:COMPACT_OBJECTIVE_CHARS].rstrip() + "…"
+    out_block = output.strip() or "(no output)"
+    return (
+        f"[Autonomous Goal Mode — Turn {next_turn}/{max_turns} · Verification Failed]\n"
+        f"You ended the previous turn with `[GOAL_STATUS: COMPLETE]`, but the required hard verification command FAILED:\n"
+        f"- Command: `{verify_cmd}`\n"
+        f"- Exit code: `{returncode}`\n\n"
+        f"<verify_output>\n{out_block}\n</verify_output>\n\n"
+        "Diagnose the failure above, fix the root cause, re-verify until the command exits 0, "
+        "and end your reply with the appropriate final-line `[GOAL_STATUS: CONTINUE|BLOCKED|COMPLETE]` marker.\n\n"
+        f"<objective>\n{obj}\n</objective>\n"
+    )
+
+
 def parse_goal_command(text: str):
     """Parse a /goal slash command into (action, payload) or None."""
     if not isinstance(text, str):
@@ -137,6 +247,14 @@ def parse_goal_command(text: str):
         if limit < 1 or limit > HARD_MAX_TURNS:
             raise ValueError(f"/goal max 仅支持 1 到 {HARD_MAX_TURNS} 之间的整数。")
         return ("max", limit)
+    verify_match = re.match(r"(?is)^verify(?:\s+([\s\S]+))?$", rest)
+    if verify_match:
+        vcmd = (verify_match.group(1) or "").strip()
+        if not vcmd:
+            raise ValueError("用法：`/goal verify <验收命令>` 或 `/goal verify off`")
+        if vcmd.lower() in {"off", "none", "clear"}:
+            return ("verify", "")
+        return ("verify", vcmd)
     if len(check_text) > MAX_OBJECTIVE_CHARS:
         raise ValueError(
             f"目标描述过长（{len(check_text)} 字符，上限 {MAX_OBJECTIVE_CHARS} 字符）。"
@@ -310,8 +428,7 @@ def build_continuation_prompt(
         prompt = (
             f"{header}\n"
             "Your previous turn encountered a transient tool/device connection error or timeout.\n"
-            "Before retrying: prefer THIS host's local `terminal-*` MCP server declared in `[本机工具]` above "
-            "(only fall back to another `terminal-*` mounted in this conversation if the local one returns not-found), "
+            "Before retrying: use the mounted unified Cloud Terminal MCP (`mesh_nodes` / `node` parameter), "
             "and for commands that may run >15s "
             "(SSH, tests, builds, E2E) add `ConnectTimeout=8` or run them detached (`> /tmp/job.log 2>&1 </dev/null &`).\n"
             "Retry the interrupted step once now. If the required tool/device is still unreachable after retrying, "
@@ -557,7 +674,8 @@ class GoalStore:
                     last_reply_hash TEXT NOT NULL DEFAULT '',
                     stagnant_streak INTEGER NOT NULL DEFAULT 0,
                     last_reply_preview TEXT NOT NULL DEFAULT '',
-                    unmarked_streak INTEGER NOT NULL DEFAULT 0
+                    unmarked_streak INTEGER NOT NULL DEFAULT 0,
+                    verify_cmd TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -566,6 +684,8 @@ class GoalStore:
                 conn.execute("ALTER TABLE goal ADD COLUMN last_reply_preview TEXT NOT NULL DEFAULT ''")
             if "unmarked_streak" not in cols:
                 conn.execute("ALTER TABLE goal ADD COLUMN unmarked_streak INTEGER NOT NULL DEFAULT 0")
+            if "verify_cmd" not in cols:
+                conn.execute("ALTER TABLE goal ADD COLUMN verify_cmd TEXT NOT NULL DEFAULT ''")
             yield conn
             conn.commit()
         finally:
@@ -596,6 +716,7 @@ class GoalStore:
             "stagnant_streak": int(row["stagnant_streak"]),
             "last_reply_preview": (row["last_reply_preview"] or "") if "last_reply_preview" in keys else "",
             "unmarked_streak": int(row["unmarked_streak"]) if "unmarked_streak" in keys else 0,
+            "verify_cmd": (row["verify_cmd"] or "") if "verify_cmd" in keys else "",
         }
 
     def get(self, scopes) -> dict | None:
@@ -609,9 +730,10 @@ class GoalStore:
                     return self._row_to_dict(row)
         return None
 
-    def set_goal(self, scope: str, objective: str, *, max_turns: int | None = None, old_scopes=()) -> dict:
+    def set_goal(self, scope: str, objective: str, *, max_turns: int | None = None, verify_cmd: str = "", old_scopes=()) -> dict:
         now = time.time()
         limit = int(max_turns) if max_turns is not None else DEFAULT_MAX_TURNS
+        vcmd = (verify_cmd or "").strip()
         with self._connect() as conn:
             for old in self._clean_scopes(old_scopes):
                 if old != scope:
@@ -622,8 +744,8 @@ class GoalStore:
                     scope, objective, status, iterations, max_turns,
                     created_at, updated_at, elapsed_seconds,
                     last_reason, last_reply_hash, stagnant_streak,
-                    last_reply_preview, unmarked_streak
-                ) VALUES (?, ?, 'active', 0, ?, ?, ?, 0.0, '', '', 0, '', 0)
+                    last_reply_preview, unmarked_streak, verify_cmd
+                ) VALUES (?, ?, 'active', 0, ?, ?, ?, 0.0, '', '', 0, '', 0, ?)
                 ON CONFLICT(scope) DO UPDATE SET
                     objective=excluded.objective,
                     status='active',
@@ -636,12 +758,27 @@ class GoalStore:
                     last_reply_hash='',
                     stagnant_streak=0,
                     last_reply_preview='',
-                    unmarked_streak=0
+                    unmarked_streak=0,
+                    verify_cmd=excluded.verify_cmd
                 """,
-                (scope, objective.strip(), limit, now, now),
+                (scope, objective.strip(), limit, now, now, vcmd),
             )
             row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
             return self._row_to_dict(row)
+
+    def set_verify_cmd(self, scopes, verify_cmd: str) -> dict | None:
+        cleaned = self._clean_scopes(scopes)
+        if not cleaned:
+            return None
+        vcmd = (verify_cmd or "").strip()
+        with self._connect() as conn:
+            for scope in cleaned:
+                row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
+                if row is not None:
+                    conn.execute("UPDATE goal SET verify_cmd=?, updated_at=? WHERE scope=?", (vcmd, time.time(), scope))
+                    updated = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
+                    return self._row_to_dict(updated)
+        return None
 
     def bind_scope(self, old_scopes, new_scope: str) -> dict | None:
         """Migrate a goal stored under a pending/session scope onto the canonical binding_id."""
@@ -845,7 +982,7 @@ class GoalStore:
                         SET objective=?, status=?, iterations=?, max_turns=?,
                             created_at=?, updated_at=?, elapsed_seconds=?,
                             last_reason=?, last_reply_hash=?, stagnant_streak=?,
-                            last_reply_preview=?, unmarked_streak=?
+                            last_reply_preview=?, unmarked_streak=?, verify_cmd=?
                         WHERE scope=?
                         """,
                         (
@@ -861,6 +998,7 @@ class GoalStore:
                             int(entry.get("stagnant_streak") or 0),
                             str(entry.get("last_reply_preview") or ""),
                             int(entry.get("unmarked_streak") or 0),
+                            str(entry.get("verify_cmd") or "").strip(),
                             scope,
                         ),
                     )
@@ -873,8 +1011,8 @@ class GoalStore:
                             scope, objective, status, iterations, max_turns,
                             created_at, updated_at, elapsed_seconds,
                             last_reason, last_reply_hash, stagnant_streak,
-                            last_reply_preview, unmarked_streak
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            last_reply_preview, unmarked_streak, verify_cmd
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             scope,
@@ -890,6 +1028,7 @@ class GoalStore:
                             int(entry.get("stagnant_streak") or 0),
                             str(entry.get("last_reply_preview") or ""),
                             int(entry.get("unmarked_streak") or 0),
+                            str(entry.get("verify_cmd") or "").strip(),
                         ),
                     )
                     imported += 1

@@ -24,9 +24,9 @@ import time
 import uuid
 
 try:
-    import local_tools  # 文字协议：<tool_call> 解析与执行（deemac 精简实现）
+    import policy_shim  # M7: 极简环境引导层（preamble）
 except Exception:  # noqa: BLE001 - 缺模块不影响桥本身
-    local_tools = None
+    policy_shim = None
 from urllib.parse import quote, unquote, urlsplit
 
 import acp_context
@@ -1141,7 +1141,7 @@ def _handoff_source_thread(context, session):
     return acp_context._handoff_source_thread(context, session, acp_mod=sys.modules[__name__])
 
 
-def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None, switch_back_thread=None):
+def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, steer=False, handoff_thread=None, switch_back_thread=None):
     return acp_context.bridge_prompt(
         message,
         files,
@@ -1150,6 +1150,7 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
         cwd,
         staging,
         compact=compact,
+        steer=steer,
         handoff_thread=handoff_thread,
         switch_back_thread=switch_back_thread,
         acp_mod=sys.modules[__name__],
@@ -1157,7 +1158,7 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
 
 
 def _is_internal_tool_message(message, next_message=None):
-    return acp_context._is_internal_tool_message(message, next_message, local_tools_mod=local_tools)
+    return acp_context._is_internal_tool_message(message, next_message, local_tools_mod=None)
 
 
 def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
@@ -1167,7 +1168,7 @@ def unsynced_messages(db, session, previous, messages, *, recovered_tail=False):
         previous,
         messages,
         recovered_tail=recovered_tail,
-        local_tools_mod=local_tools,
+        local_tools_mod=None,
     )
 
 
@@ -1261,6 +1262,7 @@ def save_t3_acp_mcp_context(*, override=None, thread_id=None):
 
 
 acp_sync.bind_acp_module(sys.modules[__name__])
+server.register_status_provider(lambda binding_id: t3_status(binding_id))
 
 
 def _tool_kind_for_name(tool_name):
@@ -1455,12 +1457,16 @@ class LiveProgressTracker:
 
 
 class Agent(acp_sync.SyncMixin):
+    STEER_AFTER_CANCEL_WINDOW = 15.0
+
     def __init__(self, write=server.send):
         self.write = write
         self.write_lock = threading.Lock()
         self.state_lock = threading.Lock()
         self.active = {}
         self.active_task_ids = {}
+        self.pending_steers = {}
+        self._recent_cancelled = {}
         self.stop_workers = set()
         self.stop_events = {}
         self.closing = set()
@@ -1474,10 +1480,106 @@ class Agent(acp_sync.SyncMixin):
         self._active_goal_turn_meta = {}
         self._last_goal_plan_entries = {}
         self._last_session_list_snapshot = None
+        self._detached = threading.Event()
 
     def is_idle(self):
         with self.state_lock:
-            return not self.active and not self.elicitations and not self.stop_workers
+            return (
+                not self.active
+                and not self.pending_steers
+                and not self.elicitations
+                and not self.stop_workers
+            )
+
+    def _mark_recent_cancel_finished(self, session, binding=None):
+        now = time.monotonic()
+        with self.state_lock:
+            entry = self._recent_cancelled.get(session)
+            if entry is not None:
+                entry["finished_at"] = now
+                if binding and not entry.get("binding"):
+                    entry["binding"] = binding
+
+    def _consume_recent_cancel_steer(self, session, binding=None):
+        """Return True if this prompt immediately follows a cancelled active turn (T3 Code interrupt-restart steer)."""
+        now = time.monotonic()
+        with self.state_lock:
+            entry = self._recent_cancelled.pop(session, None)
+        if not entry or not entry.get("had_active"):
+            return False
+        ref_ts = entry.get("finished_at") or entry.get("cancelled_at") or 0.0
+        if now - ref_ts > self.STEER_AFTER_CANCEL_WINDOW:
+            return False
+        return bool(binding or entry.get("binding"))
+
+    @staticmethod
+    def _extract_live_steer_text(parts):
+        """Extract mid-flight steering text from `/steer <msg>` or `/goal steer <msg>` prompt parts."""
+        if not isinstance(parts, list):
+            return None
+        raw = "\n".join(
+            unwrap_t3_prompt(p["text"])
+            for p in parts
+            if isinstance(p, dict)
+            and p.get("type") == "text"
+            and isinstance(p.get("text"), str)
+            and not p["text"].startswith("<runtime_info>In case you're asked: you are running in T3 Code")
+            and not re.fullmatch(r"<(external_[\w-]+)>.*</\1>", p["text"], re.DOTALL)
+        ).strip()
+        if not raw:
+            return None
+        clean = user_prompt(raw).strip()
+        if not clean:
+            return None
+        m = re.match(r"(?is)^/(?:steer|goal\s+steer)\s+([\s\S]+)$", clean)
+        if m:
+            txt = m.group(1).strip()
+            return txt or None
+        return None
+
+    def _enqueue_steer(self, session, text):
+        msg_id = "steer-" + uuid.uuid4().hex[:12]
+        entry = {"messageId": msg_id, "text": str(text).strip(), "queued_at": time.time()}
+        with self.state_lock:
+            self.pending_steers.setdefault(session, []).append(entry)
+        preview = entry["text"].replace("\n", " ")[:120]
+        self.update(session, {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": f"🧭 已收到中途引导（steer），将在当前步骤衔接处立即生效：{preview}"},
+        })
+        return {"queued": True, "messageId": msg_id}
+
+    def _consume_pending_steers(self, session):
+        with self.state_lock:
+            steers = self.pending_steers.pop(session, [])
+        for entry in steers:
+            self.update(session, {
+                "sessionUpdate": "session_info_update",
+                "_meta": {"steering_injected": True, "messageId": entry["messageId"]},
+            })
+        return steers
+
+    def _start_prompt_worker(self, session, request_id, parts, prompt_t3_override, previous, cancelled, finished, *, steer_hint=False):
+        def run_prompt():
+            save_t3_acp_mcp_context(override=prompt_t3_override)
+            try:
+                if previous:
+                    previous[1].wait()
+                self.prompt(request_id, session, parts, cancelled, steer_hint=steer_hint)
+            finally:
+                with self.state_lock:
+                    if self.active.get(session) == (cancelled, finished):
+                        self.active.pop(session)
+                    if session in self.closing:
+                        self.closing.discard(session)
+                        self.selections.pop(session, None)
+                        self.working_directories.pop(session, None)
+                        self.t3_mcp_overrides.pop(session, None)
+                        self.pending_steers.pop(session, None)
+                        self._recent_cancelled.pop(session, None)
+                    finished.set()
+
+        threading.Thread(target=run_prompt, daemon=True).start()
 
     def export_hot_state(self):
         with self.state_lock:
@@ -1531,9 +1633,36 @@ class Agent(acp_sync.SyncMixin):
         with self.state_lock:
             self.stop_events.pop(task_id, None)
 
+    def detach_owned_tasks(self):
+        """Mark in-flight tasks owned by this PID as detached when client pipe closes."""
+        self._detached.set()
+        my_pid = os.getpid()
+        try:
+            with server.journal(wait_seconds=2) as db:
+                rows = db.execute(
+                    "SELECT id, item FROM task WHERE json_extract(item, '$.acp_owner_pid')=?",
+                    (my_pid,),
+                ).fetchall()
+                for _tid, raw in rows:
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if item.get("status") in TRACKING_STATES and not item.get("acp_track_detached"):
+                        item["acp_track_detached"] = True
+                        server.save(db, item)
+        except (OSError, ValueError, sqlite3.Error, server.BridgeBusy):
+            pass
+
     def send(self, payload):
-        with self.write_lock:
-            self.write({"jsonrpc": "2.0", **payload})
+        if self._detached.is_set():
+            raise BrokenPipeError("ACP client already disconnected")
+        try:
+            with self.write_lock:
+                self.write({"jsonrpc": "2.0", **payload})
+        except (BrokenPipeError, OSError):
+            self.detach_owned_tasks()
+            raise
 
     def update(self, session, update, **metadata):
         self.send({"method": "session/update", "params": {"sessionId": session, "update": update, **metadata}})
@@ -1917,7 +2046,7 @@ class Agent(acp_sync.SyncMixin):
         except (OSError, RuntimeError, sqlite3.Error):
             pass
 
-    def preflight_reconcile(self, session, binding, tool, prior_turn_deadline, cancelled):
+    def preflight_reconcile(self, session, binding, tool, prior_turn_deadline, cancelled, *, skip_unsynced_replay=False):
         """Reconcile orphaned tasks and unsynced assistant turns before submitting a new prompt."""
         if not binding:
             return True
@@ -1938,9 +2067,9 @@ class Agent(acp_sync.SyncMixin):
                         orphan = latest
                 if orphan and orphan.get("status") in TRACKING_STATES:
                     orphan_task_id = orphan["task_id"]
-                elif latest and latest.get("status") == "completed" and not latest.get("acp_delivered") and latest.get("reply"):
+                elif not skip_unsynced_replay and latest and latest.get("status") == "completed" and not latest.get("acp_delivered") and latest.get("reply"):
                     undelivered_task_id = latest["task_id"]
-                else:
+                elif not skip_unsynced_replay:
                     previous = stored.get("sync_cursor")
                     messages = stored.get("messages") or []
                     if previous is not None and messages != previous and messages and messages[-1].get("role") == "assistant":
@@ -2123,7 +2252,7 @@ class Agent(acp_sync.SyncMixin):
             return f"⚙️ 已将当前 Goal 最大自动续跑轮数调整为 **{updated['max_turns']} 轮**（当前已完成 {updated['iterations']} 轮）。"
         return None
 
-    def prompt(self, request_id, session, parts, cancelled):
+    def prompt(self, request_id, session, parts, cancelled, *, steer_hint=False):
         try:
             if not parts or any(not isinstance(part, dict) for part in parts):
                 raise ValueError("Gemini Desktop ACP requires a text or attachment prompt.")
@@ -2143,6 +2272,7 @@ class Agent(acp_sync.SyncMixin):
                 and not re.fullmatch(r"<(external_[\w-]+)>.*</\1>", part["text"], re.DOTALL)
             )
             context, _ = split_handoff(raw, context_session)
+            external_sender = acp_context.is_external_t3_sender(raw, context_session)
             message = user_prompt(raw, context_session)
             all_text = all(part.get("type") == "text" for part in parts)
             sync_parsed = _parse_sync_command(message) if all_text else None
@@ -2225,17 +2355,52 @@ class Agent(acp_sync.SyncMixin):
                             self._last_goal_plan_entries.pop(session, None)
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
+                if gcmd == "verify":
+                    if external_sender:
+                        self.text(
+                            session,
+                            "assistant",
+                            "🛡️ 出于安全限制，跨线程/工具代发消息不允许设置或修改 `/goal verify` 硬验收命令；请由用户在会话中直接输入。",
+                        )
+                        self.result(request_id, {"stopReason": "end_turn"})
+                        return
+                    updated_v = self.goal_store.set_verify_cmd(goal_scopes, gpayload or "")
+                    if not updated_v:
+                        self.text(session, "assistant", "当前会话没有已设置的 Goal。请先使用 `/goal [--verify \"<cmd>\"] <目标>` 创建。")
+                    elif gpayload:
+                        self.text(session, "assistant", f"🧪 已为当前 Goal 设置硬验收命令：`{gpayload}`")
+                    else:
+                        self.text(session, "assistant", "🧪 已关闭当前 Goal 的硬验收命令。")
+                    self.result(request_id, {"stopReason": "end_turn"})
+                    return
                 if gcmd == "set":
                     primary_scope = goal_scopes[0]
                     clean_obj, attach_suffix = acp_goal.split_goal_attachments(gpayload)
-                    active_goal = self.goal_store.set_goal(primary_scope, clean_obj or gpayload.strip(), old_scopes=goal_scopes)
+                    verify_cmd, objective_text = acp_goal.extract_verify_flag(clean_obj or gpayload.strip())
+                    if verify_cmd and external_sender:
+                        self.text(
+                            session,
+                            "assistant",
+                            "🛡️ 出于安全限制，跨线程/工具代发消息不允许携带 `--verify` 宿主机命令；请去掉 `--verify` 或由用户在会话中直接发起。",
+                        )
+                        self.result(request_id, {"stopReason": "end_turn"})
+                        return
+                    if not objective_text:
+                        raise ValueError("用法：`/goal [--verify \"<验收命令>\"] <目标描述>`")
+                    active_goal = self.goal_store.set_goal(
+                        primary_scope,
+                        objective_text,
+                        verify_cmd=verify_cmd,
+                        old_scopes=goal_scopes,
+                    )
                     goal_drive = True
                     message = acp_goal.build_initial_prompt(active_goal, attachment_suffix=attach_suffix)
+                    verify_note = f"（硬验收：`{verify_cmd}`）" if verify_cmd else ""
                     self.update(session, {
                         "sessionUpdate": "agent_thought_chunk",
                         "content": {
                             "type": "text",
-                            "text": f"🎯 已启动 Goal（最多自动推进 {active_goal['max_turns']} 轮）：{active_goal['objective'][:120]}",
+                            "text": f"🎯 已启动 Goal（最多自动推进 {active_goal['max_turns']} 轮）{verify_note}：{active_goal['objective'][:120]}",
                         },
                     })
                     self._emit_goal_plan(session, active_goal, current_turn=1, stage_text="已启动，准备执行第 1 轮")
@@ -2310,8 +2475,16 @@ class Agent(acp_sync.SyncMixin):
             if cancelled.is_set():
                 if goal_drive or active_goal:
                     self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
+                self._mark_recent_cancel_finished(session, binding)
                 self.result(request_id, {"stopReason": "cancelled"})
                 return
+
+            turn_steer_mode = False
+            if not (goal_drive or active_goal):
+                recent_cancel_steer = self._consume_recent_cancel_steer(session, binding)
+                turn_steer_mode = bool(steer_hint or recent_cancel_steer)
+            else:
+                self._consume_recent_cancel_steer(session, binding)
 
             current_parts = parts
             current_context = context
@@ -2359,6 +2532,7 @@ class Agent(acp_sync.SyncMixin):
                         thread,
                         cancelled,
                         goal_mode=bool(goal_drive or active_goal),
+                        steer_mode=turn_steer_mode,
                     )
                 except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as turn_err:
                     with self.state_lock:
@@ -2422,19 +2596,81 @@ class Agent(acp_sync.SyncMixin):
                         paused_cancel = self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
                         if paused_cancel:
                             self._emit_goal_plan(session, paused_cancel, status_override="cancelled")
+                    self._mark_recent_cancel_finished(session, binding)
                     self.result(request_id, {"stopReason": "cancelled"})
                     return
                 if not (goal_drive or active_goal):
+                    steers = self._consume_pending_steers(session)
+                    if steers and not cancelled.is_set():
+                        combined_steer = "\n\n".join(s["text"] for s in steers)
+                        self.update(session, {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": f"🧭 正在衔接执行中途引导（steer）：{combined_steer[:120]}"},
+                        })
+                        current_parts = [{"type": "text", "text": combined_steer}]
+                        current_context = ""
+                        current_message = combined_steer
+                        turn_steer_mode = True
+                        continue
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
+                live_steers = self._consume_pending_steers(session)
+                live_steer_text = "\n\n".join(s["text"] for s in live_steers) if live_steers else ""
                 kind, detail = acp_goal.evaluate_turn_reply(raw_reply or "")
+                if kind == "complete" and live_steer_text:
+                    # Mid-flight user steer overrides model's COMPLETE claim
+                    kind = "continue"
                 if kind == "complete":
+                    verify_cmd = (cur_goal_snapshot or {}).get("verify_cmd") or ""
+                    if verify_cmd:
+                        self.update(session, {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": f"🧪 正在执行硬验收命令：`{verify_cmd}`…"},
+                        })
+                        verify_cwd = self.working_directories.get(session)
+                        v_passed, v_rc, v_out = acp_goal.run_verify_command(verify_cmd, verify_cwd, cancelled=cancelled)
+                        if cancelled.is_set():
+                            paused_c = self.goal_store.update_status(goal_scopes, "paused", reason="用户已取消（硬验收中止）")
+                            if paused_c:
+                                self._emit_goal_plan(session, paused_c, status_override="cancelled")
+                            self.result(request_id, {"stopReason": "cancelled"})
+                            return
+                        if not v_passed:
+                            updated_vfail = self.goal_store.record_turn(
+                                goal_scopes,
+                                elapsed_delta=turn_elapsed,
+                                reply_text=raw_reply or "",
+                                reason=f"硬验收失败 (exit={v_rc})",
+                                skip_stagnation=True,
+                            )
+                            self.text(
+                                session,
+                                "assistant",
+                                f"\n\n⚠️ **硬验收未通过**（`{verify_cmd}` 退出码 `{v_rc}`），自动回灌报错继续修复…",
+                            )
+                            if updated_vfail and updated_vfail["iterations"] < updated_vfail["max_turns"] and not cancelled.is_set():
+                                self._emit_goal_plan(
+                                    session,
+                                    updated_vfail,
+                                    current_turn=int(updated_vfail["iterations"]) + 1,
+                                    stage_text=f"硬验收失败 (exit={v_rc})，自动继续修复",
+                                )
+                                current_parts = [{"type": "text", "text": ""}]
+                                current_context = ""
+                                current_message = acp_goal.build_verify_failed_prompt(updated_vfail, verify_cmd, v_rc, v_out)
+                                continue
+                            paused_v = self.goal_store.update_status(goal_scopes, "paused", reason=f"硬验收失败 (exit={v_rc})")
+                            if paused_v:
+                                self._emit_goal_plan(session, paused_v, status_override="paused")
+                            self.result(request_id, {"stopReason": "end_turn"})
+                            return
+                        self.text(session, "assistant", f"\n\n✅ **硬验收通过**（`{verify_cmd}` exit=0）。")
                     done = self.goal_store.record_turn(
                         goal_scopes,
                         elapsed_delta=turn_elapsed,
                         reply_text=raw_reply or "",
                         status="completed",
-                        reason=detail or "目标已完成并通过自检",
+                        reason=detail or "目标已完成并通过验证",
                     )
                     if done:
                         self._emit_goal_plan(session, done, status_override="completed", reason=done.get("last_reason") or "")
@@ -2498,6 +2734,7 @@ class Agent(acp_sync.SyncMixin):
                     paused_cancel = self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
                     if paused_cancel:
                         self._emit_goal_plan(session, paused_cancel, status_override="cancelled")
+                    self._mark_recent_cancel_finished(session, binding)
                     self.result(request_id, {"stopReason": "cancelled"})
                     return
                 if not updated_goal or updated_goal["status"] != "active":
@@ -2583,7 +2820,8 @@ class Agent(acp_sync.SyncMixin):
                 current_message = acp_goal.build_continuation_prompt(
                     updated_goal,
                     is_resume=False,
-                    unmarked_nudge=(kind == "unmarked" and not transient_tool_disconnect),
+                    steer_note=live_steer_text,
+                    unmarked_nudge=(kind == "unmarked" and not transient_tool_disconnect and not live_steer_text),
                     tool_retry_nudge=transient_tool_disconnect,
                     last_checkpoint=acp_goal.extract_checkpoint_excerpt(raw_reply or ""),
                 )
@@ -2626,7 +2864,7 @@ class Agent(acp_sync.SyncMixin):
             + "\n\nCurrent request:\n"
         )
 
-    def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False):
+    def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False):
         staging = None
         submitted = False
         tool = None
@@ -2642,38 +2880,44 @@ class Agent(acp_sync.SyncMixin):
             with self.state_lock:
                 self.active_task_ids[session] = task_id
             staging = server.SUPPORT / "acp-attachments" / task_id
-            items, history = handoff_history(context, context_session)
-            handoff_ref = _handoff_source_thread(context, context_session) if history else None
-            switch_back_ref = None
-            reentered_binding = False
-            if binding and session and not BINDING_ID.fullmatch(session):
-                with server.read_journal() as db:
-                    if db is not None:
-                        try:
-                            prev_acp_sid = server.binding(db, binding).get("acp_session_id")
-                            if prev_acp_sid and prev_acp_sid != session:
-                                reentered_binding = True
-                        except ValueError:
-                            pass
-            other_provider_intervened = bool(
-                binding
-                and thread
-                and not thread.startswith(THREAD_PREFIX)
-                and not remote_mode()
-                and t3_adapter.has_intervening_other_provider_run(t3_userdata(), thread)
-            )
-            if not history and thread and not thread.startswith(THREAD_PREFIX):
-                if not binding or reentered_binding or other_provider_intervened:
-                    fb_history, fb_ref = acp_context.fallback_t3_thread_history(
-                        thread, message, acp_mod=sys.modules[__name__],
-                    )
-                    if fb_history:
-                        history = fb_history
-                        handoff_ref = fb_ref
-                    elif binding and (reentered_binding or other_provider_intervened):
-                        switch_back_ref = acp_context.build_t3_thread_ref(
-                            thread, acp_mod=sys.modules[__name__],
+            effective_steer = bool(steer_mode and binding)
+            if effective_steer:
+                items, history = [], []
+                handoff_ref = None
+                switch_back_ref = None
+            else:
+                items, history = handoff_history(context, context_session)
+                handoff_ref = _handoff_source_thread(context, context_session) if history else None
+                switch_back_ref = None
+                reentered_binding = False
+                if binding and session and not BINDING_ID.fullmatch(session):
+                    with server.read_journal() as db:
+                        if db is not None:
+                            try:
+                                prev_acp_sid = server.binding(db, binding).get("acp_session_id")
+                                if prev_acp_sid and prev_acp_sid != session:
+                                    reentered_binding = True
+                            except ValueError:
+                                pass
+                other_provider_intervened = bool(
+                    binding
+                    and thread
+                    and not thread.startswith(THREAD_PREFIX)
+                    and not remote_mode()
+                    and t3_adapter.has_intervening_other_provider_run(t3_userdata(), thread)
+                )
+                if not history and thread and not thread.startswith(THREAD_PREFIX):
+                    if not binding or reentered_binding or other_provider_intervened:
+                        fb_history, fb_ref = acp_context.fallback_t3_thread_history(
+                            thread, message, acp_mod=sys.modules[__name__],
                         )
+                        if fb_history:
+                            history = fb_history
+                            handoff_ref = fb_ref
+                        elif binding and (reentered_binding or other_provider_intervened):
+                            switch_back_ref = acp_context.build_t3_thread_ref(
+                                thread, acp_mod=sys.modules[__name__],
+                            )
             files, references = prompt_attachments(parts, staging)
             message = t3_saved_attachments(message, files)
             with self.state_lock:
@@ -2681,14 +2925,15 @@ class Agent(acp_sync.SyncMixin):
             is_followup = bool(binding)
             message = bridge_prompt(
                 message, files, references, history, cwd, staging,
-                compact=is_followup, handoff_thread=handoff_ref, switch_back_thread=switch_back_ref,
+                compact=is_followup, steer=effective_steer,
+                handoff_thread=handoff_ref, switch_back_thread=switch_back_ref,
             )
-            # 本机工具引导：默认走原生 terminal / task MCP；首轮完整提示，续轮 1 行提醒
+            # 本机工具引导：默认走原生 terminal / task MCP；首轮完整提示，续轮紧凑提醒，steer 零冗余注入
             tools_cwd = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
             preamble = ""
-            if local_tools is not None and cwd:
+            if policy_shim is not None and cwd and not effective_steer:
                 try:
-                    preamble = local_tools.preamble(tools_cwd, compact=is_followup)
+                    preamble = policy_shim.preamble(tools_cwd, compact=is_followup)
                 except Exception:  # noqa: BLE001 - 引导失败不该拖垮这一轮
                     preamble = ""
             if preamble:
@@ -2730,7 +2975,9 @@ class Agent(acp_sync.SyncMixin):
             tool = {"toolCallId": task_id}
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": _with_goal_badge("Waiting for the Gemini Desktop window"), "status": "pending"})
-            if binding and not self.preflight_reconcile(session, binding, tool, prior_turn_deadline, cancelled):
+            if binding and not self.preflight_reconcile(
+                session, binding, tool, prior_turn_deadline, cancelled, skip_unsynced_replay=effective_steer
+            ):
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
                                       "title": _with_goal_badge("Gemini submission cancelled")})
                 return ("cancelled", binding, None)
@@ -3231,7 +3478,7 @@ class Agent(acp_sync.SyncMixin):
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
             ran_tool_loop = False
             candidate_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply") or "")
-            if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=local_tools):
+            if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=None):
                 self._mark_internal_tool_turn_delivered(task_id)
                 follow_id = "acp-" + uuid.uuid4().hex
                 follow_message = (
@@ -3401,11 +3648,22 @@ class Agent(acp_sync.SyncMixin):
             return
         if method == "session/cancel":
             settled = None
+            had_active = False
             with self.state_lock:
                 active = self.active.get(session)
                 task_id = self.active_task_ids.get(session)
+                had_active = bool(active or task_id)
                 if active:
                     active[0].set()
+                self.pending_steers.pop(session, None)
+                if had_active and session:
+                    self._recent_cancelled[session] = {
+                        "cancelled_at": time.monotonic(),
+                        "finished_at": None,
+                        "task_id": task_id,
+                        "had_active": True,
+                        "binding": None,
+                    }
                 should_stop = (
                     task_id is not None
                     and task_id not in self.stop_workers
@@ -3422,6 +3680,15 @@ class Agent(acp_sync.SyncMixin):
                     daemon=True,
                 ).start()
             return
+        if method == "_session/steer":
+            msg_text = params.get("message")
+            if not isinstance(session, str) or not session or not isinstance(msg_text, str) or not msg_text.strip():
+                reject("Invalid params: _session/steer requires sessionId and non-empty message")
+                return
+            steer_res = self._enqueue_steer(session, msg_text)
+            if "id" in request:
+                self.result(request_id, steer_res)
+            return
         if "id" not in request:
             return
         if method == "initialize":
@@ -3430,7 +3697,8 @@ class Agent(acp_sync.SyncMixin):
             self.result(request_id, {"protocolVersion": 1,
                                     "agentInfo": {"name": "gemini-desktop-bridge", "title": "Gemini Desktop", "version": "1.0.0"},
                                     "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}},
-                                                          "promptCapabilities": {"embeddedContext": True}}})
+                                                          "promptCapabilities": {"embeddedContext": True},
+                                                          "_meta": {"extensionMethods": ["_session/steer"], "activeSteering": True}}})
         elif method == "session/list":
             def work():
                 sessions = [
@@ -3484,6 +3752,9 @@ class Agent(acp_sync.SyncMixin):
             self._run_request(request_id, work, async_dispatch=async_dispatch)
         elif method == "session/prompt":
             parts = params["prompt"]
+            live_steer_txt = None
+            raw_meta = params.get("_meta")
+            steer_hint = bool(isinstance(raw_meta, dict) and raw_meta.get("steer"))
             with self.state_lock:
                 self.closing.discard(session)
                 if isinstance(params.get("cwd"), str) and params["cwd"]:
@@ -3493,31 +3764,23 @@ class Agent(acp_sync.SyncMixin):
                 prompt_t3_override = t3_override or self.t3_mcp_overrides.get(session)
                 previous = self.active.get(session)
                 busy = previous is not None and not previous[0].is_set()
-                cancelled = threading.Event()
-                finished = threading.Event()
-                if not busy:
+                if busy:
+                    live_steer_txt = self._extract_live_steer_text(parts)
+                else:
+                    cancelled = threading.Event()
+                    finished = threading.Event()
                     self.active[session] = (cancelled, finished)
             if busy:
-                self.error(request_id, "This task already has a prompt in progress.")
+                if live_steer_txt is not None:
+                    self._enqueue_steer(session, live_steer_txt)
+                    self.result(request_id, {"stopReason": "end_turn"})
+                else:
+                    self.error(request_id, "This task already has a prompt in progress.", -32000)
             else:
-                def run_prompt():
-                    save_t3_acp_mcp_context(override=prompt_t3_override)
-                    try:
-                        if previous:
-                            previous[1].wait()
-                        self.prompt(request_id, session, parts, cancelled)
-                    finally:
-                        with self.state_lock:
-                            if self.active.get(session) == (cancelled, finished):
-                                self.active.pop(session)
-                            if session in self.closing:
-                                self.closing.discard(session)
-                                self.selections.pop(session, None)
-                                self.working_directories.pop(session, None)
-                                self.t3_mcp_overrides.pop(session, None)
-                            finished.set()
-
-                threading.Thread(target=run_prompt, daemon=True).start()
+                self._start_prompt_worker(
+                    session, request_id, parts, prompt_t3_override, previous, cancelled, finished,
+                    steer_hint=steer_hint,
+                )
         elif method == "session/set_config_option":
             def work():
                 models = task_models()
@@ -3822,6 +4085,7 @@ def run():
     while True:
         line = reader.readline()
         if not line:
+            agent.detach_owned_tasks()
             break
         if (
             _hot_reload_changed(watch_paths, watch_baseline)

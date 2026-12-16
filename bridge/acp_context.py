@@ -54,14 +54,23 @@ def split_handoff(message, session):
     return "", message
 
 
+_EXTERNAL_T3_PREFIX_RE = re.compile(
+    r'^\[T3 Code: (?:this message came through T3 Code\'s tools, not from the user typing in this chat'
+    r'|the agent in T3 thread "[^"\n]+" sent this message, not the user)\.\]\n\n'
+)
+
+
+def is_external_t3_sender(message, session=None) -> bool:
+    """Return True if the prompt originated from another T3 thread/tool rather than direct human input."""
+    _, body = split_handoff(unwrap_t3_prompt(message), session)
+    body = unwrap_t3_prompt(body)
+    return bool(_EXTERNAL_T3_PREFIX_RE.match(body))
+
+
 def user_prompt(message, session=None):
     _, message = split_handoff(unwrap_t3_prompt(message), session)
     message = unwrap_t3_prompt(message)
-    return re.sub(
-        r'^\[T3 Code: (?:this message came through T3 Code\'s tools, not from the user typing in this chat'
-        r'|the agent in T3 thread "[^"\n]+" sent this message, not the user)\.\]\n\n',
-        "", message, count=1,
-    )
+    return _EXTERNAL_T3_PREFIX_RE.sub("", message, count=1)
 
 
 def _is_own_provider_thread(provider_thread, session, threads, has_prior_turns):
@@ -415,14 +424,27 @@ def build_t3_thread_ref(thread_id, *, acp_mod):
     return ref
 
 
-def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, handoff_thread=None, switch_back_thread=None, acp_mod):
+def bridge_prompt(message, files, references, history, cwd, staging, *, compact=False, steer=False, handoff_thread=None, switch_back_thread=None, acp_mod):
     if len(files) > server.FILES["maxItems"]:
         raise ValueError("An ACP prompt cannot contain more than 10 attachments.")
     if not message.strip() and not files and not references:
         raise ValueError("Gemini Desktop ACP requires a text or attachment prompt.")
     if "\0" in message or len(message) > server.MAX_MESSAGE_CHARS:
         raise ValueError(f"Gemini request exceeds {server.MAX_MESSAGE_CHARS} characters or contains NUL.")
-    if compact and not files:
+    if steer and not files and not references and not history:
+        message = acp_mod.expand_t3_thread_references(
+            message,
+            reserved_chars=1,
+            local_terminal=not acp_mod.remote_mode(),
+        )
+        if not message.strip():
+            message = "Use the provided resources as context."
+        if len(message) > server.MAX_MESSAGE_CHARS:
+            raise ValueError("The steer prompt exceeds the Gemini prompt limit.")
+        return message
+    if steer:
+        prefix = server.bridge_file_prefix(files) if files else ""
+    elif compact and not files:
         if cwd:
             location = "T3 client only" if acp_mod.remote_mode() else "Gemini host"
             prefix = f"{server.BRIDGE_FILE_HEADER_COMPACT.rstrip()} | cwd ({location}): {json.dumps(cwd, ensure_ascii=False)}\n"
