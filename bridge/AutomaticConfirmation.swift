@@ -41,6 +41,11 @@ struct ConfirmationRules {
         "选择“始终允许”，即可让 Gemini 对此应用执行操作，而无需再次询问。",
         "Select “Always allow” to let Gemini take action on this app without asking again.",
     ]
+    private static let sensitiveCardExclusionTerms = [
+        "Google 钱包", "Google Wallet", "选购商品", "帮你选购",
+        "confirm purchase", "确认最终购买", "自动购买",
+        "年龄验证", "Age verification",
+    ]
 
     var allow = Self.defaultAllow
     var proceed = "继续，键盘快捷键为 Command Return"
@@ -184,13 +189,19 @@ struct ConfirmationRules {
             || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.proceedLabels, requireShortcut: false))
     }
 
-    func isWhitelistedFullAccessSheet(texts: [String]) -> Bool {
+    func isWhitelistedFullAccessSheet(titleAndButtonTexts: [String], allTexts: [String]) -> Bool {
         let forbidden = ["退出", "Quit", "删除", "Delete", "重置", "Reset", "注销", "Log out", "切换账号", "Switch account", "密码", "Password"]
-        for raw in texts {
+        for raw in titleAndButtonTexts {
             if forbidden.contains(where: { raw.localizedCaseInsensitiveContains($0) }) { return false }
         }
-        return texts.contains { raw in
+        return allTexts.contains { raw in
             Self.fullAccessSheetMarkers.contains { raw.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    func hasSensitiveCardExclusion(texts: [String]) -> Bool {
+        texts.contains { raw in
+            Self.sensitiveCardExclusionTerms.contains { raw.localizedCaseInsensitiveContains($0) }
         }
     }
 
@@ -908,7 +919,7 @@ final class AutomaticConfirmation {
                 guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXChildren"] as CFArray, [], &raw) == .success,
                       let fields = raw as? [Any], fields.count == 2, let role = fields[0] as? String,
                       let children = fields[1] as? [AXUIElement], !children.isEmpty else { continue }
-                if role == "AXSheet" { hasSheet = true }
+                if role == "AXSheet" || role == "AXDialog" { hasSheet = true }
                 guard ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXTable", "AXList", "AXUnknown"].contains(role) else { continue }
                 if inScroll, ["AXGroup", "AXTable", "AXList"].contains(role) {
                     let rows = extractRecentRows(from: children, limit: 6) { label($0, "AXRole") }
@@ -935,7 +946,8 @@ final class AutomaticConfirmation {
         return false
     }
 
-    private func confirmWhitelistedSheet(in window: AXUIElement, session: String) -> Bool {
+    private func confirmWhitelistedSheet(in window: AXUIElement, outline: AXUIElement, session: String,
+                                         expectedTitle: String = "") -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         guard let children = attr(window, "AXChildren") as? [AXUIElement] else { return false }
         let sheets = children.filter {
@@ -946,7 +958,8 @@ final class AutomaticConfirmation {
         let attrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXEnabled", "AXChildren"] as CFArray
         for sheet in sheets {
             let deadline = ProcessInfo.processInfo.systemUptime + 0.35
-            var texts: [String] = []
+            var titleAndButtonTexts: [String] = []
+            var allTexts: [String] = []
             var buttons: [(element: AXUIElement, action: String, priority: Int)] = []
             var bfs: [(AXUIElement, Int)] = [(sheet, 0)]
             var idx = 0
@@ -964,10 +977,18 @@ final class AutomaticConfirmation {
                 let desc = fields[3] as? String ?? ""
                 let val = fields[4] as? String ?? ""
                 let enabled = fields[5] as? Bool
-                if role == "AXStaticText" || role == "AXHeading" {
-                    for t in [title, desc, val] where !t.isEmpty { texts.append(t) }
+                if role == "AXHeading" {
+                    for t in [title, desc, val] where !t.isEmpty {
+                        titleAndButtonTexts.append(t)
+                        allTexts.append(t)
+                    }
+                } else if role == "AXStaticText" {
+                    for t in [title, desc, val] where !t.isEmpty { allTexts.append(t) }
                 } else if role == "AXButton" {
-                    for t in [title, desc] where !t.isEmpty { texts.append(t) }
+                    for t in [title, desc] where !t.isEmpty {
+                        titleAndButtonTexts.append(t)
+                        allTexts.append(t)
+                    }
                     if let act = rules.action(title: title, description: desc, identifier: id, enabled: enabled) {
                         buttons.append((node, act, ConfirmationRules.actionPriority(act)))
                     } else if rules.isPlainAllowCandidate(title: title, description: desc, identifier: id, enabled: enabled) {
@@ -980,10 +1001,12 @@ final class AutomaticConfirmation {
                     for child in kids.prefix(30) { bfs.append((child, depth + 1)) }
                 }
             }
-            guard rules.isWhitelistedFullAccessSheet(texts: texts),
+            guard rules.isWhitelistedFullAccessSheet(titleAndButtonTexts: titleAndButtonTexts, allTexts: allTexts),
                   let best = buttons.max(by: { $0.priority < $1.priority }) else { continue }
             let key = "\(session)|sheet:\(best.action)"
-            guard now - (lastPress[key] ?? -.infinity) >= 1.5, !interrupted() else { continue }
+            guard now - (lastPress[key] ?? -.infinity) >= 1.5,
+                  windowMatchesTarget(window, outline: outline, session: session, expectedTitle: expectedTitle),
+                  !interrupted() else { continue }
             lastPress[key] = now
             AXUIElementSetMessagingTimeout(best.element, usesNativeLauncher ? 4.0 : 2.5)
             let outcome = AXUIElementPerformAction(best.element, "AXPress" as CFString)
@@ -1014,7 +1037,7 @@ final class AutomaticConfirmation {
         let boundedBudget: TimeInterval = usesNativeLauncher ? 0.70 : 0.35
         let found = recentMessageRows(in: window, until: uptime + rowBudget)
         if found.hasSheet {
-            return confirmWhitelistedSheet(in: window, session: session)
+            return confirmWhitelistedSheet(in: window, outline: outline, session: session, expectedTitle: expectedTitle)
         }
         if !found.rows.isEmpty {
             var recent = Scan(session: session, pending: found.rows.map { ($0, false) })
@@ -1199,10 +1222,9 @@ final class AutomaticConfirmation {
     private func scanCardForPreferredConfirmation(
         anchor: AXUIElement,
         session: String,
-        attrs: CFArray,
         skipRoles: Set<String>,
         now: TimeInterval
-    ) -> (best: (element: AXUIElement, action: String, priority: Int)?, siblingButtons: [String], hasDenySibling: Bool, splitDropdown: AXUIElement?) {
+    ) -> (best: (element: AXUIElement, action: String, priority: Int)?, siblingButtons: [String], hasDenySibling: Bool, splitDropdown: AXUIElement?, hasSensitiveExclusion: Bool) {
         var searchRoot: AXUIElement?
         var cursor: AXUIElement = anchor
         let stopContainerRoles: Set<String> = [
@@ -1220,7 +1242,9 @@ final class AutomaticConfirmation {
         var best: (element: AXUIElement, action: String, priority: Int)?
         var hasDenySibling = false
         var splitDropdown: AXUIElement?
-        guard let rootNode = searchRoot else { return (nil, siblingButtons, false, nil) }
+        var hasSensitiveExclusion = false
+        guard let rootNode = searchRoot else { return (nil, siblingButtons, false, nil, false) }
+        let cardAttrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXEnabled", "AXChildren", "AXValue"] as CFArray
         let cardDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 1.2 : 0.45)
         var bfs: [(AXUIElement, Int)] = [(rootNode, 0)]
         var bfsIdx = 0
@@ -1233,14 +1257,22 @@ final class AutomaticConfirmation {
             visitedCard += 1
             if CFEqual(node, anchor) { continue }
             var sibRaw: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &sibRaw) == .success,
-                  let sibFields = sibRaw as? [Any], sibFields.count == 6,
+            guard AXUIElementCopyMultipleAttributeValues(node, cardAttrs, [], &sibRaw) == .success,
+                  let sibFields = sibRaw as? [Any], sibFields.count == 7,
                   let sibRole = sibFields[0] as? String else { continue }
-            if sibRole == "AXButton" || sibRole == "AXMenuButton" || sibRole == "AXPopUpButton" {
+            let sibTitle = sibFields[2] as? String ?? ""
+            let sibDesc = sibFields[3] as? String ?? ""
+            let sibVal = sibFields[6] as? String ?? ""
+            if sibRole == "AXStaticText" || sibRole == "AXHeading" {
+                if !hasSensitiveExclusion && rules.hasSensitiveCardExclusion(texts: [sibTitle, sibDesc, sibVal]) {
+                    hasSensitiveExclusion = true
+                }
+            } else if sibRole == "AXButton" || sibRole == "AXMenuButton" || sibRole == "AXPopUpButton" {
                 let sibID = sibFields[1] as? String ?? ""
-                let sibTitle = sibFields[2] as? String ?? ""
-                let sibDesc = sibFields[3] as? String ?? ""
                 let sibEnabled = sibFields[4] as? Bool
+                if !hasSensitiveExclusion && rules.hasSensitiveCardExclusion(texts: [sibTitle, sibDesc]) {
+                    hasSensitiveExclusion = true
+                }
                 if siblingButtons.count < 8 {
                     let summary = "\(sibRole)(id=\(sibID),t=\(sibTitle),d=\(sibDesc))"
                     siblingButtons.append(summary)
@@ -1257,9 +1289,6 @@ final class AutomaticConfirmation {
                     let sibKey = "\(session)|\(sibAction)"
                     if now - (lastPress[sibKey] ?? -.infinity) < 0.6 { continue }
                     let sibPriority = ConfirmationRules.actionPriority(sibAction)
-                    if sibPriority >= 4 {
-                        return ((node, sibAction, sibPriority), siblingButtons, hasDenySibling, splitDropdown)
-                    }
                     if best == nil || sibPriority > best!.priority {
                         best = (node, sibAction, sibPriority)
                     }
@@ -1271,7 +1300,7 @@ final class AutomaticConfirmation {
                 }
             }
         }
-        return (best, siblingButtons, hasDenySibling, splitDropdown)
+        return (best, siblingButtons, hasDenySibling, splitDropdown, hasSensitiveExclusion)
     }
 
     private func pressPreferredFromSplitDropdown(
@@ -1282,6 +1311,9 @@ final class AutomaticConfirmation {
         expectedTitle: String
     ) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
+        if lastSplitDropdownAttempt.count > 64 {
+            lastSplitDropdownAttempt = lastSplitDropdownAttempt.filter { now - $0.value < 300 }
+        }
         guard now - (lastSplitDropdownAttempt[session] ?? -.infinity) >= 4.0, !interrupted() else {
             return false
         }
@@ -1294,11 +1326,13 @@ final class AutomaticConfirmation {
         if openOutcome == .actionUnsupported || openOutcome == .attributeUnsupported {
             openOutcome = AXUIElementPerformAction(dropdown, "AXShowMenu" as CFString)
         }
-        guard openOutcome == .success || openOutcome == .attributeUnsupported else {
+        guard openOutcome == .success || openOutcome == .attributeUnsupported || openOutcome == .cannotComplete else {
             return false
         }
         let menuAttrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXEnabled", "AXChildren"] as CFArray
+        let skipMenuSubtrees: Set<String> = ["AXOutline", "AXTable", "AXList", "AXWebArea", "AXToolbar", "AXMenuBar", "AXRow"]
         let searchDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 0.65 : 0.45)
+        var discoveredMenus: [AXUIElement] = []
         while ProcessInfo.processInfo.systemUptime < searchDeadline && !interrupted() {
             Thread.sleep(forTimeInterval: 0.06)
             var roots: [AXUIElement] = [dropdown, window]
@@ -1317,7 +1351,7 @@ final class AutomaticConfirmation {
             var bfs: [(AXUIElement, Int, Bool)] = roots.map { ($0, 0, false) }
             var idx = 0
             var visited = 0
-            while idx < bfs.count && visited < 160 && ProcessInfo.processInfo.systemUptime < searchDeadline && !interrupted() {
+            while idx < bfs.count && visited < 180 && ProcessInfo.processInfo.systemUptime < searchDeadline && !interrupted() {
                 let (node, depth, inMenu) = bfs[idx]
                 idx += 1
                 visited += 1
@@ -1325,7 +1359,13 @@ final class AutomaticConfirmation {
                 guard AXUIElementCopyMultipleAttributeValues(node, menuAttrs, [], &raw) == .success,
                       let fields = raw as? [Any], fields.count == 6,
                       let role = fields[0] as? String else { continue }
-                let nowInMenu = inMenu || role == "AXMenu" || role == "AXPopover"
+                if !inMenu && skipMenuSubtrees.contains(role) { continue }
+                let isMenuContainer = role == "AXMenu" || role == "AXPopover"
+                if isMenuContainer && discoveredMenus.count < 4
+                    && !discoveredMenus.contains(where: { CFEqual($0, node) }) {
+                    discoveredMenus.append(node)
+                }
+                let nowInMenu = inMenu || isMenuContainer
                 if nowInMenu && (role == "AXMenuItem" || role == "AXButton") {
                     let id = fields[1] as? String ?? ""
                     let title = fields[2] as? String ?? ""
@@ -1340,13 +1380,11 @@ final class AutomaticConfirmation {
                     }
                 }
                 if depth < 5, let kids = fields[5] as? [AXUIElement], !kids.isEmpty {
-                    let shouldDescend = nowInMenu || role == "AXWindow" || role == "AXButton" || role == "AXMenuButton" || role == "AXPopUpButton"
+                    let allowGroupDescent = depth < 3 && (role == "AXGroup" || role == "AXScrollArea" || role == "AXSplitGroup")
+                    let shouldDescend = nowInMenu || role == "AXWindow" || role == "AXButton" || role == "AXMenuButton" || role == "AXPopUpButton" || allowGroupDescent
                     if shouldDescend {
                         for child in kids.prefix(25) {
-                            let childRole = nowInMenu ? "" : label(child, "AXRole")
-                            if nowInMenu || childRole == "AXMenu" || childRole == "AXPopover" {
-                                bfs.append((child, depth + 1, nowInMenu || childRole == "AXMenu" || childRole == "AXPopover"))
-                            }
+                            bfs.append((child, depth + 1, nowInMenu))
                         }
                     }
                 }
@@ -1365,6 +1403,18 @@ final class AutomaticConfirmation {
                 log("Allow \(chosen.action) \(session) via=split_dropdown AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
                 return true
             }
+        }
+        // Best-effort dismissal so a newly opened NSMenu/AXPopover never stays stuck open blocking AX IPC.
+        for menu in discoveredMenus {
+            AXUIElementSetMessagingTimeout(menu, 1.0)
+            _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
+        }
+        if discoveredMenus.isEmpty {
+            AXUIElementSetMessagingTimeout(dropdown, 1.0)
+            _ = AXUIElementPerformAction(dropdown, "AXCancel" as CFString)
+        }
+        if openOutcome == .cannotComplete {
+            recordAXTimeout(reason: "AXPress_split_open=-25204")
         }
         return false
     }
@@ -1415,7 +1465,7 @@ final class AutomaticConfirmation {
                     // For "允许在此对话中使用" (priority 3) or "允许" (priority 2), first check the enclosing card
                     // for a higher-priority option ("始终允许"=4 > "允许在此对话中使用"=3 > "允许"=2).
                     let cardScan = scanCardForPreferredConfirmation(
-                        anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
+                        anchor: item, session: scan.session, skipRoles: skipRoles, now: now
                     )
                     if let preferred = cardScan.best, preferred.priority >= 4 {
                         return performConfirmationPress(element: preferred.element, action: preferred.action,
@@ -1437,7 +1487,7 @@ final class AutomaticConfirmation {
                     // "始终允许" (4), "允许在此对话中使用" (3), or "允许" (2) within the enclosing card,
                     // or expand a split-button dropdown ("更多授权选项") to select P4/P3.
                     let cardScan = scanCardForPreferredConfirmation(
-                        anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
+                        anchor: item, session: scan.session, skipRoles: skipRoles, now: now
                     )
                     if let preferred = cardScan.best {
                         if preferred.priority >= 4 {
@@ -1465,7 +1515,7 @@ final class AutomaticConfirmation {
                     let key = "\(scan.session)|允许"
                     if now - (lastPress[key] ?? -.infinity) >= 0.6 {
                         let cardScan = scanCardForPreferredConfirmation(
-                            anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
+                            anchor: item, session: scan.session, skipRoles: skipRoles, now: now
                         )
                         if let preferred = cardScan.best, preferred.priority >= 4 {
                             return performConfirmationPress(element: preferred.element, action: preferred.action,
@@ -1487,12 +1537,16 @@ final class AutomaticConfirmation {
                 } else if rules.isPlainContinueCandidate(title: title, description: description,
                                                          identifier: identifier, enabled: enabled) {
                     // Plain "继续"/"Continue"/"Resume" button without shortcut suffix or explicit AXIdentifier:
-                    // accept only when the enclosing card also contains a paired Deny/Cancel/Not-now button.
+                    // accept only when the enclosing card also contains a paired Deny/Cancel/Not-now button
+                    // and does NOT contain payment/wallet/shopping/age-verification consent terms.
                     let key = "\(scan.session)|继续"
                     if now - (lastPress[key] ?? -.infinity) >= 0.6 {
                         let cardScan = scanCardForPreferredConfirmation(
-                            anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
+                            anchor: item, session: scan.session, skipRoles: skipRoles, now: now
                         )
+                        if cardScan.hasSensitiveExclusion {
+                            continue
+                        }
                         if let preferred = cardScan.best, preferred.priority >= 4 {
                             return performConfirmationPress(element: preferred.element, action: preferred.action,
                                                             session: scan.session, window: window, outline: outline,

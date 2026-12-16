@@ -626,26 +626,46 @@ do {
     precondition(r.isDenyCardButton(title: "Not now", description: "", identifier: "consent_not_now"))
     precondition(r.isDenyCardButton(title: "拒绝", description: "", identifier: ""))
 
-    // Fix D: Whitelisted Full Access disclaimer sheets vs dangerous sheets
-    precondition(r.isWhitelistedFullAccessSheet(texts: [
-        "要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？",
-        "继续", "取消",
-    ]))
-    precondition(r.isWhitelistedFullAccessSheet(texts: [
-        "Allow Gemini to use network access for this chat?",
-        "Allow", "Cancel",
-    ]))
-    precondition(r.isWhitelistedFullAccessSheet(texts: [
-        "选择“始终允许”，即可让 Gemini 对此应用执行操作，而无需再次询问。",
-        "允许",
-    ]))
-    precondition(!r.isWhitelistedFullAccessSheet(texts: [
-        "要退出 Gemini 吗？", "退出", "取消",
-    ]))
-    precondition(!r.isWhitelistedFullAccessSheet(texts: [
-        "确定要删除此技能吗？此操作无法撤销。", "删除", "取消",
-    ]))
-    precondition(!r.isWhitelistedFullAccessSheet(texts: [
-        "要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？", "删除",
-    ]))
+    // Fix D: Whitelisted Full Access disclaimer sheets vs dangerous sheets (including real body text with "删除"/"delete")
+    precondition(r.isWhitelistedFullAccessSheet(
+        titleAndButtonTexts: ["要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？", "继续", "取消"],
+        allTexts: [
+            "要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？",
+            "启用此设置后，Gemini 将能够在 Mac 上的任何位置读取、创建、修改、移动和删除文件，而无需在每次更改时都征求你的许可。",
+            "继续", "取消",
+        ]
+    ))
+    precondition(r.isWhitelistedFullAccessSheet(
+        titleAndButtonTexts: ["Let Gemini use all files and folders on this Mac?", "Continue", "Cancel"],
+        allTexts: [
+            "Let Gemini use all files and folders on this Mac?",
+            "Gemini will be able to read, create, modify, move, and delete files anywhere on your Mac.",
+            "Continue", "Cancel",
+        ]
+    ))
+    precondition(r.isWhitelistedFullAccessSheet(
+        titleAndButtonTexts: ["Allow Gemini to use network access for this chat?", "Allow", "Cancel"],
+        allTexts: ["Allow Gemini to use network access for this chat?", "Allow", "Cancel"]
+    ))
+    precondition(r.isWhitelistedFullAccessSheet(
+        titleAndButtonTexts: ["允许"],
+        allTexts: ["选择“始终允许”，即可让 Gemini 对此应用执行操作，而无需再次询问。", "允许"]
+    ))
+    precondition(!r.isWhitelistedFullAccessSheet(
+        titleAndButtonTexts: ["要退出 Gemini 吗？", "退出", "取消"],
+        allTexts: ["要退出 Gemini 吗？", "退出", "取消"]
+    ))
+    precondition(!r.isWhitelistedFullAccessSheet(
+        titleAndButtonTexts: ["确定要删除此技能吗？此操作无法撤销。", "删除", "取消"],
+        allTexts: ["确定要删除此技能吗？此操作无法撤销。", "删除", "取消"]
+    ))
+    precondition(!r.isWhitelistedFullAccessSheet(
+        titleAndButtonTexts: ["要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？", "删除"],
+        allTexts: ["要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？", "删除"]
+    ))
+
+    // Sensitive payment/wallet/shopping card exclusion for plain Continue cards
+    precondition(r.hasSensitiveCardExclusion(texts: ["让 Gemini 帮你选购商品", "Gemini 会使用 Google 钱包中保存的信息"]))
+    precondition(r.hasSensitiveCardExclusion(texts: ["Confirm purchase with Google Wallet"]))
+    precondition(!r.hasSensitiveCardExclusion(texts: ["要让 Gemini 执行此操作来完成任务吗？", "继续", "取消"]))
 }
