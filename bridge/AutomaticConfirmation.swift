@@ -19,6 +19,7 @@ struct ConfirmationRules {
     ]
     private static let allowForChatLabels = ["Allow for this chat", "Allow in this chat", "允许在此对话中使用", "允許在此對話中使用"]
     private static let allowOnceLabels = ["Allow once", "Allow Once", "允许一次", "允許一次"]
+    private static let denyCardLabels = ["不允许", "不允許", "Don't Allow", "Don’t Allow", "Deny"]
 
     var allow = Self.defaultAllow
     var proceed = "继续，键盘快捷键为 Command Return"
@@ -112,6 +113,40 @@ struct ConfirmationRules {
             || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowOnceLabels))
     }
 
+    func isPlainAllowCandidate(title: String, description: String, identifier: String, enabled: Bool?) -> Bool {
+        guard allow == Self.defaultAllow, enabled == true else { return false }
+        let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let denied = ["拒绝", "拒絕", "不允许", "不允許", "取消", "删除", "安装", "Don't Allow", "Don’t Allow",
+                      "Deny", "Cancel", "Delete", "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
+        let isDenied = denied.contains { name.localizedCaseInsensitiveContains($0) || detail.localizedCaseInsensitiveContains($0) }
+        guard !isDenied else { return false }
+        return Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowLabels, requireShortcut: false)
+            || (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowLabels, requireShortcut: false))
+    }
+
+    func isDenyCardButton(title: String, description: String, identifier: String) -> Bool {
+        let lowerID = identifier.lowercased()
+        let idAllowed = lowerID.isEmpty ||
+            lowerID.contains("deny") ||
+            lowerID.contains("cancel") ||
+            lowerID.contains("decline") ||
+            lowerID.contains("confirm") ||
+            lowerID.contains("permission") ||
+            lowerID.hasPrefix("tab_stop_")
+        guard idAllowed else { return false }
+        let candidates = [title, description].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        for text in candidates where !text.isEmpty {
+            for label in Self.denyCardLabels {
+                let lowerLabel = label.lowercased()
+                if text == lowerLabel || text.hasPrefix(lowerLabel + "，") || text.hasPrefix(lowerLabel + ",") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     func action(title: String, description: String, identifier: String, enabled: Bool?) -> String? {
         guard enabled != false else { return nil }
         let name = (title.isEmpty ? description : title).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -129,18 +164,24 @@ struct ConfirmationRules {
            (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowForChatLabels)) {
             return "允许在此对话中使用"
         }
-        let standardAllow = allow == Self.defaultAllow && enabled == true &&
-            Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowLabels, requireShortcut: true)
-        if (name.contains(allow) || standardAllow), !isDenied {
+        // Gemini 1.156+ removed the "，键盘快捷键为 Command Return" accessibility suffix on permission buttons.
+        // Require the shortcut suffix only when AXIdentifier is empty; explicit confirmation IDs (e.g. tab_stop_允许)
+        // can match plain "允许" / "Allow" directly.
+        let requireAllowShortcut = identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let standardAllow = allow == Self.defaultAllow && enabled == true && (
+            Self.matchesLabeledButton(name: name, identifier: identifier, labels: Self.allowLabels, requireShortcut: requireAllowShortcut) ||
+            (!detail.isEmpty && Self.matchesLabeledButton(name: detail, identifier: identifier, labels: Self.allowLabels, requireShortcut: requireAllowShortcut))
+        )
+        if (name.contains(allow) || detail.contains(allow) || standardAllow), !isDenied {
             return "允许"
         }
         let proceedDenied = denied.contains { detail.localizedCaseInsensitiveContains($0) } || isDenied
         guard enabled == true, !proceedDenied else { return nil }
         if proceed == "继续" + Self.allowShortcut {
             if Self.matchesLabeledButton(name: detail.isEmpty ? name : detail, identifier: identifier,
-                                         labels: Self.proceedLabels, requireShortcut: true) ||
+                                         labels: Self.proceedLabels, requireShortcut: requireAllowShortcut) ||
                (!name.isEmpty && Self.matchesLabeledButton(name: name, identifier: identifier,
-                                                           labels: Self.proceedLabels, requireShortcut: true)) {
+                                                           labels: Self.proceedLabels, requireShortcut: requireAllowShortcut)) {
                 return "继续"
             }
             return nil
@@ -1022,7 +1063,7 @@ final class AutomaticConfirmation {
         attrs: CFArray,
         skipRoles: Set<String>,
         now: TimeInterval
-    ) -> (best: (element: AXUIElement, action: String, priority: Int)?, siblingButtons: [String]) {
+    ) -> (best: (element: AXUIElement, action: String, priority: Int)?, siblingButtons: [String], hasDenySibling: Bool) {
         var searchRoot: AXUIElement?
         var cursor: AXUIElement = anchor
         let stopContainerRoles: Set<String> = [
@@ -1038,7 +1079,8 @@ final class AutomaticConfirmation {
         }
         var siblingButtons: [String] = []
         var best: (element: AXUIElement, action: String, priority: Int)?
-        guard let rootNode = searchRoot else { return (nil, siblingButtons) }
+        var hasDenySibling = false
+        guard let rootNode = searchRoot else { return (nil, siblingButtons, false) }
         let cardDeadline = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 1.2 : 0.45)
         var bfs: [(AXUIElement, Int)] = [(rootNode, 0)]
         var bfsIdx = 0
@@ -1063,6 +1105,9 @@ final class AutomaticConfirmation {
                     let summary = "\(sibRole)(id=\(sibID),t=\(sibTitle),d=\(sibDesc))"
                     siblingButtons.append(summary)
                 }
+                if sibRole == "AXButton" && rules.isDenyCardButton(title: sibTitle, description: sibDesc, identifier: sibID) {
+                    hasDenySibling = true
+                }
                 if sibRole == "AXButton",
                    let sibAction = rules.action(title: sibTitle, description: sibDesc,
                                                 identifier: sibID, enabled: sibEnabled) {
@@ -1070,7 +1115,7 @@ final class AutomaticConfirmation {
                     if now - (lastPress[sibKey] ?? -.infinity) < 0.6 { continue }
                     let sibPriority = ConfirmationRules.actionPriority(sibAction)
                     if sibPriority >= 4 {
-                        return ((node, sibAction, sibPriority), siblingButtons)
+                        return ((node, sibAction, sibPriority), siblingButtons, hasDenySibling)
                     }
                     if best == nil || sibPriority > best!.priority {
                         best = (node, sibAction, sibPriority)
@@ -1083,7 +1128,7 @@ final class AutomaticConfirmation {
                 }
             }
         }
-        return (best, siblingButtons)
+        return (best, siblingButtons, hasDenySibling)
     }
 
     private func pressConfirmation(in scan: inout Scan, window: AXUIElement, outline: AXUIElement, until: TimeInterval,
@@ -1168,6 +1213,32 @@ final class AutomaticConfirmation {
                         lastSkipAllowOnceLog[scan.session] = now
                         let summary = cardScan.siblingButtons.isEmpty ? "none" : cardScan.siblingButtons.joined(separator: "; ")
                         log("Allow skipped_allow_once \(scan.session) buttons=\(summary)")
+                    }
+                } else if rules.isPlainAllowCandidate(title: title, description: description,
+                                                      identifier: identifier, enabled: enabled) {
+                    // Gemini 1.156+ plain "允许"/"Allow" button without shortcut suffix or explicit AXIdentifier:
+                    // accept only when the enclosing card also contains a paired Deny/"不允许" button.
+                    let key = "\(scan.session)|允许"
+                    if now - (lastPress[key] ?? -.infinity) >= 0.6 {
+                        let cardScan = scanCardForPreferredConfirmation(
+                            anchor: item, session: scan.session, attrs: attrs, skipRoles: skipRoles, now: now
+                        )
+                        if let preferred = cardScan.best, preferred.priority >= 4 {
+                            return performConfirmationPress(element: preferred.element, action: preferred.action,
+                                                            session: scan.session, window: window, outline: outline,
+                                                            expectedTitle: expectedTitle, checkSheet: checkSheet)
+                        }
+                        if let preferred = cardScan.best, preferred.priority > 2 {
+                            if bestCandidate == nil || preferred.priority > bestCandidate!.priority {
+                                bestCandidate = preferred
+                                scanUntil = max(scanUntil, now + (usesNativeLauncher ? 0.35 : 0.15))
+                            }
+                        } else if cardScan.hasDenySibling {
+                            if bestCandidate == nil || 2 > bestCandidate!.priority {
+                                bestCandidate = (item, "允许", 2)
+                                scanUntil = max(scanUntil, now + (usesNativeLauncher ? 0.35 : 0.15))
+                            }
+                        }
                     }
                 }
                 continue
