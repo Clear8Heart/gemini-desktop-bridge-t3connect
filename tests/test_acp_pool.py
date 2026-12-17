@@ -332,7 +332,8 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                 elicit_req = next(m for m in emitted if m.get("method") == "elicitation/create")
                 router.handle_request({"jsonrpc": "2.0", "id": elicit_req["id"], "result": {"action": "accept"}})
                 time.sleep(0.05)
-                self.assertEqual(workers_by_node["lamac"].behavior.get("elicitation_reply", {}).get("id"), elicit_req["id"])
+                self.assertEqual(elicit_req["id"], "pool_sreq:lamac:elicit-lamac-1")
+                self.assertEqual(workers_by_node["lamac"].behavior.get("elicitation_reply", {}).get("id"), "elicit-lamac-1")
                 router.shutdown()
 
     def test_router_failover_when_sticky_node_offline_and_strict_mode(self):
