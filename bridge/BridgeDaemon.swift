@@ -265,7 +265,7 @@ final class BridgeDaemon {
         lastActionIncomplete: Bool
     ) -> Bool {
         guard hasLastActive else { return false }
-        let baseElapsedMs = hostProfile.swiftBudgets.windowLeaseBaseMs
+        let baseElapsedMs = (usesNativeLauncher == hostProfile.usesNativeLauncher) ? hostProfile.swiftBudgets.windowLeaseBaseMs : (usesNativeLauncher ? 26_000 : 6_000)
         if consecutiveHits < 3 && consecutiveElapsedMs < baseElapsedMs {
             return true
         }
@@ -354,7 +354,7 @@ final class BridgeDaemon {
         usesNativeLauncher: Bool,
         configuredCooldown: TimeInterval
     ) -> TimeInterval {
-        let floor: TimeInterval = hostProfile.swiftBudgets.idleParkFloorS
+        let floor: TimeInterval = (usesNativeLauncher == hostProfile.usesNativeLauncher) ? hostProfile.swiftBudgets.idleParkFloorS : (usesNativeLauncher ? 300.0 : 180.0)
         return max(floor, configuredCooldown)
     }
 
@@ -397,7 +397,7 @@ final class BridgeDaemon {
         let isStreaming = (selectedStatus == .running) || walStreamingFresh
         if isStreaming {
             if zeroAXMonitoringHealthy {
-                let settleGrace: TimeInterval = hostProfile.swiftBudgets.idleParkSettleGraceS
+                let settleGrace: TimeInterval = (usesNativeLauncher == hostProfile.usesNativeLauncher) ? hostProfile.swiftBudgets.idleParkSettleGraceS : (usesNativeLauncher ? 25.0 : 8.0)
                 if secondsSinceLastActivity >= settleGrace && secondsSinceLastSubmit >= settleGrace {
                     return WindowParkDirective(
                         allowPark: true,
