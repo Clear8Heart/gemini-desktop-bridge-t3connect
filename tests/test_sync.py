@@ -1338,7 +1338,7 @@ class SyncRedesignTests(unittest.TestCase):
 
         def fake_read(*args, **kwargs):
             read_calls.append(kwargs)
-            if kwargs.get("allow_scroll_reveal"):
+            if len(read_calls) >= 2:
                 return full_snap
             return gap_snap
 
@@ -1352,7 +1352,8 @@ class SyncRedesignTests(unittest.TestCase):
         ):
             res = agent.sync(bid, threading.Event())
         self.assertEqual(res, "深读确认未落后自动补发成功")
-        self.assertTrue(any(c.get("allow_scroll_reveal") for c in read_calls))
+        self.assertGreaterEqual(len(read_calls), 2)
+        self.assertFalse(any(c.get("allow_scroll_reveal") for c in read_calls))
 
     def test_sync_busy_handoffs_to_background_watch(self):
         bid = self._seed_binding(conv_id="sidebar.conversation.c_busy_1", title="繁忙会话")

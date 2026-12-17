@@ -713,9 +713,16 @@ class SyncMixin:
                             ),
                             default=-1,
                         )
-                        all_stale_metadata_or_holes = bool(cur_live_messages) and all(
+                        tail_confirmed_unchanged = (
+                            not cur_is_gap
+                            and bool(cur_live_messages)
+                            and bool(messages)
+                            and acp_mod.server.message_identity(cur_live_messages[-1])
+                            == acp_mod.server.message_identity(messages[-1])
+                        )
+                        all_stale_metadata_or_holes = all(
                             (
-                                t.get("uuid") in synced_map
+                                (tail_confirmed_unchanged and t.get("uuid") in synced_map)
                                 or (max_synced_idx >= 0 and int(t.get("index", 0)) < max_synced_idx)
                             )
                             for t in missing_turns
@@ -743,35 +750,63 @@ class SyncMixin:
             and allow_scroll_reveal
             and not (cancelled and cancelled.is_set())
         ):
-            deep_live = None
+            # Non-scrolling native display fusion:
+            # 1) Prefer live WatchHub snapshot from BridgeDaemon (zero UI scrolling).
+            # 2) Fall back to a non-scrolling native tail read (copy-button + visible rows).
+            native_live = None
             try:
-                deep_live = acp_mod.server.read_conversation(
-                    session,
-                    follow_sidebar=True,
-                    select_bound=True,
-                    budget=40,
-                    wait_seconds=4,
-                    allow_scroll_reveal=True,
-                )
-            except TypeError:
+                with acp_mod.server.read_journal() as rdb:
+                    conv_snap = acp_mod.server.binding(rdb, session)
+                conv_id = conv_snap.get("conversation_id")
+                if conv_id and acp_mod.server.daemon_socket_path().exists():
+                    watch_snap = acp_mod.server.daemon_watch_snapshot(
+                        conv_id, since_version=0, long_poll_ms=250
+                    )
+                    if isinstance(watch_snap, dict) and watch_snap.get("status") == "ready":
+                        wp = watch_snap.get("payload")
+                        if isinstance(wp, dict) and wp.get("status") in {"ready", "running"} and isinstance(wp.get("messages"), list):
+                            native_live = {
+                                "status": wp.get("status"),
+                                "messages": acp_mod.server.visible_messages(wp),
+                            }
+            except Exception:  # noqa: BLE001
+                native_live = None
+            if isinstance(native_live, dict):
+                n_status, n_msgs, n_gap = SyncMixin._effective_live_state(native_live, live_messages or [])
+                if n_status in {"ready", "running", "task_failed"}:
+                    mode, payload, missing_count, matched_count = _evaluate_once(n_msgs, n_gap)
+                    if mode == "done":
+                        return payload
+            if mode == "chatstore" and missing_count > matched_count:
+                refreshed_live = None
                 try:
-                    deep_live = acp_mod.server.read_conversation(
+                    refreshed_live = acp_mod.server.read_conversation(
                         session,
                         follow_sidebar=True,
                         select_bound=True,
-                        budget=40,
+                        budget=acp_mod.server.BOUND_READ_SECONDS,
                         wait_seconds=4,
+                        allow_scroll_reveal=False,
                     )
+                except TypeError:
+                    try:
+                        refreshed_live = acp_mod.server.read_conversation(
+                            session,
+                            follow_sidebar=True,
+                            select_bound=True,
+                            budget=acp_mod.server.BOUND_READ_SECONDS,
+                            wait_seconds=4,
+                        )
+                    except Exception:  # noqa: BLE001
+                        refreshed_live = None
                 except Exception:  # noqa: BLE001
-                    deep_live = None
-            except Exception:  # noqa: BLE001
-                deep_live = None
-            if isinstance(deep_live, dict):
-                deep_status, deep_msgs, deep_gap = SyncMixin._effective_live_state(deep_live, live_messages or [])
-                if deep_status in {"ready", "running", "task_failed"}:
-                    mode, payload, missing_count, matched_count = _evaluate_once(deep_msgs, deep_gap)
-                    if mode == "done":
-                        return payload
+                    refreshed_live = None
+                if isinstance(refreshed_live, dict):
+                    r_status, r_msgs, r_gap = SyncMixin._effective_live_state(refreshed_live, live_messages or [])
+                    if r_status in {"ready", "running", "task_failed"}:
+                        mode, payload, missing_count, matched_count = _evaluate_once(r_msgs, r_gap)
+                        if mode == "done":
+                            return payload
 
         with acp_mod.server.journal(wait_seconds=4) as db:
             stored = acp_mod.server.binding(db, session)
@@ -799,8 +834,8 @@ class SyncMixin:
                     acp_mod.server.save_conversation(db, stored)
                     max_idx = missing_turns[-1]["index"]
                     gap_msg = (
-                        f"有 {len(missing_turns)} 条新消息尚未同步（最新 #{max_idx}），"
-                        "滚屏后仍未读到正文（未推进水位）。请确认 Gemini 停留在对话底部且未锁屏后重试 `/sync`。"
+                        f"检测到 Gemini App 中有 {len(missing_turns)} 条新消息尚未同步（最新索引 #{max_idx}），"
+                        "当前原生展示区尚未渲染对应正文（未推进同步水位）。请确认 Gemini 窗口已打开该会话且未锁屏后重试 `/sync`。"
                     )
                     if emit:
                         emit(gap_msg)
@@ -1156,27 +1191,45 @@ class SyncMixin:
             return landed, live_messages, is_history_gap
         deep_live = None
         try:
-            deep_live = _acp().server.read_conversation(
-                session,
-                follow_sidebar=True,
-                select_bound=True,
-                budget=40,
-                wait_seconds=4,
-                allow_scroll_reveal=True,
-            )
-        except TypeError:
+            with _acp().server.read_journal() as rdb:
+                conv_snap = _acp().server.binding(rdb, session)
+            conv_id = conv_snap.get("conversation_id")
+            if conv_id and _acp().server.daemon_socket_path().exists():
+                watch_snap = _acp().server.daemon_watch_snapshot(
+                    conv_id, since_version=0, long_poll_ms=250
+                )
+                if isinstance(watch_snap, dict) and watch_snap.get("status") == "ready":
+                    wp = watch_snap.get("payload")
+                    if isinstance(wp, dict) and wp.get("status") in {"ready", "running"} and isinstance(wp.get("messages"), list):
+                        deep_live = {
+                            "status": wp.get("status"),
+                            "messages": _acp().server.visible_messages(wp),
+                        }
+        except Exception:  # noqa: BLE001
+            deep_live = None
+        if not isinstance(deep_live, dict):
             try:
                 deep_live = _acp().server.read_conversation(
                     session,
                     follow_sidebar=True,
                     select_bound=True,
-                    budget=40,
+                    budget=_acp().server.BOUND_READ_SECONDS,
                     wait_seconds=4,
+                    allow_scroll_reveal=False,
                 )
+            except TypeError:
+                try:
+                    deep_live = _acp().server.read_conversation(
+                        session,
+                        follow_sidebar=True,
+                        select_bound=True,
+                        budget=_acp().server.BOUND_READ_SECONDS,
+                        wait_seconds=4,
+                    )
+                except Exception:  # noqa: BLE001
+                    deep_live = None
             except Exception:  # noqa: BLE001
                 deep_live = None
-        except Exception:  # noqa: BLE001
-            deep_live = None
         if isinstance(deep_live, dict):
             deep_status, deep_msgs, deep_gap = self._effective_live_state(deep_live, live_messages)
             if deep_status in {"ready", "running", "task_failed"}:
@@ -1806,6 +1859,7 @@ class SyncMixin:
             with self.state_lock:
                 active = self.active.get(session)
                 cancelled = active[0] if active else threading.Event()
+        claimed_wait_seconds = 0.0
         with _acp().server.read_journal() as db:
             latest = _acp().latest_acp_task(db, session)
             pending_reply = _acp().detached_task(db, session)
@@ -1818,27 +1872,35 @@ class SyncMixin:
             if not pending_reply and latest and latest["status"] == "completed" and not latest.get("acp_delivered"):
                 claimed_at = latest.get("delivery_claimed_at")
                 if claimed_at and time.time() - claimed_at < _acp().DELIVERY_CLAIM_SECONDS:
-                    wait_deadline = time.monotonic() + min(6.0, max(0.5, _acp().DELIVERY_CLAIM_SECONDS - (time.time() - claimed_at)))
-                    while time.monotonic() < wait_deadline:
-                        if cancelled and cancelled.is_set():
-                            return None
-                        if cancelled:
-                            if cancelled.wait(0.5):
-                                return None
-                        else:
-                            time.sleep(0.5)
-                        with _acp().server.read_journal() as poll_db:
-                            refreshed = _acp().server.read_task(poll_db, latest["task_id"])
-                        if not refreshed or refreshed.get("acp_delivered"):
-                            return "当前 Gemini 任务没有新的可读消息。"
-                        ref_claim = refreshed.get("delivery_claimed_at")
-                        if not ref_claim or time.time() - ref_claim >= _acp().DELIVERY_CLAIM_SECONDS:
-                            pending_reply = refreshed
-                            break
-                    else:
-                        return "最新 Gemini 回复正在投递中，请稍后再试 `/sync`。"
+                    claimed_wait_seconds = min(
+                        SYNC_RACE_WAIT_SECONDS,
+                        max(0.0, _acp().DELIVERY_CLAIM_SECONDS - (time.time() - claimed_at)),
+                    )
                 else:
                     pending_reply = latest
+        if claimed_wait_seconds > 0.0 and latest:
+            wait_deadline = time.monotonic() + claimed_wait_seconds
+            while time.monotonic() < wait_deadline:
+                if cancelled and cancelled.is_set():
+                    return None
+                if cancelled:
+                    if cancelled.wait(0.5):
+                        return None
+                else:
+                    time.sleep(0.5)
+                try:
+                    with _acp().server.read_journal() as poll_db:
+                        refreshed = _acp().server.read_task(poll_db, latest["task_id"])
+                except (OSError, sqlite3.Error, ValueError):
+                    continue
+                if not refreshed or refreshed.get("acp_delivered"):
+                    return "当前 Gemini 任务没有新的可读消息。"
+                ref_claim = refreshed.get("delivery_claimed_at")
+                if not ref_claim or time.time() - ref_claim >= _acp().DELIVERY_CLAIM_SECONDS:
+                    pending_reply = refreshed
+                    break
+            else:
+                return "最新 Gemini 回复正在投递中，请稍后再试 `/sync`。"
         if pending_reply:
             was_completed = pending_reply.get("status") == "completed"
             delivered = self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit, acp_session=acp_session)
@@ -1892,7 +1954,7 @@ class SyncMixin:
                 except (OSError, ValueError, sqlite3.Error, _acp().server.BridgeBusy):
                     pass
                 return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
-            wait_deadline = time.monotonic() + 6.0
+            wait_deadline = time.monotonic() + SYNC_RACE_WAIT_SECONDS
             while time.monotonic() < wait_deadline:
                 if cancelled and cancelled.is_set():
                     return None
@@ -1901,8 +1963,11 @@ class SyncMixin:
                         return None
                 else:
                     time.sleep(0.5)
-                with _acp().server.read_journal() as poll_db:
-                    refreshed = _acp().server.read_task(poll_db, latest["task_id"])
+                try:
+                    with _acp().server.read_journal() as poll_db:
+                        refreshed = _acp().server.read_task(poll_db, latest["task_id"])
+                except (OSError, sqlite3.Error, ValueError):
+                    continue
                 if not refreshed or refreshed.get("acp_delivered"):
                     return "当前 Gemini 任务没有新的可读消息。"
                 if refreshed.get("status") not in _acp().TRACKING_STATES or not _acp()._pid_alive(refreshed.get("acp_owner_pid")):

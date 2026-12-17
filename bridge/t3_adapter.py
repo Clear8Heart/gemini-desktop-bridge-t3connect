@@ -407,7 +407,7 @@ def reconcile_synced_uuids_with_t3(binding, stored, *, userdata=None, resolve_th
                 (thread,),
             ).fetchone()
             t3_asst_count = int((asst_row[0] if asst_row else 0) or 0)
-            if t3_asst_count == 0:
+            if t3_asst_count == 0 and stored.get("reconciled_zero_asst_thread") != thread:
                 asst_entries = sorted(
                     (
                         (uid, meta) for uid, meta in synced.items()
@@ -419,6 +419,8 @@ def reconcile_synced_uuids_with_t3(binding, stored, *, userdata=None, resolve_th
                 for uid, _meta in asst_entries[:1]:
                     synced.pop(uid, None)
                     pruned.append(uid)
+                if pruned:
+                    stored["reconciled_zero_asst_thread"] = thread
     except (OSError, sqlite3.Error):
         pass
     return pruned

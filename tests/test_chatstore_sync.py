@@ -232,7 +232,7 @@ class ChatStoreSyncTests(unittest.TestCase):
                 binding, live_messages=[], is_history_gap=True, allow_scroll_reveal=True
             )
         read_mock.assert_called_once()
-        self.assertTrue(read_mock.call_args.kwargs.get("allow_scroll_reveal"))
+        self.assertFalse(read_mock.call_args.kwargs.get("allow_scroll_reveal"))
         self.assertIn("a3 recovered via scroll", out)
         with server.read_journal() as db:
             stored = server.binding(db, binding)
@@ -565,6 +565,59 @@ class ChatStoreSyncTests(unittest.TestCase):
         self.assertEqual(pruned_zero, ["a5"])
         self.assertIn("a1", stored2["synced_uuids"])
         self.assertIn("a3", stored2["synced_uuids"])
+        # Second call with same zero-asst thread must be idempotent (no further pruning).
+        pruned_zero_again = t3_adapter.reconcile_synced_uuids_with_t3(
+            "gemini-test", stored2, userdata=userdata_zero, resolve_thread_fn=lambda b, persist=False: "thr-4"
+        )
+        self.assertEqual(pruned_zero_again, [])
+        self.assertIn("a3", stored2["synced_uuids"])
+        # Internal reconciliation keys must not leak through expose_conversation.
+        exposed = server.expose_conversation(stored2, "ready")
+        self.assertNotIn("reconciled_zero_asst_thread", exposed)
+        self.assertNotIn("reconciled_rolled_back_ordinal", exposed)
+
+    def test_scrolled_away_midstream_turn_is_not_swallowed_as_metadata_churn(self):
+        msgs = [
+            {"role": "user", "text": "q1"},
+            {"role": "assistant", "text": "a1 old"},
+            {"role": "user", "text": "q2"},
+            {"role": "assistant", "text": "a2 partial"},
+        ]
+        binding = self._seed_conv(
+            messages=msgs,
+            sync_cursor=msgs,
+            synced_uuids={
+                "u1": {"index": 1, "role": "user", "opt": 1, "bytes": 10, "synced_at": 1.0},
+                "a1": {"index": 2, "role": "assistant", "opt": 2, "bytes": 50, "synced_at": 1.0},
+                "u2": {"index": 3, "role": "user", "opt": 1, "bytes": 10, "synced_at": 1.0},
+                "a2": {"index": 4, "role": "assistant", "opt": 5, "bytes": 500, "synced_at": 1.0},
+            },
+        )
+        _make_fake_chatstore(
+            self.store_path,
+            "c_abc123",
+            "abc123",
+            [
+                (1, "u1", 1, 10, 1),
+                (2, "a1", 0, 50, 2),
+                (3, "u2", 1, 10, 1),
+                (4, "a2", 0, 15000, 50),
+            ],
+        )
+        # Viewport is scrolled up to [q1, a1 old] (tail does not match a2 partial), so must NOT swallow a2!
+        scrolled_up_live = [{"role": "user", "text": "q1"}, {"role": "assistant", "text": "a1 old"}]
+        refreshed_live = {
+            "status": "ready",
+            "messages": [{"role": "user", "text": "q2"}, {"role": "assistant", "text": "a2 full completed reply"}],
+        }
+        with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path), \
+             mock.patch.object(server, "read_conversation", return_value=refreshed_live) as read_mock:
+            out = acp_sync.SyncMixin._deliver_stored_delta(
+                binding, live_messages=scrolled_up_live, is_history_gap=True, allow_scroll_reveal=True
+            )
+        read_mock.assert_called_once()
+        self.assertFalse(read_mock.call_args.kwargs.get("allow_scroll_reveal"))
+        self.assertIn("a2 full completed reply", out)
 
 
 if __name__ == "__main__":
