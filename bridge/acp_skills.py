@@ -152,16 +152,19 @@ def parse_skill_frontmatter(skill_md: Path):
 
 
 import acp_goal
+import superagent_slash
 
 GOAL_COMMAND = acp_goal.GOAL_COMMAND
+SUPERAGENT_COMMAND = superagent_slash.SUPERAGENT_COMMAND
 
 
 def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
     commands = []
     skill_map = {}
+    builtin_commands = [SYNC_COMMAND, GOAL_COMMAND, HANDOFF_COMMAND, SUPERAGENT_COMMAND]
     roots = [d for d in skill_dirs if d.is_dir()]
     if not roots:
-        return [SYNC_COMMAND, GOAL_COMMAND, HANDOFF_COMMAND], skill_map
+        return builtin_commands, skill_map
     for root in roots:
         try:
             entries = sorted(root.iterdir(), key=lambda x: x.name)
@@ -175,7 +178,7 @@ def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
             if not parsed:
                 continue
             name, desc = parsed
-            if name in {"sync", "goal", "handoff"} or name in skill_map:
+            if name in {"sync", "goal", "handoff", "superagent"} or name in skill_map:
                 continue
             skill_map[name] = skill_md.resolve()
             commands.append({
@@ -184,7 +187,7 @@ def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
                 "input": {"hint": "Optional prompt or context for this skill"},
             })
     commands.sort(key=lambda c: c["name"])
-    return [SYNC_COMMAND, GOAL_COMMAND, HANDOFF_COMMAND] + commands, skill_map
+    return builtin_commands + commands, skill_map
 
 
 def expand_skill_slash_command(message: str, *, discover_fn=None):
@@ -196,7 +199,7 @@ def expand_skill_slash_command(message: str, *, discover_fn=None):
         return message
     cmd = m.group(1)
     rest = (m.group(2) or "").strip()
-    if cmd in {"sync", "goal"}:
+    if cmd in {"sync", "goal", "handoff", "superagent"}:
         return message
     _, skill_map = (discover_fn or discover_skill_commands)()
     skill_md = skill_map.get(cmd)

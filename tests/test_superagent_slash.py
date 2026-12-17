@@ -1,0 +1,153 @@
+"""Unit tests for /superagent slash command registration and command/skill composition."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+BRIDGE_DIR = Path(__file__).resolve().parents[1] / "bridge"
+if str(BRIDGE_DIR) not in sys.path:
+    sys.path.insert(0, str(BRIDGE_DIR))
+
+import acp_goal  # noqa: E402
+import acp_skills  # noqa: E402
+from superagent_orchestrator import OrchestrationLedger, TaskRunRecord  # noqa: E402
+import superagent_slash  # noqa: E402
+from superagent_worktree import PathClaimStore  # noqa: E402
+
+
+class SuperAgentSlashTests(unittest.TestCase):
+    def _make_fake_discover(self, root: Path):
+        skills_dir = root / "skills"
+        for name in ("find-bugs", "apple-design", "code-simplifier"):
+            d = skills_dir / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Skill {name}\n---\n# {name}\n", encoding="utf-8")
+        return lambda: acp_skills.discover_skill_commands(skill_dirs=(skills_dir,))
+
+    def test_superagent_registered_in_available_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cmds, _ = self._make_fake_discover(Path(tmp))()
+            names = [c["name"] for c in cmds]
+            self.assertIn("superagent", names)
+            self.assertIn("goal", names)
+            self.assertIn("sync", names)
+            self.assertIn("handoff", names)
+            self.assertIn("find-bugs", names)
+
+    def test_control_commands_help_list_status_claims(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "sa.db"
+            self.assertEqual(superagent_slash.parse_superagent_control("/superagent"), ("help", ""))
+            self.assertEqual(superagent_slash.parse_superagent_control("/superagent list 5"), ("list", "5"))
+            self.assertEqual(superagent_slash.parse_superagent_control("/superagent status run-1"), ("status", "run-1"))
+            self.assertEqual(superagent_slash.parse_superagent_control("/superagent claims"), ("claims", ""))
+            self.assertIsNone(superagent_slash.parse_superagent_control("/superagent +find-bugs fix bugs"))
+
+            help_txt = superagent_slash.handle_superagent_control("help", "", db_path=db)
+            self.assertIn("-> ", help_txt)
+
+            ledger = OrchestrationLedger(db)
+            ledger.start_run("run-42", "mcp:parent", "/tmp/repo")
+            ledger.record_task(
+                "run-42",
+                TaskRunRecord("t1", "completed", 1, "codex", "gpt-5.4", "write_isolated", 1.2, merged_commit="abcdef1234"),
+            )
+            ledger.finish_run("run-42", "completed", 1, "abcdef1234")
+
+            list_txt = superagent_slash.handle_superagent_control("list", "5", db_path=db)
+            self.assertIn("run-42", list_txt)
+            stat_txt = superagent_slash.handle_superagent_control("status", "run-42", db_path=db)
+            self.assertIn("codex/gpt-5.4", stat_txt)
+            self.assertIn("abcdef12", stat_txt)
+
+            PathClaimStore(db).claim("/tmp/repo", "t-lock", ["src/auth"])
+            claims_txt = superagent_slash.handle_superagent_control("claims", "", db_path=db)
+            self.assertIn("src/auth", claims_txt)
+
+    def test_compose_superagent_with_skills_and_goal_both_directions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            discover = self._make_fake_discover(Path(tmp))
+
+            # Direction 1: /superagent +goal --verify "..." +find-bugs +apple-design <obj>
+            out1 = superagent_slash.compose_slash_message(
+                '/superagent +goal --verify "pytest -q" --mode write_isolated --concurrency 3 --checker +find-bugs +apple-design 修复课堂页',
+                discover_fn=discover,
+                caller_thread_id="thread-parent-1",
+            )
+            self.assertTrue(out1.startswith('/goal --verify "pytest -q" '))
+            gparsed = acp_goal.parse_goal_command(out1)
+            self.assertIsNotNone(gparsed)
+            self.assertEqual(gparsed[0], "set")
+            self.assertIn("thread-parent-1", out1)
+            self.assertIn("maxConcurrency=3", out1)
+            self.assertIn("Independent Checker Gate: ENABLED", out1)
+            self.assertIn("find-bugs/SKILL.md", out1)
+            self.assertIn("apple-design/SKILL.md", out1)
+            self.assertIn("修复课堂页", out1)
+
+            # Direction 2: /goal --verify "..." /superagent +find-bugs <obj>
+            out2 = superagent_slash.compose_slash_message(
+                '/goal --verify "npm test" /superagent +find-bugs 排查状态机',
+                discover_fn=discover,
+                caller_thread_id="thread-parent-2",
+            )
+            self.assertTrue(out2.startswith('/goal --verify "npm test" '))
+            self.assertIn("[SuperAgent Orchestration Mode]", out2)
+            self.assertIn("find-bugs/SKILL.md", out2)
+            self.assertIn("排查状态机", out2)
+
+            # Direction 3: /goal --verify "..." /find-bugs +apple-design <obj> (goal + multi-skill)
+            out3 = superagent_slash.compose_slash_message(
+                '/goal --verify "npm test" /find-bugs +apple-design 优化动画',
+                discover_fn=discover,
+            )
+            self.assertTrue(out3.startswith('/goal --verify "npm test" '))
+            self.assertIn("[ACP Composed Skills]", out3)
+            self.assertIn("find-bugs/SKILL.md", out3)
+            self.assertIn("apple-design/SKILL.md", out3)
+
+    def test_compose_pipeline_handoff_and_multi_skill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            discover = self._make_fake_discover(Path(tmp))
+
+            # Pipeline `->`
+            pipe = superagent_slash.compose_slash_message(
+                "/superagent /find-bugs -> /code-simplifier -> --checker 审查并精简 bridge 模块",
+                discover_fn=discover,
+                caller_thread_id="thread-pipe",
+            )
+            self.assertIn("Wave 1: Skills: `/find-bugs`", pipe)
+            self.assertIn("Wave 2: Skills: `/code-simplifier`", pipe)
+            self.assertIn("Wave 3: Independent Read-Only Checker", pipe)
+            self.assertIn("审查并精简 bridge 模块", pipe)
+
+            # Handoff + SuperAgent
+            ho = superagent_slash.compose_slash_message(
+                "/superagent +handoff deemac +find-bugs 继续排查",
+                discover_fn=discover,
+                caller_thread_id="thread-ho",
+            )
+            self.assertTrue(ho.startswith("/handoff deemac [SuperAgent Orchestration Mode]"))
+            self.assertIn("find-bugs/SKILL.md", ho)
+
+            # Standalone multi-skill without /superagent
+            ms = superagent_slash.compose_slash_message(
+                "/find-bugs +apple-design 审查动效",
+                discover_fn=discover,
+            )
+            self.assertIn("[ACP Composed Skills]", ms)
+            self.assertIn("find-bugs/SKILL.md", ms)
+            self.assertIn("apple-design/SKILL.md", ms)
+
+            # Plain /sync untouched
+            self.assertEqual(
+                superagent_slash.compose_slash_message("/sync status", discover_fn=discover),
+                "/sync status",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

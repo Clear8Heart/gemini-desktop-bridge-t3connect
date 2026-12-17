@@ -1,0 +1,493 @@
+"""SuperAgent slash command (/superagent) and composable command/skill engine.
+
+Registers `/superagent` in ACP's available commands and provides a single
+deterministic composition pass (`compose_slash_message`) supporting:
+
+1. Local zero-token control commands:
+   - `/superagent status <run_id>`
+   - `/superagent list [N]`
+   - `/superagent claims [repo]`
+   - `/superagent help`
+2. Standalone SuperAgent fan-out:
+   - `/superagent [--mode read_only|write_isolated] [--concurrency N] [--checker] [--model M] <objective>`
+3. Composition with Skills (`+<skill>`, `/<skill>`, or `$<skill>`):
+   - `/superagent +find-bugs +apple-design <objective>`
+   - `/find-bugs +apple-design <objective>` (multi-skill chaining without `/superagent`)
+4. Composition with built-in commands (`/goal`, `/handoff`) in EITHER order:
+   - `/superagent +goal [--verify "<cmd>"] [+skill ...] <objective>`
+   - `/goal [--verify "<cmd>"] /superagent [+skill ...] <objective>`
+   - `/goal [--verify "<cmd>"] /<skill> [+skill ...] <objective>`
+   - `/superagent +handoff [node] [+skill ...] <objective>`
+   - `/handoff [node] /superagent [+skill ...] <objective>`
+5. Multi-stage pipeline operator (`->`):
+   - `/superagent /find-bugs -> /code-simplifier -> --checker <objective>`
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import shlex
+import sqlite3
+from typing import Any, Callable, Mapping
+
+import acp_goal
+from superagent_orchestrator import OrchestrationLedger
+from superagent_worktree import PathClaimStore
+
+
+SUPERAGENT_COMMAND = {
+    "name": "superagent",
+    "description": "多 Agent 并发编排（支持 +goal / +handoff / +<skill> / -> 流水线复合，或 status|list|claims 查台账）",
+    "input": {
+        "hint": "[+goal --verify \"...\"] [+skill | /skill -> /skill] [--mode read_only|write_isolated] [--concurrency N] [--checker] <目标> | status <run_id> | list | claims"
+    },
+}
+
+DEFAULT_SUPERAGENT_DB = (
+    Path.home()
+    / "Library"
+    / "Application Support"
+    / "Gemini Desktop Bridge"
+    / "superagent.db"
+)
+
+_BUILTINS = frozenset({"sync", "goal", "handoff", "superagent"})
+_CONTROL_SUBCMDS = frozenset({"status", "list", "claims", "help"})
+_KNOWN_NODES = frozenset({"deemac", "lamac", "win-mac"})
+
+
+def parse_superagent_control(text: str) -> tuple[str, str] | None:
+    """Parse immediate zero-token `/superagent` control subcommands."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if stripped.lower() == "/superagent":
+        return ("help", "")
+    m = re.match(r"^/superagent(?:\s+(.*))?$", stripped, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return None
+    rest = (m.group(1) or "").strip()
+    if not rest:
+        return ("help", "")
+    tokens = rest.split(None, 1)
+    head = tokens[0].lower()
+    arg = tokens[1].strip() if len(tokens) > 1 else ""
+    if head in _CONTROL_SUBCMDS:
+        return (head, arg)
+    return None
+
+
+def handle_superagent_control(
+    cmd: str,
+    arg: str,
+    *,
+    db_path: Path | str = DEFAULT_SUPERAGENT_DB,
+) -> str:
+    """Execute a local zero-token `/superagent` control command and return Markdown text."""
+    db = Path(db_path)
+    if cmd == "help":
+        return (
+            "### `/superagent` 用法与复合语法\n\n"
+            "- **并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--checker] <任务目标>`\n"
+            "- **复合 Skill**：`/superagent +find-bugs +apple-design <目标>`（也支持 `/find-bugs +apple-design <目标>` 多 Skill 串联）\n"
+            "- **复合 `/goal`（跨轮硬验收）**：`/superagent +goal --verify \"<cmd>\" +find-bugs <目标>` 或 `/goal --verify \"<cmd>\" /superagent <目标>`\n"
+            "- **复合 `/handoff`（干净会话转交）**：`/superagent +handoff [deemac|win-mac|lamac] +find-bugs <目标>` 或 `/handoff [node] /superagent <目标>`\n"
+            "- **多阶段流水线（`->`）**：`/superagent /find-bugs -> /code-simplifier -> --checker <目标>`\n"
+            "- **台账与租约巡检（0 Token）**：`/superagent list [N]` · `/superagent status <run_id>` · `/superagent claims [repo]`"
+        )
+
+    if cmd == "list":
+        limit = 10
+        if arg.isdigit():
+            limit = max(1, min(int(arg), 50))
+        if not db.exists():
+            return "当前尚无 SuperAgent 运行记录（SQLite 台账尚未创建）。"
+        OrchestrationLedger(db)
+        conn = sqlite3.connect(str(db), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT run_id, status, waves_executed, caller_thread_id, final_head "
+                "FROM superagent_runs ORDER BY started_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            return "当前尚无 SuperAgent 运行记录。"
+        lines = [f"### 最近 {len(rows)} 次 SuperAgent 运行台账", ""]
+        for r in rows:
+            head = f"`{r['final_head'][:8]}`" if r["final_head"] else "-"
+            lines.append(
+                f"- `{r['run_id']}` | 状态：**{r['status']}** | 波次：{r['waves_executed']} | HEAD：{head} | 父线程：`{r['caller_thread_id']}`"
+            )
+        return "\n".join(lines)
+
+    if cmd == "status":
+        run_id = arg.strip()
+        if not run_id:
+            return "用法：`/superagent status <run_id>`（可先用 `/superagent list` 查看 run_id）。"
+        if not db.exists():
+            return f"未找到运行记录 `{run_id}`（台账文件不存在）。"
+        data = OrchestrationLedger(db).get_run(run_id)
+        if not data:
+            return f"未找到运行记录 `{run_id}`。"
+        lines = [
+            f"### SuperAgent Run `{data['run_id']}`",
+            f"- 状态：**{data['status']}** | 波次：{data['waves_executed']} | 父线程：`{data['caller_thread_id']}`",
+        ]
+        if data.get("final_head"):
+            lines.append(f"- 最终 HEAD：`{data['final_head']}`")
+        tasks = data.get("tasks") or []
+        if tasks:
+            lines.append("")
+            for t in tasks:
+                commit = f" · commit `{t['merged_commit'][:8]}`" if t.get("merged_commit") else ""
+                err = f" · 原因：{t['error']}" if t.get("error") else ""
+                lines.append(
+                    f"- `{t['task_id']}`：**{t['status']}**（{t['provider']}/{t['model']} · {t['mode']} · {t['attempts']}次 · {t['duration_sec']:.1f}s{commit}{err}）"
+                )
+        return "\n".join(lines)
+
+    if cmd == "claims":
+        if not db.exists():
+            return "当前无活跃的 `file_scope` 路径租约。"
+        claims = PathClaimStore(db).list_active_claims(arg.strip() or None)
+        if not claims:
+            return "当前无活跃的 `file_scope` 路径租约。"
+        lines = [f"### 活跃路径租约（{len(claims)} 条）", ""]
+        for c in claims:
+            lines.append(f"- `{c['task_id']}` 锁定 `{c['pattern']}`（仓库：`{c['repo_path']}`）")
+        return "\n".join(lines)
+
+    return f"未知 `/superagent` 子命令：`{cmd}`。发送 `/superagent help` 查看用法。"
+
+
+def _split_leading_tokens(text: str) -> list[str]:
+    """Tokenize leading flags/modifiers while keeping quoted strings intact."""
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _extract_leading_skill_chain(
+    text: str,
+    skill_map: Mapping[str, Path],
+) -> tuple[list[tuple[str, Path]], str]:
+    """Extract leading `/skill`, `+skill`, or `$skill` tokens that exist in ``skill_map``."""
+    found: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    remaining = text.lstrip()
+
+    while remaining:
+        m = re.match(r"^([/+$])([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+|$)", remaining)
+        if not m:
+            break
+        prefix, name = m.group(1), m.group(2)
+        if name in _BUILTINS:
+            break
+        skill_md = skill_map.get(name)
+        if skill_md is None:
+            # Only consume unknown tokens if we haven't matched a skill; stop at prose
+            break
+        if name not in seen:
+            seen.add(name)
+            found.append((name, skill_md))
+        remaining = remaining[m.end():].lstrip()
+
+    return found, remaining
+
+
+def _parse_superagent_directive(
+    body: str,
+    skill_map: Mapping[str, Path],
+) -> dict[str, Any]:
+    """Parse flags, skills, +goal/+handoff modifiers, and `->` pipeline stages after `/superagent`."""
+    mode = "auto"
+    concurrency = 4
+    require_checker = False
+    model = ""
+    compose_goal = False
+    verify_cmd: str | None = None
+    compose_handoff = False
+    handoff_node = ""
+    skills: list[tuple[str, Path]] = []
+    seen_skills: set[str] = set()
+    stages: list[dict[str, Any]] = []
+
+    def _add_skill(name: str) -> bool:
+        md = skill_map.get(name)
+        if md is None:
+            return False
+        if name not in seen_skills:
+            seen_skills.add(name)
+            skills.append((name, md))
+        return True
+
+    # First extract `--verify "..."` if present anywhere before objective so shlex preserves quotes
+    vcmd, cleaned = acp_goal.extract_verify_flag(body.strip())
+    if vcmd:
+        verify_cmd = vcmd
+        compose_goal = True
+
+    # Detect multi-stage pipeline syntax: `/skill1 -> /skill2 -> --checker <objective>`
+    if "->" in cleaned:
+        raw_parts = [p.strip() for p in cleaned.split("->")]
+        # Only treat as pipeline if at least the first segment starts with a skill/flag/modifier
+        if len(raw_parts) >= 2 and re.match(r"^([/+$]|--)", raw_parts[0]):
+            objective_tail = ""
+            for idx, part in enumerate(raw_parts):
+                is_last = idx == len(raw_parts) - 1
+                part_skills, rest = _extract_leading_skill_chain(part, skill_map)
+                stage_checker = False
+                if rest.startswith("--checker"):
+                    stage_checker = True
+                    require_checker = True
+                    rest = rest[len("--checker"):].strip()
+                for sname, _ in part_skills:
+                    _add_skill(sname)
+                if is_last:
+                    objective_tail = rest
+                    if part_skills or stage_checker:
+                        stages.append({
+                            "index": len(stages) + 1,
+                            "skills": [s[0] for s in part_skills],
+                            "checker": stage_checker,
+                            "note": "" if is_last else rest,
+                        })
+                else:
+                    stages.append({
+                        "index": len(stages) + 1,
+                        "skills": [s[0] for s in part_skills],
+                        "checker": stage_checker,
+                        "note": rest,
+                    })
+            return {
+                "mode": mode,
+                "concurrency": concurrency,
+                "require_checker": require_checker,
+                "model": model,
+                "compose_goal": compose_goal,
+                "verify_cmd": verify_cmd,
+                "compose_handoff": compose_handoff,
+                "handoff_node": handoff_node,
+                "skills": skills,
+                "stages": stages,
+                "objective": objective_tail,
+            }
+
+    # Standard leading flags & modifiers consumption
+    rem = cleaned.lstrip()
+    while rem:
+        if rem.startswith("--verify"):
+            vc, next_rem = acp_goal.extract_verify_flag(rem)
+            if vc:
+                verify_cmd = vc
+                compose_goal = True
+                rem = next_rem.lstrip()
+                continue
+        if rem.startswith("+goal") and (len(rem) == 5 or rem[5].isspace()):
+            compose_goal = True
+            rem = rem[5:].lstrip()
+            continue
+        if rem.startswith("+handoff") and (len(rem) == 8 or rem[8].isspace()):
+            compose_handoff = True
+            rem = rem[8:].lstrip()
+            # Optional node right after +handoff
+            nm = re.match(r"^(deemac|lamac|win-mac)(?:\s+|$)", rem, re.IGNORECASE)
+            if nm:
+                handoff_node = nm.group(1).lower()
+                rem = rem[nm.end():].lstrip()
+            continue
+        if rem.startswith("--checker") and (len(rem) == 9 or rem[9].isspace()):
+            require_checker = True
+            rem = rem[9:].lstrip()
+            continue
+        m_mode = re.match(r"^--mode(?:=|\s+)(read_only|write_isolated)(?:\s+|$)", rem)
+        if m_mode:
+            mode = m_mode.group(1)
+            rem = rem[m_mode.end():].lstrip()
+            continue
+        m_conc = re.match(r"^--concurrency(?:=|\s+)(\d+)(?:\s+|$)", rem)
+        if m_conc:
+            concurrency = max(1, min(int(m_conc.group(1)), 8))
+            rem = rem[m_conc.end():].lstrip()
+            continue
+        m_model = re.match(r"^--model(?:=|\s+)(\S+)(?:\s+|$)", rem)
+        if m_model:
+            model = m_model.group(1)
+            rem = rem[m_model.end():].lstrip()
+            continue
+        m_skill = re.match(r"^([/+$])([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+|$)", rem)
+        if m_skill and m_skill.group(2) not in _BUILTINS and _add_skill(m_skill.group(2)):
+            rem = rem[m_skill.end():].lstrip()
+            continue
+        break
+
+    return {
+        "mode": mode,
+        "concurrency": concurrency,
+        "require_checker": require_checker,
+        "model": model,
+        "compose_goal": compose_goal,
+        "verify_cmd": verify_cmd,
+        "compose_handoff": compose_handoff,
+        "handoff_node": handoff_node,
+        "skills": skills,
+        "stages": stages,
+        "objective": rem.strip(),
+    }
+
+
+def _render_superagent_envelope(
+    parsed: Mapping[str, Any],
+    *,
+    caller_thread_id: str = "",
+) -> str:
+    """Build the composed SuperAgent orchestration prompt block."""
+    mode = parsed["mode"]
+    conc = parsed["concurrency"]
+    checker = parsed["require_checker"]
+    model = parsed["model"]
+    skills: list[tuple[str, Path]] = list(parsed["skills"])
+    stages: list[dict[str, Any]] = list(parsed["stages"])
+    objective = str(parsed["objective"] or "").strip()
+
+    lines = [
+        "[SuperAgent Orchestration Mode]",
+        f"- Parent Caller Thread (PIN THIS): `{caller_thread_id or 'current-top-level-thread'}`",
+        f"- Dispatch Tool: Prefer `t3_delegate_batch` (maxConcurrency={conc}, pinned `callerThreadId`) for parallel fan-out so all child subagents attach flatly to the parent thread.",
+        f"- Isolation Mode: `{mode}` (`read_only` -> shared checkout; `write_isolated` -> disjoint `file_scope` + `WorktreePool` / `isolation:'worktree'` + serial `MergeQueue` with `git merge-tree` conflict radar & anti-cheat diff guard).",
+    ]
+    if model:
+        lines.append(f"- Worker Target Model Override: `{model}`")
+    if checker:
+        lines.append(
+            "- Independent Checker Gate: ENABLED — after all worker waves complete/merge, spawn a fresh read-only `review` subagent (heterogeneous model) to audit the final diff & evidence before reporting completion."
+        )
+    if skills:
+        lines.append("- Attached Skills (load & pass relevant SKILL.md paths to corresponding workers):")
+        for sname, smd in skills:
+            lines.append(f"  - `/{sname}`: `{smd}` (dir: `{smd.parent}`)")
+    if stages:
+        lines.append("- Composed Multi-Stage DAG Pipeline (`->` sequential waves):")
+        for st in stages:
+            parts = []
+            if st["skills"]:
+                parts.append("Skills: " + ", ".join(f"`/{s}`" for s in st["skills"]))
+            if st["checker"]:
+                parts.append("Independent Read-Only Checker")
+            if st["note"]:
+                parts.append(st["note"])
+            lines.append(f"  - Wave {st['index']}: {' | '.join(parts) or 'Execute'}")
+    lines.append(
+        "- Worker Output Contract: Require every child subagent to end with a JSON `ResultEnvelope` (`task_id`, `status`, `summary`, `changed_files`, `evidence`, `blocker`)."
+    )
+    if objective:
+        lines.extend(["", "## Objective", objective])
+    return "\n".join(lines)
+
+
+def _render_multi_skill_header(skills: list[tuple[str, Path]], rest: str) -> str:
+    if len(skills) == 1:
+        name, md = skills[0]
+        header = (
+            f"[ACP Skill: /{name}] Read and follow the skill instructions in `{md}` "
+            f"(skill directory: `{md.parent}`)."
+        )
+        return f"{header}\n\n{rest}" if rest else header
+    lines = ["[ACP Composed Skills] Read and follow ALL attached skill instructions below:"]
+    for name, md in skills:
+        lines.append(f"- `/{name}`: `{md}` (skill directory: `{md.parent}`)")
+    header = "\n".join(lines)
+    return f"{header}\n\n{rest}" if rest else header
+
+
+def compose_slash_message(
+    message: str,
+    *,
+    discover_fn: Callable[[], tuple[list[dict[str, Any]], dict[str, Path]]],
+    caller_thread_id: str = "",
+) -> str:
+    """Compose `/superagent`, `/goal`, `/handoff`, and `/<skill>` / `+<skill>` into a unified ACP prompt.
+
+    Returns ``message`` untouched if no SuperAgent or multi-skill composition applies.
+    """
+    if not isinstance(message, str) or not message.lstrip().startswith("/"):
+        return message
+
+    stripped = message.lstrip()
+
+    # Never touch /sync or /superagent control subcommands
+    if re.match(r"^/sync(?:\s|$)", stripped, re.IGNORECASE):
+        return message
+    if parse_superagent_control(stripped) is not None:
+        return message
+
+    _, skill_map = discover_fn()
+
+    # Case 1: Leading `/superagent ...`
+    m_sa = re.match(r"^/superagent(?:\s+(.*))?$", stripped, re.IGNORECASE | re.DOTALL)
+    if m_sa:
+        body = (m_sa.group(1) or "").strip()
+        parsed = _parse_superagent_directive(body, skill_map)
+        rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id)
+        if parsed["compose_handoff"]:
+            prefix = f"/handoff {parsed['handoff_node']} " if parsed["handoff_node"] else "/handoff "
+            if parsed["compose_goal"]:
+                vflag = f'--verify "{parsed["verify_cmd"]}" ' if parsed["verify_cmd"] else ""
+                return f"{prefix}/goal {vflag}{rendered}"
+            return f"{prefix}{rendered}"
+        if parsed["compose_goal"]:
+            vflag = f'--verify "{parsed["verify_cmd"]}" ' if parsed["verify_cmd"] else ""
+            return f"/goal {vflag}{rendered}"
+        return rendered
+
+    # Case 2: Leading `/goal [--verify "..."] /superagent ...` OR `/goal [--verify "..."] /<skill> [+skill ...]`
+    goal_parsed = acp_goal.parse_goal_command(stripped)
+    if goal_parsed and goal_parsed[0] == "set":
+        gpayload = goal_parsed[1]
+        vcmd, obj = acp_goal.extract_verify_flag(gpayload)
+        vflag = f'--verify "{vcmd}" ' if vcmd else ""
+        if re.match(r"^/superagent(?:\s+|$)", obj, re.IGNORECASE):
+            inner_body = re.sub(r"^/superagent\s*", "", obj, count=1, flags=re.IGNORECASE)
+            parsed = _parse_superagent_directive(inner_body, skill_map)
+            if vcmd and not parsed["verify_cmd"]:
+                parsed["verify_cmd"] = vcmd
+            rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id)
+            return f"/goal {vflag}{rendered}"
+        skills, rest = _extract_leading_skill_chain(obj, skill_map)
+        if skills:
+            expanded = _render_multi_skill_header(skills, rest)
+            return f"/goal {vflag}{expanded}"
+        return message
+
+    # Case 3: Leading `/handoff [node] /superagent ...` OR `/handoff [node] /<skill> [+skill ...]`
+    m_ho = re.match(r"^/handoff(?:\s+(.*))?$", stripped, re.IGNORECASE | re.DOTALL)
+    if m_ho:
+        rest = (m_ho.group(1) or "").strip()
+        node = ""
+        nm = re.match(r"^(deemac|lamac|win-mac)(?:\s+(.*))?$", rest, re.IGNORECASE | re.DOTALL)
+        if nm:
+            node = nm.group(1).lower()
+            rest = (nm.group(2) or "").strip()
+        prefix = f"/handoff {node} " if node else "/handoff "
+        if re.match(r"^/superagent(?:\s+|$)", rest, re.IGNORECASE):
+            inner_body = re.sub(r"^/superagent\s*", "", rest, count=1, flags=re.IGNORECASE)
+            parsed = _parse_superagent_directive(inner_body, skill_map)
+            rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id)
+            return f"{prefix}{rendered}"
+        skills, tail = _extract_leading_skill_chain(rest, skill_map)
+        if skills:
+            return f"{prefix}{_render_multi_skill_header(skills, tail)}"
+        return message
+
+    # Case 4: Multi-skill chain starting with `/<skill> +<skill2> ...`
+    skills, rest = _extract_leading_skill_chain(stripped, skill_map)
+    if len(skills) >= 2:
+        return _render_multi_skill_header(skills, rest)
+
+    return message

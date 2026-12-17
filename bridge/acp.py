@@ -2184,6 +2184,22 @@ class Agent(acp_sync.SyncMixin):
             external_sender = acp_context.is_external_t3_sender(raw, context_session)
             message = user_prompt(raw, context_session)
             all_text = all(part.get("type") == "text" for part in parts)
+            superagent_ctrl = (
+                acp_skills.superagent_slash.parse_superagent_control(message)
+                if all_text
+                else None
+            )
+            if superagent_ctrl:
+                sa_cmd, sa_arg = superagent_ctrl
+                reply = acp_skills.superagent_slash.handle_superagent_control(sa_cmd, sa_arg)
+                self.text(session, "assistant", reply)
+                self.result(request_id, {"stopReason": "end_turn"})
+                return
+            message = acp_skills.superagent_slash.compose_slash_message(
+                message,
+                discover_fn=discover_skill_commands,
+                caller_thread_id=thread or "",
+            )
             sync_parsed = _parse_sync_command(message) if all_text else None
             goal_parsed = _parse_goal_command(message) if not sync_parsed else None
             handoff_parsed = _parse_handoff_command(message) if not (sync_parsed or goal_parsed) else None
