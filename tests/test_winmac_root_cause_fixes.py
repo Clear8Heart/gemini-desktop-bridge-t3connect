@@ -179,6 +179,87 @@ class TestAcpWatchReconcileGating(unittest.TestCase):
             self.assertEqual(fake_acp.run_t3_cli.call_count, 0)
             self.assertEqual(fake_acp.t3_status.call_count, 0)
 
+    def test_completed_delivered_task_with_no_new_chatstore_turns_blocks_stale_sidebar_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tasks_db = tmp_path / "tasks.sqlite3"
+            sock = tmp_path / "bridge.sock"
+            sock.write_text("")
+            t3_dir = tmp_path / "t3"
+            t3_dir.mkdir()
+            (t3_dir / "statev2.sqlite").write_bytes(b"v1")
+
+            conn = sqlite3.connect(str(tasks_db))
+            try:
+                conn.execute("CREATE TABLE conversation (id TEXT PRIMARY KEY, item TEXT)")
+                conv_item = {
+                    "binding_id": "gemini-done001",
+                    "conversation_id": "sidebar.conversation.c_done",
+                    "synced_uuids": {
+                        "rc_1": {"index": 1, "role": "assistant", "opt": 4, "bytes": 500, "synced_at": 1000.0},
+                    },
+                }
+                conn.execute("INSERT INTO conversation (id, item) VALUES (?, ?)", ("gemini-done001", json.dumps(conv_item)))
+                conn.commit()
+            finally:
+                conn.close()
+
+            fake_acp = mock.MagicMock()
+            fake_acp.remote_mode.return_value = False
+            fake_acp._bridge_locks_busy.return_value = False
+            fake_acp.t3_userdata.return_value = t3_dir
+            fake_acp.t3_status.return_value = {"running": False, "t3_status": "completed"}
+            fake_acp.resolve_t3_thread_id.return_value = "thread-done"
+            fake_acp.latest_acp_task.return_value = {
+                "task_id": "acp-done",
+                "status": "completed",
+                "acp_delivered": True,
+            }
+            now = 4000.0
+
+            def _open_db():
+                return sqlite3.connect(str(tasks_db))
+
+            # Sidebar AX is stuck on "running" with low chat_silent_seconds (e.g. 5s after completion)
+            sidebar_running = {
+                "status": "ready",
+                "version": 1,
+                "entries": [{
+                    "id": "sidebar.conversation.c_done",
+                    "status": "running",
+                    "chat_silent_seconds": 5.0,
+                }],
+            }
+            same_turns = {
+                "chat_uuid": "c_done",
+                "updated_at": 100.0,
+                "turns": [{"index": 1, "uuid": "rc_1", "role": "assistant", "opt": 4, "bytes": 500, "created_at": 100.0}],
+            }
+            with mock.patch.object(acp_watch.server, "SUPPORT", tmp_path), \
+                 mock.patch.object(acp_watch.server, "daemon_socket_path", return_value=sock), \
+                 mock.patch.object(acp_watch.server, "read_journal", side_effect=_open_db), \
+                 mock.patch.object(acp_watch.server, "invoke_daemon", return_value=sidebar_running), \
+                 mock.patch.object(acp_watch.chatstore, "read_chatstore_turns", return_value=same_turns):
+                acp_watch.reconcile_sidebar_bindings({}, now, acp_mod=fake_acp)
+                self.assertEqual(fake_acp.run_t3_cli.call_count, 0)
+
+            # Once a genuinely new turn appears in ChatStore, /sync IS dispatched
+            new_turns = {
+                "chat_uuid": "c_done",
+                "updated_at": 120.0,
+                "turns": [
+                    {"index": 1, "uuid": "rc_1", "role": "assistant", "opt": 4, "bytes": 500, "created_at": 100.0},
+                    {"index": 2, "uuid": "r_2", "role": "user", "opt": 1, "bytes": 40, "created_at": 120.0},
+                ],
+            }
+            with mock.patch.object(acp_watch.server, "SUPPORT", tmp_path), \
+                 mock.patch.object(acp_watch.server, "daemon_socket_path", return_value=sock), \
+                 mock.patch.object(acp_watch.server, "read_journal", side_effect=_open_db), \
+                 mock.patch.object(acp_watch.server, "invoke_daemon", return_value=sidebar_running), \
+                 mock.patch.object(acp_watch.chatstore, "read_chatstore_turns", return_value=new_turns):
+                acp_watch.reconcile_sidebar_bindings({}, now + 10.0, acp_mod=fake_acp)
+                self.assertEqual(fake_acp.run_t3_cli.call_count, 1)
+
 
 class TestWatchdogFourGateOverride(unittest.TestCase):
     def _base_proc(self, rss_mb=2250.0, uptime_hours=20.0):

@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 
+import chatstore
 import server
 
 WATCH_LABEL = "local.gemini-desktop-bridge.watch"
@@ -412,6 +413,33 @@ def _file_stat_sig(path):
         return None
 
 
+def _is_stale_completed_sidebar_running(binding: str, *, acp_mod) -> bool:
+    """Return True when tasks.sqlite3 + ChatStore prove the latest turn is already delivered with no new turns."""
+    try:
+        with server.read_journal() as db:
+            if db is None:
+                return False
+            try:
+                conv = server.binding(db, binding)
+            except (ValueError, sqlite3.Error):
+                return False
+            latest = acp_mod.latest_acp_task(db, binding)
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    if not isinstance(latest, dict):
+        return False
+    if latest.get("status") != "completed" or not latest.get("acp_delivered"):
+        return False
+    synced = conv.get("synced_uuids")
+    if not isinstance(synced, dict) or not synced:
+        return False
+    cs = chatstore.read_chatstore_turns(conv.get("conversation_id"))
+    if not cs or not cs.get("turns"):
+        return False
+    missing = chatstore.compute_unsynced_turns(conv, cs["turns"])
+    return len(missing) == 0
+
+
 def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
     """Compare Bridge Daemon sidebar-status with T3 Code native thread status for all visible bound conversations."""
     if acp_mod.remote_mode() or not server.daemon_socket_path().exists():
@@ -520,6 +548,9 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
                 continue
             thread = acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
             if is_active and binding not in dispatched_running:
+                if sb_status in {"running", "generating"} and _is_stale_completed_sidebar_running(binding, acp_mod=acp_mod):
+                    dispatched_running.add(binding)
+                    continue
                 dispatched_running.add(binding)
                 cooldowns[binding] = now + 180.0
                 cool_s = 180.0
