@@ -1779,7 +1779,7 @@ final class BridgeDaemon {
                 if piggybackedConfirm {
                     allowActionVersion = allow.actionCount
                 }
-                if let rawConvID = job.request.conversationID {
+                if let rawConvID = job.request.conversationID ?? job.request.conversation_id {
                     let convKey = canonicalKey(rawConvID)
                     if convKey == lastActiveConvID {
                         consecutiveLocalityElapsedMs += jobElapsedMs
@@ -2069,10 +2069,10 @@ final class BridgeDaemon {
         defer { flock(lockFD, LOCK_UN) }
 
         var effectiveRequest = job.request
-        let jobConvKey = effectiveRequest.conversationID.map(canonicalKey)
+        let jobConvKey = (effectiveRequest.conversationID ?? effectiveRequest.conversation_id).map(canonicalKey)
         condition.lock()
-        let otherSessionWaiting = highPriorityQueue.contains(where: { $0.request.conversationID.map(canonicalKey) != jobConvKey })
-            || normalQueue.contains(where: { $0.request.conversationID.map(canonicalKey) != jobConvKey })
+        let otherSessionWaiting = highPriorityQueue.contains(where: { ($0.request.conversationID ?? $0.request.conversation_id).map(canonicalKey) != jobConvKey })
+            || normalQueue.contains(where: { ($0.request.conversationID ?? $0.request.conversation_id).map(canonicalKey) != jobConvKey })
         let sameAsLastActive = jobConvKey != nil && jobConvKey == lastActiveConvID
         condition.unlock()
         let sliceNow = Date().timeIntervalSince1970

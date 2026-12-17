@@ -17,7 +17,7 @@ from pathlib import Path
 import sys
 import unittest
 
-BRIDGE_DIR = Path.home() / "Library/Application Support/Gemini Desktop Bridge"
+BRIDGE_DIR = Path(__file__).resolve().parents[1] / "bridge"
 sys.path.insert(0, str(BRIDGE_DIR))
 
 import model_driver  # noqa: E402
@@ -160,6 +160,97 @@ class Phase2ArchitectureTests(unittest.TestCase):
         self.assertIn("Cloud Terminal", full)
         self.assertIn("/ws/shared", comp)
         self.assertNotIn("terminal-7f4e91", full)
+
+    def test_r1_adversarial_fixes_regressions(self):
+        import tempfile
+        import acp_pool
+        import acp_t3_bridge
+        import acp_turn_runner
+        import gemini_watchdog
+        import hot_reload
+        import pool_failover
+        import state_machine
+
+        # 1. hot_reload signatures align with acp.py & acp_pool.py
+        with tempfile.TemporaryDirectory() as tmp:
+            py_file = Path(tmp) / "ok.py"
+            py_file.write_text("x = 1\n", encoding="utf-8")
+            js_file = Path(tmp) / "cfg.json"
+            js_file.write_text('{"a": 1}\n', encoding="utf-8")
+            snap = hot_reload.snapshot_paths([py_file, js_file])
+            self.assertFalse(hot_reload.paths_changed([py_file, js_file], snap, env_vars=("NONEXISTENT_ENV_FLAG",)))
+            self.assertTrue(hot_reload.syntax_ok([py_file, js_file], self_path=py_file, check_json=True))
+            py_file.unlink()
+            self.assertFalse(hot_reload.syntax_ok([py_file, js_file], require_all_exist=True, check_json=True))
+            state_path = hot_reload.save_hot_state("router", {"k": 1}, "line\n", b"rem", prefix="test-hot-")
+            try:
+                os.environ["TEST_HOT_STATE_PATH"] = state_path
+                loaded = hot_reload.load_hot_state("TEST_HOT_STATE_PATH")
+                self.assertEqual(loaded["router"], {"k": 1})
+                self.assertEqual(loaded["pending_line"], "line\n")
+            finally:
+                os.environ.pop("TEST_HOT_STATE_PATH", None)
+                Path(state_path).unlink(missing_ok=True)
+
+        # 2. acp_t3_bridge imports and save_t3_acp_mcp_context work without NameError
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "t3-acp-mcp.json"
+            res = acp_t3_bridge.save_t3_acp_mcp_context(
+                override={"endpoint": "local-test-endpoint", "authorization": "Bearer tok"},
+                thread_id="t-1",
+                support_dir=Path(tmp),
+                state_path=state_file,
+                t3_cli="t3",
+            )
+            self.assertTrue(state_file.is_file() or res is None or isinstance(res, dict))
+
+        # 3. acp_turn_runner dynamically honors server.SILENT_RUNNING_STALL_SECONDS
+        old_stall = server.SILENT_RUNNING_STALL_SECONDS
+        try:
+            server.SILENT_RUNNING_STALL_SECONDS = 120
+            self.assertTrue(acp_turn_runner._should_probe_silent_running_stall(200.0, 50.0, 125.0))
+            server.SILENT_RUNNING_STALL_SECONDS = 600
+            self.assertFalse(acp_turn_runner._should_probe_silent_running_stall(200.0, 50.0, 125.0))
+        finally:
+            server.SILENT_RUNNING_STALL_SECONDS = old_stall
+
+        # 4. state_machine checks observed chat_silent_seconds and item native_stream_observed
+        self.assertTrue(state_machine._has_recent_gemini_stream_activity(now=100.0, observed={"chat_silent_seconds": 3.0}, item={}))
+        self.assertTrue(state_machine._has_recent_gemini_stream_activity(now=100.0, observed={}, item={"native_stream_observed": True}))
+        self.assertFalse(state_machine._has_recent_gemini_stream_activity(now=100.0, observed={"chat_silent_seconds": 30.0}, item={"last_liveness_at": 10.0}))
+
+        # 5. gemini_watchdog load_policy rejects bool/invalid types and loads profile overrides
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_prof = Path(tmp) / "host.json"
+            bad_prof.write_text('{"watchdog": {"rss_rotate_mb": true, "fd_rotate_threshold": "not_int", "rss_rotate_min_uptime_hours": 3.5}}', encoding="utf-8")
+            prev_prof = os.environ.get("GEMINI_BRIDGE_HOST_PROFILE")
+            try:
+                os.environ["GEMINI_BRIDGE_HOST_PROFILE"] = str(bad_prof)
+                pol = gemini_watchdog.load_policy()
+                self.assertEqual(pol["rss_rotate_mb"], gemini_watchdog.DEFAULT_POLICY["rss_rotate_mb"])
+                self.assertEqual(pol["fd_rotate_threshold"], gemini_watchdog.DEFAULT_POLICY["fd_rotate_threshold"])
+                self.assertEqual(pol["rss_rotate_min_uptime_hours"], 3.5)
+            finally:
+                if prev_prof is None:
+                    os.environ.pop("GEMINI_BRIDGE_HOST_PROFILE", None)
+                else:
+                    os.environ["GEMINI_BRIDGE_HOST_PROFILE"] = prev_prof
+
+        # 6. pool_failover origin verification skips failover when origin is running or completed
+        self.assertTrue(pool_failover.verify_origin_before_goal_failover(lambda sid: {"status": "running", "active": True}, "s1")["skip_failover"])
+        self.assertTrue(pool_failover.verify_origin_before_goal_failover(lambda sid: {"status": "completed", "active": False}, "s1")["skip_failover"])
+        self.assertFalse(pool_failover.verify_origin_before_goal_failover(lambda sid: {"status": "failed", "active": False}, "s1")["skip_failover"])
+
+        # 7. acp_pool exports all pool_router constants cleanly
+        self.assertTrue(hasattr(acp_pool, "MAX_GOAL_DISCONNECT_RETRIES"))
+        self.assertTrue(hasattr(acp_pool, "_GOAL_BADGE_PREFIX_RE"))
+        self.assertIn("hot_reload.py", doctor.TRACKED_FILES)
+        self.assertIn("pool_failover.py", doctor.TRACKED_FILES)
+
+        # 8. server.call('gemini_list_shared_folders') works locally without Swift shared-folders
+        sf = server.call("gemini_list_shared_folders", {})
+        self.assertEqual(sf["status"], "ready")
+        self.assertIsInstance(sf["folders"], list)
 
 
 if __name__ == "__main__":

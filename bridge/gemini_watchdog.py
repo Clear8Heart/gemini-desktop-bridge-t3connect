@@ -80,10 +80,13 @@ def _load_host_profile_watchdog_overrides():
     env_profile = os.environ.get("GEMINI_BRIDGE_HOST_PROFILE", "").strip()
     if env_profile:
         candidates.append(Path(env_profile))
-    repo_profiles = Path(__file__).resolve().parents[1] / "profiles"
     host_short = os.uname().nodename.split(".")[0].lower()
-    if repo_profiles.is_dir():
-        candidates.append(repo_profiles / f"{host_short}.json")
+    script_profiles = Path(__file__).resolve().parent / "profiles"
+    support_profiles = server.SUPPORT / "profiles"
+    repo_profiles = Path(__file__).resolve().parents[1] / "profiles"
+    for prof_dir in (script_profiles, support_profiles, repo_profiles):
+        if prof_dir.is_dir():
+            candidates.append(prof_dir / f"{host_short}.json")
     for p in candidates:
         if p.is_file():
             try:
@@ -99,8 +102,12 @@ def _load_host_profile_watchdog_overrides():
 def load_policy():
     cfg = dict(DEFAULT_POLICY)
     for k, v in _load_host_profile_watchdog_overrides().items():
-        if k in cfg and v is not None:
-            cfg[k] = v
+        if k in cfg and v is not None and not isinstance(v, bool):
+            target_type = type(DEFAULT_POLICY[k])
+            try:
+                cfg[k] = target_type(v)
+            except (TypeError, ValueError):
+                pass
     env_map = {
         "GEMINI_WATCHDOG_MAX_UPTIME_HOURS": ("max_uptime_hours", float),
         "GEMINI_WATCHDOG_RSS_ROTATE_MB": ("rss_rotate_mb", float),
@@ -669,10 +676,7 @@ def evaluate_watchdog(
     explicit_rss_override = bool(os.environ.get("GEMINI_WATCHDOG_RSS_ROTATE_MB")) or (
         policy is not None
         and "rss_rotate_mb" in policy
-        and (
-            policy["rss_rotate_mb"] != DEFAULT_POLICY["rss_rotate_mb"]
-            or "maclator_rss_rotate_mb" not in policy
-        )
+        and "maclator_rss_rotate_mb" not in policy
     )
     rss_limit_mb = cfg["rss_rotate_mb"] if (not is_maclator or explicit_rss_override) else cfg["maclator_rss_rotate_mb"]
     bloated = uptime is not None and uptime >= cfg["rss_rotate_min_uptime_hours"] and rss_mb >= rss_limit_mb

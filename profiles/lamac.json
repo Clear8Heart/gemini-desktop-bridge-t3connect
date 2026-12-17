@@ -33,7 +33,7 @@
   "watchdog": {
     "is_maclator": false,
     "rss_rotate_mb": 1000.0,
-    "rss_min_uptime_hours": 2.0
+    "rss_rotate_min_uptime_hours": 2.0
   },
   "doctor": {
     "rss_warn_mb": 1200.0,

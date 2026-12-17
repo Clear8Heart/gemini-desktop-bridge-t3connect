@@ -38,9 +38,10 @@ def snapshot_paths(paths: list[Path]) -> dict[str, tuple[int, int] | None]:
 def paths_changed(
     paths: list[Path],
     baseline: dict[str, tuple[int, int] | None],
+    env_vars: tuple[str, ...] = (),
     disable_env_vars: tuple[str, ...] = (),
 ) -> bool:
-    for env_var in disable_env_vars:
+    for env_var in (*env_vars, *disable_env_vars):
         if os.environ.get(env_var) == "0":
             return False
     return snapshot_paths(paths) != baseline
@@ -49,20 +50,34 @@ def paths_changed(
 def syntax_ok(
     paths: list[Path],
     *,
+    self_path: Path | None = None,
     required_path: Path | None = None,
+    require_all_exist: bool = False,
+    check_json: bool = False,
+    log_fn: Callable[[str], None] | None = None,
     on_error: Callable[[Path, Exception], None] | None = None,
 ) -> bool:
-    req_resolved = required_path.resolve() if required_path is not None else None
+    req = required_path or self_path
+    req_resolved = req.resolve() if req is not None else None
     for p in paths:
-        if not p.exists() and (req_resolved is None or p.resolve() != req_resolved):
+        if not p.exists():
+            if require_all_exist or (req_resolved is not None and p.resolve() == req_resolved):
+                err = FileNotFoundError(f"watched file missing: {p}")
+                if log_fn is not None:
+                    log_fn(f"skipping reload: {err}")
+                if on_error is not None:
+                    on_error(p, err)
+                return False
             continue
         try:
             source = p.read_text(encoding="utf-8")
             if p.suffix == ".py":
                 compile(source, str(p), "exec")
-            elif p.suffix == ".json":
+            elif check_json and p.suffix == ".json":
                 json.loads(source)
         except (OSError, SyntaxError, ValueError) as err:
+            if log_fn is not None:
+                log_fn(f"skipping reload due to {p.name}: {err}")
             if on_error is not None:
                 on_error(p, err)
             return False
@@ -104,11 +119,12 @@ class StdinLineReader:
 
 
 def save_hot_state(
-    prefix: str,
     state_key: str,
     state_payload: Any,
     pending_line: str,
     remainder_bytes: bytes,
+    *,
+    prefix: str = "gemini-hot-",
 ) -> str:
     payload = {
         state_key: state_payload,

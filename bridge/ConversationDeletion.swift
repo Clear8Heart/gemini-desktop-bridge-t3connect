@@ -70,11 +70,13 @@ struct DeleteTarget {
         var database: OpaquePointer?
         defer { sqlite3_close(database) }
         if sqlite3_open_v2(path, &database, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK {
+            sqlite3_busy_timeout(database, 200)
             sqlite3_exec(database, "PRAGMA query_only=ON;", nil, nil, nil)
         } else {
             sqlite3_close(database)
             database = nil
             guard sqlite3_open_v2(path, &database, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { throw busy }
+            sqlite3_busy_timeout(database, 200)
         }
         let sql = """
             SELECT 1 FROM task WHERE json_extract(item,'$.conversation_id') IN (?,?,?)
@@ -114,16 +116,18 @@ final class ConversationDeletion {
     init(target: DeleteTarget, support: URL, deadline: TimeInterval, interrupted: @escaping () -> Bool) throws {
         self.target = target
         self.support = support
-        self.deadline = min(deadline, Date().timeIntervalSince1970 + 15)
+        let effectiveDeadline = min(deadline, Date().timeIntervalSince1970 + 15)
+        self.deadline = effectiveDeadline
         self.interrupted = interrupted
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID)
         guard apps.count == 1, let app = apps.first else { throw unavailable }
         root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.7)
+        let rootTimeout = Float(usesNativeLauncher ? max(2.0, hostProfile.swiftBudgets.rootAXTimeoutS) : min(1.3, hostProfile.swiftBudgets.rootAXTimeoutS))
+        AXUIElementSetMessagingTimeout(root, rootTimeout)
         guard let windows = attr(root, "AXWindows") as? [AXUIElement],
               let main = windows.first(where: { label($0, "AXSubrole") == "AXStandardWindow" }),
               let sidebar = findSidebar(in: main, depthLimit: 12, continuing: {
-                  Date().timeIntervalSince1970 < deadline && !interrupted()
+                  Date().timeIntervalSince1970 < effectiveDeadline && !interrupted()
               }), ["边栏", "Sidebar"].contains(label(sidebar, "AXDescription")) else { throw unavailable }
         window = main
         outline = sidebar
@@ -293,7 +297,7 @@ final class ConversationDeletion {
         try checkIdle(button, row: row, selection: initial.selection)
         try validate(button, cell: cell, row: row)
         guard try sheets().isEmpty, try children(cell) == [button] else { throw changed }
-        AXUIElementSetMessagingTimeout(button, 0.4)
+        AXUIElementSetMessagingTimeout(button, usesNativeLauncher ? 1.2 : 0.4)
         try checkpoint()
         let shown = AXUIElementPerformAction(button, "AXShowMenu" as CFString)
         let menuError = BridgeError("delete_menu_mismatch", "The target cell did not expose exactly one Delete command.")

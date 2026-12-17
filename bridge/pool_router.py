@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import os
 import re
 
-import acp_goal
+import acp
 
 def _sticky_keys_for(
     session_id: str | None = None,

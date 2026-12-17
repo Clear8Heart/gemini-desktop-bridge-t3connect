@@ -4,8 +4,9 @@ import ApplicationServices
 import CryptoKit
 
 let geminiID = "com.google.GeminiMacOS"
-let nativeLauncher = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("bin/launch-gemini-native")
 let hostProfile = HostRuntimeProfile.current
+let nativeLauncher = hostProfile.launcher.nativeLauncherPath.map { URL(fileURLWithPath: $0) }
+    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("bin/launch-gemini-native")
 let usesNativeLauncher = hostProfile.usesNativeLauncher
 
 final class TCCPermissionCache {

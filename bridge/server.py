@@ -1464,6 +1464,20 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
         item.pop("recovery_tail", None)
         if can_recover:
             observed.update(status="attention_required", phase="native_recovery_waiting")
+        if (
+            observed.get("phase") == "idle_without_reply"
+            and observed.get("chat_silent_seconds") is None
+        ):
+            chat_silent = snap_chat_activity.get("_chat_silent_seconds")
+            if chat_silent is None and item.get("conversation_id") and daemon_socket_path().exists():
+                try:
+                    probe_snap = daemon_watch_snapshot(item["conversation_id"], since_version=0, long_poll_ms=0)
+                    if isinstance(probe_snap, dict) and probe_snap.get("chat_silent_seconds") is not None:
+                        chat_silent = probe_snap.get("chat_silent_seconds")
+                except Exception:
+                    chat_silent = None
+            if isinstance(chat_silent, (int, float)):
+                observed["chat_silent_seconds"] = float(chat_silent)
         result = record_observation(db, item, target, observed)
         if (result["status"] == "conversation_not_found" and not item.get("recovery_attempted")
                 and not item.get("native_failure_observed")
@@ -1863,14 +1877,15 @@ def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long
         except subprocess.SubprocessError as error:
             return {"status": "t3_unavailable", "detail": str(error)}
     if name == "gemini_list_shared_folders":
-        result = invoke("shared-folders", 20, mode="task")
-        result.pop("may_have_submitted", None)
-        if result["status"] == "ready":
-            with journal(wait_seconds=4) as db, db:
-                db.execute("DELETE FROM shared_folder")
-                db.executemany("INSERT OR IGNORE INTO shared_folder VALUES (?, ?)",
-                               ((folder["path"], folder["name"]) for folder in result["folders"]))
-        return result
+        folders = []
+        with read_journal() as db:
+            if db is not None:
+                try:
+                    rows = db.execute("SELECT path, name FROM shared_folder ORDER BY name, path").fetchall()
+                    folders = [{"path": row[0], "name": row[1]} for row in rows]
+                except sqlite3.Error:
+                    folders = []
+        return {"status": "ready", "folders": folders}
     if name == "gemini_discover_tasks":
         result = invoke("discover", 60, mode="task", limit=args.get("limit", 8))
         result.pop("may_have_submitted", None)

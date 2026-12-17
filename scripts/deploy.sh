@@ -41,19 +41,11 @@ if [[ $SKIP_TESTS -eq 0 ]]; then
   echo "==> Verifying Swift release build (-O -warnings-as-errors) and all 5 self-tests..."
   SWIFT_TEST_TMP="$(mktemp -d)"
   trap 'rm -rf "$SWIFT_TEST_TMP"' EXIT
-  SWIFT_LIB=(
-    "$REPO_ROOT/bridge/HostProfile.swift"
-    "$REPO_ROOT/bridge/AXCore.swift"
-    "$REPO_ROOT/bridge/SidebarNavigator.swift"
-    "$REPO_ROOT/bridge/ComposerActions.swift"
-    "$REPO_ROOT/bridge/ReplyExtractor.swift"
-    "$REPO_ROOT/bridge/ConfirmationRules.swift"
-    "$REPO_ROOT/bridge/AutomaticConfirmation.swift"
-    "$REPO_ROOT/bridge/ConversationDeletion.swift"
-    "$REPO_ROOT/bridge/BridgeDaemon.swift"
-    "$REPO_ROOT/bridge/DiagnosticObserver.swift"
-    "$REPO_ROOT/bridge/WatchHub.swift"
-  )
+  SWIFT_LIB=()
+  while IFS= read -r rel || [[ -n "$rel" ]]; do
+    [[ -z "$rel" || "$rel" == \#* ]] && continue
+    SWIFT_LIB+=("$REPO_ROOT/$rel")
+  done < "$REPO_ROOT/scripts/swift_sources.txt"
   cp "$REPO_ROOT/bridge/GeminiDesktopBridge.swift" "$SWIFT_TEST_TMP/main.swift"
   /usr/bin/swiftc -O -warnings-as-errors "$SWIFT_TEST_TMP/main.swift" "${SWIFT_LIB[@]}" -o "$SWIFT_TEST_TMP/bridge_check" -lsqlite3
   for suite in allow attachments markdown quota sidebar; do
@@ -71,7 +63,7 @@ fi
 
 for host in ${HOSTS[@]+"${HOSTS[@]}"}; do
   echo "==> Deploying remotely to $host"
-  (cd "$REPO_ROOT" && COPYFILE_DISABLE=1 tar -cf - scripts/install_python.sh bridge/*.py bridge/tasks.json) |
+  (cd "$REPO_ROOT" && COPYFILE_DISABLE=1 tar -cf - --exclude='bridge/local_tools.py' --exclude='bridge/tools_server.py' scripts/install_python.sh bridge/*.py bridge/tasks.json profiles/*.json) |
     ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" "
     set -euo pipefail
     stage=\$(mktemp -d)

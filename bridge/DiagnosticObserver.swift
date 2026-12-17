@@ -475,20 +475,18 @@ extension BridgeDaemon {
                         condition.unlock()
                     }
                 }
-                if true {
-                    if let newest = DiagnosticLogDiscovery.newestLogURL(in: logsDir) {
-                        let newestMod = (try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        if Date().timeIntervalSince(newestMod) < 60.0 {
-                            condition.lock()
-                            lastDiagnosticLogAliveAt = now
-                            condition.unlock()
-                        }
-                        if newest.path != currentPath {
-                            currentPath = newest.path
-                            var st = stat()
-                            currentOffset = (stat(currentPath, &st) == 0) ? st.st_size : 0
-                            diagLineRemainder.removeAll(keepingCapacity: true)
-                        }
+                if let newest = DiagnosticLogDiscovery.newestLogURL(in: logsDir) {
+                    let newestMod = (try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                    if Date().timeIntervalSince(newestMod) < 60.0 {
+                        condition.lock()
+                        lastDiagnosticLogAliveAt = now
+                        condition.unlock()
+                    }
+                    if newest.path != currentPath {
+                        currentPath = newest.path
+                        var st = stat()
+                        currentOffset = (stat(currentPath, &st) == 0) ? st.st_size : 0
+                        diagLineRemainder.removeAll(keepingCapacity: true)
                     }
                 }
             }

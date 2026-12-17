@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
-import os
-from pathlib import Path
-import time
+import server
+import t3_adapter
+
 
 def _extract_t3_mcp_override(params):
     """Extract live T3 MCP credentials from _meta.t3Mcp (remote/pool) or mcpServers (local)."""
@@ -32,15 +31,21 @@ def _extract_t3_mcp_override(params):
     return None
 
 
-def save_t3_acp_mcp_context(*, override=None, thread_id=None):
+def save_t3_acp_mcp_context(
+    *,
+    override=None,
+    thread_id=None,
+    support_dir=None,
+    state_path=None,
+    t3_cli=None,
+):
+    support = server.SUPPORT if support_dir is None else support_dir
+    target_state = (support / "t3-acp-mcp.json") if state_path is None else state_path
+    cli = t3_adapter.DEFAULT_T3_CLI if t3_cli is None else t3_cli
     return t3_adapter.save_t3_acp_mcp_context(
-        server.SUPPORT,
-        T3_ACP_MCP_STATE,
-        t3_cli=T3,
+        support,
+        target_state,
+        t3_cli=cli,
         override=override,
         thread_id=thread_id,
     )
-
-
-
-

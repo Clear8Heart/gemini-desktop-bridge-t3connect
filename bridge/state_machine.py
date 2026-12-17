@@ -1,9 +1,6 @@
 """Centralized finite-state convergence rules for Gemini Desktop Bridge."""
 
-import os
-import re
 import time
-from pathlib import Path
 
 TERMINAL = {"completed", "task_failed", "not_submitted", "released"}
 OBSERVED = {
@@ -29,14 +26,6 @@ CONVERSATION_NOT_FOUND_MAX_CHECKS = 4
 TRANSIENT_REPLY_STUCK_SECONDS = 60
 TRANSIENT_REPLY_MAX_OBSERVATIONS = 6
 NATIVE_RECOVERY_STARVATION_SECONDS = 300
-
-_DIAG_TS_RE = re.compile(r"^(\d{8}-\d{6}\.\d{3})\s")
-_DIAG_STREAM_MARKERS = (
-    "RECV#",
-    "[RemoteControl] Received tool call",
-    "[ClientTools] Executing",
-    "isMessageTreeCompleted=false",
-)
 
 CONVERGENCE_TRACKING_KEYS = (
     "idle_without_reply_since",
@@ -67,12 +56,14 @@ def _has_recent_gemini_stream_activity(
     """Return True when structured daemon/observer telemetry indicates recent stream activity (never reads diagnostic*.log)."""
     check_now = time.time() if now is None else now
     if isinstance(observed, dict):
-        if observed.get("stream_active") or observed.get("native_stream_observed"):
+        if observed.get("native_stream_observed"):
             return True
         chat_silent = observed.get("chat_silent_seconds")
         if isinstance(chat_silent, (int, float)) and 0.0 <= float(chat_silent) <= max_age_seconds:
             return True
     if isinstance(item, dict):
+        if item.get("native_stream_observed"):
+            return True
         last_live = item.get("last_liveness_at")
         if isinstance(last_live, (int, float)) and 0.0 <= (check_now - float(last_live)) <= max_age_seconds:
             return True

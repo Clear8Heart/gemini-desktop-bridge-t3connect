@@ -41,8 +41,12 @@ if host == "win-mac":
 print(f"[OK] Profile schema & invariants verified: {path}")
 PY
 
-if ! security find-identity -v -p codesigning | grep -q "$CODESIGN_SHA1"; then
-  echo "[FAIL] Expected codesign SHA1 not found in keychain: $CODESIGN_SHA1 ($CODESIGN_IDENTITY)" >&2
+if [[ -z "${CODESIGN_SHA1:-}" ]]; then
+  echo "[FAIL] CODESIGN_SHA1 is empty in $ENV_FILE" >&2
+  exit 1
+fi
+if ! security find-identity -v -p codesigning | grep -Eq "^[[:space:]]*[0-9]+\\)[[:space:]]+${CODESIGN_SHA1}[[:space:]]+\"[^\"]+\"[[:space:]]*$"; then
+  echo "[FAIL] Expected valid codesign SHA1 not found in keychain: $CODESIGN_SHA1 ($CODESIGN_IDENTITY)" >&2
   exit 1
 fi
 echo "[OK] Keychain signing identity present: $CODESIGN_SHA1 ($CODESIGN_IDENTITY)"

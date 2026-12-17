@@ -80,7 +80,6 @@ from pool_transport import (
     _acp_cli_command,
     _acp_worker_command,
     _enrich_model_config_options,
-    _send_error,
     _send_json,
     _ssh_exec_args,
     export_node_bindings,
@@ -95,10 +94,19 @@ from pool_transport import (
 )
 
 
+def _send_error(req_id, message: str, code: int = -32000) -> None:
+    _send_json({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}})
+
+
 
 import hot_reload
 import pool_failover
 from pool_router import (
+    LEASE_REFRESH_INTERVAL,
+    MAX_GOAL_DISCONNECT_RETRIES,
+    _GOAL_BADGE_PREFIX_RE,
+    _GOAL_THOUGHT_PREFIXES,
+    _GOAL_TURN_COMPLETE_PREFIX,
     _extract_prompt_text_only,
     _is_goal_prompt_request,
     _parse_env_command,
@@ -886,12 +894,70 @@ class ACPPoolRouter:
             },
         })
         try:
-            if failed_node_id and len(self.config.nodes) > 1:
-                with self.lock:
-                    self._degraded_until[failed_node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
             with self._session_lock(session_id):
-                node_id = self.resolve_session_node(session_id, for_new=False, emit_notices=True)
-                node = self.config.node_by_id(node_id)
+                with self.lock:
+                    known_bid = (
+                        self.session_bindings.get(session_id)
+                        or self.session_failover_aliases.get(session_id)
+                        or meta.get("binding_id")
+                        or (session_id if acp.BINDING_ID.fullmatch(session_id) else None)
+                    )
+                origin_node = self.config.node_by_id(failed_node_id) if failed_node_id else None
+                skip_failover_reason: str | None = None
+                if origin_node is not None and len(self.config.nodes) > 1:
+                    def _probe_origin(sid: str) -> dict:
+                        probe = self.probe_fn(
+                            origin_node,
+                            with_bindings=False,
+                            find_session=known_bid or sid,
+                            timeout=4.0,
+                            run_fn=self.run_fn,
+                        )
+                        if not isinstance(probe, dict):
+                            return {}
+                        matched = probe.get("matched_session") or {}
+                        active_bindings = probe.get("active_bindings") or []
+                        return {
+                            "status": matched.get("latest_status") or matched.get("task_status"),
+                            "active": bool(known_bid and known_bid in active_bindings),
+                            "probe": probe,
+                        }
+
+                    verdict = pool_failover.verify_origin_before_goal_failover(
+                        _probe_origin, session_id, timeout_s=4.0
+                    )
+                    if verdict.get("skip_failover"):
+                        skip_failover_reason = str(verdict.get("reason") or "origin_active")
+
+                if skip_failover_reason:
+                    # Origin node is still running or already completed this turn: do NOT fail over
+                    # to a backup node with /goal resume (which would double-fire the Goal turn).
+                    # Instead, reconnect to origin_node and attach/collect via /sync.
+                    notice = (
+                        f"ℹ️ 原节点 {failed_node_id} 核验状态为 {skip_failover_reason}，"
+                        "避免切换备节点重复触发 Goal 轮次，改为在原节点执行 /sync 接管。"
+                    )
+                    _send_json({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {"type": "text", "text": notice},
+                            },
+                        },
+                    })
+                    node_id = failed_node_id
+                    node = origin_node
+                    resume_text = "/sync"
+                else:
+                    if failed_node_id and len(self.config.nodes) > 1:
+                        with self.lock:
+                            self._degraded_until[failed_node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
+                    node_id = self.resolve_session_node(session_id, for_new=False, emit_notices=True)
+                    node = self.config.node_by_id(node_id)
+                    resume_text = "/goal resume"
                 worker = self._get_worker(node_id)
                 self._ensure_worker_session_state(node_id, session_id, worker)
                 resume_req = {
@@ -900,7 +966,7 @@ class ACPPoolRouter:
                     "method": "session/prompt",
                     "params": {
                         "sessionId": session_id,
-                        "prompt": [{"type": "text", "text": "/goal resume"}],
+                        "prompt": [{"type": "text", "text": resume_text}],
                     },
                 }
                 forwarded = self._prepare_request_for_node(node, resume_req)
@@ -2099,27 +2165,12 @@ class ACPPoolRouter:
 def _pool_hot_reload_watch_paths() -> list[Path]:
     here = Path(__file__).resolve()
     parent = here.parent
-    candidates = [
-        here,
-        parent / "remote_acp.py",
-        parent / "pool.json",
-        parent / "acp.py",
-        parent / "acp_goal.py",
-        parent / "acp_sync.py",
-        parent / "acp_context.py",
-        parent / "acp_errors.py",
-        parent / "acp_turn_runner.py",
-        parent / "acp_t3_bridge.py",
-        parent / "hot_reload.py",
-        parent / "pool_router.py",
-        parent / "pool_failover.py",
-        parent / "policy_shim.py",
-        parent / "server.py",
-        parent / "model_driver.py",
-        parent / "pool_state.py",
-        parent / "pool_transport.py",
-        parent / "acp_skills.py",
-    ]
+    candidates: list[Path] = [here, parent / "pool.json"]
+    try:
+        for sibling in sorted(parent.glob("*.py")):
+            candidates.append(sibling.resolve())
+    except OSError:
+        pass
     return hot_reload.collect_watch_paths(candidates)
 
 
@@ -2132,7 +2183,7 @@ def _pool_hot_reload_changed(paths: list[Path], baseline: dict[str, tuple[int, i
 
 
 def _pool_hot_reload_syntax_ok(paths: list[Path]) -> bool:
-    return hot_reload.syntax_ok(paths, check_json=True, log_fn=_pool_log)
+    return hot_reload.syntax_ok(paths, require_all_exist=True, check_json=True, log_fn=_pool_log)
 
 
 def _save_pool_hot_state(router: ACPPoolRouter, pending_line: str, remainder_bytes: bytes) -> str:

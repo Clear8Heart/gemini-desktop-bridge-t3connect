@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import time
 
 import server
-
-SILENT_RUNNING_STALL_SECONDS = float(os.environ.get("GEMINI_BRIDGE_SILENT_STALL_SECONDS", "900") or 900)
 
 ANSWER_INPUT_DEFERRED_STATUSES = frozenset({
     "submission_pending",
@@ -88,7 +85,7 @@ def _should_probe_silent_running_stall(
     last_real_activity_at,
     chat_silent_seconds,
     *,
-    threshold=SILENT_RUNNING_STALL_SECONDS,
+    threshold=None,
     waiting_for_user=False,
     tool_running=False,
 ):
@@ -97,7 +94,8 @@ def _should_probe_silent_running_stall(
         return False
     if not isinstance(chat_silent_seconds, (int, float)):
         return False
-    effective_threshold = float(threshold) * (2.0 if tool_running else 1.0)
+    base_threshold = float(server.SILENT_RUNNING_STALL_SECONDS if threshold is None else threshold)
+    effective_threshold = base_threshold * (2.0 if tool_running else 1.0)
     if float(chat_silent_seconds) < effective_threshold:
         return False
     return (float(now_mono) - float(last_real_activity_at)) >= effective_threshold
@@ -166,7 +164,7 @@ def _maybe_auto_stop_stale_composer_busy(binding_id, *, conv_id=None, mode="task
     except Exception:
         return False, None
     chat_silent = snap.get("chat_silent_seconds") if isinstance(snap, dict) else None
-    limit = float(SILENT_RUNNING_STALL_SECONDS if threshold is None else threshold)
+    limit = float(server.SILENT_RUNNING_STALL_SECONDS if threshold is None else threshold)
     if not isinstance(chat_silent, (int, float)) or float(chat_silent) < limit:
         return False, (float(chat_silent) if isinstance(chat_silent, (int, float)) else None)
     try:

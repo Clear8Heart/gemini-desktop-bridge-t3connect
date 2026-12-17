@@ -22,7 +22,35 @@ import bridge_gate
 import server
 import state_machine
 
-TRACKED_FILES = ("server.py", "model_driver.py", "acp.py", "acp_sync.py", "acp_pool.py", "pool_state.py", "pool_transport.py", "acp_skills.py", "policy_shim.py", "remote_acp.py", "state_machine.py", "t3_adapter.py", "bridge_gate.py", "doctor.py", "gemini_watchdog.py")
+TRACKED_FILES = (
+    "state_machine.py",
+    "model_driver.py",
+    "bridge_gate.py",
+    "daemon_client.py",
+    "journal_store.py",
+    "acp_goal.py",
+    "acp_skills.py",
+    "acp_errors.py",
+    "acp_context.py",
+    "acp_watch.py",
+    "acp_sync.py",
+    "t3_adapter.py",
+    "server.py",
+    "hot_reload.py",
+    "acp_turn_runner.py",
+    "acp_t3_bridge.py",
+    "pool_router.py",
+    "pool_failover.py",
+    "acp.py",
+    "pool_state.py",
+    "pool_transport.py",
+    "acp_pool.py",
+    "remote_acp.py",
+    "doctor.py",
+    "api_server.py",
+    "gemini_watchdog.py",
+    "policy_shim.py",
+)
 
 
 def file_hashes(directory):

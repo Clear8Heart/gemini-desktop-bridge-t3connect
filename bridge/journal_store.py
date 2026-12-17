@@ -95,13 +95,21 @@ def read_journal(support_dir: Path):
     # because a read-only handle refuses to create `-shm`. Opening with `mode=rw` (which never
     # creates a missing DB) + `PRAGMA query_only=ON` permits `-shm` creation while strictly
     # blocking all writes, falling back to `mode=ro` only if the file/dir is read-only.
+    conn = None
     try:
         conn = sqlite3.connect(f"{path.as_uri()}?mode=rw", timeout=5.0, uri=True)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
+        # Probe read immediately so a read-only directory (unable to create -shm) triggers mode=ro fallback here.
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
     except sqlite3.OperationalError:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
         conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=5.0, uri=True)
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA query_only=ON")
     with contextlib.closing(conn) as db:
-        db.execute("PRAGMA busy_timeout=5000")
-        db.execute("PRAGMA query_only=ON")
         yield db
 
 

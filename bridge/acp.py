@@ -86,10 +86,18 @@ from acp_turn_runner import (
     _tool_kind_for_name,
     should_reset_elicitation_state,
 )
-from acp_t3_bridge import (
-    _extract_t3_mcp_override,
-    save_t3_acp_mcp_context,
-)
+import acp_t3_bridge
+from acp_t3_bridge import _extract_t3_mcp_override
+
+
+def save_t3_acp_mcp_context(*, override=None, thread_id=None):
+    return acp_t3_bridge.save_t3_acp_mcp_context(
+        override=override,
+        thread_id=thread_id,
+        support_dir=server.SUPPORT,
+        state_path=T3_ACP_MCP_STATE,
+        t3_cli=T3,
+    )
 import hot_reload
 RESTART_NOTICE = "Continue where you left off. Your last turn was cut short"
 HISTORY_ITEM = re.compile(
@@ -3498,6 +3506,10 @@ class Agent(acp_sync.SyncMixin):
                                         recovery_action="reset_asked_card",
                                     )
                                     label = f"Failed to submit your answer ({outcome_status or 'unknown_error'}): {detail}"
+                                    self.thought(
+                                        session,
+                                        f"⚠️ 无法提交你对确认卡片的回复（{outcome_status or 'unknown_error'}）：{detail}；将重新请求确认。",
+                                    )
                                     options = ()
                                     answer = None
                                     answer_retry_count = 0

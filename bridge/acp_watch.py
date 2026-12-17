@@ -459,43 +459,52 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
             continue
         if is_active and binding in dispatched_running:
             continue
-        if now < cooldowns.get(binding, 0.0):
+        if now < max(cooldowns.get(binding, 0.0), watch_cooldown_until(binding)):
             continue
         if statev2_sig is not None and unimported.get(binding) == statev2_sig:
             continue
+        owner = f"reconcile_sidebar:{os.getpid()}"
+        if not acquire_watch_lease(binding, owner, now=now):
+            continue
+        cool_s = 0.0
         try:
-            st = acp_mod.t3_status(binding)
-            unimported.pop(binding, None)
-        except ValueError as err:
-            if statev2_sig is not None and "Import this binding" in str(err):
-                unimported[binding] = statev2_sig
-            continue
-        except (OSError, sqlite3.Error, subprocess.SubprocessError):
-            continue
-        if st.get("running"):
-            continue
-        if sb_status == "attention" and st.get("t3_status") in {"failed", "error"}:
-            dispatched_running.add(binding)
-            continue
-        thread = acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
-        if is_active and binding not in dispatched_running:
-            dispatched_running.add(binding)
-            cooldowns[binding] = now + 45.0
             try:
-                acp_mod.run_t3_cli("thread", "send", thread, "/sync")
-                acp_mod.log_auto_sync(
-                    f"sidebar_reconcile dispatched /sync for active {binding} (gemini={sb_status}, t3={st.get('t3_status')})"
-                )
-            except (OSError, subprocess.SubprocessError) as err:
-                acp_mod.log_auto_sync(f"sidebar_reconcile send failed for {binding}: {err}")
-        elif was_active and not is_active:
-            cooldowns[binding] = now + 20.0
-            try:
-                outcome = acp_mod.watch_once(binding)
-                if outcome in {"changed", "detached_dispatched"}:
-                    acp_mod.log_auto_sync(f"sidebar_reconcile synced settled {binding} ({outcome})")
-            except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
-                acp_mod.log_auto_sync(f"sidebar_reconcile settle check failed for {binding}: {err}")
+                st = acp_mod.t3_status(binding)
+                unimported.pop(binding, None)
+            except ValueError as err:
+                if statev2_sig is not None and "Import this binding" in str(err):
+                    unimported[binding] = statev2_sig
+                continue
+            except (OSError, sqlite3.Error, subprocess.SubprocessError):
+                continue
+            if st.get("running"):
+                continue
+            if sb_status == "attention" and st.get("t3_status") in {"failed", "error"}:
+                dispatched_running.add(binding)
+                continue
+            thread = acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
+            if is_active and binding not in dispatched_running:
+                dispatched_running.add(binding)
+                cooldowns[binding] = now + 45.0
+                cool_s = 45.0
+                try:
+                    acp_mod.run_t3_cli("thread", "send", thread, "/sync")
+                    acp_mod.log_auto_sync(
+                        f"sidebar_reconcile dispatched /sync for active {binding} (gemini={sb_status}, t3={st.get('t3_status')})"
+                    )
+                except (OSError, subprocess.SubprocessError) as err:
+                    acp_mod.log_auto_sync(f"sidebar_reconcile send failed for {binding}: {err}")
+            elif was_active and not is_active:
+                cooldowns[binding] = now + 20.0
+                cool_s = 20.0
+                try:
+                    outcome = acp_mod.watch_once(binding)
+                    if outcome in {"changed", "detached_dispatched"}:
+                        acp_mod.log_auto_sync(f"sidebar_reconcile synced settled {binding} ({outcome})")
+                except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
+                    acp_mod.log_auto_sync(f"sidebar_reconcile settle check failed for {binding}: {err}")
+        finally:
+            release_watch_lease(binding, owner, cooldown_seconds=cool_s, now=now)
 
 
 RECONCILE_RECOVERABLE_CODES = frozenset({
@@ -544,75 +553,76 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
     for _, binding, conv in recent_bindings:
         if now < max(cooldowns.get(binding, 0.0), watch_cooldown_until(binding)):
             continue
-        if not acquire_watch_lease(binding, "reconcile_bound", now=now):
+        owner = f"reconcile_bound:{os.getpid()}"
+        if not acquire_watch_lease(binding, owner, now=now):
             continue
-        try:
-            st = acp_mod.t3_status(binding)
-        except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
-            release_watch_lease(binding, "reconcile_bound", now=now)
-            continue
-        if st.get("running"):
-            release_watch_lease(binding, "reconcile_bound", now=now)
-            continue
-        thread = st.get("thread_id") or acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
-        latest = latest_tasks.get(binding)
-        if isinstance(latest, dict) and not latest.get("acp_delivered"):
-            task_id = str(latest.get("task_id") or "")
-            task_status = latest.get("status")
-            task_code = latest.get("code")
-            task_updated = float(
-                latest.get("updated_at")
-                or latest.get("last_liveness_at")
-                or latest.get("submitted_at")
-                or latest.get("created_at")
-                or conv.get("updated_at")
-                or 0.0
-            )
-            recent_failure = (now - task_updated) <= 1800.0
-            stale_unknown = (
-                task_status == "submission_unknown"
-                and (not acp_mod._pid_alive(latest.get("acp_owner_pid")) or (now - task_updated) >= 180.0)
-            )
-            recoverable = (
-                recent_failure
-                and (
-                    (task_status in {"task_failed", "not_submitted", "timed_out"} and task_code in RECONCILE_RECOVERABLE_CODES)
-                    or stale_unknown
-                )
-            )
-            if recoverable and task_attempts.get(task_id, 0) < 2:
-                if dispatched_this_tick >= 1:
-                    continue
-                dispatched_this_tick += 1
-                task_attempts[task_id] = task_attempts.get(task_id, 0) + 1
-                cooldowns[binding] = now + 120.0
-                try:
-                    acp_mod.run_t3_cli("thread", "send", thread, "/sync")
-                    acp_mod.log_auto_sync(
-                        f"periodic_reconcile dispatched /sync for {binding} task={task_id} status={task_status} code={task_code}"
-                    )
-                except (OSError, subprocess.SubprocessError) as err:
-                    acp_mod.log_auto_sync(f"periodic_reconcile send failed for {binding}: {err}")
-                release_watch_lease(binding, "reconcile_bound", cooldown_seconds=120.0, now=now)
-                continue
-        cid = conv.get("conversation_id")
         cool_s = 0.0
-        if isinstance(cid, str) and cid:
-            snap = server.daemon_watch_snapshot(cid, since_version=0, long_poll_ms=0)
-            payload = snap.get("payload") if isinstance(snap, dict) else None
-            if isinstance(payload, dict) and payload.get("status") == "ready" and isinstance(payload.get("messages"), list):
-                visible = server.visible_messages(payload)
-                with server.read_journal() as db:
-                    delta = acp_mod.unsynced_messages(db, binding, conv.get("sync_cursor", []), visible) if db is not None else []
-                if delta:
-                    cooldowns[binding] = now + 60.0
-                    cool_s = 60.0
+        try:
+            try:
+                st = acp_mod.t3_status(binding)
+            except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
+                continue
+            if st.get("running"):
+                continue
+            thread = st.get("thread_id") or acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
+            latest = latest_tasks.get(binding)
+            if isinstance(latest, dict) and not latest.get("acp_delivered"):
+                task_id = str(latest.get("task_id") or "")
+                task_status = latest.get("status")
+                task_code = latest.get("code")
+                task_updated = float(
+                    latest.get("updated_at")
+                    or latest.get("last_liveness_at")
+                    or latest.get("submitted_at")
+                    or latest.get("created_at")
+                    or conv.get("updated_at")
+                    or 0.0
+                )
+                recent_failure = (now - task_updated) <= 1800.0
+                stale_unknown = (
+                    task_status == "submission_unknown"
+                    and (not acp_mod._pid_alive(latest.get("acp_owner_pid")) or (now - task_updated) >= 180.0)
+                )
+                recoverable = (
+                    recent_failure
+                    and (
+                        (task_status in {"task_failed", "not_submitted", "timed_out"} and task_code in RECONCILE_RECOVERABLE_CODES)
+                        or stale_unknown
+                    )
+                )
+                if recoverable and task_attempts.get(task_id, 0) < 2:
+                    if dispatched_this_tick >= 1:
+                        continue
+                    dispatched_this_tick += 1
+                    task_attempts[task_id] = task_attempts.get(task_id, 0) + 1
+                    cooldowns[binding] = now + 120.0
+                    cool_s = 120.0
                     try:
-                        outcome = acp_mod.watch_once(binding)
-                        acp_mod.log_auto_sync(f"periodic_reconcile synced WatchHub delta for {binding} ({outcome})")
-                    except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
-                        acp_mod.log_auto_sync(f"periodic_reconcile watch_once failed for {binding}: {err}")
-        release_watch_lease(binding, "reconcile_bound", cooldown_seconds=cool_s, now=now)
+                        acp_mod.run_t3_cli("thread", "send", thread, "/sync")
+                        acp_mod.log_auto_sync(
+                            f"periodic_reconcile dispatched /sync for {binding} task={task_id} status={task_status} code={task_code}"
+                        )
+                    except (OSError, subprocess.SubprocessError) as err:
+                        acp_mod.log_auto_sync(f"periodic_reconcile send failed for {binding}: {err}")
+                    continue
+            cid = conv.get("conversation_id")
+            if isinstance(cid, str) and cid:
+                snap = server.daemon_watch_snapshot(cid, since_version=0, long_poll_ms=0)
+                payload = snap.get("payload") if isinstance(snap, dict) else None
+                if isinstance(payload, dict) and payload.get("status") == "ready" and isinstance(payload.get("messages"), list):
+                    visible = server.visible_messages(payload)
+                    with server.read_journal() as db:
+                        delta = acp_mod.unsynced_messages(db, binding, conv.get("sync_cursor", []), visible) if db is not None else []
+                    if delta:
+                        cooldowns[binding] = now + 60.0
+                        cool_s = 60.0
+                        try:
+                            outcome = acp_mod.watch_once(binding)
+                            acp_mod.log_auto_sync(f"periodic_reconcile synced WatchHub delta for {binding} ({outcome})")
+                        except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
+                            acp_mod.log_auto_sync(f"periodic_reconcile watch_once failed for {binding}: {err}")
+        finally:
+            release_watch_lease(binding, owner, cooldown_seconds=cool_s, now=now)
 
 
 def run_watch_daemon(*, acp_mod):
@@ -678,6 +688,14 @@ def run_watch_daemon(*, acp_mod):
                     if now < entry["next_check_at"]:
                         earliest_next = min(earliest_next, entry["next_check_at"])
                         continue
+                    cd_until = watch_cooldown_until(binding)
+                    if mode != "detached" and now < cd_until:
+                        earliest_next = min(earliest_next, cd_until)
+                        continue
+                    daemon_owner = f"watch_daemon:{os.getpid()}"
+                    if not acquire_watch_lease(binding, daemon_owner, now=now):
+                        earliest_next = min(earliest_next, now + 5.0)
+                        continue
                     try:
                         if mode == "detached":
                             status = acp_mod.t3_status(binding)
@@ -742,6 +760,8 @@ def run_watch_daemon(*, acp_mod):
                         with contextlib.suppress(OSError, RuntimeError, sqlite3.Error):
                             acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
                         earliest_next = min(earliest_next, next_at)
+                    finally:
+                        release_watch_lease(binding, daemon_owner, now=time.time())
                 sleep_for = max(0.5, min(5.0, earliest_next - time.time()))
                 stop_event.wait(sleep_for)
             if not should_hot_reload:

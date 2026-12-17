@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "host": "win-mac",
+  "role": "hackintosh_compatibility_source_of_truth",
+  "expected_arch": "x86_64",
+  "runtime_kind": "maclator",
+  "launcher": {
+    "uses_native_launcher": true,
+    "native_launcher_path": "/Users/layuncheng/gemini-native/start-gemini-native.sh",
+    "gemini_launchd_label": "local.gemini.native",
+    "daemon_launchd_label": "local.gemini-desktop-bridge.native",
+    "deep_link_transport": "ax_sidebar_only"
+  },
+  "swift_budgets": {
+    "window_unavailable_wait_s": 60.0,
+    "root_ax_timeout_s": 1.3,
+    "frontmost_wait_s": 4.0,
+    "daemon_request_deadline_s": 12.0,
+    "wal_wait_cap_s": 1.5,
+    "window_lease_base_ms": 6000,
+    "window_lease_unfinished_ms": 12000,
+    "allow_preempt_budget_s": 8.0,
+    "idle_park_floor_s": 180.0,
+    "idle_park_settle_grace_s": 8.0,
+    "confirmation_tracked_only": false,
+    "confirmation_retry_delays_s": [0.5, 1.0, 2.0, 4.0, 6.0],
+    "composer_capture_wait_s": 4.0,
+    "composer_submission_unconfirmed_s": 6.0,
+    "sidebar_max_step_timeout_s": 0.7,
+    "reply_window_unavailable_wait_s": 2.5,
+    "reply_row_limit": 24
+  },
+  "watchdog": {
+    "is_maclator": true,
+    "rss_rotate_mb": 1200.0,
+    "maclator_rss_rotate_mb": 2400.0,
+    "maclator_rss_hard_rotate_mb": 2200.0,
+    "rss_rotate_min_uptime_hours": 2.0
+  },
+  "doctor": {
+    "rss_warn_mb": 2000.0,
+    "rss_overload_mb": 2400.0,
+    "dynamic_mcp_tool_baseline": true
+  }
+}

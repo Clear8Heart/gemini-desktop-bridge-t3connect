@@ -80,15 +80,15 @@ IFS=$'\t' read -r codesign_identity codesign_label <<< "$codesign_selection"
 
 # Avoid changing the signature on reinstall when helper source and signing identity are unchanged.
 icon="$project/assets/GeminiDesktopBridge.png"
+swift_lib_files=()
+while IFS= read -r rel || [[ -n "$rel" ]]; do
+  [[ -z "$rel" || "$rel" == \#* ]] && continue
+  swift_lib_files+=("$project/$rel")
+done < "$project/scripts/swift_sources.txt"
 fingerprint="$(
   {
     /usr/bin/shasum -a 256 "$project/bridge/GeminiDesktopBridge.swift" \
-      "$project/bridge/HostProfile.swift" "$project/bridge/AXCore.swift" \
-      "$project/bridge/SidebarNavigator.swift" \
-      "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
-      "$project/bridge/ConfirmationRules.swift" "$project/bridge/AutomaticConfirmation.swift" \
-      "$project/bridge/ConversationDeletion.swift" "$project/bridge/BridgeDaemon.swift" \
-      "$project/bridge/DiagnosticObserver.swift" "$project/bridge/WatchHub.swift" \
+      "${swift_lib_files[@]}" \
       "$project/bridge/Info.plist" "$icon" | /usr/bin/awk '{print $1}'
     printf 'codesign:%s\n' "$codesign_identity"
   }
@@ -119,12 +119,7 @@ if [[ ! -x "$app/Contents/MacOS/GeminiDesktopBridge" ]] ||
   cp "$project/bridge/Info.plist" "$staged/Contents/Info.plist"
   cp "$project/bridge/GeminiDesktopBridge.swift" "$build/main.swift"
   /usr/bin/swiftc -O -warnings-as-errors "$build/main.swift" \
-    "$project/bridge/HostProfile.swift" "$project/bridge/AXCore.swift" \
-    "$project/bridge/SidebarNavigator.swift" \
-    "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
-    "$project/bridge/ConfirmationRules.swift" "$project/bridge/AutomaticConfirmation.swift" \
-    "$project/bridge/ConversationDeletion.swift" "$project/bridge/BridgeDaemon.swift" \
-    "$project/bridge/DiagnosticObserver.swift" "$project/bridge/WatchHub.swift" \
+    "${swift_lib_files[@]}" \
     -lsqlite3 -o "$staged/Contents/MacOS/GeminiDesktopBridge"
   /usr/bin/codesign --force --sign "$codesign_identity" "$staged"
   /usr/bin/codesign --verify --strict "$staged"
@@ -146,23 +141,31 @@ if $open_settings; then
 fi
 if $enable_allow || [[ -f "$allow_plist" ]]; then
   domain="gui/$(id -u)"
-  plist_state="$(/usr/bin/python3 - "$allow_plist" "$allow_label" "$app" "$HOME/Library/Logs" <<'PY'
+  host_short="$(hostname -s | tr '[:upper:]' '[:lower:]')"
+  host_profile_json="$support/profiles/${host_short}.json"
+  if [[ ! -f "$host_profile_json" && -f "$project/profiles/${host_short}.json" ]]; then
+    host_profile_json="$project/profiles/${host_short}.json"
+  fi
+  plist_state="$(/usr/bin/python3 - "$allow_plist" "$allow_label" "$app" "$HOME/Library/Logs" "$host_profile_json" <<'PY'
 from pathlib import Path
 import plistlib
 import sys
 
-destination, label, app, logs = sys.argv[1:]
+destination, label, app, logs, profile_json = sys.argv[1:]
 plist = Path(destination)
 plist.parent.mkdir(parents=True, exist_ok=True)
 log_folder = Path(logs)
 log_folder.mkdir(parents=True, exist_ok=True)
-data = plistlib.dumps({
+payload = {
     "Label": label,
     "ProgramArguments": [str(Path(app) / "Contents/MacOS/GeminiDesktopBridge"), "--daemon"],
     "RunAtLoad": True,
     "KeepAlive": True,
     "StandardErrorPath": str(log_folder / "gemini-desktop-bridge.allow.stderr.log"),
-})
+}
+if profile_json and Path(profile_json).is_file():
+    payload["EnvironmentVariables"] = {"GEMINI_BRIDGE_HOST_PROFILE": profile_json}
+data = plistlib.dumps(payload)
 if not plist.is_file() or plist.read_bytes() != data:
     pending = plist.with_suffix(".plist.tmp")
     pending.write_bytes(data)
