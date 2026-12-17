@@ -548,9 +548,14 @@ def sanitize_conversation_text(text: str) -> str:
         return ""
     cleaned = re.sub(r"(?is)<tool_result\b[^>]*>.*?</tool_result>", "", str(text))
     cleaned = _strip_tool_call_blocks(cleaned)
+    cleaned = re.sub(
+        r"(?m)^[ \t]*\[本机工具\][ \t]*\n(?:[ \t]*cwd=[^\n]*\n)?(?:[ \t]*-[ \t][^\n]*\n?)*",
+        "",
+        cleaned,
+    )
     cleaned = re.sub(r"(?m)^\s*\[本机工具\][^\n]*\n?", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*\[Bridge file access\][^\n]*\n?", "", cleaned)
-    cleaned = re.sub(r"(?m)^\s*cwd\s*\([^)]*\)\s*:[^\n]*\n?", "", cleaned)
+    cleaned = re.sub(r"(?m)^\s*(?:cwd\s*\([^)]*\)|Working directory on the Gemini host)\s*:[^\n]*\n?", "", cleaned)
     cleaned = re.sub(r"(?m)^\s*Read these input files with terminal\.read_file:[^\n]*\n?", "", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()

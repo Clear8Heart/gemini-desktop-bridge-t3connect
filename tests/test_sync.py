@@ -998,8 +998,8 @@ class SyncRedesignTests(unittest.TestCase):
             error_detail="Gemini switched away from the bound task while it was being read.",
             cached_fallback=True,
         )
-        self.assertIn("实时读取受阻，展示缓存快照", out_not_selected)
-        self.assertNotIn("当前窗口繁忙", out_not_selected)
+        self.assertIn("读取受阻，缓存快照", out_not_selected)
+        self.assertNotIn("窗口繁忙", out_not_selected)
 
         out_busy = acp.Agent._format_sync_diagnostic_zh(
             task_id="acp-2",
@@ -1008,7 +1008,7 @@ class SyncRedesignTests(unittest.TestCase):
             error_detail="busy",
             cached_fallback=True,
         )
-        self.assertIn("当前窗口繁忙，展示缓存快照", out_busy)
+        self.assertIn("窗口繁忙，缓存快照", out_busy)
 
     def test_sync_conversation_not_found_first_turn_rehomes_binding_verbatim(self):
         bid = self._seed_binding(
@@ -1379,6 +1379,22 @@ class SyncRedesignTests(unittest.TestCase):
         )
         self.assertEqual(acp._strip_bridge_preambles(raw_user), "请帮我检查一下今天的构建日志")
         self.assertEqual(acp._strip_bridge_preambles(raw_assistant), "已经检查完日志，发现缺少依赖。")
+
+        multiline_user = (
+            "[本机工具]\n"
+            "cwd=/Users/dee/Downloads\n"
+            "- 日常命令用 Cloud Terminal MCP。\n"
+            "- 共享工作区 /ws。\n"
+            "[Bridge file access] Cloud Terminal MCP + ~/.local/bin/t3-sudo; no Connected Folders.\n"
+            "Working directory on the Gemini host: \"/Users/dee/Downloads\"\n"
+            "只保留真正的用户问题"
+        )
+        self.assertEqual(acp._strip_bridge_preambles(multiline_user), "只保留真正的用户问题")
+        formatted = acp.Agent._format_synced_messages([
+            {"role": "user", "text": multiline_user},
+            {"role": "assistant", "text": "好的，已处理。"},
+        ])
+        self.assertEqual(formatted, "**你**\n\n只保留真正的用户问题\n\n**Gemini**\n\n好的，已处理。")
 
         rehome_msg = acp.Agent._build_rehome_handoff_message(
             [

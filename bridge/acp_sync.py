@@ -31,6 +31,7 @@ TRANSIENT_SYNC_STATUSES = frozenset({
     "ax_press_failed",
 })
 SYNC_QUEUE_WAIT_SECONDS = 120.0
+SYNC_RACE_WAIT_SECONDS = 6.0
 UNAVAILABLE_TRACKING_STATUSES = frozenset({
     "window_unavailable",
     "app_not_running",
@@ -172,13 +173,32 @@ class SyncMixin:
         if not visible:
             return None
         last = visible[-1]
-        role = "Gemini" if last.get("role") == "assistant" else "用户"
-        body = " ".join(str(last.get("markdown") or last.get("text") or "").split())
+        role = "Gemini" if last.get("role") == "assistant" else "你"
+        raw_body = str(last.get("markdown") or last.get("text") or "")
+        if last.get("role") == "user":
+            raw_body = _acp()._strip_bridge_preambles(raw_body) or raw_body
+        body = " ".join(raw_body.split())
         if not body:
             return None
         if len(body) > max_chars:
             body = body[:max_chars] + "…"
         return f"[{role}] {body}"
+
+    @staticmethod
+    def _format_synced_messages(messages, *, raw=False):
+        """Format synced Gemini/user messages with unified concise role headers and stripped preambles."""
+        acp_mod = _acp()
+        blocks = []
+        for m in messages:
+            role = m.get("role")
+            label = "Gemini" if role == "assistant" else "你"
+            body = acp_mod.server.best_message_text(m)
+            if not raw and role == "user":
+                cleaned = acp_mod._strip_bridge_preambles(body)
+                if cleaned:
+                    body = cleaned
+            blocks.append(f"**{label}**\n\n{body}")
+        return "\n\n".join(blocks)
 
     @staticmethod
     def _format_sync_diagnostic_zh(
@@ -194,27 +214,24 @@ class SyncMixin:
     ):
         header = f"### 同步诊断（{title}）" if title else "### 同步诊断"
         lines = [header]
-        status_text = _acp()._status_zh(live_status) if live_status else "无法读取（盲态）"
+        status_text = _acp()._status_zh(live_status) if live_status else "无法读取"
         if cached_fallback:
-            if not live_status or live_status in TRANSIENT_SYNC_STATUSES:
-                status_text += "（当前窗口繁忙，展示缓存快照）"
-            else:
-                status_text += "（实时读取受阻，展示缓存快照）"
-        lines.append(f"- **实时状态**：{status_text}")
+            status_text += "（窗口繁忙，缓存快照）" if (not live_status or live_status in TRANSIENT_SYNC_STATUSES) else "（读取受阻，缓存快照）"
+        lines.append(f"- **状态**：{status_text}")
         if task_id:
-            lines.append(f"- **相关轮次**：`{task_id}`")
+            lines.append(f"- **轮次**：`{task_id}`")
         if landed is True:
-            lines.append("- **上条消息落地**：已落地（Gemini 历史中已出现）")
+            lines.append("- **落地**：已落地")
         elif landed is False:
-            lines.append("- **上条消息落地**：未落地（Gemini 历史中未出现）")
+            lines.append("- **落地**：未落地")
         elif landed == "unknown":
-            lines.append("- **上条消息落地**：无法确认（实时读取受阻，已拒绝盲目重发）")
+            lines.append("- **落地**：无法确认（已拒绝盲目重发）")
         if tail_preview:
-            lines.append(f"- **最新可见内容**：{tail_preview}")
+            lines.append(f"- **最新**：{tail_preview}")
         if error_detail:
-            lines.append(f"- **异常说明**：{_acp().localize_error_zh(str(error_detail))}")
+            lines.append(f"- **原因**：{_acp().localize_error_zh(str(error_detail))}")
         if next_cmd:
-            lines.append(f"- **建议操作**：{next_cmd}")
+            lines.append(f"- **建议**：{next_cmd}")
         return "\n".join(lines)
 
     @staticmethod
@@ -782,18 +799,14 @@ class SyncMixin:
                     acp_mod.server.save_conversation(db, stored)
                     max_idx = missing_turns[-1]["index"]
                     gap_msg = (
-                        f"检测到 Gemini App 中有 {len(missing_turns)} 条新消息尚未同步（最新索引 #{max_idx}），"
-                        "自动滚屏读取后仍未提取到对应正文（未推进同步水位）。请确认 Gemini 窗口停留在对话底部且未锁屏后重试 `/sync`。"
+                        f"有 {len(missing_turns)} 条新消息尚未同步（最新 #{max_idx}），"
+                        "滚屏后仍未读到正文（未推进水位）。请确认 Gemini 停留在对话底部且未锁屏后重试 `/sync`。"
                     )
                     if emit:
                         emit(gap_msg)
                         return ""
                     return gap_msg
-                reply = "\n\n".join(
-                    f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                    + acp_mod.server.best_message_text(m)
-                    for m in matched_msgs
-                )
+                reply = SyncMixin._format_synced_messages(matched_msgs)
                 matched_uuids = {t.get("uuid") for t in matched_turns}
                 unmatched_turns = [t for t in missing_turns if t.get("uuid") not in matched_uuids]
                 stale_holes = [
@@ -806,8 +819,8 @@ class SyncMixin:
                 ]
                 if genuine_remaining:
                     reply += (
-                        f"\n\n> 注：Gemini App 中仍有 {len(genuine_remaining)} 条更早未同步消息不在当前可见视口"
-                        f"（最新索引 #{missing_turns[-1]['index']}），未推进对应水位。"
+                        f"\n\n> 仍有 {len(genuine_remaining)} 条更早未同步消息不在可见视口"
+                        f"（最新 #{missing_turns[-1]['index']}，未推进水位）。"
                     )
                 if emit and reply:
                     emit(reply)
@@ -827,11 +840,7 @@ class SyncMixin:
             delta, used_gap_tail = payload
             if not delta:
                 return empty_message
-            reply = "\n\n".join(
-                f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                + acp_mod.server.best_message_text(m)
-                for m in delta
-            )
+            reply = SyncMixin._format_synced_messages(delta)
             if emit and reply:
                 emit(reply)
             if used_gap_tail:
@@ -906,11 +915,7 @@ class SyncMixin:
             )
             if not matched_msgs:
                 return False
-            reply = "\n\n".join(
-                f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                + acp_mod.server.best_message_text(m)
-                for m in matched_msgs
-            )
+            reply = SyncMixin._format_synced_messages(matched_msgs)
             emit(reply)
             chatstore.record_synced_turns(stored, matched_turns)
             acp_mod.server.save_conversation(db, stored)
@@ -2187,27 +2192,24 @@ class SyncMixin:
                 continue
             filtered.append(msg)
         tail = filtered[-max(1, int(count)):]
-        mode_note = "原始模式（含内部工具消息）" if raw else "已过滤内部工具消息"
+        mode_note = "原始" if raw else "已清理"
         cached_suffix = ""
         if is_cached:
             cached_suffix = (
-                "（当前窗口繁忙，展示缓存快照）"
+                "（窗口繁忙，缓存快照）"
                 if (not live_status or live_status in TRANSIENT_SYNC_STATUSES)
-                else "（实时读取受阻，展示缓存快照）"
+                else "（读取受阻，缓存快照）"
             )
         lines = [
-            f"### 最新消息预览：{title}（最近 {len(tail)} 条，{mode_note}，仅查看不推进同步游标）",
-            f"- **实时状态**：{_acp()._status_zh(live_status)}{cached_suffix}",
+            f"### 最近消息：{title}（{len(tail)} 条，{mode_note}，不推进游标）",
+            f"- **状态**：{_acp()._status_zh(live_status)}{cached_suffix}",
         ]
         if is_cached and probe_error:
-            lines.append(f"- **读取提示**：{_acp().localize_error_zh(str(probe_error))}")
+            lines.append(f"- **提示**：{_acp().localize_error_zh(str(probe_error))}")
         if not tail:
             lines.append("\n暂无可读消息。")
             return "\n".join(lines)
-        for msg in tail:
-            role = "Gemini" if msg.get("role") == "assistant" else "用户"
-            body = _acp().server.best_message_text(msg)
-            lines.append(f"\n**{role}**\n\n{body}")
+        lines.append("\n" + self._format_synced_messages(tail, raw=raw))
         return "\n".join(lines)
 
     @staticmethod
