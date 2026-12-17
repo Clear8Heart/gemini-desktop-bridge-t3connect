@@ -262,6 +262,18 @@ def _extract_leading_skill_chain(
     return found, remaining
 
 
+def _format_verify_flag(cmd: str | None) -> str:
+    """Format a `--verify` flag so it survives re-parsing by `acp_goal._VERIFY_FLAG_RE`."""
+    c = (cmd or "").strip()
+    if not c:
+        return ""
+    if '"' not in c:
+        return f'--verify "{c}" '
+    if "'" not in c:
+        return f"--verify '{c}' "
+    return f"--verify {shlex.quote(c)} "
+
+
 def _parse_superagent_directive(
     body: str,
     skill_map: Mapping[str, Path],
@@ -294,11 +306,64 @@ def _parse_superagent_directive(
         verify_cmd = vcmd
         compose_goal = True
 
+    # Parse leading modifiers/flags BEFORE checking for `->` pipeline stages
+    rem = cleaned.lstrip()
+    while rem:
+        if rem.startswith("--verify"):
+            vc, next_rem = acp_goal.extract_verify_flag(rem)
+            if vc:
+                verify_cmd = vc
+                compose_goal = True
+                rem = next_rem.lstrip()
+                continue
+        if rem.startswith("+goal") and (len(rem) == 5 or rem[5].isspace()):
+            compose_goal = True
+            rem = rem[5:].lstrip()
+            continue
+        if rem.startswith("+handoff") and (len(rem) == 8 or rem[8].isspace()):
+            compose_handoff = True
+            rem = rem[8:].lstrip()
+            nm = re.match(r"^(deemac|lamac|win-mac)(?:\s+|$)", rem, re.IGNORECASE)
+            if nm:
+                handoff_node = nm.group(1).lower()
+                rem = rem[nm.end():].lstrip()
+            continue
+        if rem.startswith("--checker") and (len(rem) == 9 or rem[9].isspace()):
+            # Avoid consuming `--checker` if it starts a pipeline like `--checker -> /skill`
+            if re.match(r"^--checker\s*->", rem):
+                break
+            require_checker = True
+            rem = rem[9:].lstrip()
+            continue
+        m_mode = re.match(r"^--mode(?:=|\s+)(read_only|write_isolated)(?:\s+|$)", rem)
+        if m_mode:
+            mode = m_mode.group(1)
+            rem = rem[m_mode.end():].lstrip()
+            continue
+        m_conc = re.match(r"^--concurrency(?:=|\s+)(\d+)(?:\s+|$)", rem)
+        if m_conc:
+            concurrency = max(1, min(int(m_conc.group(1)), 8))
+            rem = rem[m_conc.end():].lstrip()
+            continue
+        m_model = re.match(r"^--model(?:=|\s+)(\S+)(?:\s+|$)", rem)
+        if m_model:
+            model = m_model.group(1)
+            rem = rem[m_model.end():].lstrip()
+            continue
+        break
+
     # Detect multi-stage pipeline syntax: `/skill1 -> /skill2 -> --checker <objective>`
-    if "->" in cleaned:
-        raw_parts = [p.strip() for p in cleaned.split("->")]
-        # Only treat as pipeline if at least the first segment starts with a skill/flag/modifier
-        if len(raw_parts) >= 2 and re.match(r"^([/+$]|--)", raw_parts[0]):
+    def _is_pipeline_stage(seg: str) -> bool:
+        s_skills, s_rest = _extract_leading_skill_chain(seg, skill_map)
+        return bool(s_skills) or s_rest.startswith("--checker")
+
+    if "->" in rem:
+        raw_parts = [p.strip() for p in rem.split("->")]
+        if (
+            len(raw_parts) >= 2
+            and _is_pipeline_stage(raw_parts[0])
+            and _is_pipeline_stage(raw_parts[1])
+        ):
             objective_tail = ""
             for idx, part in enumerate(raw_parts):
                 is_last = idx == len(raw_parts) - 1
@@ -340,48 +405,8 @@ def _parse_superagent_directive(
                 "objective": objective_tail,
             }
 
-    # Standard leading flags & modifiers consumption
-    rem = cleaned.lstrip()
+    # Standard leading skill consumption
     while rem:
-        if rem.startswith("--verify"):
-            vc, next_rem = acp_goal.extract_verify_flag(rem)
-            if vc:
-                verify_cmd = vc
-                compose_goal = True
-                rem = next_rem.lstrip()
-                continue
-        if rem.startswith("+goal") and (len(rem) == 5 or rem[5].isspace()):
-            compose_goal = True
-            rem = rem[5:].lstrip()
-            continue
-        if rem.startswith("+handoff") and (len(rem) == 8 or rem[8].isspace()):
-            compose_handoff = True
-            rem = rem[8:].lstrip()
-            # Optional node right after +handoff
-            nm = re.match(r"^(deemac|lamac|win-mac)(?:\s+|$)", rem, re.IGNORECASE)
-            if nm:
-                handoff_node = nm.group(1).lower()
-                rem = rem[nm.end():].lstrip()
-            continue
-        if rem.startswith("--checker") and (len(rem) == 9 or rem[9].isspace()):
-            require_checker = True
-            rem = rem[9:].lstrip()
-            continue
-        m_mode = re.match(r"^--mode(?:=|\s+)(read_only|write_isolated)(?:\s+|$)", rem)
-        if m_mode:
-            mode = m_mode.group(1)
-            rem = rem[m_mode.end():].lstrip()
-            continue
-        m_conc = re.match(r"^--concurrency(?:=|\s+)(\d+)(?:\s+|$)", rem)
-        if m_conc:
-            concurrency = max(1, min(int(m_conc.group(1)), 8))
-            rem = rem[m_conc.end():].lstrip()
-            continue
-        m_model = re.match(r"^--model(?:=|\s+)(\S+)(?:\s+|$)", rem)
-        if m_model:
-            model = m_model.group(1)
-            rem = rem[m_model.end():].lstrip()
-            continue
         m_skill = re.match(r"^([/+$])([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\s+|$)", rem)
         if m_skill and m_skill.group(2) not in _BUILTINS and _add_skill(m_skill.group(2)):
             rem = rem[m_skill.end():].lstrip()
@@ -499,11 +524,11 @@ def compose_slash_message(
         if parsed["compose_handoff"]:
             prefix = f"/handoff {parsed['handoff_node']} " if parsed["handoff_node"] else "/handoff "
             if parsed["compose_goal"]:
-                vflag = f'--verify "{parsed["verify_cmd"]}" ' if parsed["verify_cmd"] else ""
+                vflag = _format_verify_flag(parsed["verify_cmd"])
                 return f"{prefix}/goal {vflag}{rendered}"
             return f"{prefix}{rendered}"
         if parsed["compose_goal"]:
-            vflag = f'--verify "{parsed["verify_cmd"]}" ' if parsed["verify_cmd"] else ""
+            vflag = _format_verify_flag(parsed["verify_cmd"])
             return f"/goal {vflag}{rendered}"
         return rendered
 
@@ -512,7 +537,7 @@ def compose_slash_message(
     if goal_parsed and goal_parsed[0] == "set":
         gpayload = goal_parsed[1]
         vcmd, obj = acp_goal.extract_verify_flag(gpayload)
-        vflag = f'--verify "{vcmd}" ' if vcmd else ""
+        vflag = _format_verify_flag(vcmd)
         if re.match(r"^/superagent(?:\s+|$)", obj, re.IGNORECASE):
             inner_body = re.sub(r"^/superagent\s*", "", obj, count=1, flags=re.IGNORECASE)
             parsed = _parse_superagent_directive(inner_body, skill_map)

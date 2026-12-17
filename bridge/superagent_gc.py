@@ -385,6 +385,7 @@ def gc_gemini_sessions(
     archive_root = traces_dir or (support_dir / "traces")
 
     protected = {str(b).strip() for b in protected_bindings if str(b).strip()}
+    active_bindings: set[str] = set(protected)
     deleted_bindings: list[str] = []
     deleted_tasks = 0
     deleted_events = 0
@@ -397,7 +398,6 @@ def gc_gemini_sessions(
     if tasks_db.exists():
         conn = sqlite3.connect(str(tasks_db), timeout=10.0)
         try:
-            active_bindings: set[str] = set(protected)
             # Active tasks protect their binding
             for (raw_item,) in conn.execute("SELECT item FROM task WHERE active = 1").fetchall():
                 try:
@@ -425,9 +425,21 @@ def gc_gemini_sessions(
                 try:
                     item = json.loads(raw_item)
                 except ValueError:
-                    item = {}
-                updated_at = float(item.get("updated_at") or 0)
-                if updated_at > cutoff:
+                    skipped_active += 1
+                    continue
+                if not isinstance(item, dict):
+                    skipped_active += 1
+                    continue
+                raw_updated_at = item.get("updated_at")
+                if raw_updated_at is None:
+                    skipped_active += 1
+                    continue
+                try:
+                    updated_at = float(raw_updated_at)
+                except (TypeError, ValueError):
+                    skipped_active += 1
+                    continue
+                if updated_at <= 0 or updated_at > cutoff:
                     skipped_active += 1
                     continue
                 candidate_bindings.append(bid)
@@ -480,7 +492,7 @@ def gc_gemini_sessions(
     if support_dir.exists():
         for lock_file in sorted(support_dir.glob("gemini-*.sync.lock")):
             bid = lock_file.name[:-len(".sync.lock")]
-            if bid in protected:
+            if bid in active_bindings:
                 continue
             try:
                 mtime = lock_file.stat().st_mtime

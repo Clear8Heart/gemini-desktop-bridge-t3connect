@@ -520,7 +520,16 @@ def check_anti_cheat_diff(diff_text: str) -> list[str]:
     for line in str(diff_text or "").splitlines():
         if line.startswith("diff --git "):
             m = re.match(r"diff --git a/(.+?) b/(.+)$", line)
-            current_file = normalize_rel_path(m.group(2)) if m else ""
+            if m:
+                old_file = normalize_rel_path(m.group(1))
+                new_file = normalize_rel_path(m.group(2))
+                if is_test_file(old_file) and not is_test_file(new_file):
+                    violations.append(
+                        f"renamed test file to non-test path: {old_file} -> {new_file}"
+                    )
+                current_file = new_file
+            else:
+                current_file = ""
             continue
         if line.startswith("deleted file mode ") and current_file and is_test_file(current_file):
             violations.append(f"deleted test file: {current_file}")

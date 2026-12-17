@@ -9,11 +9,13 @@ Decoupled stdlib-only Python 3.9+ module built on top of:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
@@ -119,7 +121,7 @@ class OrchestrationLedger:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS superagent_runs (
@@ -151,7 +153,7 @@ class OrchestrationLedger:
             )
 
     def start_run(self, run_id: str, caller_thread_id: str, repo_path: str) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO superagent_runs
@@ -162,7 +164,7 @@ class OrchestrationLedger:
             )
 
     def record_task(self, run_id: str, rec: TaskRunRecord) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO superagent_tasks
@@ -186,7 +188,7 @@ class OrchestrationLedger:
             )
 
     def finish_run(self, run_id: str, status: str, waves_executed: int, final_head: str) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 UPDATE superagent_runs
@@ -197,7 +199,7 @@ class OrchestrationLedger:
             )
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM superagent_runs WHERE run_id = ?", (run_id,)).fetchone()
             if not row:
                 return None
@@ -444,7 +446,7 @@ class SuperAgentOrchestrator:
         validate_cmd: str | Sequence[str] | None = None,
         validate_fn: Callable[[Path], tuple[bool, str]] | None = None,
         require_checker: bool = False,
-        maker_provider: str = "gemini",
+        maker_provider: str = "",
     ) -> OrchestrationResult:
         by_id = validate_dag(nodes)
         caller_thread_id = nodes[0].spec.caller_thread_id
@@ -506,6 +508,7 @@ class SuperAgentOrchestrator:
                         existing = active_leases.get(tid)
                         if existing is not None:
                             lease = existing
+                            self.pool.heartbeat(tid)
                         else:
                             try:
                                 lease = self.pool.allocate(
@@ -541,12 +544,30 @@ class SuperAgentOrchestrator:
                     fb = retry_feedback.get(spec.task_id)
                     if fb:
                         prompt += f"\n\n## Feedback From Previous Attempt (MUST FIX)\n{fb}\n"
+                    stop_hb = threading.Event()
+                    hb_thread: threading.Thread | None = None
+                    if spec.mode == "write_isolated" and spec.task_id in active_leases:
+                        self.pool.heartbeat(spec.task_id)
+
+                        def _renew_loop() -> None:
+                            while not stop_hb.wait(300.0):
+                                try:
+                                    self.pool.heartbeat(spec.task_id)
+                                except Exception:
+                                    pass
+
+                        hb_thread = threading.Thread(target=_renew_loop, daemon=True)
+                        hb_thread.start()
                     try:
                         raw = self.dispatcher(spec, prompt)
                         env = parse_result_envelope(raw, expected_task_id=spec.task_id)
                         return spec.task_id, env, "", time.monotonic() - t0
                     except Exception as exc:
                         return spec.task_id, None, str(exc), time.monotonic() - t0
+                    finally:
+                        stop_hb.set()
+                        if hb_thread is not None:
+                            hb_thread.join(timeout=1.0)
 
                 with ThreadPoolExecutor(max_workers=min(self.max_concurrency, len(wave_specs))) as executor:
                     futures = [executor.submit(_exec_one, s) for s in wave_specs]
@@ -702,10 +723,28 @@ class SuperAgentOrchestrator:
             final_status = "completed" if all_tasks_ok else "failed"
 
             if require_checker and all_tasks_ok:
+                effective_maker = (maker_provider or "").strip()
+                if not effective_maker:
+                    for r in records.values():
+                        if by_id[r.task_id].spec.role == "coder" and r.provider:
+                            effective_maker = r.provider
+                            break
+                    if not effective_maker:
+                        for r in records.values():
+                            if r.mode == "write_isolated" and r.provider:
+                                effective_maker = r.provider
+                                break
+                    if not effective_maker:
+                        for r in records.values():
+                            if r.provider:
+                                effective_maker = r.provider
+                                break
+                    if not effective_maker:
+                        effective_maker = "gemini"
                 checker_route = resolve_route(
                     "reviewer",
                     loop_env=self.loop_env,
-                    maker_provider=maker_provider,
+                    maker_provider=effective_maker,
                 )
                 diff_stat = _git_diff_stat(effective_repo, base_head)
                 summary_lines = [

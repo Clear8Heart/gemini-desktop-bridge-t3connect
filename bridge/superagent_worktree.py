@@ -8,8 +8,10 @@ cleanly without colliding with active ``/loop`` development.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -136,8 +138,10 @@ def _run_git(
 
 
 def _safe_slug(task_id: str) -> str:
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(task_id or "").strip()).strip("-.")
-    return slug or "task"
+    raw = str(task_id or "").strip()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-.") or "task"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{digest}"
 
 
 class PathClaimStore:
@@ -156,7 +160,7 @@ class PathClaimStore:
         return conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS worktree_leases (
@@ -304,6 +308,17 @@ class PathClaimStore:
         finally:
             conn.close()
 
+    def has_active_lease_for_path(self, worktree_path: str | Path) -> str | None:
+        p = Path(worktree_path)
+        raw_p = str(p)
+        resolved_p = str(p.resolve())
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT task_id FROM worktree_leases WHERE worktree_path IN (?, ?) AND status = 'active' LIMIT 1",
+                (raw_p, resolved_p),
+            ).fetchone()
+            return str(row["task_id"]) if row else None
+
     def release(self, task_id: str) -> None:
         conn = self._connect()
         try:
@@ -367,6 +382,11 @@ class WorktreePool:
 
         try:
             if wt_path.exists():
+                holder = self.store.has_active_lease_for_path(wt_path)
+                if holder:
+                    raise WorktreeError(
+                        f"Refusing to remove active worktree {wt_path} (held by {holder})"
+                    )
                 shutil.rmtree(wt_path)
             _run_git(repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_commit])
         except Exception:
@@ -422,8 +442,12 @@ class WorktreePool:
         )
 
         committed_diff = _run_git(wt, ["diff", f"{lease.base_commit}..HEAD"]).stdout
+        staged_diff = _run_git(wt, ["diff", "--cached"]).stdout
         working_diff = _run_git(wt, ["diff"]).stdout
-        anti_cheat = tuple(check_anti_cheat_diff(committed_diff + "\n" + working_diff))
+        anti_cheat_list: list[str] = []
+        for diff_chunk in (committed_diff, staged_diff, working_diff):
+            anti_cheat_list.extend(check_anti_cheat_diff(diff_chunk))
+        anti_cheat = tuple(dict.fromkeys(anti_cheat_list))
 
         ok = not out_of_scope and not forbidden_hits and not anti_cheat
         return ScopeAuditResult(
@@ -433,6 +457,9 @@ class WorktreePool:
             forbidden_hits=forbidden_hits,
             anti_cheat_violations=anti_cheat,
         )
+
+    def heartbeat(self, task_id: str, *, ttl_sec: int = 1800, now: float | None = None) -> bool:
+        return self.store.heartbeat(task_id, ttl_sec=ttl_sec, now=now)
 
     def release(self, task_id: str, *, delete_branch: bool = False) -> None:
         lease = self.store.get_lease(task_id)
@@ -579,22 +606,26 @@ class MergeQueue:
 
                 gate_ok = True
                 gate_reason = ""
-                if validate_fn is not None:
-                    gate_ok, gate_reason = validate_fn(repo_root)
-                elif validate_cmd:
-                    shell = isinstance(validate_cmd, str)
-                    vproc = subprocess.run(
-                        validate_cmd,
-                        cwd=str(repo_root),
-                        shell=shell,
-                        text=True,
-                        capture_output=True,
-                        timeout=timeout_sec,
-                        check=False,
-                    )
-                    if vproc.returncode != 0:
-                        gate_ok = False
-                        gate_reason = (vproc.stderr or vproc.stdout).strip()[:400] or f"rc={vproc.returncode}"
+                try:
+                    if validate_fn is not None:
+                        gate_ok, gate_reason = validate_fn(repo_root)
+                    elif validate_cmd:
+                        shell = isinstance(validate_cmd, str)
+                        vproc = subprocess.run(
+                            validate_cmd,
+                            cwd=str(repo_root),
+                            shell=shell,
+                            text=True,
+                            capture_output=True,
+                            timeout=timeout_sec,
+                            check=False,
+                        )
+                        if vproc.returncode != 0:
+                            gate_ok = False
+                            gate_reason = (vproc.stderr or vproc.stdout).strip()[:400] or f"rc={vproc.returncode}"
+                except Exception as exc:
+                    gate_ok = False
+                    gate_reason = str(exc)
 
                 if not gate_ok:
                     # Isolate offending branch by rolling back only this merge (hyla-style queue isolation)
