@@ -1919,7 +1919,15 @@ final class BridgeDaemon {
                     progress["tool_ms"] = liveToolState.durationMs
                 }
             }
+            let chatRecentlyActive: Bool
+            if let summary = chatStoreSummaries[convID], summary.updatedAt > 0 {
+                let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
+                chatRecentlyActive = (now - chatUpdatedUnix) < 60.0
+            } else {
+                chatRecentlyActive = true
+            }
             if !liveAppFlowStage.isEmpty,
+               (chatRecentlyActive || (uptimeNow - subscribeStartedUptime) < 60.0),
                liveAppFlowAt >= subscribeStartedUptime - 2.0,
                uptimeNow - liveAppFlowAt < 30.0 {
                 appFlow = liveAppFlowStage
@@ -1932,6 +1940,21 @@ final class BridgeDaemon {
         }
         let sig = "\(stage)|\(toolName)|\(toolPhase)|\(toolDetail)|\(toolSeq)|\(appFlow)|\(singleSession)"
         return (progress, sig, bytes)
+    }
+
+    private func chatActivityFieldsLocked(for convID: String, now: TimeInterval) -> [String: Any] {
+        guard lastChatStoreAliveAt > 0,
+              let summary = chatStoreSummaries[convID],
+              summary.updatedAt > 0 else {
+            return [:]
+        }
+        let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
+        return [
+            "chat_updated_at": chatUpdatedUnix,
+            "chat_silent_seconds": max(0.0, now - chatUpdatedUnix),
+            "chat_total_bytes": summary.totalBytes,
+            "chat_assistant_turns": summary.assistantTurns,
+        ]
     }
 
     private func handleClient(_ fd: Int32) {
@@ -2042,6 +2065,9 @@ final class BridgeDaemon {
                         "cached": true,
                         "sidebar_version": sidebarVersion,
                     ]
+                    for (k, v) in chatActivityFieldsLocked(for: convID, now: now) {
+                        resp[k] = v
+                    }
                     if let sbEntry {
                         resp["sidebar_status"] = "\(sbEntry.status)"
                         resp["sidebar_selected"] = sbEntry.selected
@@ -2158,6 +2184,7 @@ final class BridgeDaemon {
                 } else {
                     hasProgressChange = false
                 }
+                let activityFields = chatActivityFieldsLocked(for: convID, now: now)
                 let needsHeartbeat = (now - lastHeartbeatAt) >= 15.0
                 if hasNewPayload, let payload {
                     condition.unlock()
@@ -2169,6 +2196,7 @@ final class BridgeDaemon {
                         "sidebar_version": sbVer,
                         "payload": payload,
                     ]
+                    for (k, v) in activityFields { msg[k] = v }
                     if let sbEntry {
                         msg["sidebar_status"] = sbStatus
                         msg["sidebar_selected"] = sbEntry.selected
@@ -2191,6 +2219,7 @@ final class BridgeDaemon {
                         "progress_version": progressVer,
                         "progress": pInfo.payload,
                     ]
+                    for (k, v) in activityFields { msg[k] = v }
                     if !sbStatus.isEmpty { msg["sidebar_status"] = sbStatus }
                     if !sendJSON(msg, to: fd) { return false }
                     lastSentProgressSig = pInfo.sig
@@ -2209,6 +2238,7 @@ final class BridgeDaemon {
                         "sidebar_version": sbVer,
                         "sidebar_status": sbStatus,
                     ]
+                    for (k, v) in activityFields { msg[k] = v }
                     if let sbEntry {
                         msg["sidebar_selected"] = sbEntry.selected
                     }
@@ -2232,6 +2262,7 @@ final class BridgeDaemon {
                         "version": ver,
                         "sidebar_version": sbVer,
                     ]
+                    for (k, v) in activityFields { msg[k] = v }
                     if !sbStatus.isEmpty { msg["sidebar_status"] = sbStatus }
                     if !sendJSON(msg, to: fd) { return false }
                     lastHeartbeatAt = now
