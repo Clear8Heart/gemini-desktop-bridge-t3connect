@@ -145,9 +145,7 @@ if $enable_allow || [[ -f "$allow_plist" ]]; then
   if [[ -f "$project/.host-deploy.env" ]]; then
     env_host_name="$(awk -F= '/^HOST_NAME=/{gsub(/^["'\'']|["'\'']$/, "", $2); print $2; exit}' "$project/.host-deploy.env")"
     env_host_profile="$(awk -F= '/^HOST_PROFILE=/{gsub(/^["'\'']|["'\'']$/, "", $2); print $2; exit}' "$project/.host-deploy.env")"
-    if [[ -n "$env_host_name" && -f "$support/profiles/${env_host_name}.json" ]]; then
-      host_profile_json="$support/profiles/${env_host_name}.json"
-    elif [[ -n "$env_host_profile" ]]; then
+    if [[ -n "$env_host_profile" ]]; then
       if [[ "$env_host_profile" = /* && -f "$env_host_profile" ]]; then
         host_profile_json="$env_host_profile"
       elif [[ -f "$support/$env_host_profile" ]]; then
@@ -155,8 +153,13 @@ if $enable_allow || [[ -f "$allow_plist" ]]; then
       elif [[ -f "$project/$env_host_profile" ]]; then
         host_profile_json="$project/$env_host_profile"
       fi
-    elif [[ -n "$env_host_name" && -f "$project/profiles/${env_host_name}.json" ]]; then
-      host_profile_json="$project/profiles/${env_host_name}.json"
+    fi
+    if [[ -z "$host_profile_json" && -n "$env_host_name" ]]; then
+      if [[ -f "$support/profiles/${env_host_name}.json" ]]; then
+        host_profile_json="$support/profiles/${env_host_name}.json"
+      elif [[ -f "$project/profiles/${env_host_name}.json" ]]; then
+        host_profile_json="$project/profiles/${env_host_name}.json"
+      fi
     fi
   fi
   if [[ -z "$host_profile_json" ]]; then

@@ -492,6 +492,17 @@ def bridge_prompt(message, files, references, history, cwd, staging, *, compact=
                 )
             else:
                 prefix += f"Read historical context with terminal.read_file from {pack}.\nCurrent request:\n"
+    elif isinstance(handoff_thread, dict) and handoff_thread.get("threadId"):
+        tid = handoff_thread["threadId"]
+        mcp_args = json.dumps(
+            {**handoff_thread, "view": "messages"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        prefix += (
+            f"[T3 Code 一键转交上下文] 本会话已通过 `/handoff` 转交到全新的 Gemini 会话（T3 Thread: {tid}）。"
+            f"请先调用 T3 Code MCP `t3_thread_read({mcp_args})` 读取原线程的完整对话记录后再继续作答。\n"
+        )
     elif isinstance(switch_back_thread, dict) and switch_back_thread.get("threadId"):
         tid = switch_back_thread["threadId"]
         mcp_args = json.dumps(

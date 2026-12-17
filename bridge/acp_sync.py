@@ -409,16 +409,18 @@ class SyncMixin:
                                         answer = (card, custom_text.strip())
                                     elif text_mode and not options and isinstance(index, str) and index.strip():
                                         answer = (card, index.strip())
-                                    elif multi_select and isinstance(index, list):
-                                        picked = [
-                                            options[int(i)]
-                                            for i in dict.fromkeys(index)
-                                            if isinstance(i, str) and i in valid_indices
-                                        ]
+                                    elif multi_select:
+                                        raw_list = index if isinstance(index, list) else ([index] if index is not None else [])
+                                        norm_list = [str(i) for i in raw_list if isinstance(i, (str, int)) and not isinstance(i, bool)]
+                                        picked = [options[int(i)] for i in dict.fromkeys(norm_list) if i in valid_indices]
                                         if picked:
                                             answer = (card, picked)
-                                    elif isinstance(index, str) and index in valid_indices:
-                                        answer = (card, options[int(index)])
+                                    else:
+                                        norm_idx = str(index) if isinstance(index, (str, int)) and not isinstance(index, bool) else None
+                                        if norm_idx is not None and norm_idx in valid_indices:
+                                            answer = (card, options[int(norm_idx)])
+                                    if answer is None:
+                                        asked_card = None
                                 elif value.get("action") in {"decline", "cancel"} and can_skip:
                                     answer = (card, "__skip__")
                                 if answer is not None:
@@ -439,7 +441,7 @@ class SyncMixin:
                                 outcome_status = str(outcome.get("status") or "")
                                 if outcome_status in acp_mod.ANSWER_INPUT_DEFERRED_STATUSES:
                                     continue
-                                if outcome_status in {"input_selected", "input_submitted", "task_input_changed", "submission_cancelled"}:
+                                if outcome_status in {"input_selected", "input_submitted", "input_skipped", "task_input_changed", "submission_cancelled"}:
                                     answer = None
                                     answer_retry_count = 0
                                     answer_next_retry_at = 0.0

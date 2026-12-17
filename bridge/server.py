@@ -1649,27 +1649,33 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
 
 
 def answer_task_input(task_id, question, options, choice, *, cancelled):
-    choices = list(choice) if isinstance(choice, (list, tuple)) else [choice]
+    choices = list(choice) if isinstance(choice, (list, tuple)) else ([choice] if choice is not None else [])
+    if not choices:
+        return {"status": "task_input_changed"}
     with read_journal() as db:
         item = read_task(db, task_id)
         is_skip = len(choices) == 1 and choices[0] == "__skip__"
         can_skip = bool(item and item.get("input_can_skip"))
+        multi_select = bool(item and item.get("input_multi_select"))
         text_mode = bool(item and item.get("input_text_mode") and not options)
         allows_custom = bool(item and item.get("input_allows_custom_text"))
         valid_choice = (
             (is_skip and can_skip)
-            or (text_mode and isinstance(choices[0], str) and bool(choices[0].strip()))
+            or (text_mode and len(choices) == 1 and isinstance(choices[0], str) and bool(choices[0].strip()))
             or (allows_custom and len(choices) == 1 and isinstance(choices[0], str) and bool(choices[0].strip()))
-            or (not text_mode and all(entry in options for entry in choices))
+            or (
+                not text_mode
+                and (multi_select or len(choices) == 1)
+                and all(entry in options for entry in choices)
+            )
         )
         if (not item or item.get("status") != "attention_required"
                 or item.get("phase") != "user_input_required" or not item.get("conversation_id")
                 or item.get("input_question") != question or item.get("input_options") != list(options)
-                or not choices
                 or not valid_choice
                 or time.time() >= item["expires_at"]):
             return {"status": "task_input_changed"}
-    extra = {"inputChoices": choices} if len(choices) > 1 else {}
+    extra = {"inputChoices": choices} if (multi_select or len(choices) > 1) else {}
     return invoke("answer-input", 40, cancelled=cancelled, mode=item["mode"],
                   conversationID=item["conversation_id"], inputQuestion=question,
                   inputOptions=list(options), inputChoice=choices[0], **extra)

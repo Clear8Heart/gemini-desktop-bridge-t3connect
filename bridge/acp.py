@@ -45,9 +45,11 @@ DEFAULT = {"value": MODEL, "name": "Use Gemini’s current model"}
 DEFAULT_EFFORT = {"value": "default", "name": "Use Gemini’s current thinking level"}
 SYNC_COMMAND = acp_skills.SYNC_COMMAND
 GOAL_COMMAND = acp_goal.GOAL_COMMAND
+HANDOFF_COMMAND = acp_skills.HANDOFF_COMMAND
 _SYNC_TARGET_RE = acp_skills._SYNC_TARGET_RE
 _parse_sync_command = acp_skills.parse_sync_command
 _parse_goal_command = acp_goal.parse_goal_command
+_parse_handoff_command = acp_skills.parse_handoff_command
 _SYNC_STATUS_ZH = acp_skills._SYNC_STATUS_ZH
 _status_zh = acp_skills.status_zh
 SKILL_DIRS = acp_skills.SKILL_DIRS
@@ -1492,8 +1494,11 @@ class Agent(acp_sync.SyncMixin):
         if text_mode and not options:
             props["choice"] = {"type": "string", "title": "Gemini Desktop", "description": question}
         elif multi_select:
-            props["choice"] = {"type": "array", "title": "Gemini Desktop", "description": question,
-                               "minItems": 1, "items": {"anyOf": titled}}
+            choice_schema = {"type": "array", "title": "Gemini Desktop", "description": question,
+                             "items": {"anyOf": titled}}
+            if not allows_custom_text:
+                choice_schema["minItems"] = 1
+            props["choice"] = choice_schema
         else:
             props["choice"] = {"type": "string", "title": "Gemini Desktop", "description": question,
                                "oneOf": titled}
@@ -2163,13 +2168,14 @@ class Agent(acp_sync.SyncMixin):
             all_text = all(part.get("type") == "text" for part in parts)
             sync_parsed = _parse_sync_command(message) if all_text else None
             goal_parsed = _parse_goal_command(message) if not sync_parsed else None
+            handoff_parsed = _parse_handoff_command(message) if not (sync_parsed or goal_parsed) else None
             if goal_parsed and not all_text and goal_parsed[0] in {"status", "list", "pause", "clear", "complete", "max"}:
                 goal_parsed = None
             goal_scopes = self._goal_scopes(binding, pending, session, thread)
             is_restart_notice = message.lstrip().startswith(RESTART_NOTICE)
             restart_goal_resume = False
             restart_task = None
-            if not (sync_parsed or goal_parsed):
+            if not (sync_parsed or goal_parsed or handoff_parsed):
                 try:
                     restart_task = t3_restart_task(message)
                 except ValueError:
@@ -2350,6 +2356,16 @@ class Agent(acp_sync.SyncMixin):
                         current_turn=int(active_goal["iterations"]) + 1,
                         stage_text="断连重启后自动续跑",
                     )
+            elif handoff_parsed:
+                handoff_tail = (handoff_parsed[1] or "").strip()
+                if handoff_tail:
+                    message = expand_skill_slash_command(handoff_tail)
+                else:
+                    message = "请承接以上历史上下文，简要确认当前进展并继续推进（如需完整历史细节请先调用 t3_thread_read 读取原线程）。"
+                existing = self.goal_store.get(goal_scopes)
+                if existing and existing["status"] == "active":
+                    active_goal = existing
+                    message = acp_goal.build_active_goal_reminder(active_goal) + message
             else:
                 existing = self.goal_store.get(goal_scopes)
                 if existing and existing["status"] == "active":
@@ -2419,6 +2435,7 @@ class Agent(acp_sync.SyncMixin):
                         cancelled,
                         goal_mode=bool(goal_drive or active_goal),
                         steer_mode=turn_steer_mode,
+                        handoff_mode=bool(handoff_parsed and loop_turn_index == 0),
                     )
                 except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as turn_err:
                     with self.state_lock:
@@ -2715,6 +2732,36 @@ class Agent(acp_sync.SyncMixin):
             self.error(request_id, str(error))
 
     @staticmethod
+    def _binding_handoff_history(binding, *, max_turns=8, max_chars=5000):
+        """Extract concise recent turns from a local binding as a history list for /handoff."""
+        if not binding:
+            return []
+        try:
+            with server.read_journal() as db:
+                if db is None:
+                    return []
+                stored = server.binding(db, binding)
+                msgs = stored.get("messages") or []
+        except (OSError, ValueError, sqlite3.Error):
+            return []
+        if not msgs:
+            return []
+        chunks = []
+        total = 0
+        for msg in reversed(msgs[-max_turns:]):
+            role = "User" if msg.get("role") == "user" else "Assistant"
+            text = _strip_bridge_preambles(msg.get("markdown") or msg.get("text") or "")
+            if not text:
+                continue
+            entry = f"{role}: {text[:1200]}"
+            if total + len(entry) + 2 > max_chars and chunks:
+                break
+            chunks.append(entry)
+            total += len(entry) + 2
+        chunks.reverse()
+        return chunks
+
+    @staticmethod
     def _stale_binding_handoff(binding, *, max_turns=6, max_chars=4000):
         """Extract concise recent turns from a deleted/missing binding to seed a fresh conversation."""
         if not binding:
@@ -2750,7 +2797,7 @@ class Agent(acp_sync.SyncMixin):
             + "\n\nCurrent request:\n"
         )
 
-    def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False):
+    def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False, handoff_mode=False):
         staging = None
         submitted = False
         tool = None
@@ -2766,8 +2813,25 @@ class Agent(acp_sync.SyncMixin):
             with self.state_lock:
                 self.active_task_ids[session] = task_id
             staging = server.SUPPORT / "acp-attachments" / task_id
-            effective_steer = bool(steer_mode and binding)
-            if effective_steer:
+            effective_steer = bool(steer_mode and binding and not handoff_mode)
+            if handoff_mode:
+                items, history = handoff_history(context, context_session)
+                handoff_ref = _handoff_source_thread(context, context_session) if history else None
+                switch_back_ref = None
+                if not history and thread and not thread.startswith(THREAD_PREFIX):
+                    fb_history, fb_ref = acp_context.fallback_t3_thread_history(
+                        thread, message, acp_mod=sys.modules[__name__],
+                    )
+                    if fb_history:
+                        history = fb_history
+                        handoff_ref = fb_ref
+                if not history and binding:
+                    history = self._binding_handoff_history(binding)
+                if not handoff_ref and thread and not thread.startswith(THREAD_PREFIX):
+                    handoff_ref = acp_context.build_t3_thread_ref(
+                        thread, acp_mod=sys.modules[__name__],
+                    )
+            elif effective_steer:
                 items, history = [], []
                 handoff_ref = None
                 switch_back_ref = None
@@ -2808,7 +2872,7 @@ class Agent(acp_sync.SyncMixin):
             message = t3_saved_attachments(message, files)
             with self.state_lock:
                 cwd = self.working_directories.get(session)
-            is_followup = bool(binding)
+            is_followup = bool(binding and not handoff_mode)
             message = bridge_prompt(
                 message, files, references, history, cwd, staging,
                 compact=is_followup, steer=effective_steer,
@@ -2861,7 +2925,7 @@ class Agent(acp_sync.SyncMixin):
             tool = {"toolCallId": task_id}
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": _with_goal_badge("Waiting for the Gemini Desktop window"), "status": "pending"})
-            if binding and not self.preflight_reconcile(
+            if binding and not handoff_mode and not self.preflight_reconcile(
                 session, binding, tool, prior_turn_deadline, cancelled, skip_unsynced_replay=effective_steer
             ):
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
@@ -2873,6 +2937,19 @@ class Agent(acp_sync.SyncMixin):
             composer_busy_stop_retried = False
             orig_rehome_binding = None
             rehome_acp_session = None
+            if handoff_mode:
+                if binding:
+                    orig_rehome_binding = binding
+                    rehome_acp_session = f"handoff-{orig_rehome_binding}-{uuid.uuid4().hex[:8]}"
+                    args.pop("binding_id", None)
+                    binding = None
+                self.update(session, {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": "正在一键转交到全新的本地 Gemini 会话，已复用原上下文并挂载 T3 Thread handoff 与 t3_thread_read MCP 指引…",
+                    },
+                })
             while True:
                 try:
                     if rehome_acp_session:
@@ -3439,15 +3516,32 @@ class Agent(acp_sync.SyncMixin):
                                         answer = (card, custom_text.strip())
                                     elif text_mode and not options and isinstance(index, str) and index.strip():
                                         answer = (card, index.strip())
-                                    elif multi_select and isinstance(index, list):
-                                        picked = [options[int(i)] for i in dict.fromkeys(index)
-                                                  if isinstance(i, str) and i in valid_indices]
+                                    elif multi_select:
+                                        raw_list = index if isinstance(index, list) else ([index] if index is not None else [])
+                                        norm_list = [str(i) for i in raw_list if isinstance(i, (str, int)) and not isinstance(i, bool)]
+                                        picked = [options[int(i)] for i in dict.fromkeys(norm_list) if i in valid_indices]
                                         if picked:
                                             answer = (card, picked)
-                                    elif isinstance(index, str) and index in valid_indices:
-                                        answer = (card, options[int(index)])
-                                elif value.get("action") in {"decline", "cancel"} and can_skip:
-                                    answer = (card, "__skip__")
+                                    else:
+                                        norm_idx = str(index) if isinstance(index, (str, int)) and not isinstance(index, bool) else None
+                                        if norm_idx is not None and norm_idx in valid_indices:
+                                            answer = (card, options[int(norm_idx)])
+                                    if answer is None:
+                                        asked_card = None
+                                elif value.get("action") in {"decline", "cancel"}:
+                                    if can_skip:
+                                        answer = (card, "__skip__")
+                                    else:
+                                        self.update(
+                                            session,
+                                            {
+                                                "sessionUpdate": "agent_thought_chunk",
+                                                "content": {
+                                                    "type": "text",
+                                                    "text": "已取消当前选项卡片；请在 Gemini Desktop 中直接作答，或发送 `/sync` 重新拉起选项。\n",
+                                                },
+                                            },
+                                        )
                                 if answer is not None:
                                     answer_retry_count = 0
                                     answer_next_retry_at = 0.0
@@ -3467,10 +3561,10 @@ class Agent(acp_sync.SyncMixin):
                                 outcome_status = str(outcome.get("status") or "")
                                 if outcome_status in ANSWER_INPUT_DEFERRED_STATUSES:
                                     continue
-                                if outcome_status in {"input_selected", "input_submitted"}:
+                                if outcome_status in {"input_selected", "input_submitted", "input_skipped"}:
                                     label = (
                                         "Skipped Gemini Desktop question"
-                                        if answer[1] == "__skip__"
+                                        if answer[1] == "__skip__" or outcome_status == "input_skipped"
                                         else "Gemini Desktop received your answer"
                                     )
                                     options = ()

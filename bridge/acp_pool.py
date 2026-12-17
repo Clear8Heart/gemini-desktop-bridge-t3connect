@@ -113,6 +113,51 @@ from pool_router import (
     _sticky_keys_for,
 )
 
+
+def _parse_handoff_command(text: str | None) -> str | None:
+    """Parse /handoff [target_node] [instruction], returning the trimmed argument string or None."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    lower = stripped.lower()
+    if lower == "/handoff":
+        return ""
+    if not lower.startswith("/handoff") or not stripped[8:9].isspace():
+        return None
+    return stripped[8:].strip()
+
+
+def _rewrite_prompt_handoff_text(request: dict, new_rest: str) -> dict:
+    """Return a shallow-copied session/prompt request with /handoff <node> rewritten to /handoff <rest>."""
+    params = request.get("params")
+    if not isinstance(params, dict):
+        return request
+    prompt_parts = params.get("prompt")
+    if not isinstance(prompt_parts, list):
+        return request
+    replacement = f"/handoff {new_rest}".strip() if new_rest else "/handoff"
+    new_parts = []
+    replaced = False
+    for part in prompt_parts:
+        if (
+            not replaced
+            and isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+            and not part["text"].startswith("<runtime_info>In case you're asked: you are running in T3 Code")
+        ):
+            updated = dict(part)
+            updated["text"] = replacement
+            new_parts.append(updated)
+            replaced = True
+        else:
+            new_parts.append(part)
+    copied = dict(request)
+    copied["params"] = {**params, "prompt": new_parts}
+    return copied
+
 class ACPPoolRouter:
     """Multiplexing ACP JSON-RPC router with 4D concurrency scheduling, binding leases, stickiness, and sync."""
 
@@ -643,6 +688,68 @@ class ACPPoolRouter:
             self._emit_assistant_text(session_id, info["message"])
             _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
             return
+
+    def _prepare_cross_node_handoff(self, session_id: str, raw_target: str) -> dict:
+        """Switch session to `raw_target` node for a fresh-conversation /handoff without carrying over the old conversation_id."""
+        target = self.config.resolve_node_target(raw_target)
+        if not target:
+            raise PoolError("请指定具体的目标节点名称（例如 deemac / lamac / win-mac）。")
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        with self._session_lock(session_id):
+            with self.lock:
+                known_bid = (
+                    self.session_bindings.get(session_id)
+                    or self.session_failover_aliases.get(session_id)
+                    or (session_id if acp.BINDING_ID.fullmatch(session_id) else None)
+                )
+            if self._has_active_prompt_for_session(session_id, known_bid):
+                raise PoolError("当前会话有正在执行的任务，请等待本轮完成后再执行跨节点 /handoff。")
+            probes = probe_all_nodes(
+                self.config.nodes,
+                with_bindings=False,
+                timeout=self.config.probe_timeout,
+                probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+            )
+            degraded = self._update_circuit_breaker(probes)
+            target_probe = probes.get(target) or {}
+            if not (bool(target_probe.get("ready")) and target not in degraded):
+                reason = target_probe.get("block_reason") or target_probe.get("error") or "node_unavailable"
+                return {
+                    "ready": False,
+                    "target": target,
+                    "message": f"无法一键转交至 **{self._node_display(target)}**：该节点当前不可用（`{reason}`）。",
+                }
+            keys = _sticky_keys_for(session_id, thread_id=thread_id)
+            with self.lock:
+                self.session_preferred_nodes[session_id] = target
+                self.session_nodes[session_id] = target
+                self.session_bindings.pop(session_id, None)
+                self.session_failover_aliases.pop(session_id, None)
+                self._route_notice_state.pop(session_id, None)
+                self.session_synced_workers.pop(session_id, None)
+            self.state.record_sticky(
+                keys,
+                target,
+                binding_id=None,
+                conversation_id=None,
+                robin_conversation_id=None,
+                title=None,
+                preferred_node=target,
+            )
+            self._mirror_sticky_async(
+                target,
+                keys,
+                binding_id=None,
+                conversation_id=None,
+                title=None,
+                preferred_node=target,
+            )
+            _pool_log(f"handoff_cross_node session={session_id} target={target} thread={thread_id or '-'}")
+            return {
+                "ready": True,
+                "target": target,
+                "message": f"🔀 正在跨节点一键转交至 **{self._node_display(target)}** 并创建全新 Gemini 会话（复用原上下文 + T3 Thread MCP）…",
+            }
 
     def _update_circuit_breaker(self, probes: dict[str, dict]) -> set[str]:
         """Update per-node consecutive failure counters and return currently degraded node IDs."""
@@ -1925,6 +2032,34 @@ class ACPPoolRouter:
 
                 threading.Thread(target=self._run_guarded, args=(req_id, work_env_cmd), daemon=True).start()
                 return
+            handoff_already_routed = bool(request.pop("_handoff_routed", False))
+            handoff_rest = None if handoff_already_routed else _parse_handoff_command(env_text)
+            if handoff_rest is not None:
+                handoff_tokens = handoff_rest.split(None, 1)
+                if handoff_tokens:
+                    first_tok = handoff_tokens[0]
+                    tail_after_node = handoff_tokens[1].strip() if len(handoff_tokens) > 1 else ""
+                    resolved_target = None
+                    if first_tok.lower() not in {ENV_AUTO_VALUE, "自动", "自动调度"}:
+                        try:
+                            resolved_target = self.config.resolve_node_target(first_tok)
+                        except PoolError:
+                            resolved_target = None
+                    if resolved_target:
+                        def work_cross_node_handoff():
+                            info = self._prepare_cross_node_handoff(session_id, resolved_target)
+                            if not info["ready"]:
+                                self._emit_assistant_text(session_id, info["message"])
+                                _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                                return
+                            self._emit_config_option_update(session_id, info["target"])
+                            self._emit_thought(session_id, info["message"])
+                            rewritten = _rewrite_prompt_handoff_text(request, tail_after_node)
+                            rewritten["_handoff_routed"] = True
+                            self.handle_request(rewritten)
+
+                        threading.Thread(target=self._run_guarded, args=(req_id, work_cross_node_handoff), daemon=True).start()
+                        return
             sync_parsed = acp._parse_sync_command(env_text) if env_text else None
         else:
             sync_parsed = None

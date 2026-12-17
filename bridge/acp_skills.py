@@ -11,6 +11,12 @@ SYNC_COMMAND = {
     "input": {"hint": "可选: status [目标] | all | retry | tail [N] [raw] | acp-<task_id> | <session_id>"},
 }
 
+HANDOFF_COMMAND = {
+    "name": "handoff",
+    "description": "一键转交到全新的干净 Gemini 会话（可选指定目标节点），复用原有上下文并挂载 T3 Thread handoff 与 t3_thread_read MCP 读取指引",
+    "input": {"hint": "可选: [deemac|lamac|win-mac] [继续执行的补充指令]"},
+}
+
 _SYNC_TARGET_RE = re.compile(
     r"acp-[A-Za-z0-9_-]+|gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+"
 )
@@ -86,6 +92,20 @@ def parse_sync_command(text):
     return None
 
 
+def parse_handoff_command(text):
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if stripped.lower() == "/handoff":
+        return ("handoff", "")
+    if not stripped.lower().startswith("/handoff"):
+        return None
+    if len(stripped) > 8 and not stripped[8].isspace():
+        return None
+    rest = stripped[8:].strip()
+    return ("handoff", rest)
+
+
 def status_zh(status):
     if not status:
         return "未知"
@@ -141,7 +161,7 @@ def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
     skill_map = {}
     roots = [d for d in skill_dirs if d.is_dir()]
     if not roots:
-        return [SYNC_COMMAND, GOAL_COMMAND], skill_map
+        return [SYNC_COMMAND, GOAL_COMMAND, HANDOFF_COMMAND], skill_map
     for root in roots:
         try:
             entries = sorted(root.iterdir(), key=lambda x: x.name)
@@ -155,7 +175,7 @@ def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
             if not parsed:
                 continue
             name, desc = parsed
-            if name in {"sync", "goal"} or name in skill_map:
+            if name in {"sync", "goal", "handoff"} or name in skill_map:
                 continue
             skill_map[name] = skill_md.resolve()
             commands.append({
@@ -164,7 +184,7 @@ def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
                 "input": {"hint": "Optional prompt or context for this skill"},
             })
     commands.sort(key=lambda c: c["name"])
-    return [SYNC_COMMAND, GOAL_COMMAND] + commands, skill_map
+    return [SYNC_COMMAND, GOAL_COMMAND, HANDOFF_COMMAND] + commands, skill_map
 
 
 def expand_skill_slash_command(message: str, *, discover_fn=None):

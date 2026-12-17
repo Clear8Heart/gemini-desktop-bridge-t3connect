@@ -228,6 +228,109 @@ class ElicitationRetryTests(unittest.TestCase):
         self.assertEqual(out["input_options"], ["Allow", "Deny"])
         self.assertTrue(out.get("input_allows_custom_text"))
 
+    def test_multi_select_schema_omits_min_items_when_custom_text_allowed(self):
+        agent, frames = self._make_agent()
+        agent.ask_task_input(
+            "sess-1", "t-1", "Pick items", ["A", "B"],
+            multi_select=True, allows_custom_text=True,
+        )
+        schema = frames[-1]["params"]["requestedSchema"]
+        self.assertNotIn("minItems", schema["properties"]["choice"])
+        self.assertEqual(schema["required"], [])
+
+        agent.ask_task_input(
+            "sess-1", "t-2", "Pick items", ["A", "B"],
+            multi_select=True, allows_custom_text=False,
+        )
+        schema2 = frames[-1]["params"]["requestedSchema"]
+        self.assertEqual(schema2["properties"]["choice"]["minItems"], 1)
+        self.assertEqual(schema2["required"], ["choice"])
+
+    def test_answer_task_input_rejects_empty_and_multi_choice_on_single_select(self):
+        binding = self._seed_binding(binding_id="gemini-elicit000000000000000004")
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "srv-single-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_elicit",
+                "mode": "task",
+                "status": "attention_required",
+                "phase": "user_input_required",
+                "input_question": "Pick one",
+                "input_options": ["A", "B"],
+                "input_multi_select": False,
+                "prompt_text": "q",
+                "marker": "m-1",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+        self.assertEqual(
+            server.answer_task_input("srv-single-1", "Pick one", ["A", "B"], [], cancelled=threading.Event())["status"],
+            "task_input_changed",
+        )
+        self.assertEqual(
+            server.answer_task_input("srv-single-1", "Pick one", ["A", "B"], ["A", "B"], cancelled=threading.Event())["status"],
+            "task_input_changed",
+        )
+
+    def test_sync_handles_input_skipped_and_reprompts_on_empty_accept(self):
+        binding = self._seed_binding(binding_id="gemini-elicit000000000000000005")
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-skip-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_elicit",
+                "mode": "task",
+                "status": "running",
+                "prompt_text": "q",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+        card_state = {
+            "task_id": "acp-skip-1",
+            "binding_id": binding,
+            "status": "attention_required",
+            "phase": "user_input_required",
+            "input_question": "Optional Q",
+            "input_options": ["Opt 1", "Opt 2"],
+            "input_multi_select": True,
+            "input_can_skip": True,
+        }
+        poll_seq = [
+            card_state,
+            card_state,
+            card_state,
+            card_state,
+            {"task_id": "acp-skip-1", "binding_id": binding, "status": "completed", "reply": "Skipped ok."},
+        ]
+        idx = {"n": 0}
+        agent, frames = self._make_agent()
+        seen_ids = []
+
+        def fake_get_result(tid, **kwargs):
+            cur = poll_seq[min(idx["n"], len(poll_seq) - 1)]
+            idx["n"] += 1
+            for f in frames:
+                if f.get("method") == "elicitation/create" and f["id"] not in seen_ids:
+                    seen_ids.append(f["id"])
+                    if len(seen_ids) == 1:
+                        resp = {"result": {"action": "accept", "content": {"choice": []}}}
+                    else:
+                        resp = {"result": {"action": "cancel"}}
+                    with agent.state_lock:
+                        agent.elicitations[f["id"]] = resp
+            return cur
+
+        with mock.patch.object(server, "get_result", side_effect=fake_get_result), \
+             mock.patch.object(server, "answer_task_input", return_value={"status": "input_skipped"}) as answer_mock, \
+             mock.patch.object(acp, "wait_to_poll", return_value=True):
+            reply = agent.sync_task(binding, "acp-skip-1", threading.Event())
+
+        self.assertEqual(reply, "Skipped ok.")
+        self.assertEqual(answer_mock.call_count, 1)
+        self.assertEqual(answer_mock.call_args.args[3], "__skip__")
+        self.assertEqual(len(seen_ids), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

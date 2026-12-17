@@ -1006,8 +1006,8 @@ extension Gemini {
         return text
     }
 
-    private func isTaskInputSubmitButton(_ element: AXUIElement, identifier id: String) -> Bool {
-        if (attr(element, "AXEnabled") as? Bool) == false { return false }
+    private func isTaskInputSubmitButton(_ element: AXUIElement, identifier id: String, requireEnabled: Bool = false) -> Bool {
+        if requireEnabled, (attr(element, "AXEnabled") as? Bool) == false { return false }
         let lowerID = id.lowercased()
         if ["tab_stop_提交", "tab_stop_submit", "tab_stop_下一步", "tab_stop_next"].contains(lowerID) {
             return true
@@ -1159,10 +1159,13 @@ extension Gemini {
         guard !question.isEmpty else { return nil }
         let multiHints = ["多选", "可多选", "选择所有适用", "选择适用项", "多项选择", "多選", "可多選", "多項選擇",
                           "select all", "choose all", "select multiple", "choose multiple",
-                          "multi-select", "multiple choice", "all that apply"]
+                          "multi-select", "all that apply"]
         let allText = (headings + questionTexts).joined(separator: " ").lowercased()
-        let multiSelect = !selectedItems.isEmpty && (selectedItems.contains(where: { $0.role == "AXCheckBox" })
-            || multiHints.contains(where: { allText.contains($0) }))
+        let hasCheckBox = selectedItems.contains(where: { $0.role == "AXCheckBox" })
+        let allRadioButtons = !selectedItems.isEmpty && selectedItems.allSatisfy { $0.role == "AXRadioButton" }
+        let multiSelect = !selectedItems.isEmpty && (
+            hasCheckBox || (!allRadioButtons && multiHints.contains(where: { allText.contains($0) }))
+        )
         return TaskInputCard(submit: submitButton, nextButton: nextButton, skipButton: skipButton,
                              question: question, choices: choices,
                              multiSelect: multiSelect, textField: textField)
@@ -1301,6 +1304,19 @@ extension Gemini {
                   (attr(choice.button, "AXEnabled") as? Bool) == true else { throw changed }
             targetChoices.append(choice)
         }
+        if card.multiSelect {
+            let answerSet = Set(answers)
+            for other in card.choices where !answerSet.contains(other.text) {
+                if inputChoiceSelected(other.button) == true,
+                   (attr(other.button, "AXEnabled") as? Bool) == true {
+                    try press(other.button) {
+                        guard self.isSelected(id, in: main) else { throw changed }
+                        try self.yieldToSubmission()
+                    }
+                }
+            }
+        }
+        let tracksSelectionState = targetChoices.allSatisfy { inputChoiceSelected($0.button) != nil }
         for choice in targetChoices {
             if inputChoiceSelected(choice.button) != true {
                 try press(choice.button) {
@@ -1316,7 +1332,7 @@ extension Gemini {
         var consecutiveMissingCard = 0
         var yieldError: Error?
         let ack: ChoiceAck = try waitFor("task_input_not_ready", "Gemini's question did not acknowledge the option.",
-                                         seconds: 5) {
+                                         seconds: 5) { () -> ChoiceAck? in
             do {
                 try self.yieldToSubmission()
             } catch {
@@ -1327,7 +1343,9 @@ extension Gemini {
                   self.isSelected(id, in: main, target: current) else { return nil }
             let status = SidebarTaskStatus(description: label(current, "AXDescription"))
             if status == .running || status.hasResult { return .advancedOrSubmitted }
-            let allSelected = targetChoices.allSatisfy { self.inputChoiceSelected($0.button) == true }
+            let allSelected = tracksSelectionState
+                ? targetChoices.allSatisfy { self.inputChoiceSelected($0.button) == true }
+                : false
             let currentCard: TaskInputCard?
             do {
                 currentCard = try self.taskInputCard(in: main)
@@ -1340,7 +1358,13 @@ extension Gemini {
                 if currentCard.question != question || currentCard.options != options {
                     return .advancedOrSubmitted
                 }
-                return allSelected ? .selectedOnSameCard : nil
+                if allSelected { return .selectedOnSameCard }
+                if !tracksSelectionState {
+                    let submitReady = currentCard.submit.map { (attr($0, "AXEnabled") as? Bool) == true } ?? false
+                    let nextReady = currentCard.nextButton.map { (attr($0, "AXEnabled") as? Bool) == true } ?? false
+                    if submitReady || nextReady { return .selectedOnSameCard }
+                }
+                return nil
             }
             consecutiveMissingCard += 1
             if allSelected || consecutiveMissingCard >= 2 {
@@ -1351,9 +1375,11 @@ extension Gemini {
         if let yieldError { throw yieldError }
         if ack == .advancedOrSubmitted { return ["status": "input_selected"] }
         let updated = try verifiedCard()
-        for answer in answers {
-            guard let selected = updated.choices.first(where: { $0.text == answer }),
-                  inputChoiceSelected(selected.button) == true else { throw changed }
+        if tracksSelectionState {
+            for answer in answers {
+                guard let selected = updated.choices.first(where: { $0.text == answer }),
+                      inputChoiceSelected(selected.button) == true else { throw changed }
+            }
         }
         if let submitButton = updated.submit, (attr(submitButton, "AXEnabled") as? Bool) == true {
             try press(submitButton) {
