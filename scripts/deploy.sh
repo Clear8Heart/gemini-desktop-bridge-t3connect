@@ -42,6 +42,7 @@ if [[ $SKIP_TESTS -eq 0 ]]; then
   SWIFT_TEST_TMP="$(mktemp -d)"
   trap 'rm -rf "$SWIFT_TEST_TMP"' EXIT
   SWIFT_LIB=(
+    "$REPO_ROOT/bridge/HostProfile.swift"
     "$REPO_ROOT/bridge/AXCore.swift"
     "$REPO_ROOT/bridge/SidebarNavigator.swift"
     "$REPO_ROOT/bridge/ComposerActions.swift"

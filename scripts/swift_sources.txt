@@ -1,0 +1,7 @@
+bridge/HostProfile.swift
+bridge/AXCore.swift
+bridge/SidebarNavigator.swift
+bridge/ComposerActions.swift
+bridge/ReplyExtractor.swift
+bridge/AutomaticConfirmation.swift
+bridge/BridgeDaemon.swift

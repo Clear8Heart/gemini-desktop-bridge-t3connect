@@ -39,7 +39,7 @@ final class Gemini {
         let backgroundSubmit = request.action == "submit" &&
             (request.mode == "chat" || request.continueMarker != nil || request.conversationID != nil) &&
             !hasFileAttachments
-        let needsForeground = !["query", "snapshot", "select", "answer-input", "discover", "shared-folders"].contains(request.action) && !backgroundSubmit
+        let needsForeground = !["query", "snapshot", "select", "answer-input", "discover"].contains(request.action) && !backgroundSubmit
         if NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).isEmpty {
             try openGemini(inBackground: !needsForeground)
         }
@@ -48,7 +48,7 @@ final class Gemini {
         }
         root = AXUIElementCreateApplication(app.processIdentifier)
         let isSubmit = request.action == "submit"
-        let isReadOnlyAX = ["query", "snapshot", "discover", "shared-folders"].contains(request.action)
+        let isReadOnlyAX = ["query", "snapshot", "discover"].contains(request.action)
         let axTimeout: Float = usesNativeLauncher
             ? (isReadOnlyAX ? 2.0 : 8.0)
             : (needsForeground || isSubmit ? 2.5 : 1.3)
@@ -506,7 +506,6 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
                 case "snapshot": result = try gemini.snapshot()
                 case "select": result = try gemini.selectTask()
                 case "discover": result = try gemini.discoverTasks()
-                case "shared-folders": result = ["status": "ready", "folders": [String]()]
                 default: throw BridgeError("invalid_request", "Unknown helper action.")
                 }
             } catch let bridgeError as BridgeError {

@@ -83,6 +83,7 @@ icon="$project/assets/GeminiDesktopBridge.png"
 fingerprint="$(
   {
     /usr/bin/shasum -a 256 "$project/bridge/GeminiDesktopBridge.swift" \
+      "$project/bridge/HostProfile.swift" "$project/bridge/SidebarNavigator.swift" \
       "$project/bridge/AXCore.swift" "$project/bridge/SidebarNavigator.swift" \
       "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
       "$project/bridge/AutomaticConfirmation.swift" "$project/bridge/BridgeDaemon.swift" \

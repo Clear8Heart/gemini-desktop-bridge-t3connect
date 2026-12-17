@@ -191,8 +191,8 @@ def pin_conversation(support_dir: Path, item):
     pin = pins / (task_id + ".json")
     pending = pin.with_suffix(".tmp")
     fields = {key: item[key] for key in ("task_id", "conversation_id", "expires_at")}
-    if item.get("native_recovery_attempts"):
-        fields["bridge_handles_retry"] = True
+    # D1: Bridge owns native retry from Attempt 0 while task is pinned/active
+    fields["bridge_handles_retry"] = True
     pending.write_text(json.dumps(fields), encoding="utf-8")
     pending.replace(pin)
 
