@@ -264,8 +264,8 @@ def check_remote_drift(host, local_dir):
         return {"host": host, "ok": False, "error": str(error)}
 
 
-def parse_etime_hours(etime):
-    """Parse ps etime format ([[dd-]hh:]mm:ss) into hours."""
+def parse_etime_seconds(etime):
+    """Parse ps etime format ([[dd-]hh:]mm:ss) into total seconds."""
     text = (etime or "").strip()
     if not text:
         return None
@@ -287,7 +287,15 @@ def parse_etime_hours(etime):
         hours, minutes, seconds = nums
     else:
         return None
-    return round(days * 24 + hours + minutes / 60.0 + seconds / 3600.0, 1)
+    return float(days * 86400 + hours * 3600 + minutes * 60 + seconds)
+
+
+def parse_etime_hours(etime):
+    """Parse ps etime format ([[dd-]hh:]mm:ss) into hours."""
+    total_seconds = parse_etime_seconds(etime)
+    if total_seconds is None:
+        return None
+    return round(total_seconds / 3600.0, 1)
 
 
 def check_gemini_process(ps_output=None):
@@ -323,7 +331,8 @@ def check_gemini_process(ps_output=None):
             rss_mb = round(int(rss_s) / 1024.0, 1)
         except ValueError:
             continue
-        uptime_hours = parse_etime_hours(etime_s)
+        uptime_seconds = parse_etime_seconds(etime_s)
+        uptime_hours = round(uptime_seconds / 3600.0, 1) if uptime_seconds is not None else None
         rss_warn_mb = 2400.0 if is_maclator else 1200.0
         rss_overload_mb = 2800.0 if is_maclator else 1500.0
         warnings = []
@@ -340,6 +349,7 @@ def check_gemini_process(ps_output=None):
             "launcher": "maclator" if is_maclator else "native",
             "cpu_percent": cpu_percent,
             "rss_mb": rss_mb,
+            "uptime_seconds": uptime_seconds,
             "uptime_hours": uptime_hours,
             "warnings": warnings,
             "overloaded": overloaded,

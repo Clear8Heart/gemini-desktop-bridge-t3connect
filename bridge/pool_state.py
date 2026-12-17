@@ -415,6 +415,8 @@ class PoolStateStore:
                     break
             if chosen is None:
                 chosen = rows[0]
+            elif rows and (float(rows[0][7] or 0.0) - float(chosen[7] or 0.0)) > 1.0:
+                chosen = rows[0]
             pref = chosen[6]
             if not pref:
                 for row in rows:

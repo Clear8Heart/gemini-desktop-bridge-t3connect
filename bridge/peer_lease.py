@@ -106,7 +106,7 @@ def publish_active_run(
         "updated_at": ts,
         "lease_ttl_s": float(lease_ttl_s),
     }
-    tmp = target.with_suffix(".tmp")
+    tmp = target.with_name(f".{target.name}.tmp")
     try:
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         tmp.replace(target)
@@ -235,7 +235,7 @@ def reconcile_peer_takeovers(
             continue
         updated_at = float(data.get("updated_at") or 0.0)
         age = ts - updated_at
-        if age < 0 or age > MAX_LEASE_AGE_S:
+        if age < -60.0 or age > MAX_LEASE_AGE_S:
             continue
         lease_ttl = float(data.get("lease_ttl_s") or DEFAULT_LEASE_TTL_S)
         # Only probe peer if lease is getting stale or expired

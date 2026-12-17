@@ -305,7 +305,10 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, socket_path
                     raise TimeoutError("Timed out writing request to bridge daemon")
                 _, writable, _ = select.select([], [sock], [], 0.05)
                 if writable:
-                    written = sock.send(view)
+                    try:
+                        written = sock.send(view)
+                    except BlockingIOError:
+                        continue
                     if written <= 0:
                         raise OSError("Unix socket closed during write")
                     view = view[written:]

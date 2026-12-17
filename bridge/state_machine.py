@@ -232,7 +232,11 @@ def apply_convergence(item, target, observed, *, raw_status, status, now, focus_
     # 5. conversation_not_found (non-reopen / exhausted recovery) convergence
     if observed.get("status") == "conversation_not_found":
         item.setdefault("not_found_since", now)
-        if target.get("allowUnlabelledLookup") or not item.get("conversation_id"):
+        if (
+            target.get("allowUnlabelledLookup")
+            or not item.get("conversation_id")
+            or (now - item["not_found_since"] >= CONVERSATION_NOT_FOUND_SECONDS)
+        ):
             item["not_found_checks"] = item.get("not_found_checks", 0) + 1
         recovery_exhausted = bool(item.get("recovery_attempted")) and not item.get("recovery_retry_safe")
         if (

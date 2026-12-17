@@ -193,7 +193,7 @@ class ACPPoolRouter:
         self.inflight_goal_meta: dict = {}  # request_id -> {session_id, node_id, binding_id, is_goal, retries}
         self.inflight_failover_meta: dict = {}  # request_id -> {request, session_id, node_id, binding_id, tried_nodes, submitted_progress}
         self._last_lease_refresh: dict[str, float] = {}
-        self.pending_server_requests: dict = {}  # server_req_id -> node_id
+        self.pending_server_requests: dict = {}  # forwarded_server_req_id -> (node_id, orig_msg_id)
         self._active_guarded_tasks: int = 0
         self._session_locks: dict[str, threading.Lock] = {}
         self._probe_failures: dict[str, int] = {}
@@ -793,6 +793,10 @@ class ACPPoolRouter:
         with self.lock:
             if self.workers.get(node_id) is worker:
                 self.workers.pop(node_id, None)
+            for sreq_id, sreq_entry in list(self.pending_server_requests.items()):
+                owner_id = sreq_entry[0] if isinstance(sreq_entry, tuple) else sreq_entry
+                if owner_id == node_id:
+                    self.pending_server_requests.pop(sreq_id, None)
             # Invalidate cached session_nodes pointing to the exited worker so next call re-probes/fails over.
             for sid, owner in list(self.session_nodes.items()):
                 if owner == node_id:
@@ -1319,8 +1323,10 @@ class ACPPoolRouter:
         method = msg.get("method")
         self._rewrite_incoming_session_ids(msg)
         if method is not None and msg_id is not None:
+            forwarded_sreq_id = f"pool_sreq:{node_id}:{msg_id}"
             with self.lock:
-                self.pending_server_requests[msg_id] = node_id
+                self.pending_server_requests[forwarded_sreq_id] = (node_id, msg_id)
+            msg = {**msg, "id": forwarded_sreq_id}
         if method == "session/update":
             params = msg.get("params") or {}
             sid = params.get("sessionId")
@@ -1387,13 +1393,15 @@ class ACPPoolRouter:
                 self._inject_environment_config_option(msg["result"], session_id=config_sid)
             prompt_info = None
             failover_meta = None
+            lease_id = None
             with self.lock:
                 prompt_info = self.inflight_prompts.pop(msg_id, None)
                 self.inflight_goal_meta.pop(msg_id, None)
                 failover_meta = self.inflight_failover_meta.pop(msg_id, None)
+                if prompt_info is not None:
+                    lease_id = self.session_leases.pop(prompt_info[1], None)
             if prompt_info is not None:
                 p_node_id, p_session_id, p_binding_id = prompt_info
-                lease_id = self.session_leases.pop(p_session_id, None)
                 self.state.release_lease(lease_id)
                 if p_binding_id:
                     self.state.release_binding_lease(p_binding_id, owner_node=p_node_id)
@@ -1488,6 +1496,7 @@ class ACPPoolRouter:
                 keys,
                 binding_id=binding_id,
                 conversation_id=conv_id,
+                robin_conversation_id=robin_id,
                 title=title,
                 preferred_node=self._session_preferred_node(session_id),
                 run_fn=self.run_fn,
@@ -1973,12 +1982,18 @@ class ACPPoolRouter:
         if method is None:
             if req_id is not None:
                 with self.lock:
-                    target_node = self.pending_server_requests.pop(req_id, None)
-                if target_node:
+                    entry = self.pending_server_requests.pop(req_id, None)
+                if entry:
+                    if isinstance(entry, tuple):
+                        target_node, orig_msg_id = entry
+                        forwarded_resp = {**request, "id": orig_msg_id}
+                    else:
+                        target_node = entry
+                        forwarded_resp = request
                     worker = self.workers.get(target_node)
                     if worker:
                         with contextlib.suppress(PoolError, OSError):
-                            worker.send(request, track_client_id=False)
+                            worker.send(forwarded_resp, track_client_id=False)
             return
 
         if method == "initialize":
@@ -2519,6 +2534,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--record-sticky", nargs="+", metavar=("NODE_ID", "KEY"), help="Record sticky route keys for NODE_ID")
     p.add_argument("--binding-id", default=None, help="Optional binding_id for --record-sticky")
     p.add_argument("--conversation-id", default=None, help="Optional conversation_id for --record-sticky")
+    p.add_argument("--robin-conversation-id", default=None, help="Optional robin_conversation_id for --record-sticky")
     p.add_argument("--title", default=None, help="Optional title for --record-sticky")
     p.add_argument("--preferred-node", default=None, help="Optional preferred_node ('auto' or node ID) for --record-sticky")
     return p
@@ -2543,6 +2559,7 @@ def main(argv=None) -> int:
             options.record_sticky[0],
             binding_id=options.binding_id,
             conversation_id=options.conversation_id,
+            robin_conversation_id=options.robin_conversation_id,
             title=options.title,
             preferred_node=pref_arg,
         )

@@ -343,6 +343,7 @@ def push_sticky_to_peer(
     *,
     binding_id: str | None = None,
     conversation_id: str | None = None,
+    robin_conversation_id: str | None = None,
     title: str | None = None,
     preferred_node=_UNSET,
     timeout: float = 5.0,
@@ -357,6 +358,8 @@ def push_sticky_to_peer(
         cli.extend(["--binding-id", binding_id])
     if conversation_id:
         cli.extend(["--conversation-id", conversation_id])
+    if robin_conversation_id:
+        cli.extend(["--robin-conversation-id", robin_conversation_id])
     if title:
         cli.extend(["--title", title])
     if preferred_node is not _UNSET:

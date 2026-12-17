@@ -285,7 +285,7 @@ def load_state(path=None):
         "consecutive_bridge_busy_defer": 0,
         "consecutive_emergency_restarts": 0,
         "last_restart_kind": None,
-        "last_restart_at": 0.0, "last_daemon_restart_at": 0.0, "last_reason": None,
+        "last_restart_at": 0.0, "last_relaunch_at": 0.0, "last_daemon_restart_at": 0.0, "last_reason": None,
         "restart_count": 0, "attr_graph_log_offset": 0, "attr_graph_cycles": 0,
     }
     if not target.is_file():
@@ -303,6 +303,7 @@ def load_state(path=None):
                 "consecutive_emergency_restarts": int(data.get("consecutive_emergency_restarts", 0)),
                 "last_restart_kind": data.get("last_restart_kind"),
                 "last_restart_at": float(data.get("last_restart_at", 0.0)),
+                "last_relaunch_at": float(data.get("last_relaunch_at", 0.0)),
                 "last_daemon_restart_at": float(data.get("last_daemon_restart_at", 0.0)),
                 "last_reason": data.get("last_reason"),
                 "restart_count": int(data.get("restart_count", 0)),
@@ -401,12 +402,15 @@ def evaluate_watchdog(
         return {"action": "noop", "reason": "not_running", "state": next_state}
 
     # Post-launch warmup grace: avoid false emergency_freeze during cold-start AX/UI init (e.g. maclator uptime=0.0h).
-    uptime_hours = proc.get("uptime_hours")
+    uptime_seconds = proc.get("uptime_seconds")
+    if uptime_seconds is None:
+        uptime_hours = proc.get("uptime_hours")
+        uptime_seconds = float(uptime_hours) * 3600.0 if uptime_hours is not None else None
     startup_grace_s = float(cfg.get("startup_grace_seconds") or 0.0)
     if (
         startup_grace_s > 0.0
-        and uptime_hours is not None
-        and float(uptime_hours) * 3600.0 < startup_grace_s
+        and uptime_seconds is not None
+        and float(uptime_seconds) < startup_grace_s
         and int(emfile_errors) == 0
         and not (isinstance(nudge, dict) and nudge.get("reason"))
     ):
@@ -1114,7 +1118,7 @@ def maintain_offline_chat_store(
             log_line(f"SQLITE_VACUUM_STAMP_ERR err={exc}")
 
 
-def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
+def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH, *, reason="restart"):
     """Gracefully terminate Gemini.app and relaunch it (native or maclator LaunchAgent)."""
     native_plist = Path.home() / "Library/LaunchAgents/local.gemini.native.plist"
     is_maclator = launcher == "maclator" or (native_plist.is_file() and not Path(app_path).exists())
@@ -1149,7 +1153,9 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH):
             except ProcessLookupError:
                 break
             time.sleep(0.1)
+    write_restarting_marker(reason, phase="maintaining_store", expected_seconds=25.0)
     maintain_offline_chat_store()
+    write_restarting_marker(reason, phase="restarting", expected_seconds=25.0)
     time.sleep(1.0)
     if is_maclator:
         boot = subprocess.run(
@@ -1371,7 +1377,7 @@ def run_once(*, dry_run=False, verbose=False):
             )
             write_restarting_marker(decision["reason"], phase="restarting", expected_seconds=25.0)
             try:
-                restart_gemini(int(proc["pid"]), launcher=proc.get("launcher", "native"))
+                restart_gemini(int(proc["pid"]), launcher=proc.get("launcher", "native"), reason=decision["reason"])
                 write_restarting_marker(decision["reason"], phase="warming_up", expected_seconds=15.0)
                 decision["state"]["last_relaunch_at"] = time.time()
                 save_state(decision["state"])
