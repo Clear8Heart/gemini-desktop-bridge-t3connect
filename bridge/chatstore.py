@@ -8,6 +8,9 @@ import time
 from pathlib import Path
 
 DEFAULT_CHATSTORE_BASE = Path.home() / "Library/Caches/com.google.GeminiMacOS/Gemini"
+APPLE_EPOCH_OFFSET = 978307200.0
+BOOTSTRAP_TIMESTAMP_SLACK_SECONDS = 5.0
+HISTORICAL_GAP_THRESHOLD = 10
 
 
 def discover_chatstore_path(base_dir: Path | None = None) -> Path | None:
@@ -113,17 +116,61 @@ def read_chatstore_turns(
     }
 
 
-def bootstrap_synced_uuids(conv_item: dict, turns: list[dict], *, now: float | None = None) -> dict[str, dict]:
-    """Initialize synced_uuids once from legacy sync_cursor without marking newer turns as synced."""
+def _turn_entry(turn: dict, ts: float) -> dict:
+    return {
+        "index": int(turn.get("index", 0)),
+        "role": str(turn.get("role") or "assistant"),
+        "opt": int(turn.get("opt", 0)),
+        "bytes": int(turn.get("bytes", 0)),
+        "synced_at": ts,
+    }
+
+
+def bootstrap_synced_uuids(
+    conv_item: dict,
+    turns: list[dict],
+    *,
+    now: float | None = None,
+    align_tail: bool = False,
+) -> dict[str, dict]:
+    """Initialize synced_uuids once from legacy sync_cursor without creating historical holes."""
     existing = conv_item.get("synced_uuids")
     if isinstance(existing, dict):
         return existing
-    cursor = conv_item.get("sync_cursor")
-    if not isinstance(cursor, list) or not cursor or not turns:
+    if not turns:
         return {}
+    ts = float(time.time() if now is None else now)
+    if align_tail:
+        return {
+            turn["uuid"]: _turn_entry(turn, ts)
+            for turn in turns
+            if turn.get("uuid")
+        }
+    cursor = conv_item.get("sync_cursor")
+    if not isinstance(cursor, list) or not cursor:
+        return {}
+    updated_at = float(conv_item.get("updated_at") or 0.0)
+    if (
+        updated_at > 0.0
+        and len(turns) > len(cursor)
+        and (
+            len(cursor) >= HISTORICAL_GAP_THRESHOLD
+            or (len(turns) - len(cursor)) > HISTORICAL_GAP_THRESHOLD
+        )
+    ):
+        cutoff = updated_at + BOOTSTRAP_TIMESTAMP_SLACK_SECONDS
+        ts_bootstrapped: dict[str, dict] = {}
+        for turn in turns:
+            uid = turn.get("uuid")
+            created_at = float(turn.get("created_at") or 0.0)
+            if not uid or created_at <= 0.0:
+                continue
+            if (created_at + APPLE_EPOCH_OFFSET) <= cutoff:
+                ts_bootstrapped[uid] = _turn_entry(turn, ts)
+        if ts_bootstrapped:
+            return ts_bootstrapped
     user_quota = sum(1 for m in cursor if isinstance(m, dict) and m.get("role") == "user")
     assistant_quota = sum(1 for m in cursor if isinstance(m, dict) and m.get("role") == "assistant")
-    ts = float(time.time() if now is None else now)
     bootstrapped: dict[str, dict] = {}
     u_seen = 0
     a_seen = 0
@@ -132,31 +179,23 @@ def bootstrap_synced_uuids(conv_item: dict, turns: list[dict], *, now: float | N
         if role == "user":
             if u_seen < user_quota:
                 u_seen += 1
-                bootstrapped[turn["uuid"]] = {
-                    "index": int(turn.get("index", 0)),
-                    "role": "user",
-                    "opt": int(turn.get("opt", 0)),
-                    "bytes": int(turn.get("bytes", 0)),
-                    "synced_at": ts,
-                }
+                bootstrapped[turn["uuid"]] = _turn_entry(turn, ts)
         elif role == "assistant":
             if a_seen < assistant_quota:
                 a_seen += 1
-                bootstrapped[turn["uuid"]] = {
-                    "index": int(turn.get("index", 0)),
-                    "role": "assistant",
-                    "opt": int(turn.get("opt", 0)),
-                    "bytes": int(turn.get("bytes", 0)),
-                    "synced_at": ts,
-                }
+                bootstrapped[turn["uuid"]] = _turn_entry(turn, ts)
     return bootstrapped
 
 
 def compute_unsynced_turns(conv_item: dict, turns: list[dict]) -> list[dict]:
-    """Return turns missing from synced_uuids or assistant turns whose opt+bytes grew since sync."""
+    """Return turns missing from synced_uuids or the tail assistant turn whose opt+bytes grew."""
     if not turns:
         return []
     synced = bootstrap_synced_uuids(conv_item, turns)
+    max_synced_idx = max(
+        (int(v.get("index", -1)) for v in synced.values() if isinstance(v, dict)),
+        default=-1,
+    )
     missing: list[dict] = []
     for turn in turns:
         uid = turn.get("uuid")
@@ -168,6 +207,7 @@ def compute_unsynced_turns(conv_item: dict, turns: list[dict]) -> list[dict]:
             continue
         if (
             turn.get("role") == "assistant"
+            and int(turn.get("index", 0)) >= max_synced_idx
             and int(turn.get("opt", 0)) > int(prev.get("opt", 0))
             and int(turn.get("bytes", 0)) > int(prev.get("bytes", 0))
         ):

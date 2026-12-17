@@ -740,6 +740,24 @@ class SyncMixin:
             if mode == "chatstore":
                 missing_turns, matched_turns, matched_msgs, used_gap_tail = payload
                 if not matched_msgs:
+                    synced_map = stored.get("synced_uuids") or {}
+                    max_synced_idx = max(
+                        (
+                            int(v.get("index", -1))
+                            for v in synced_map.values()
+                            if isinstance(v, dict)
+                        ),
+                        default=-1,
+                    )
+                    if (
+                        max_synced_idx >= 0
+                        and len(missing_turns) > chatstore.HISTORICAL_GAP_THRESHOLD
+                        and int(missing_turns[-1].get("index", 0)) < max_synced_idx
+                    ):
+                        chatstore.record_synced_turns(stored, missing_turns)
+                        stored["sync_cursor"] = messages
+                        acp_mod.server.save_conversation(db, stored)
+                        return empty_message
                     acp_mod.server.save_conversation(db, stored)
                     max_idx = missing_turns[-1]["index"]
                     gap_msg = (

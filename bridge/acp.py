@@ -3764,7 +3764,9 @@ class Agent(acp_sync.SyncMixin):
                             if cs and cs.get("turns"):
                                 turns = cs["turns"]
                                 if "synced_uuids" not in stored:
-                                    stored["synced_uuids"] = _chatstore.bootstrap_synced_uuids(stored, turns)
+                                    stored["synced_uuids"] = _chatstore.bootstrap_synced_uuids(
+                                        stored, turns, align_tail=True
+                                    )
                                 tail_turns = turns[-2:] if len(turns) >= 2 and turns[-1].get("role") == "assistant" and turns[-2].get("role") == "user" else turns[-1:]
                                 _chatstore.record_synced_turns(stored, tail_turns)
                         except Exception:

@@ -394,6 +394,77 @@ class ChatStoreSyncTests(unittest.TestCase):
         self.assertNotIn("u4", synced_map)
         self.assertNotIn("a5", synced_map)
 
+    def test_bootstrap_long_conversation_uses_timestamp_cutoff_not_head_quota(self):
+        base_unix = 1797500000.0
+        base_apple = base_unix - chatstore.APPLE_EPOCH_OFFSET
+        cursor = [
+            {"role": "user" if i % 2 == 0 else "assistant", "text": f"m{i}"}
+            for i in range(12)
+        ]
+        turns = [
+            {
+                "index": i + 1,
+                "uuid": f"t_{i}",
+                "role": "user" if i % 2 == 0 else "assistant",
+                "bytes": 100,
+                "opt": 2,
+                "created_at": base_apple + i * 10.0,
+            }
+            for i in range(30)
+        ]
+        # Conversation updated_at is after turn 27 (index 28), leaving only the last 2 turns genuinely newer.
+        conv = {"sync_cursor": cursor, "updated_at": base_unix + 27 * 10.0}
+        boot = chatstore.bootstrap_synced_uuids(conv, turns)
+        self.assertEqual(len(boot), 28)
+        self.assertIn("t_27", boot)
+        self.assertNotIn("t_28", boot)
+        self.assertNotIn("t_29", boot)
+
+    def test_compute_unsynced_ignores_opt_bytes_churn_on_historical_assistant_turn(self):
+        turns = [
+            {"index": 869, "uuid": "a869", "role": "assistant", "bytes": 8660, "opt": 58, "created_at": 819195329.0},
+            {"index": 870, "uuid": "u870", "role": "user", "bytes": 1295, "opt": 72, "created_at": 819195424.0},
+            {"index": 871, "uuid": "a871", "role": "assistant", "bytes": 10539, "opt": 68, "created_at": 819195436.0},
+        ]
+        conv = {
+            "synced_uuids": {
+                "a869": {"index": 869, "role": "assistant", "bytes": 7784, "opt": 51, "synced_at": 1.0},
+                "u870": {"index": 870, "role": "user", "bytes": 1295, "opt": 72, "synced_at": 1.0},
+                "a871": {"index": 871, "role": "assistant", "bytes": 10539, "opt": 68, "synced_at": 1.0},
+            }
+        }
+        # Historical turn a869 grew in opt+bytes due to CoreData churn, but a871 is already synced -> no false positive.
+        self.assertEqual(chatstore.compute_unsynced_turns(conv, turns), [])
+        # Tail turn a871 growing in opt+bytes still triggers resync.
+        turns[-1]["opt"] = 70
+        turns[-1]["bytes"] = 12000
+        missing = chatstore.compute_unsynced_turns(conv, turns)
+        self.assertEqual([t["uuid"] for t in missing], ["a871"])
+
+    def test_deliver_stored_delta_auto_heals_legacy_historical_holes_below_watermark(self):
+        msgs = [{"role": "user", "text": "q_latest"}, {"role": "assistant", "text": "a_latest"}]
+        # Simulate legacy buggy bootstrap: indices 1..2 synced, 3..18 missing hole, 19..20 already synced.
+        raw_turns = [
+            (i, f"{'u' if i % 2 == 1 else 'a'}{i}", 1 if i % 2 == 1 else 0, 100, 2)
+            for i in range(1, 21)
+        ]
+        synced = {
+            "u1": {"index": 1, "role": "user", "opt": 2, "bytes": 100, "synced_at": 1.0},
+            "a2": {"index": 2, "role": "assistant", "opt": 2, "bytes": 100, "synced_at": 1.0},
+            "u19": {"index": 19, "role": "user", "opt": 2, "bytes": 100, "synced_at": 1.0},
+            "a20": {"index": 20, "role": "assistant", "opt": 2, "bytes": 100, "synced_at": 1.0},
+        }
+        binding = self._seed_conv(messages=msgs, sync_cursor=msgs, synced_uuids=synced)
+        _make_fake_chatstore(self.store_path, "c_abc123", "abc123", raw_turns)
+        with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path):
+            out = acp_sync.SyncMixin._deliver_stored_delta(
+                binding, live_messages=msgs, is_history_gap=False, allow_scroll_reveal=False
+            )
+        self.assertEqual(out, "当前 Gemini 任务没有新的可读消息。")
+        with server.read_journal() as db:
+            stored = server.binding(db, binding)
+        self.assertEqual(len(stored.get("synced_uuids", {})), 20)
+
 
 if __name__ == "__main__":
     unittest.main()
