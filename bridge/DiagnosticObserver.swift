@@ -858,10 +858,20 @@ extension BridgeDaemon {
             }
         }
 
-        guard !stage.isEmpty || !toolName.isEmpty || !appFlow.isEmpty else {
+        var thoughtSeq: UInt64 = 0
+        if let thought = liveThoughtsByConv[convID],
+           !thought.text.isEmpty,
+           (uptimeNow - thought.updatedAt) < 600.0 {
+            thoughtSeq = thought.seq
+            progress["thought_text"] = thought.text
+            progress["thought_seq"] = thought.seq
+            progress["thought_source"] = "allow:\(thought.action)"
+        }
+
+        guard !stage.isEmpty || !toolName.isEmpty || !appFlow.isEmpty || thoughtSeq > 0 else {
             return nil
         }
-        let sig = "\(stage)|\(toolName)|\(toolPhase)|\(toolDetail)|\(toolSeq)|\(appFlow)|\(singleSession)"
+        let sig = "\(stage)|\(toolName)|\(toolPhase)|\(toolDetail)|\(toolSeq)|\(appFlow)|\(thoughtSeq)|\(singleSession)"
         return (progress, sig, bytes)
     }
 

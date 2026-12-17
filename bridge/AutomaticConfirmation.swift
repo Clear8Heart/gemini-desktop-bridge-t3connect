@@ -306,6 +306,7 @@ final class AutomaticConfirmation {
     private let clock = ISO8601DateFormatter()
     private let rotatingLog: RotatingLog?
     private let interruptedHook: (() -> Bool)?
+    private let onThoughtCaptured: ((String, String, String) -> Void)?
     var rules = ConfirmationRules()
     private(set) var actionCount: UInt64 = 0
     private var lastDiskInterruptCheck: TimeInterval = 0
@@ -416,10 +417,12 @@ final class AutomaticConfirmation {
         return flock(lock, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK
     }
 
-    init(support: URL, logURL: URL? = nil, interruptedHook: (() -> Bool)? = nil) {
+    init(support: URL, logURL: URL? = nil, interruptedHook: (() -> Bool)? = nil,
+         onThoughtCaptured: ((String, String, String) -> Void)? = nil) {
         self.support = support
         self.rotatingLog = logURL.map { RotatingLog(url: $0) }
         self.interruptedHook = interruptedHook
+        self.onThoughtCaptured = onThoughtCaptured
         let config = (try? String(contentsOf: home.appendingPathComponent(".gemini-allow.conf"), encoding: .utf8)) ?? ""
         rules = ConfirmationRules(configuration: config)
     }
@@ -716,6 +719,9 @@ final class AutomaticConfirmation {
             actionCount &+= 1
             let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
             log("Allow \(best.action) \(session) via=full_access_sheet AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
+            if outcome == .success {
+                captureDisplayedThought(in: window, session: session, action: best.action)
+            }
             return true
         }
         return false
@@ -807,7 +813,155 @@ final class AutomaticConfirmation {
         actionCount &+= 1
         let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
         log("Allow \(action) \(session) AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
+        if outcome == .success {
+            captureDisplayedThought(in: window, session: session, action: action)
+        }
         return true
+    }
+
+    static func normalizeThoughtSnippets(_ items: [String], maxChars: Int = 4000) -> String {
+        let ignoredExact: Set<String> = [
+            "allow", "allow once", "allow always", "allow for this session", "allowed",
+            "deny", "denied", "cancel", "continue", "reject", "rejected", "stop", "skip",
+            "confirm", "approve", "approved", "decline",
+            "允许", "允许一次", "始终允许", "本次会话允许", "已允许", "拒绝", "已拒绝",
+            "取消", "继续", "停止", "跳过", "确认", "同意",
+            "good response", "bad response", "copy response", "more actions",
+            "已收起", "已展开", "collapsed", "expanded",
+            "正在深入思考", "正在思考", "深度思考", "思考中", "思考过程",
+            "显示思路", "隐藏思路", "查看思路", "收起思路", "展开思路",
+            "thinking", "deep thinking", "show thinking", "hide thinking",
+            "thought process", "thinking process", "reasoning",
+            "working", "loading", "running", "processing",
+            "运行命令", "执行命令", "调用工具", "工具调用", "等待确认", "需要确认",
+            "run command", "running command", "tool call", "calling tool",
+            "waiting for confirmation", "waiting for approval",
+        ]
+        let statusSuffixTokens: Set<String> = [
+            "允许", "已允许", "允许一次", "始终允许", "拒绝", "已拒绝", "取消", "确认", "等待确认",
+            "allow", "allowed", "allow once", "allow always", "deny", "denied",
+            "approved", "rejected", "pending", "confirm", "cancelled", "canceled",
+        ]
+        let trimNoiseChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•….:。"))
+
+        func isBoilerplate(_ line: String) -> Bool {
+            let low = line.lowercased()
+            let stripped = low.trimmingCharacters(in: trimNoiseChars)
+            if stripped.count < 2 { return true }
+            if ignoredExact.contains(low) || ignoredExact.contains(stripped) { return true }
+            for sep in ["·", "•"] {
+                if let range = low.range(of: sep, options: .backwards) {
+                    let tail = String(low[range.upperBound...]).trimmingCharacters(in: trimNoiseChars)
+                    if statusSuffixTokens.contains(tail) { return true }
+                }
+            }
+            if low.hasPrefix("thought for ") || low.hasPrefix("已思考") || low.hasPrefix("思考了") {
+                if low.count <= 24 { return true }
+            }
+            return false
+        }
+
+        var seen: Set<String> = []
+        var lines: [String] = []
+        var totalChars = 0
+        for raw in items {
+            for part in raw.components(separatedBy: .newlines) {
+                let cleaned = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard cleaned.count >= 2 else { continue }
+                if isBoilerplate(cleaned) { continue }
+                if seen.contains(cleaned) { continue }
+                seen.insert(cleaned)
+                let projected = totalChars + (lines.isEmpty ? 0 : 1) + cleaned.count
+                if projected > maxChars {
+                    let remaining = maxChars - totalChars - (lines.isEmpty ? 0 : 1)
+                    if remaining >= 24 {
+                        lines.append(String(cleaned.prefix(remaining)) + "…")
+                    }
+                    return lines.joined(separator: "\n")
+                }
+                lines.append(cleaned)
+                totalChars = projected
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func captureDisplayedThought(in window: AXUIElement, session: String, action: String) {
+        guard let callback = onThoughtCaptured, !interrupted() else { return }
+        let rowDeadline = ProcessInfo.processInfo.systemUptime + 0.55
+        let found = recentMessageRows(in: window, until: rowDeadline)
+        guard !found.rows.isEmpty else {
+            log("Thought capture empty \(session) action=\(action) rows=0")
+            return
+        }
+
+        let scanDeadline = ProcessInfo.processInfo.systemUptime + 0.65
+        let attrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXChildren"] as CFArray
+        var snippets: [String] = []
+        let disclosureValues: Set<String> = ["已收起", "已展开", "Collapsed", "Expanded"]
+
+        // Scan recent rows from newest to oldest, stopping at the latest user prompt boundary
+        // so we only extract native thinking/step text from the currently running assistant turn.
+        var rowSnippets: [[String]] = []
+        var totalVisited = 0
+        for row in found.rows.suffix(4).reversed() {
+            guard ProcessInfo.processInfo.systemUptime < scanDeadline, !interrupted() else { break }
+            var hitUserBoundary = false
+            var isCompletedAssistantRow = false
+            var collected: [String] = []
+            var bfs: [(AXUIElement, Int)] = [(row, 0)]
+            var idx = 0
+            var visited = 0
+            while idx < bfs.count && visited < 160 && ProcessInfo.processInfo.systemUptime < scanDeadline && !interrupted() {
+                let (node, depth) = bfs[idx]
+                idx += 1
+                visited += 1
+                totalVisited += 1
+                var raw: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &raw) == .success,
+                      let fields = raw as? [Any], fields.count == 6,
+                      let role = fields[0] as? String else { continue }
+                let id = fields[1] as? String ?? ""
+                let title = fields[2] as? String ?? ""
+                let desc = fields[3] as? String ?? ""
+                let val = fields[4] as? String ?? ""
+
+                if id.contains("userMessage.expandButton") {
+                    hitUserBoundary = true
+                    break
+                }
+                if id == "copy-button" || id == "thumb-up-unselected" || id == "thumb-down-unselected" {
+                    isCompletedAssistantRow = true
+                    break
+                }
+                if role == "AXButton" {
+                    if disclosureValues.contains(val) {
+                        let labelText = !desc.isEmpty ? desc : title
+                        if !labelText.isEmpty { collected.append(labelText) }
+                    }
+                } else if role == "AXStaticText" {
+                    let text = !val.isEmpty ? val : (!desc.isEmpty ? desc : title)
+                    if !text.isEmpty { collected.append(text) }
+                }
+                if depth < 10, let kids = fields[5] as? [AXUIElement], !kids.isEmpty {
+                    for child in kids.prefix(40) { bfs.append((child, depth + 1)) }
+                }
+            }
+            if hitUserBoundary { break }
+            if !isCompletedAssistantRow && !collected.isEmpty {
+                rowSnippets.append(collected)
+            }
+        }
+        for batch in rowSnippets.reversed() {
+            snippets.append(contentsOf: batch)
+        }
+        let normalized = Self.normalizeThoughtSnippets(snippets)
+        guard !normalized.isEmpty else {
+            log("Thought capture empty \(session) action=\(action) rows=\(found.rows.count) visited=\(totalVisited)")
+            return
+        }
+        log("Thought captured \(session) action=\(action) chars=\(normalized.count)")
+        callback(session, action, normalized)
     }
 
     private var lastRetryDeferLog: TimeInterval = -.infinity

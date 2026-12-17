@@ -687,4 +687,19 @@ do {
     precondition(maclatorBackoff.remaining(at: 117.5, maxDelay: 3.0) == 0.5)
     precondition(maclatorBackoff.remaining(at: 118.0, maxDelay: 3.0) == 0.0)
     precondition(maclatorBackoff.remaining(at: 118.0) == 5.0)
+
+    // Allow-time native thought snippet normalization (dedupe + boilerplate filtering + truncation)
+    let normalizedThought = AutomaticConfirmation.normalizeThoughtSnippets([
+        "正在深入思考",
+        "运行命令 · 允许",
+        "Run command · Allow",
+        "Thought for 4s",
+        "允许",
+        "Allow always",
+        "查看 Swift 文件中的快照处理与运行窗口",
+        "查看 Swift 文件中的快照处理与运行窗口",
+        "已收起",
+        "检查 BridgeDaemon 进度推送逻辑",
+    ])
+    precondition(normalizedThought == "查看 Swift 文件中的快照处理与运行窗口\n检查 BridgeDaemon 进度推送逻辑")
 }

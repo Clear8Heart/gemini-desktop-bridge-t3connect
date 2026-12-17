@@ -480,10 +480,18 @@ final class BridgeDaemon {
     var lastChatStoreAliveAt: TimeInterval = 0
     var lastChatStoreWriteAt: TimeInterval = 0
     var activeChatStorePath: String?
+    struct LiveThoughtSnapshot {
+        var text: String
+        var action: String
+        var seq: UInt64
+        var updatedAt: TimeInterval
+    }
+
     var liveToolState = LiveToolState()
     var liveAppFlowStage: String = ""
     var liveAppFlowAt: TimeInterval = 0
     var liveProgressSeq: UInt64 = 0
+    var liveThoughtsByConv: [String: LiveThoughtSnapshot] = [:]
     var recentMcpDetail: (tool: String, summary: String, phase: String, ms: Int, ok: Bool, at: TimeInterval)?
     var latestSidebar: SidebarSnapshot = .empty
     var sidebarVersion: UInt64 = 0
@@ -519,10 +527,40 @@ final class BridgeDaemon {
         let logURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/gemini-desktop-bridge.allow.log")
         weak var daemonRef: BridgeDaemon?
-        self.allow = AutomaticConfirmation(support: support, logURL: logURL) {
-            daemonRef?.hasPendingAllowPreempt() ?? false
-        }
+        self.allow = AutomaticConfirmation(
+            support: support,
+            logURL: logURL,
+            interruptedHook: {
+                daemonRef?.hasPendingAllowPreempt() ?? false
+            },
+            onThoughtCaptured: { session, action, text in
+                daemonRef?.recordAllowThought(session: session, action: action, text: text)
+            }
+        )
         daemonRef = self
+    }
+
+    func recordAllowThought(session: String, action: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let convID = canonicalKey(session)
+        let uptimeNow = ProcessInfo.processInfo.systemUptime
+        condition.lock()
+        if let prev = liveThoughtsByConv[convID],
+           prev.text == trimmed,
+           (uptimeNow - prev.updatedAt) < 1.0 {
+            condition.unlock()
+            return
+        }
+        liveProgressSeq &+= 1
+        liveThoughtsByConv[convID] = LiveThoughtSnapshot(
+            text: trimmed,
+            action: action,
+            seq: liveProgressSeq,
+            updatedAt: uptimeNow
+        )
+        condition.broadcast()
+        condition.unlock()
     }
 
     func isBinaryStale() -> Bool {
@@ -1005,37 +1043,56 @@ final class BridgeDaemon {
             }
             let convID = canonicalKey(rawConvID)
             let sinceVer = request.sinceVersion ?? 0
+            let sinceProgressVer = request.sinceProgressVersion ?? 0
             let longPollSecs = TimeInterval(min(max(request.longPollMs ?? 0, 0), 5000)) / 1000.0
             let pollUntil = min(request.deadline - 0.5, Date().timeIntervalSince1970 + longPollSecs)
             condition.lock()
             while true {
                 let now = Date().timeIntervalSince1970
+                let uptimeNow = ProcessInfo.processInfo.systemUptime
                 let entry = watchedSessions[convID]
                 let ver = entry?.snapshotVersion ?? 0
                 let payload = watchPayloadLocked(for: convID, entry: entry)
                 let sbEntry = sidebarEntry(for: convID)
+                let sbStatus = sbEntry.map { "\($0.status)" } ?? ""
+                let progressInfo = buildProgressPayloadLocked(
+                    for: convID,
+                    now: now,
+                    uptimeNow: uptimeNow,
+                    subscribeStartedUptime: 0,
+                    sidebarStatus: sbStatus
+                )
+                let progressVer = liveProgressSeq
                 if draining {
                     condition.unlock()
                     return sendJSON(["status": "daemon_restarting", "version": ver], to: fd)
                 }
                 let hasFreshVersion = payload != nil && (sinceVer == 0 || ver > sinceVer)
-                if hasFreshVersion || now >= pollUntil {
+                let hasFreshThought = progressInfo != nil &&
+                    ((progressInfo?.payload["thought_seq"] as? UInt64 ?? 0) > sinceProgressVer)
+                let hasFreshProgress = progressInfo != nil &&
+                    ((sinceProgressVer > 0 && progressVer > sinceProgressVer) || hasFreshThought)
+                if hasFreshVersion || hasFreshProgress || now >= pollUntil {
                     var resp: [String: Any] = [
                         "status": hasFreshVersion ? "ready" : "unchanged",
                         "conv_id": convID,
                         "version": ver,
                         "cached": true,
                         "sidebar_version": sidebarVersion,
+                        "progress_version": progressVer,
                     ]
                     for (k, v) in chatActivityFieldsLocked(for: convID, now: now) {
                         resp[k] = v
                     }
                     if let sbEntry {
-                        resp["sidebar_status"] = "\(sbEntry.status)"
+                        resp["sidebar_status"] = sbStatus
                         resp["sidebar_selected"] = sbEntry.selected
                     }
                     if hasFreshVersion, let payload {
                         resp["payload"] = payload
+                    }
+                    if let pInfo = progressInfo {
+                        resp["progress"] = pInfo.payload
                     }
                     condition.unlock()
                     return sendJSON(resp, to: fd)

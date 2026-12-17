@@ -63,6 +63,7 @@ class ModelDriver(Protocol):
         *,
         since_version: int = 0,
         long_poll_ms: int = 2000,
+        since_progress_version: int = 0,
     ) -> dict[str, Any] | None:
         ...
 
@@ -189,17 +190,23 @@ class MacOSAXDriver:
         *,
         since_version: int = 0,
         long_poll_ms: int = 2000,
+        since_progress_version: int = 0,
     ) -> dict[str, Any] | None:
         if not conv_id:
             return None
         try:
             budget = max(2.0, (long_poll_ms / 1000.0) + 1.5)
+            kwargs: dict[str, Any] = {
+                "long_poll_ms": int(long_poll_ms),
+                "conversationID": str(conv_id),
+                "sinceVersion": int(since_version),
+            }
+            if int(since_progress_version or 0) > 0:
+                kwargs["sinceProgressVersion"] = int(since_progress_version)
             return self.invoke_daemon(
                 "watch_snapshot",
                 budget,
-                long_poll_ms=int(long_poll_ms),
-                conversationID=str(conv_id),
-                sinceVersion=int(since_version),
+                **kwargs,
             )
         except (OSError, ValueError):
             return None

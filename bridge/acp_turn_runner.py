@@ -188,6 +188,46 @@ def _tool_kind_for_name(tool_name):
     return "other"
 
 
+_THOUGHT_NOISE_EXACT = frozenset({
+    "allow", "allow once", "allow always", "allow for this session", "allowed",
+    "deny", "denied", "cancel", "continue", "reject", "rejected", "stop", "skip",
+    "confirm", "approve", "approved", "decline",
+    "允许", "允许一次", "始终允许", "本次会话允许", "已允许", "拒绝", "已拒绝",
+    "取消", "继续", "停止", "跳过", "确认", "同意",
+    "已收起", "已展开", "collapsed", "expanded",
+    "正在深入思考", "正在思考", "深度思考", "思考中", "思考过程",
+    "显示思路", "隐藏思路", "查看思路", "收起思路", "展开思路",
+    "thinking", "deep thinking", "show thinking", "hide thinking",
+    "thought process", "thinking process", "reasoning",
+    "working", "loading", "running", "processing",
+    "运行命令", "执行命令", "调用工具", "工具调用", "等待确认", "需要确认",
+    "run command", "running command", "tool call", "calling tool",
+    "waiting for confirmation", "waiting for approval",
+})
+_THOUGHT_STATUS_SUFFIXES = frozenset({
+    "允许", "已允许", "允许一次", "始终允许", "拒绝", "已拒绝", "取消", "确认", "等待确认",
+    "allow", "allowed", "allow once", "allow always", "deny", "denied",
+    "approved", "rejected", "pending", "confirm", "cancelled", "canceled",
+})
+
+
+def _is_thought_boilerplate(line):
+    low = str(line or "").strip().lower()
+    stripped = low.strip("·•….:。 ")
+    if len(stripped) < 2:
+        return True
+    if low in _THOUGHT_NOISE_EXACT or stripped in _THOUGHT_NOISE_EXACT:
+        return True
+    for sep in ("·", "•"):
+        if sep in low:
+            tail = low.rsplit(sep, 1)[-1].strip("·•….:。 ")
+            if tail in _THOUGHT_STATUS_SUFFIXES:
+                return True
+    if (low.startswith("thought for ") or low.startswith("已思考") or low.startswith("思考了")) and len(low) <= 24:
+        return True
+    return False
+
+
 class LiveProgressTracker:
     """Translates BridgeDaemon zero-AX progress events into deduplicated ACP thoughts & tool calls."""
 
@@ -199,6 +239,9 @@ class LiveProgressTracker:
         self.last_stage = ""
         self.last_app_flow = ""
         self.last_thought_bytes = 0
+        self.last_thought_seq = 0
+        self.last_thought_text = ""
+        self.emitted_thought_lines = set()
         self.last_plan_stage = ""
         self.last_plan_bytes = 0
         self.active_tool_seq = None
@@ -250,23 +293,34 @@ class LiveProgressTracker:
         tool_seq = int(progress.get("tool_seq") or 0)
         tool_ms = int(progress.get("tool_ms") or 0)
         tool_ok = bool(progress.get("tool_ok", True))
+        thought_text = str(progress.get("thought_text") or "").strip()
+        thought_seq = int(progress.get("thought_seq") or 0)
+
+        if thought_text and (thought_seq > self.last_thought_seq or thought_text != self.last_thought_text):
+            new_lines = []
+            for raw_line in thought_text.splitlines():
+                line = raw_line.strip()
+                if not line or _is_thought_boilerplate(line) or line in self.emitted_thought_lines:
+                    continue
+                self.emitted_thought_lines.add(line)
+                new_lines.append(line)
+            if thought_seq > self.last_thought_seq:
+                self.last_thought_seq = thought_seq
+            self.last_thought_text = thought_text
+            if new_lines:
+                self._emit_thought("\n".join(new_lines) + "\n")
 
         if app_flow == "plan_received" and app_flow != self.last_app_flow:
             self.last_app_flow = app_flow
-            self._emit_thought("Gemini received execution plan.\n")
 
         if stage == "thinking" and self.last_stage != "thinking":
             self.last_stage = "thinking"
-            self._emit_thought("Gemini is thinking...\n")
         elif stage == "responding":
             if self.last_stage != "responding":
                 self.last_stage = "responding"
                 self.last_thought_bytes = bytes_val
-                suffix = f" ({bytes_val / 1024:.1f} KB)" if bytes_val >= 1024 else ""
-                self._emit_thought(f"Gemini is writing response{suffix}...\n")
             elif bytes_val - self.last_thought_bytes >= 4096:
                 self.last_thought_bytes = bytes_val
-                self._emit_thought(f"Gemini streaming response ({bytes_val / 1024:.1f} KB)...\n")
 
         if tool_name and tool_seq > 0:
             base_title = f"{tool_name}: {tool_detail}" if tool_detail else tool_name

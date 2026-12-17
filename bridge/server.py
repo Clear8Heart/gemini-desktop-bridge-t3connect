@@ -260,11 +260,12 @@ def daemon_watch_unregister(conv_id):
     return active_driver().watch_unregister(conv_id)
 
 
-def daemon_watch_snapshot(conv_id, *, since_version=0, long_poll_ms=2000):
+def daemon_watch_snapshot(conv_id, *, since_version=0, long_poll_ms=2000, since_progress_version=0):
     """Read a shared AX snapshot from BridgeDaemon without triggering a new AX scan."""
-    return active_driver().watch_snapshot(
-        conv_id, since_version=since_version, long_poll_ms=long_poll_ms
-    )
+    kwargs = {"since_version": since_version, "long_poll_ms": long_poll_ms}
+    if int(since_progress_version or 0) > 0:
+        kwargs["since_progress_version"] = int(since_progress_version)
+    return active_driver().watch_snapshot(conv_id, **kwargs)
 
 
 class DaemonWatchStream(daemon_client.DaemonWatchStream):

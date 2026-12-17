@@ -569,11 +569,11 @@ class WatchStreamRegressionTests(unittest.TestCase):
         t1 = tracker.consume({"app_flow": "plan_received", "stage": "thinking", "bytes": 289})
         self.assertEqual(t1, "Gemini is thinking...")
         thoughts = [e["content"]["text"] for e in emitted if e["sessionUpdate"] == "agent_thought_chunk"]
-        self.assertEqual(thoughts, ["Gemini received execution plan.\n", "Gemini is thinking...\n"])
+        self.assertEqual(thoughts, [])
 
-        # Duplicate thinking update must not duplicate thought chunk
+        # Duplicate thinking update must not emit synthetic thought chunks
         tracker.consume({"app_flow": "plan_received", "stage": "thinking", "bytes": 320})
-        self.assertEqual(len(emitted), 2)
+        self.assertEqual(len(emitted), 0)
 
         # 2. Tool starts -> detail enriches -> tool finishes
         t2 = tracker.consume({"stage": "thinking", "tool": "terminal:start_process", "tool_phase": "running", "tool_seq": 1})
@@ -614,6 +614,32 @@ class WatchStreamRegressionTests(unittest.TestCase):
         tracker.close_open(status="completed")
         closed = [e for e in emitted if e.get("toolCallId") == "acp-task-1:tool:2"][-1]
         self.assertEqual(closed["status"], "completed")
+
+    def test_live_progress_tracker_streams_deduped_allow_thought_text(self):
+        emitted = []
+        tracker = acp.LiveProgressTracker("sync-live-test", emitted.append)
+        tracker.consume({
+            "thought_text": "正在深入思考\n运行命令 · 允许\nThought for 3s\n检查 BridgeDaemon 快照逻辑",
+            "thought_seq": 1,
+            "thought_source": "allow:允许",
+        })
+        thoughts = [e["content"]["text"] for e in emitted if e.get("sessionUpdate") == "agent_thought_chunk"]
+        self.assertEqual(thoughts, ["检查 BridgeDaemon 快照逻辑\n"])
+
+        # Subsequent Allow press adds a new step: only the new line is streamed
+        tracker.consume({
+            "thought_text": "正在深入思考\n运行命令 · 允许\n检查 BridgeDaemon 快照逻辑\n编译 Swift 二进制并验证自测",
+            "thought_seq": 2,
+            "thought_source": "allow:允许",
+        })
+        thoughts = [e["content"]["text"] for e in emitted if e.get("sessionUpdate") == "agent_thought_chunk"]
+        self.assertEqual(
+            thoughts,
+            [
+                "检查 BridgeDaemon 快照逻辑\n",
+                "编译 Swift 二进制并验证自测\n",
+            ],
+        )
 
 
 if __name__ == "__main__":

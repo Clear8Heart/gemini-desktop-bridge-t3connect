@@ -1544,8 +1544,17 @@ class SyncMixin:
         deadline = time.monotonic() + _acp().server.MAX_TRACKING_SECONDS
         last_full_read = time.monotonic()
         last_preview = ""
-        interval = 3.0
+        interval = 0.5
         watch_version = 0
+        progress_version = 0
+        live_progress = (
+            _acp().LiveProgressTracker(
+                f"sync-live-{binding_id}",
+                lambda update: self.update(acp_session, update),
+            )
+            if acp_session
+            else None
+        )
         transient_read_streak = 0
         unavailable_streak = 0
         last_real_activity_at = time.monotonic()
@@ -1567,9 +1576,31 @@ class SyncMixin:
             sidebar_confirms_running = False
             snap_silent_seconds = None
             if conv_id and _acp().server.daemon_socket_path().exists():
-                snap = _acp().server.daemon_watch_snapshot(conv_id, since_version=watch_version, long_poll_ms=2000)
+                try:
+                    snap = _acp().server.daemon_watch_snapshot(
+                        conv_id,
+                        since_version=watch_version,
+                        long_poll_ms=2000,
+                        since_progress_version=progress_version,
+                    )
+                except TypeError:
+                    snap = _acp().server.daemon_watch_snapshot(
+                        conv_id,
+                        since_version=watch_version,
+                        long_poll_ms=2000,
+                    )
                 checked_sidebar = False
                 if isinstance(snap, dict):
+                    snap_progress_ver = int(snap.get("progress_version") or 0)
+                    if snap_progress_ver > progress_version:
+                        progress_version = snap_progress_ver
+                    snap_progress = snap.get("progress")
+                    if live_progress is not None and isinstance(snap_progress, dict):
+                        live_progress.consume(snap_progress)
+                        if snap_progress.get("thought_text"):
+                            last_real_activity_at = time.monotonic()
+                            saw_activity_since_attach = True
+                            silent_stall_probed = False
                     chat_sig = _acp()._extract_chat_activity_sig(snap)
                     if chat_sig is not None:
                         if last_chat_sig is not None and chat_sig != last_chat_sig:

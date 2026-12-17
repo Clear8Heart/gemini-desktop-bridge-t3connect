@@ -242,6 +242,7 @@ struct Request: Decodable {
     let watchPriority: Int?
     let watchTTL: Double?
     let sinceVersion: UInt64?
+    let sinceProgressVersion: UInt64?
     var skipBaselineScan: Bool?
     var deadline: TimeInterval
 }
