@@ -20,6 +20,25 @@ const DEFAULT_CALL_TIMEOUT_MS = 90_000
 const MAX_WAIT_TIMEOUT_MS = 10 * 60 * 1000
 const MAX_CANDIDATE_AGE_SEC = 24 * 3600
 const T3_THREAD_URL_RE = /^(?:https?:\/\/app\.t3\.codes\/threads\/|t3-thread:\/\/v2\/)([^/?#\s]+)\/([^/?#\s]+)\/?$/i
+const TOP_LEVEL_DELEGATION_TOOLS = new Set(['delegate_task', 'task_status', 'task_cancel'])
+
+export function isDelegatedChildThread(threadId) {
+  return typeof threadId === 'string' && threadId.trim().startsWith('thread:delegated-task:')
+}
+
+function parseThreadRef(raw) {
+  if (typeof raw !== 'string') return { threadId: '', environmentId: '' }
+  const trimmed = raw.trim()
+  if (!trimmed) return { threadId: '', environmentId: '' }
+  const m = T3_THREAD_URL_RE.exec(trimmed)
+  if (m) {
+    return {
+      environmentId: decodeURIComponent(m[1]),
+      threadId: decodeURIComponent(m[2]),
+    }
+  }
+  return { threadId: trimmed, environmentId: '' }
+}
 
 const T3_MCP_INSTRUCTIONS =
   'Live T3 Code MCP bridge. Use t3_thread_read, t3_thread_send, t3_thread_list, t3_thread_wait, '
@@ -166,6 +185,10 @@ export const T3_BRIDGE_TOOLS = [
           type: 'object',
           description: 'Arguments object for that T3 Code MCP tool.',
         },
+        callerThreadId: {
+          type: 'string',
+          description: 'Optional T3 thread ID (or app.t3.codes thread URL) whose MCP session token should be used as the caller context. Pin this when orchestrating parallel delegate_task fan-out so child subagents attach to the same parent thread.',
+        },
       },
       required: ['name'],
     },
@@ -242,7 +265,7 @@ function normalizeCandidate(entry) {
   }
 }
 
-export async function loadT3Candidates(preferredEnvId = '', statePath = getT3StatePath()) {
+export async function loadT3Candidates(preferredEnvId = '', statePath = getT3StatePath(), options = {}) {
   let raw
   try {
     raw = JSON.parse(await readFile(statePath, 'utf8'))
@@ -277,8 +300,19 @@ export async function loadT3Candidates(preferredEnvId = '', statePath = getT3Sta
 
   const nowSec = Date.now() / 1000
   const fresh = all.filter(c => !c.updatedAt || nowSec - c.updatedAt <= MAX_CANDIDATE_AGE_SEC)
-  const pool = fresh.length ? fresh : all
+  let pool = fresh.length ? fresh : all
   const wantEnv = typeof preferredEnvId === 'string' ? preferredEnvId.trim() : ''
+  const { callerThreadId = '', preferTopLevel = false, strictCaller = false } = options || {}
+  const wantCaller = typeof callerThreadId === 'string' ? callerThreadId.trim() : ''
+
+  if (wantCaller) {
+    const matched = pool.filter(c => c.threadId === wantCaller)
+    if (matched.length) {
+      pool = matched
+    } else if (strictCaller) {
+      return []
+    }
+  }
 
   const nowMs = Date.now()
   for (const [k, ts] of rejectedTokens) {
@@ -293,6 +327,11 @@ export async function loadT3Candidates(preferredEnvId = '', statePath = getT3Sta
       const aMatch = a.environmentId === wantEnv ? 1 : 0
       const bMatch = b.environmentId === wantEnv ? 1 : 0
       if (aMatch !== bMatch) return bMatch - aMatch
+    }
+    if (preferTopLevel && !wantCaller) {
+      const aChild = isDelegatedChildThread(a.threadId) ? 1 : 0
+      const bChild = isDelegatedChildThread(b.threadId) ? 1 : 0
+      if (aChild !== bChild) return aChild - bChild
     }
     return b.updatedAt - a.updatedAt
   })
@@ -441,9 +480,30 @@ async function rpcWithCandidate(candidate, method, params, timeoutMs) {
   throw new Error('Upstream T3 Code MCP session retry exhausted')
 }
 
-async function executeUpstream(method, params, { preferredEnvId = '', timeoutMs = DEFAULT_CALL_TIMEOUT_MS, statePath } = {}) {
-  const candidates = await loadT3Candidates(preferredEnvId, statePath)
+async function executeUpstream(
+  method,
+  params,
+  {
+    preferredEnvId = '',
+    callerThreadId = '',
+    preferTopLevel = false,
+    strictCaller = false,
+    timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
+    statePath,
+  } = {},
+) {
+  const candidates = await loadT3Candidates(preferredEnvId, statePath, {
+    callerThreadId,
+    preferTopLevel,
+    strictCaller,
+  })
   if (!candidates.length) {
+    if (strictCaller && callerThreadId) {
+      throw new Error(
+        `No active T3 Code ACP MCP session token found for callerThreadId "${callerThreadId}" in t3-acp-mcp.json. `
+        + 'Refusing to fall back to another thread token.',
+      )
+    }
     throw new Error(
       'No active T3 Code ACP MCP credentials found in t3-acp-mcp.json. '
       + 'Send a message from T3 Code so the bridge records a live T3 MCP session token.',
@@ -593,6 +653,7 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
 
     let upstreamName = toolName
     let upstreamArgs = args
+    let rawCallerThread = ''
     if (toolName === 't3_tool_call') {
       if (typeof args.name !== 'string' || !args.name.trim()) {
         return {
@@ -607,6 +668,9 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
           content: [{ type: 'text', text: `Refused recursive call to ${upstreamName}.` }],
         }
       }
+      if (typeof args.callerThreadId === 'string') {
+        rawCallerThread = args.callerThreadId.trim()
+      }
       upstreamArgs = cleanArgs(args.arguments)
     } else if (!DIRECT_T3_TOOLS.has(toolName)) {
       return {
@@ -615,12 +679,21 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
       }
     }
 
-    const preferredEnvId = typeof upstreamArgs.environmentId === 'string' ? upstreamArgs.environmentId : ''
+    if (!rawCallerThread && upstreamName === 't3_thread_launch' && typeof upstreamArgs.delegatedFrom?.threadId === 'string') {
+      rawCallerThread = upstreamArgs.delegatedFrom.threadId.trim()
+    }
+    const parsedCaller = parseThreadRef(rawCallerThread)
+    const callerThreadId = parsedCaller.threadId
+    const preferredEnvId = (typeof upstreamArgs.environmentId === 'string' && upstreamArgs.environmentId)
+      || parsedCaller.environmentId
+      || ''
+    const strictCaller = Boolean(callerThreadId)
+    const preferTopLevel = !callerThreadId && TOP_LEVEL_DELEGATION_TOOLS.has(upstreamName)
     const timeoutMs = computeCallTimeout(upstreamName, upstreamArgs)
     const { result } = await executeUpstream(
       'tools/call',
       { name: upstreamName, arguments: upstreamArgs },
-      { preferredEnvId, timeoutMs, statePath },
+      { preferredEnvId, callerThreadId, preferTopLevel, strictCaller, timeoutMs, statePath },
     )
     if (result && Array.isArray(result.content)) {
       return result

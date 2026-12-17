@@ -359,3 +359,90 @@ test('host.mjs: /mcp/t3/<token> serves static 7 tools, enforces auth/CSRF, and p
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('t3_mcp_bridge: parallel delegate_task stays pinned to top-level parent and callerThreadId pins strictly', async () => {
+  clearT3SessionCache()
+  const dir = await mkdtemp(join(tmpdir(), 'gtb-t3-fanout-'))
+  const statePath = join(dir, 't3-acp-mcp.json')
+  const parentSrv = await startMockT3Server({ validToken: 'token-parent' })
+  const childSrv = await startMockT3Server({ validToken: 'token-child-1' })
+  try {
+    const now = Date.now() / 1000
+    // Simulate child subagent #1 registering a newer token in t3-acp-mcp.json
+    await writeFile(statePath, JSON.stringify({
+      endpoint: childSrv.url,
+      authorization: 'Bearer token-child-1',
+      thread_id: 'thread:delegated-task:child-1',
+      environment_id: 'env-local',
+      updated_at: now + 5,
+      sessions: [
+        {
+          endpoint: childSrv.url,
+          authorization: 'Bearer token-child-1',
+          thread_id: 'thread:delegated-task:child-1',
+          environment_id: 'env-local',
+          updated_at: now + 5,
+        },
+        {
+          endpoint: parentSrv.url,
+          authorization: 'Bearer token-parent',
+          thread_id: 'mcp:a2e90755',
+          environment_id: 'env-local',
+          updated_at: now,
+        },
+      ],
+    }))
+
+    // 1. delegate_task without callerThreadId MUST prefer top-level parent over newer delegated child
+    const fanoutRes = await handleT3BridgeToolCall(
+      't3_tool_call',
+      { name: 'delegate_task', arguments: { task: 'parallel child 2' } },
+      { statePath },
+    )
+    assert.equal(fanoutRes.isError, undefined)
+    assert.equal(JSON.parse(fanoutRes.content[0].text).token, 'token-parent')
+
+    // 2. Explicit callerThreadId can deliberately pin to a specific thread (including a child thread)
+    const childPinRes = await handleT3BridgeToolCall(
+      't3_tool_call',
+      {
+        name: 'delegate_task',
+        callerThreadId: 'thread:delegated-task:child-1',
+        arguments: { task: 'explicit grandchild' },
+      },
+      { statePath },
+    )
+    assert.equal(childPinRes.isError, undefined)
+    assert.equal(JSON.parse(childPinRes.content[0].text).token, 'token-child-1')
+
+    // 3. Explicit callerThreadId as t3-thread://v2/<env>/<tid> URI also pins correctly
+    const uriPinRes = await handleT3BridgeToolCall(
+      't3_tool_call',
+      {
+        name: 'delegate_task',
+        callerThreadId: 't3-thread://v2/env-local/mcp%3Aa2e90755',
+        arguments: { task: 'pinned by uri' },
+      },
+      { statePath },
+    )
+    assert.equal(uriPinRes.isError, undefined)
+    assert.equal(JSON.parse(uriPinRes.content[0].text).token, 'token-parent')
+
+    // 4. Unknown explicit callerThreadId MUST fail closed instead of hijacking another thread
+    const missingPinRes = await handleT3BridgeToolCall(
+      't3_tool_call',
+      {
+        name: 'delegate_task',
+        callerThreadId: 'thread-does-not-exist',
+        arguments: { task: 'must fail closed' },
+      },
+      { statePath },
+    )
+    assert.equal(missingPinRes.isError, true)
+    assert.match(missingPinRes.content[0].text, /callerThreadId "thread-does-not-exist"/)
+  } finally {
+    await parentSrv.close()
+    await childSrv.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
