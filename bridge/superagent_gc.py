@@ -539,3 +539,80 @@ def gc_gemini_sessions(
         skipped_active_bindings=skipped_active,
         errors=tuple(errors),
     )
+
+
+def _cli_main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Archive Agent Traces and garbage-collect stale Gemini Bridge sessions / SuperAgent runs."
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply deletions (default is dry-run).",
+    )
+    parser.add_argument(
+        "--hours",
+        type=float,
+        default=24.0,
+        help="Max age in hours for idle Gemini sessions before archival & deletion (default: 24).",
+    )
+    parser.add_argument(
+        "--support-dir",
+        type=Path,
+        default=DEFAULT_SUPPORT_DIR,
+        help="Gemini Desktop Bridge support directory.",
+    )
+    parser.add_argument(
+        "--keep-runs",
+        type=int,
+        default=30,
+        help="Number of recent SuperAgent runs to retain (default: 30).",
+    )
+    parser.add_argument(
+        "--max-run-age-days",
+        type=float,
+        default=14.0,
+        help="Max age in days for completed SuperAgent runs (default: 14).",
+    )
+    parser.add_argument(
+        "--skip-superagent",
+        action="store_true",
+        help="Skip SuperAgent worktree/branch/run GC.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    dry_run = not args.apply
+    support_dir = args.support_dir.expanduser()
+    traces_dir = support_dir / "traces"
+
+    session_report = gc_gemini_sessions(
+        support_dir=support_dir,
+        dry_run=dry_run,
+        max_age_hours=args.hours,
+        traces_dir=traces_dir,
+    )
+    output: dict[str, Any] = {
+        "dry_run": dry_run,
+        "support_dir": str(support_dir),
+        "gemini_sessions": session_report.to_dict(),
+    }
+    if not args.skip_superagent:
+        sa_db = support_dir / "superagent.sqlite3"
+        sa_report = gc_superagent(
+            sa_db,
+            dry_run=dry_run,
+            keep_runs=args.keep_runs,
+            max_run_age_days=args.max_run_age_days,
+            traces_dir=traces_dir,
+        )
+        output["superagent"] = sa_report.to_dict()
+
+    print(json.dumps(output, ensure_ascii=False))
+    has_errors = bool(session_report.errors) or bool(output.get("superagent", {}).get("errors"))
+    return 1 if has_errors else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
+

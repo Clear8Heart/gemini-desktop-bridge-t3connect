@@ -359,7 +359,7 @@ class ACPPoolRouter:
     ) -> None:
         if not self.config.sync_on_complete or not owner_node_id or not keys:
             return
-        peers = [n for n in self.config.nodes if n.id != owner_node_id]
+        peers = self.config.same_account_peers(owner_node_id)
         if not peers:
             return
 
@@ -401,17 +401,65 @@ class ACPPoolRouter:
                         timeout=5.0,
                     )
 
+    def _apply_node_default_model(
+        self,
+        node: NodeConfig | None,
+        worker,
+        session_id: str,
+        response_result: dict | None = None,
+    ) -> None:
+        """Apply node-level default_model on new/refreshed sessions without overriding explicit user choices."""
+        if node is None or not node.default_model or not session_id:
+            return
+        with self.lock:
+            existing_model = (self.session_non_env_configs.get(session_id) or {}).get("model")
+            if existing_model:
+                return
+            self.session_non_env_configs.setdefault(session_id, {})["model"] = node.default_model
+            self.session_synced_workers.setdefault(session_id, set()).add(node.id)
+        with contextlib.suppress(PoolError, OSError, ValueError):
+            worker.call_sync("session/set_model", {"sessionId": session_id, "modelId": node.default_model}, timeout=5.0)
+        if isinstance(response_result, dict) and isinstance(response_result.get("configOptions"), list):
+            for opt in response_result["configOptions"]:
+                if isinstance(opt, dict) and opt.get("id") == "model":
+                    opt["currentValue"] = node.default_model
+                    break
+
+    def _is_ephemeral_sticky_stale(
+        self,
+        node_id: str | None,
+        sticky: dict | None,
+        *,
+        probe: dict | None = None,
+        known_binding_id: str | None = None,
+    ) -> tuple[bool, str]:
+        """Return (is_stale, reason) when an ephemeral node's sticky session expired or was GC'd."""
+        if not node_id or not sticky or not self.config.is_ephemeral_node(node_id):
+            return False, ""
+        node = self.config.node_by_id(node_id)
+        ttl_hours = float(getattr(node, "ephemeral_ttl_hours", 0.0) or 0.0)
+        updated_at = float(sticky.get("updated_at") or 0.0)
+        if ttl_hours > 0 and updated_at > 0 and (time.time() - updated_at) > ttl_hours * 3600.0:
+            return True, f"ttl_expired>{ttl_hours:g}h"
+        bid = known_binding_id or sticky.get("binding_id")
+        if bid and isinstance(probe, dict) and probe.get("reachable"):
+            matched = probe.get("matched_session")
+            if isinstance(matched, dict) and not matched.get("found"):
+                return True, "binding_deleted_by_gc"
+        return False, ""
+
     def _allocate_new_session_node(
         self,
         preferred_node: str | None,
         *,
         sticky_node_id: str | None = None,
-    ) -> tuple[str, str | None]:
+        find_session: str | None = None,
+    ) -> tuple[str, str | None, dict[str, dict]]:
         """Allocate a node for session/new, honoring existing thread sticky node then soft-preference default_node."""
         probes = probe_all_nodes(
             self.config.nodes,
             with_bindings=False,
-            find_session=None,
+            find_session=find_session,
             timeout=self.config.probe_timeout,
             probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
         )
@@ -420,12 +468,12 @@ class ACPPoolRouter:
             sticky_probe = probes.get(sticky_node_id) or {}
             if sticky_probe.get("ready") and sticky_node_id not in degraded:
                 _pool_log(f"reused sticky node '{sticky_node_id}' for session/new")
-                return sticky_node_id, None
+                return sticky_node_id, None, probes
         if preferred_node and self.config.node_by_id(preferred_node) is not None:
             pref_probe = probes.get(preferred_node) or {}
             if pref_probe.get("ready") and preferred_node not in degraded:
                 _pool_log(f"allocated new session to preferred node '{preferred_node}'")
-                return preferred_node, None
+                return preferred_node, None, probes
             reason = (
                 pref_probe.get("block_reason")
                 or pref_probe.get("error")
@@ -436,18 +484,20 @@ class ACPPoolRouter:
                 self.state,
                 prefer_local=self.config.prefer_local,
                 exclude_nodes=degraded | {preferred_node},
+                nodes=self.config.nodes,
             )
             fb_id = fallback["node_id"]
             _pool_log(
                 f"preferred default node '{preferred_node}' unavailable ({reason}); "
                 f"falling back new session -> '{fb_id}'"
             )
-            return fb_id, str(reason)
+            return fb_id, str(reason), probes
         chosen = select_idle_node(
             probes,
             self.state,
             prefer_local=self.config.prefer_local,
             exclude_nodes=degraded,
+            nodes=self.config.nodes,
         )
         node_id = chosen["node_id"]
         _pool_log(
@@ -455,7 +505,7 @@ class ACPPoolRouter:
             f"(runtime={chosen.get('runtime_kind')}, one_active={chosen.get('one_active_busy')}, "
             f"send_busy={chosen.get('send_window_busy')}, active_bindings={chosen.get('active_binding_count')})"
         )
-        return node_id, None
+        return node_id, None, probes
 
     def _has_active_prompt_for_session(self, session_id: str, known_bid: str | None = None) -> bool:
         with self.lock:
@@ -889,12 +939,14 @@ class ACPPoolRouter:
                     probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
                 )
                 degraded = self._update_circuit_breaker(probes)
+                cross_acct_excl = self.config.cross_account_node_ids(old_node_id) if (known_bid and old_node_id) else set()
                 try:
                     fallback = select_idle_node(
                         probes,
                         self.state,
                         prefer_local=self.config.prefer_local,
-                        exclude_nodes=degraded | set(tried_nodes),
+                        exclude_nodes=degraded | set(tried_nodes) | cross_acct_excl,
+                        nodes=self.config.nodes,
                     )
                 except PoolError:
                     acp_errors.record_diagnostic(
@@ -1029,12 +1081,14 @@ class ACPPoolRouter:
                     probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
                 )
                 degraded = self._update_circuit_breaker(probes)
+                cross_acct_excl = self.config.cross_account_node_ids(failed_node_id) if failed_node_id else set()
                 try:
                     fallback = select_idle_node(
                         probes,
                         self.state,
                         prefer_local=self.config.prefer_local,
-                        exclude_nodes=degraded | {failed_node_id},
+                        exclude_nodes=degraded | {failed_node_id} | cross_acct_excl,
+                        nodes=self.config.nodes,
                     )
                 except PoolError:
                     acp_errors.record_diagnostic(
@@ -1472,7 +1526,7 @@ class ACPPoolRouter:
             f"binding_id={binding_id or '-'} robin={robin_id or '-'}"
         )
 
-        peers = [n for n in self.config.nodes if n.id != owner_node_id]
+        peers = self.config.same_account_peers(owner_node_id)
         if not peers or not binding_id:
             return
         try:
@@ -1510,9 +1564,11 @@ class ACPPoolRouter:
         probes: dict[str, dict],
         sticky_record: dict | None,
     ) -> str | None:
-        """Ensure the synced conversation binding and Goal state exist on the failover peer; return canonical binding_id."""
+        """Ensure the synced conversation binding and Goal state exist on a same-account failover peer."""
         target = self.config.node_by_id(target_node_id)
         if target is None:
+            return None
+        if old_node_id and self.config.is_cross_account(old_node_id, target_node_id):
             return None
         binding_id = (
             (sticky_record or {}).get("binding_id")
@@ -1524,10 +1580,10 @@ class ACPPoolRouter:
         target_matched = (probes.get(target_node_id) or {}).get("matched_session") or {}
         if not target_matched.get("found"):
             # Check old_node_id first when still reachable (e.g. active hot-switch or auto-recovery in 2-node pool),
-            # then fall back to any other reachable peer.
+            # then fall back to any other reachable same-account peer.
             candidate_nids = [
                 nid for nid in (old_node_id, *(k for k in probes.keys() if k != old_node_id))
-                if nid and nid != target_node_id and nid in probes
+                if nid and nid != target_node_id and nid in probes and not self.config.is_cross_account(nid, target_node_id)
             ]
             for nid in candidate_nids:
                 p = probes[nid]
@@ -1547,9 +1603,9 @@ class ACPPoolRouter:
                                                 entry["acp_session_ids"] = [*sids, session_id]
                                 import_node_bindings(target, exported, run_fn=self.run_fn)
                                 break
-        # Best-effort pull Goal state from any reachable peer (or old node if still reachable) onto target.
+        # Best-effort pull Goal state from any reachable same-account peer onto target.
         for nid, p in probes.items():
-            if nid == target_node_id or not p.get("reachable"):
+            if nid == target_node_id or not p.get("reachable") or self.config.is_cross_account(nid, target_node_id):
                 continue
             source_node = self.config.node_by_id(nid)
             if not source_node:
@@ -1731,11 +1787,13 @@ class ACPPoolRouter:
                 or pref_probe.get("error")
                 or ("degraded" if preferred_node in degraded else "offline")
             )
+            pref_cross_excl = self.config.cross_account_node_ids(prev_owner) if (known_binding_id and prev_owner) else set()
             fallback = select_idle_node(
                 probes,
                 self.state,
                 prefer_local=self.config.prefer_local,
-                exclude_nodes=degraded | {preferred_node},
+                exclude_nodes=degraded | {preferred_node} | pref_cross_excl,
+                nodes=self.config.nodes,
             )
             new_owner = fallback["node_id"]
             _pool_log(
@@ -1784,6 +1842,43 @@ class ACPPoolRouter:
             owner_probe = probes.get(owner_id) or {}
             # Device stickiness: if the sticky node is ready (even if currently busy!), stay on it.
             if owner_probe.get("ready") and owner_id not in degraded:
+                ephemeral_stale, stale_reason = self._is_ephemeral_sticky_stale(
+                    owner_id,
+                    sticky,
+                    probe=owner_probe,
+                    known_binding_id=known_binding_id,
+                )
+                if ephemeral_stale:
+                    _pool_log(
+                        f"ephemeral_rollover session={session_id} node={owner_id} "
+                        f"reason={stale_reason}; opening fresh session"
+                    )
+                    owner_node = self.config.node_by_id(owner_id)
+                    fresh_sid = None
+                    with contextlib.suppress(PoolError, OSError, ValueError):
+                        owner_worker = self._get_worker(owner_id)
+                        init_params = dict(self.session_init_params.get(session_id) or {})
+                        new_resp = owner_worker.call_sync("session/new", init_params, timeout=20.0)
+                        if isinstance(new_resp.get("result"), dict):
+                            cand = new_resp["result"].get("sessionId")
+                            if isinstance(cand, str) and cand:
+                                fresh_sid = cand
+                                self._apply_node_default_model(owner_node, owner_worker, fresh_sid)
+                    self.state.clear_sticky_binding(keys)
+                    with self.lock:
+                        self.session_nodes[session_id] = owner_id
+                        self.session_bindings.pop(session_id, None)
+                        if fresh_sid and fresh_sid != session_id:
+                            self.session_failover_aliases[session_id] = fresh_sid
+                        else:
+                            self.session_failover_aliases.pop(session_id, None)
+                    if emit_notices:
+                        self._emit_thought(
+                            session_id,
+                            f"♻️ {self._node_display(owner_id)} 临时会话已超过有效期或已被定期清理（{stale_reason}），"
+                            f"已自动在 {self._node_display(owner_id)} 新开会话并承接当前线程上下文。",
+                        )
+                    return owner_id
                 self.state.touch_sticky(keys)
                 with self.lock:
                     self.session_nodes[session_id] = owner_id
@@ -1795,11 +1890,13 @@ class ACPPoolRouter:
             if not self.config.allow_failover:
                 reason = owner_probe.get("block_reason") or owner_probe.get("error") or "offline"
                 raise PoolError(f"Sticky node '{owner_id}' is unavailable ({reason}) and failover is disabled.")
+            sticky_cross_excl = self.config.cross_account_node_ids(owner_id)
             fallback = select_idle_node(
                 probes,
                 self.state,
                 prefer_local=self.config.prefer_local,
-                exclude_nodes=degraded | {owner_id},
+                exclude_nodes=degraded | {owner_id} | sticky_cross_excl,
+                nodes=self.config.nodes,
             )
             new_owner = fallback["node_id"]
             _pool_log(f"sticky node {owner_id} unavailable; failing over {session_id} -> {new_owner}")
@@ -1831,6 +1928,7 @@ class ACPPoolRouter:
             self.state,
             prefer_local=self.config.prefer_local,
             exclude_nodes=degraded,
+            nodes=self.config.nodes,
         )
         node_id = chosen["node_id"]
         _pool_log(
@@ -2075,9 +2173,28 @@ class ACPPoolRouter:
                 existing_sticky = self.state.lookup_sticky([f"thread:{thread_id}"]) if thread_id else None
                 sticky_node_id = (existing_sticky or {}).get("node_id")
                 preferred_default = (existing_sticky or {}).get("preferred_node") or self._effective_default_node()
-                node_id, fallback_reason = self._allocate_new_session_node(
-                    preferred_default, sticky_node_id=sticky_node_id
+                ephemeral_find_bid = (
+                    (existing_sticky or {}).get("binding_id")
+                    if sticky_node_id and self.config.is_ephemeral_node(sticky_node_id)
+                    else None
                 )
+                node_id, fallback_reason, alloc_probes = self._allocate_new_session_node(
+                    preferred_default,
+                    sticky_node_id=sticky_node_id,
+                    find_session=ephemeral_find_bid,
+                )
+                ephemeral_reset = False
+                ephemeral_reason = ""
+                if existing_sticky and sticky_node_id and node_id == sticky_node_id:
+                    ephemeral_reset, ephemeral_reason = self._is_ephemeral_sticky_stale(
+                        sticky_node_id,
+                        existing_sticky,
+                        probe=alloc_probes.get(sticky_node_id),
+                        known_binding_id=ephemeral_find_bid,
+                    )
+                elif existing_sticky and sticky_node_id and self.config.is_cross_account(sticky_node_id, node_id):
+                    ephemeral_reset = True
+                    ephemeral_reason = "cross_account_fresh_session"
                 worker = self._get_worker(node_id)
                 node = self.config.node_by_id(node_id)
                 forwarded = self._prepare_request_for_node(node, request)
@@ -2090,10 +2207,22 @@ class ACPPoolRouter:
                             init_cache["cwd"] = params["cwd"]
                         if isinstance(params.get("mcpServers"), list) and params["mcpServers"]:
                             init_cache["mcpServers"] = params["mcpServers"]
-                        preserved_bid = (existing_sticky or {}).get("binding_id")
-                        preserved_cid = (existing_sticky or {}).get("conversation_id")
-                        preserved_robin = (existing_sticky or {}).get("robin_conversation_id")
-                        preserved_title = (existing_sticky or {}).get("title")
+                        if ephemeral_reset:
+                            preserved_bid = None
+                            preserved_cid = None
+                            preserved_robin = None
+                            preserved_title = None
+                            if thread_id:
+                                self.state.clear_sticky_binding([f"thread:{thread_id}"])
+                            _pool_log(
+                                f"session/new ephemeral_reset thread={thread_id or '-'} "
+                                f"node={node_id} reason={ephemeral_reason}"
+                            )
+                        else:
+                            preserved_bid = (existing_sticky or {}).get("binding_id")
+                            preserved_cid = (existing_sticky or {}).get("conversation_id")
+                            preserved_robin = (existing_sticky or {}).get("robin_conversation_id")
+                            preserved_title = (existing_sticky or {}).get("title")
                         with self.lock:
                             self.session_nodes[session_id] = node_id
                             self.session_synced_workers.setdefault(session_id, set()).add(node_id)
@@ -2124,10 +2253,11 @@ class ACPPoolRouter:
                             )
                             _pool_log(
                                 f"session/new {session_id} (thread={thread_id or '-'}, preferred={preferred_default or 'auto'}, "
-                                f"reused_sticky={bool(sticky_node_id and node_id == sticky_node_id)}) -> {node_id}"
+                                f"reused_sticky={bool(sticky_node_id and node_id == sticky_node_id)}, "
+                                f"ephemeral_reset={ephemeral_reset}) -> {node_id}"
                             )
                             if thread_id and self.config.sync_on_complete:
-                                peers = [n for n in self.config.nodes if n.id != node_id]
+                                peers = self.config.same_account_peers(node_id)
                                 if peers:
                                     def _mirror_thread_sticky():
                                         for peer in peers:
@@ -2142,6 +2272,8 @@ class ACPPoolRouter:
                                             )
                                     threading.Thread(target=_mirror_thread_sticky, daemon=True).start()
                     _enrich_model_config_options(response["result"])
+                    if isinstance(session_id, str) and session_id and not _is_probe_session_id(session_id):
+                        self._apply_node_default_model(node, worker, session_id, response["result"])
                     self._inject_environment_config_option(
                         response["result"],
                         session_id=session_id if isinstance(session_id, str) and session_id else None,
@@ -2571,6 +2703,15 @@ def main(argv=None) -> int:
 
     if options.status:
         probes = probe_all_nodes(config.nodes, with_bindings=False, timeout=config.probe_timeout)
+        for node_cfg in config.nodes:
+            if node_cfg.id in probes and isinstance(probes[node_cfg.id], dict):
+                probes[node_cfg.id].setdefault("account", config.effective_account(node_cfg.id))
+                probes[node_cfg.id].setdefault("spillover_only", node_cfg.spillover_only)
+                probes[node_cfg.id].setdefault("weight", node_cfg.weight)
+                if node_cfg.ephemeral_ttl_hours > 0:
+                    probes[node_cfg.id].setdefault("ephemeral_ttl_hours", node_cfg.ephemeral_ttl_hours)
+                if node_cfg.default_model:
+                    probes[node_cfg.id].setdefault("default_model", node_cfg.default_model)
         leases = store.active_lease_counts()
         last_assigned = store.last_assigned_map()
         saved_default = store.get_setting("default_node")

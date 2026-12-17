@@ -134,6 +134,10 @@ class NodeConfig:
     port: int | None = None
     identity: str | None = None
     weight: int = 1
+    account: str | None = None
+    spillover_only: bool = False
+    ephemeral_ttl_hours: float = 0.0
+    default_model: str | None = None
     extra_env: dict[str, str] = field(default_factory=dict)
 
     def local_acp_path(self) -> str:
@@ -164,6 +168,29 @@ class PoolConfig:
             if node.id == node_id:
                 return node
         return None
+
+    def effective_account(self, node_id: str | None) -> str:
+        node = self.node_by_id(node_id) if node_id else None
+        if node is not None and (node.account or "").strip():
+            return str(node.account).strip()
+        return (self.account or "default").strip()
+
+    def is_cross_account(self, node_a: str | None, node_b: str | None) -> bool:
+        if not node_a or not node_b:
+            return False
+        return self.effective_account(node_a) != self.effective_account(node_b)
+
+    def same_account_peers(self, node_id: str) -> list[NodeConfig]:
+        acct = self.effective_account(node_id)
+        return [n for n in self.nodes if n.id != node_id and self.effective_account(n.id) == acct]
+
+    def cross_account_node_ids(self, node_id: str) -> set[str]:
+        acct = self.effective_account(node_id)
+        return {n.id for n in self.nodes if n.id != node_id and self.effective_account(n.id) != acct}
+
+    def is_ephemeral_node(self, node_id: str | None) -> bool:
+        node = self.node_by_id(node_id) if node_id else None
+        return bool(node is not None and float(node.ephemeral_ttl_hours or 0.0) > 0.0)
 
     def resolve_node_target(self, raw: str | None) -> str | None:
         """Resolve a user-supplied environment name/id into a node_id or None (auto)."""
@@ -277,7 +304,11 @@ def load_pool_config(options) -> PoolConfig:
                     ssh=str(entry.get("ssh") or defaults["ssh"]),
                     port=entry.get("port", defaults["port"]),
                     identity=entry.get("identity", defaults["identity"]),
-                    weight=int(entry.get("weight", 1) or 1),
+                    weight=max(1, int(entry.get("weight", 1) or 1)),
+                    account=str(entry["account"]).strip() if entry.get("account") else None,
+                    spillover_only=bool(entry.get("spillover_only", False)),
+                    ephemeral_ttl_hours=max(0.0, float(entry.get("ephemeral_ttl_hours", 0.0) or 0.0)),
+                    default_model=str(entry["default_model"]).strip() if entry.get("default_model") else None,
                     extra_env=dict(entry.get("env") or {}),
                 )
             )
@@ -587,6 +618,23 @@ class PoolStateStore:
         with self.lock, contextlib.closing(self._connect()) as db:
             with db:
                 db.execute(f"UPDATE sticky_routes SET last_used_at=? WHERE key IN ({placeholders})", [now, *clean])
+
+    def clear_sticky_binding(self, keys: list[str], *, updated_at: float | None = None) -> None:
+        """Reset binding_id/conversation_id/robin_conversation_id/title on stale ephemeral sticky routes."""
+        clean = [k for k in keys if isinstance(k, str) and k]
+        if not clean:
+            return
+        now = time.time()
+        ts = float(updated_at) if updated_at is not None else now
+        placeholders = ",".join("?" for _ in clean)
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                db.execute(
+                    "UPDATE sticky_routes SET binding_id=NULL, conversation_id=NULL, "
+                    "robin_conversation_id=NULL, title='', updated_at=?, last_used_at=? "
+                    f"WHERE key IN ({placeholders})",
+                    [ts, now, *clean],
+                )
 
     def acquire_lease(self, node_id: str, session_key: str | None = None, ttl: float = DEFAULT_LEASE_TTL) -> str:
         lease_id = "lease-" + uuid.uuid4().hex

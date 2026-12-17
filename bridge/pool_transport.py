@@ -195,6 +195,7 @@ def select_idle_node(
     *,
     prefer_local: bool = False,
     exclude_nodes: set[str] | tuple[str, ...] = (),
+    nodes: list[NodeConfig] | None = None,
 ) -> dict:
     """Pick the best ready node for an unbound new session using exact 4D concurrency invariants.
 
@@ -203,14 +204,17 @@ def select_idle_node(
       2. `send_window_busy == False` and `high_priority_depth == 0` (free submission critical section)
       3. `runtime_kind == "native"` preferred over `"maclator"` (4s vs 20s captureWait)
       4. `ui_busy == False`
-      5. Lowest `active_binding_count` (or fallback from `active_tasks`/`load_score`)
-      6. Lowest inflight allocation lease count
-      7. LRU (`last_assigned_at`) to spread concurrent sessions evenly
-      8. Optional `prefer_local`, then latency & node_id
+      5. Lowest weighted load `(active_bindings + lease_count) / weight` (higher-weight spillover nodes absorb bursts)
+      6. Primary nodes preferred over `spillover_only` nodes when both are completely idle
+      7. Lowest `active_binding_count` (or fallback from `active_tasks`/`load_score`)
+      8. Lowest inflight allocation lease count
+      9. LRU (`last_assigned_at`) to spread concurrent sessions evenly
+     10. Optional `prefer_local`, then latency & node_id
     """
     excluded = set(exclude_nodes)
     leases = state_store.active_lease_counts()
     last_assigned = state_store.last_assigned_map()
+    node_map = {n.id: n for n in (nodes or [])}
 
     ready_candidates = [
         probe for node_id, probe in probes.items()
@@ -221,6 +225,9 @@ def select_idle_node(
     if ready_candidates:
         def sort_key(p: dict):
             nid = p["node_id"]
+            node_cfg = node_map.get(nid)
+            weight = max(1, int(getattr(node_cfg, "weight", 1) or 1))
+            is_spillover = bool(getattr(node_cfg, "spillover_only", False))
             lease_count = leases.get(nid, 0)
             one_active_busy = bool(p.get("one_active_busy"))
             one_active_rank = 1 if (one_active_busy or lease_count > 0) else 0
@@ -237,6 +244,8 @@ def select_idle_node(
                 active_bindings = max(0, int(p["load_score"]) // 40)
             else:
                 active_bindings = 0 if p.get("idle") else 1
+            weighted_load = round((active_bindings + lease_count) / weight, 4)
+            spillover_idle_rank = 1 if (is_spillover and active_bindings == 0 and lease_count == 0) else 0
             lru = last_assigned.get(nid, 0.0)
             local_rank = 0 if (prefer_local and p.get("is_local")) else 1
             latency = float(p.get("latency_ms") or 0.0)
@@ -245,6 +254,8 @@ def select_idle_node(
                 send_rank,
                 runtime_rank,
                 ui_rank,
+                weighted_load,
+                spillover_idle_rank,
                 active_bindings,
                 lease_count,
                 lru,
@@ -378,12 +389,17 @@ def push_sticky_to_peer(
 
 
 def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
-    """Two-way same-account binding synchronization across all reachable pool nodes (canonicalized by robin_id)."""
+    """Two-way same-account binding synchronization across reachable nodes in the primary account domain."""
     merged: dict[str, dict] = {}
     node_errors: dict[str, str] = {}
     reachable_nodes: list[NodeConfig] = []
+    primary_account = (config.account or "default").strip()
+    sync_nodes = [node for node in config.nodes if config.effective_account(node.id) == primary_account]
+    skipped_cross_account = sorted(
+        node.id for node in config.nodes if config.effective_account(node.id) != primary_account
+    )
 
-    for node in config.nodes:
+    for node in sync_nodes:
         try:
             items = export_node_bindings(node, run_fn=run_fn)
             reachable_nodes.append(node)
@@ -441,6 +457,7 @@ def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
         "synced_nodes": results,
         "total_goals": len(all_goals),
         "synced_goals": synced_goals,
+        "skipped_cross_account_nodes": skipped_cross_account,
         "errors": node_errors,
     }
 
