@@ -447,7 +447,7 @@ def recover_visible_tail(existing, visible):
 def expose_conversation(item, status):
     public = {
         key: value for key, value in item.items()
-        if key not in {"conversation_id", "sync_cursor", "sync_tail_recovered", "acp_selection"}
+        if key not in {"conversation_id", "sync_cursor", "synced_uuids", "sync_tail_recovered", "acp_selection"}
     }
     public["status"] = status
     return public

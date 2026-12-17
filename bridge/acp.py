@@ -1053,6 +1053,24 @@ def import_bindings(payload, *, chat_store_path=None):
                 merged["sync_cursor"] = list(inc_msgs)
                 merged.pop("sync_tail_recovered", None)
                 changed = True
+            inc_uuids = entry.get("synced_uuids") if isinstance(entry.get("synced_uuids"), dict) else None
+            if inc_uuids:
+                cur_uuids = dict(merged.get("synced_uuids") or {})
+                uuids_changed = False
+                for uid, meta in inc_uuids.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    prev_meta = cur_uuids.get(uid)
+                    if (
+                        not isinstance(prev_meta, dict)
+                        or int(meta.get("opt", 0)) > int(prev_meta.get("opt", 0))
+                        or int(meta.get("bytes", 0)) > int(prev_meta.get("bytes", 0))
+                    ):
+                        cur_uuids[uid] = meta
+                        uuids_changed = True
+                if uuids_changed:
+                    merged["synced_uuids"] = cur_uuids
+                    changed = True
             for thread_key in ("t3_thread_id",):
                 if entry.get(thread_key) and not merged.get(thread_key):
                     merged[thread_key] = entry[thread_key]
@@ -3740,6 +3758,17 @@ class Agent(acp_sync.SyncMixin):
                             or (ran_tool_loop and tail_matches_reply)
                         ):
                             stored["sync_cursor"] = msgs
+                        try:
+                            import chatstore as _chatstore
+                            cs = _chatstore.read_chatstore_turns(stored.get("conversation_id"))
+                            if cs and cs.get("turns"):
+                                turns = cs["turns"]
+                                if "synced_uuids" not in stored:
+                                    stored["synced_uuids"] = _chatstore.bootstrap_synced_uuids(stored, turns)
+                                tail_turns = turns[-2:] if len(turns) >= 2 and turns[-1].get("role") == "assistant" and turns[-2].get("role") == "user" else turns[-1:]
+                                _chatstore.record_synced_turns(stored, tail_turns)
+                        except Exception:
+                            pass
                         if pending_selection is not None:
                             stored.setdefault("acp_selection", pending_selection)
                         if session and session != PROBE_SESSION and not BINDING_ID.fullmatch(session):

@@ -12,6 +12,8 @@ import subprocess
 import time
 import uuid
 
+import chatstore
+
 
 _ACP_MODULE = None
 
@@ -216,12 +218,21 @@ class SyncMixin:
         return "\n".join(lines)
 
     @staticmethod
-    def _advance_sync_cursor(binding_id):
+    def _advance_sync_cursor(binding_id, *, delivered_turns_count=2):
         if not binding_id:
             return
         try:
             with _acp().server.journal(wait_seconds=4) as db:
                 stored = _acp().server.binding(db, binding_id)
+                cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
+                if cs and cs.get("turns"):
+                    turns = cs["turns"]
+                    if "synced_uuids" not in stored:
+                        stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
+                    missing = chatstore.compute_unsynced_turns(stored, turns)
+                    if missing:
+                        to_mark = missing[:max(1, int(delivered_turns_count))]
+                        chatstore.record_synced_turns(stored, to_mark)
                 stored["sync_cursor"] = stored["messages"]
                 stored.pop("sync_tail_recovered", None)
                 _acp().server.save_conversation(db, stored)
@@ -615,6 +626,64 @@ class SyncMixin:
             if not delta and is_history_gap and live_messages:
                 delta = SyncMixin._unmatched_visible_tail(messages, live_messages, stored.get("sync_gap_delivered"))
                 used_gap_tail = bool(delta)
+
+            cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
+            if cs and cs.get("turns"):
+                turns = cs["turns"]
+                if "synced_uuids" not in stored:
+                    stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
+                missing_turns = chatstore.compute_unsynced_turns(stored, turns)
+                if not missing_turns:
+                    stored["sync_cursor"] = messages
+                    _acp().server.save_conversation(db, stored)
+                    return empty_message
+                candidates = delta if delta else (
+                    SyncMixin._unmatched_visible_tail(messages, live_messages, stored.get("sync_gap_delivered"))
+                    if live_messages
+                    else []
+                )
+                matched_turns, matched_msgs = chatstore.match_tail_messages_for_turns(
+                    missing_turns,
+                    candidates,
+                    is_internal_fn=_acp()._is_internal_tool_message,
+                )
+                if not matched_msgs:
+                    _acp().server.save_conversation(db, stored)
+                    max_idx = missing_turns[-1]["index"]
+                    gap_msg = (
+                        f"检测到 Gemini App 中有 {len(missing_turns)} 条新消息尚未同步（最新索引 #{max_idx}），"
+                        "但当前窗口视口未读取到对应正文（未推进同步水位）。请确认 Gemini 窗口停留在对话底部且未锁屏后重试 `/sync`。"
+                    )
+                    if emit:
+                        emit(gap_msg)
+                        return ""
+                    return gap_msg
+                reply = "\n\n".join(
+                    f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
+                    + _acp().server.best_message_text(m)
+                    for m in matched_msgs
+                )
+                remaining = len(missing_turns) - len(matched_turns)
+                if remaining > 0:
+                    reply += (
+                        f"\n\n> 注：Gemini App 中仍有 {remaining} 条更早未同步消息不在当前可见视口"
+                        f"（最新索引 #{missing_turns[-1]['index']}），未推进对应水位。"
+                    )
+                if emit and reply:
+                    emit(reply)
+                chatstore.record_synced_turns(stored, matched_turns)
+                if remaining == 0:
+                    stored["sync_cursor"] = messages
+                if used_gap_tail:
+                    delivered = list(stored.get("sync_gap_delivered") or [])
+                    for m in matched_msgs:
+                        key = list(_acp().server.message_identity(m))
+                        if key not in delivered:
+                            delivered.append(key)
+                    stored["sync_gap_delivered"] = delivered[-20:]
+                _acp().server.save_conversation(db, stored)
+                return "" if emit else reply
+
             if not delta:
                 return empty_message
             reply = "\n\n".join(
@@ -1411,40 +1480,13 @@ class SyncMixin:
                         "title": "Gemini 已完成，正在同步最新回复",
                         "status": "completed",
                     })
-                with _acp().server.journal(wait_seconds=4) as db:
-                    stored = _acp().server.binding(db, binding_id)
-                    previous = stored.get("sync_cursor", [])
-                    messages = stored["messages"]
-                    delta = _acp().unsynced_messages(
-                        db,
-                        binding_id,
-                        previous,
-                        messages,
-                        recovered_tail=stored.pop("sync_tail_recovered", False),
-                    )
-                    used_gap_tail = False
-                    if not delta and is_history_gap:
-                        delta = self._unmatched_visible_tail(messages, live_msgs, stored.get("sync_gap_delivered"))
-                        used_gap_tail = bool(delta)
-                    reply = "\n\n".join(
-                        f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                        + _acp().server.best_message_text(m)
-                        for m in delta
-                    )
-                    if emit and reply:
-                        emit(reply)
-                    if used_gap_tail:
-                        delivered = list(stored.get("sync_gap_delivered") or [])
-                        for m in delta:
-                            key = list(_acp().server.message_identity(m))
-                            if key not in delivered:
-                                delivered.append(key)
-                        stored["sync_gap_delivered"] = delivered[-20:]
-                    stored["sync_cursor"] = messages
-                    _acp().server.save_conversation(db, stored)
-                if not delta:
-                    return "Gemini 已完成运行，当前没有新的可读消息。"
-                return "" if emit else reply
+                return self._deliver_stored_delta(
+                    binding_id,
+                    emit=emit,
+                    empty_message="Gemini 已完成运行，当前没有新的可读消息。",
+                    live_messages=live_msgs,
+                    is_history_gap=is_history_gap,
+                )
             if live_status == "task_failed":
                 if acp_session:
                     self.update(acp_session, {
@@ -1736,40 +1778,14 @@ class SyncMixin:
                     error_detail=(live.get("detail") if isinstance(live, dict) else None) or "历史片段不完整，无法确认未提交轮次是否已落地。",
                     next_cmd="已拒绝盲目重发。请发送 `/sync tail` 查看最新内容，或确认未发送后执行 `/sync retry`。",
                 )
-        with _acp().server.journal(wait_seconds=4) as db:
-            stored = _acp().server.binding(db, session)
-            previous = stored.get("sync_cursor", [])
-            messages = stored["messages"]
-            delta = _acp().unsynced_messages(
-                db,
-                session,
-                previous,
-                messages,
-                recovered_tail=stored.pop("sync_tail_recovered", False),
-            )
-            used_gap_tail = False
-            if not delta and is_history_gap:
-                delta = self._unmatched_visible_tail(messages, live_messages, stored.get("sync_gap_delivered"))
-                used_gap_tail = bool(delta)
-            reply = "\n\n".join(
-                f"**{'Gemini' if message['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                + _acp().server.best_message_text(message)
-                for message in delta
-            )
-            if emit and reply:
-                emit(reply)
-            if used_gap_tail:
-                delivered = list(stored.get("sync_gap_delivered") or [])
-                for message in delta:
-                    key = list(_acp().server.message_identity(message))
-                    if key not in delivered:
-                        delivered.append(key)
-                stored["sync_gap_delivered"] = delivered[-20:]
-            stored["sync_cursor"] = messages
-            _acp().server.save_conversation(db, stored)
-        if not delta:
-            return "当前 Gemini 任务没有新的可读消息（窗口已对齐）。" if is_history_gap else "当前 Gemini 任务没有新的可读消息。"
-        return "" if emit else reply
+        empty_msg = "当前 Gemini 任务没有新的可读消息（窗口已对齐）。" if is_history_gap else "当前 Gemini 任务没有新的可读消息。"
+        return self._deliver_stored_delta(
+            session,
+            emit=emit,
+            empty_message=empty_msg,
+            live_messages=live_messages,
+            is_history_gap=is_history_gap,
+        )
 
     def sync_retry(self, session, cancelled, *, pending=None, emit=None, acp_session=None):
         with _acp().server.read_journal() as db:
