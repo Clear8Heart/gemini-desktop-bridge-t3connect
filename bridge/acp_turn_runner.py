@@ -40,6 +40,7 @@ ELICITATION_TRANSIENT_PHASES = frozenset({
     "sidebar_not_visible",
     "awaiting_sidebar_status",
     "verifying_delivery",
+    "waiting_for_input",
 })
 
 

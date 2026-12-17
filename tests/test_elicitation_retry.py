@@ -56,6 +56,7 @@ class ElicitationRetryTests(unittest.TestCase):
         self.assertFalse(acp.should_reset_elicitation_state({"status": "running", "code": "helper_busy"}))
         self.assertFalse(acp.should_reset_elicitation_state({"status": "running", "phase": "read_yielded"}))
         self.assertFalse(acp.should_reset_elicitation_state({"status": "running", "phase": "sidebar_not_visible"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "running", "phase": "waiting_for_input"}))
         self.assertTrue(acp.should_reset_elicitation_state({"status": "running"}))
         self.assertTrue(acp.should_reset_elicitation_state({"status": "completed"}))
         self.assertTrue(acp.should_reset_elicitation_state({"status": "failed"}))
@@ -196,6 +197,36 @@ class ElicitationRetryTests(unittest.TestCase):
     def test_no_undefined_self_thought_calls_in_acp(self):
         src = (ROOT / "bridge" / "acp.py").read_text(encoding="utf-8")
         self.assertNotIn("self.thought(", src, "Agent has no thought() method; must use self.update(..., agent_thought_chunk)")
+
+    def test_record_observation_preserves_user_input_on_waiting_for_input_fallback(self):
+        binding = self._seed_binding(binding_id="gemini-elicit000000000000000003")
+        with server.journal() as db:
+            item = {
+                "task_id": "acp-wait-fallback-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_elicit",
+                "mode": "task",
+                "status": "attention_required",
+                "phase": "user_input_required",
+                "input_question": "Confirm action?",
+                "input_options": ["Allow", "Deny"],
+                "input_allows_custom_text": True,
+                "prompt_text": "do work",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            }
+            server.save(db, item)
+            out = server.record_observation(
+                db,
+                dict(item),
+                {"conversationId": "sidebar.conversation.c_elicit"},
+                {"status": "running", "phase": "waiting_for_input"},
+            )
+        self.assertEqual(out["status"], "attention_required")
+        self.assertEqual(out["phase"], "user_input_required")
+        self.assertEqual(out["input_question"], "Confirm action?")
+        self.assertEqual(out["input_options"], ["Allow", "Deny"])
+        self.assertTrue(out.get("input_allows_custom_text"))
 
 
 if __name__ == "__main__":

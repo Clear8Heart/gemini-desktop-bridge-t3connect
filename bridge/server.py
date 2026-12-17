@@ -1801,8 +1801,12 @@ def record_observation(db, item, target, observed):
         if "detail" in observed:
             response["detail"] = observed["detail"]
         return response
-    if observed.get("phase") == "sidebar_attention" and item.get("phase") == "user_input_required":
-        observed.update(phase="user_input_required", input_options=item["input_options"])
+    if observed.get("phase") in {"sidebar_attention", "waiting_for_input"} and item.get("phase") == "user_input_required":
+        observed.update(
+            status="attention_required",
+            phase="user_input_required",
+            input_options=item.get("input_options", []),
+        )
         if item.get("input_question"):
             observed["input_question"] = item["input_question"]
         if item.get("input_multi_select"):
