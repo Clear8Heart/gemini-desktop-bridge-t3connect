@@ -117,10 +117,11 @@ if [[ ! -x "$app/Contents/MacOS/GeminiDesktopBridge" ]] ||
   cp "$project/bridge/Info.plist" "$staged/Contents/Info.plist"
   cp "$project/bridge/GeminiDesktopBridge.swift" "$build/main.swift"
   /usr/bin/swiftc -O -warnings-as-errors "$build/main.swift" \
-    "$project/bridge/AXCore.swift" "$project/bridge/SidebarNavigator.swift" \
+    "$project/bridge/HostProfile.swift" "$project/bridge/AXCore.swift" \
+    "$project/bridge/SidebarNavigator.swift" \
     "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
     "$project/bridge/AutomaticConfirmation.swift" "$project/bridge/BridgeDaemon.swift" \
-    -o "$staged/Contents/MacOS/GeminiDesktopBridge"
+    -lsqlite3 -o "$staged/Contents/MacOS/GeminiDesktopBridge"
   /usr/bin/codesign --force --sign "$codesign_identity" "$staged"
   /usr/bin/codesign --verify --strict "$staged"
   if [[ -d "$app" ]]; then
