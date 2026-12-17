@@ -187,7 +187,7 @@ final class BridgeDaemon {
         }
     }
 
-    private struct QueryCooldownEntry {
+    struct QueryCooldownEntry {
         let identity: QueryIdentity
         let finishedAt: TimeInterval
         let sidebarFingerprint: String
@@ -196,18 +196,7 @@ final class BridgeDaemon {
         let payload: [String: Any]
     }
 
-    private struct WatchEntry {
-        let convID: String
-        let rawConvID: String
-        var priority: Int
-        var expiresAt: TimeInterval
-        var lastPolledAt: TimeInterval
-        var snapshotVersion: UInt64
-        var lastPayload: [String: Any]?
-        var sampleRequest: Request?
-    }
-
-    private func queryCacheTTL(terminal: Bool, phase: String? = nil) -> TimeInterval {
+    func queryCacheTTL(terminal: Bool, phase: String? = nil) -> TimeInterval {
         if usesNativeLauncher {
             if !terminal && phase == "waiting_for_input" {
                 return 12.0
@@ -217,235 +206,11 @@ final class BridgeDaemon {
         return terminal ? 2.0 : 2.5
     }
 
-    private func watchPollInterval(priority: Int) -> TimeInterval {
-        if priority >= 2 {
-            return usesNativeLauncher ? 5.0 : 2.5
-        }
-        if priority == 1 {
-            return usesNativeLauncher ? 10.0 : 5.0
-        }
-        return usesNativeLauncher ? 18.0 : 8.0
-    }
-
-    private struct ChatStoreSummary {
-        let updatedAt: Double
-        let totalMessages: Int
-        let userTurns: Int
-        let assistantTurns: Int
-        let maxIndex: Int
-        let totalBytes: Int64
-        let latestMsgIsUser: Bool
-        let latestMsgUUID: String
-        let latestMsgBytes: Int64
-        let latestMsgOpt: Int
-    }
-
-    enum DiagnosticProgressSignal: Equatable {
-        case toolStart(name: String)
-        case toolDone(ok: Bool)
-        case appFlow(stage: String)
-    }
-
-    private struct LiveToolState {
-        var seq: UInt64 = 0
-        var tool: String = ""
-        var phase: String = ""
-        var detail: String = ""
-        var startedAt: TimeInterval = 0
-        var durationMs: Int = 0
-        var ok: Bool = true
-        var updatedAt: TimeInterval = 0
-    }
-
-    static func normalizeDiagnosticToolName(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if trimmed.hasPrefix("custom_local_mcp__") {
-            let rest = String(trimmed.dropFirst("custom_local_mcp__".count))
-            if let colon = rest.firstIndex(of: ":") {
-                var server = String(rest[..<colon])
-                let tool = String(rest[rest.index(after: colon)...])
-                if let dash = server.lastIndex(of: "-") {
-                    let suffix = server[server.index(after: dash)...]
-                    if suffix.count == 6 && suffix.allSatisfy({ $0.isHexDigit }) {
-                        server = String(server[..<dash])
-                    }
-                }
-                return "\(server):\(tool)"
-            }
-            return rest
-        }
-        return trimmed
-    }
-
-    /// Appends raw bytes into `remainder`, extracts all newline-terminated lines, and decodes
-    /// each complete line as UTF-8 so multi-byte characters split across fixed read buffers are
-    /// never corrupted into U+FFFD.
-    static func consumeCompleteUTF8Lines(
-        remainder: inout [UInt8],
-        chunk: ArraySlice<UInt8>,
-        maxRemainderBytes: Int = 8192
-    ) -> [String] {
-        if !chunk.isEmpty {
-            remainder.append(contentsOf: chunk)
-        }
-        var lines: [String] = []
-        var lineStart = 0
-        for idx in remainder.indices {
-            if remainder[idx] == 0x0A {
-                var lineEnd = idx
-                if lineEnd > lineStart && remainder[lineEnd - 1] == 0x0D {
-                    lineEnd -= 1
-                }
-                if lineEnd > lineStart {
-                    lines.append(String(decoding: remainder[lineStart..<lineEnd], as: UTF8.self))
-                }
-                lineStart = idx + 1
-            }
-        }
-        if lineStart > 0 {
-            remainder.removeFirst(lineStart)
-        }
-        if remainder.count > maxRemainderBytes {
-            remainder.removeAll(keepingCapacity: true)
-        }
-        return lines
-    }
-
-    static func parseDiagnosticProgressLine(_ line: String) -> DiagnosticProgressSignal? {
-        if let range = line.range(of: "[ClientTools] Executing function call (") {
-            let tail = line[range.upperBound...]
-            if let colon = tail.range(of: "): ") {
-                let rawName = String(tail[colon.upperBound...])
-                let normalized = normalizeDiagnosticToolName(rawName)
-                if !normalized.isEmpty {
-                    return .toolStart(name: normalized)
-                }
-            }
-        }
-        if line.contains("[ClientTools] Sending RobinOpResult") {
-            return .toolDone(ok: true)
-        }
-        if line.contains("[McpTools] Timed out calling") {
-            return .toolDone(ok: false)
-        }
-        if line.contains("[AppFlow] agentModeTask: planReceived") {
-            return .appFlow(stage: "plan_received")
-        }
-        if line.contains("[AppFlow] agentModeTask: started") {
-            return .appFlow(stage: "starting")
-        }
-        return nil
-    }
-
-    static func inferChatStage(latestIsUser: Bool, latestMsgUUID: String, latestMsgBytes: Int64) -> String {
-        if latestIsUser {
-            return "submitted"
-        }
-        if latestMsgUUID.hasPrefix("thinking-") {
-            return "thinking"
-        }
-        if latestMsgUUID.hasPrefix("rc_") || latestMsgBytes > 0 {
-            return "responding"
-        }
-        return ""
-    }
-
-    static func isSingleSessionAttributionSafe(
-        convID: String,
-        watchedConvIDs: Set<String>,
-        sidebarRunningConvIDs: Set<String>
-    ) -> Bool {
-        if !watchedConvIDs.subtracting([convID]).isEmpty {
-            return false
-        }
-        if !sidebarRunningConvIDs.subtracting([convID]).isEmpty {
-            return false
-        }
-        return true
-    }
-
-    /// Returns true if another watched session (other than `selectedConvID`) is already due or
-    /// about to become due within `lookahead` seconds and is not WAL-streaming-gated.
-    private func hasOtherDueWatchJobLocked(now: TimeInterval, excluding selectedConvID: String?, lookahead: TimeInterval = 3.0) -> Bool {
-        let uptimeNow = ProcessInfo.processInfo.systemUptime
-        for entry in watchedSessions.values {
-            guard entry.expiresAt > now, entry.sampleRequest != nil else { continue }
-            if let sel = selectedConvID, entry.convID == sel { continue }
-            let isDirty = chatStoreDirtyConvs.contains(entry.convID)
-            if !isDirty,
-               let growthAt = chatStoreLastBytesGrowthAt[entry.convID],
-               uptimeNow - growthAt < 2.0 {
-                let sbStatus = latestSidebar.entries[entry.convID]?.status
-                if sbStatus == nil || sbStatus == .running || sbStatus == .unlabelled {
-                    continue
-                }
-            }
-            let baseInterval = watchPollInterval(priority: entry.priority)
-            let interval = isDirty ? min(baseInterval, 0.5) : baseInterval
-            if (now - entry.lastPolledAt) + lookahead >= interval {
-                return true
-            }
-        }
-        return false
-    }
-
-    private func nextDueWatchJobLocked(now: TimeInterval, accelerated: Bool = false) -> ClientRequest? {
-        watchedSessions = watchedSessions.filter { $0.value.expiresAt > now }
-        let uptimeNow = ProcessInfo.processInfo.systemUptime
-        var best: WatchEntry?
-        var bestDirty = 0
-        for entry in watchedSessions.values {
-            guard entry.sampleRequest != nil else { continue }
-            let isLocal = (entry.convID == lastActiveConvID)
-            let isDirty = chatStoreDirtyConvs.contains(entry.convID) ? 1 : 0
-            // Zero-AX incomplete-turn gating: if a non-active conversation is actively streaming
-            // bytes into ChatInfo2.store WAL and completion hasn't fired, avoid switching the window.
-            if !isLocal && !accelerated,
-               let growthAt = chatStoreLastBytesGrowthAt[entry.convID],
-               uptimeNow - growthAt < 2.0 {
-                let sbStatus = latestSidebar.entries[entry.convID]?.status
-                if sbStatus == nil || sbStatus == .running || sbStatus == .unlabelled {
-                    continue
-                }
-            }
-            let baseInterval = watchPollInterval(priority: entry.priority)
-            let interval: TimeInterval
-            if isDirty == 1 {
-                interval = min(baseInterval, 0.5)
-            } else if accelerated && entry.priority >= 1 {
-                interval = min(baseInterval, 1.5)
-            } else {
-                interval = baseInterval
-            }
-            guard now - entry.lastPolledAt >= interval else { continue }
-            if let existing = best {
-                let entryLocal = isLocal ? 1 : 0
-                let existingLocal = (existing.convID == lastActiveConvID) ? 1 : 0
-                if (entryLocal, isDirty, entry.priority, -entry.lastPolledAt) >
-                    (existingLocal, bestDirty, existing.priority, -existing.lastPolledAt) {
-                    best = entry
-                    bestDirty = isDirty
-                }
-            } else {
-                best = entry
-                bestDirty = isDirty
-            }
-        }
-        guard var chosen = best, var req = chosen.sampleRequest else { return nil }
-        chosen.lastPolledAt = now
-        watchedSessions[chosen.convID] = chosen
-        chatStoreDirtyConvs.remove(chosen.convID)
-        req.action = "query"
-        req.deadline = now + (usesNativeLauncher ? 25.0 : 12.0)
-        return ClientRequest(fd: -1, request: req)
-    }
-
-    private let support: URL
-    private let socketURL: URL
-    private let readOnlyFolder: URL
-    private let allow: AutomaticConfirmation
-    private let condition = NSCondition()
+    let support: URL
+    let socketURL: URL
+    let readOnlyFolder: URL
+    let allow: AutomaticConfirmation
+    let condition = NSCondition()
     static func highPriorityRank(_ action: String) -> Int {
         switch action {
         case "stop": return 0
@@ -471,85 +236,6 @@ final class BridgeDaemon {
         if (allowNeedsWindow || diagAllow) && sinceAllow >= 1.0 { return true }
         if (distinctHighSessions > 1 || hasPins) && sinceAllow >= 2.0 { return true }
         return false
-    }
-
-    static func canConfirmSubmitViaChatStore(
-        baselineUserTurns: Int,
-        baselineAssistantTurns: Int,
-        currentUserTurns: Int,
-        currentAssistantTurns: Int,
-        sidebarStatus: SidebarTaskStatus?
-    ) -> Bool {
-        guard currentUserTurns > baselineUserTurns,
-              currentAssistantTurns >= baselineAssistantTurns else {
-            return false
-        }
-        if let sb = sidebarStatus, sb == .attention || sb == .failed {
-            return false
-        }
-        return true
-    }
-
-    private func confirmBoundSubmitViaChatStore(
-        result: [String: Any],
-        rawConvID: String,
-        deadline: TimeInterval,
-        isCancelled: () -> Bool
-    ) -> [String: Any] {
-        let convID = canonicalKey(rawConvID)
-        guard !convID.isEmpty else { return result }
-        let walWaitCap: TimeInterval = usesNativeLauncher ? 3.5 : 1.5
-        let maxWait = min(walWaitCap, max(0.0, deadline - Date().timeIntervalSince1970 - 1.0))
-        guard maxWait > 0.05 else { return result }
-        let waitEnd = Date().timeIntervalSince1970 + maxWait
-        var confirmedLog: String?
-        var upgradedResult: [String: Any]?
-        condition.lock()
-        let uptimeNow = ProcessInfo.processInfo.systemUptime
-        if lastChatStoreAliveAt > 0, (uptimeNow - lastChatStoreAliveAt) < 120.0,
-           let initialBaseline = submitBaselineTurns[convID],
-           (uptimeNow - initialBaseline.recordedAt) < 120.0 {
-            let baselineRecordedAt = initialBaseline.recordedAt
-            while true {
-                if draining || isCancelled() { break }
-                guard let baseline = submitBaselineTurns[convID],
-                      baseline.recordedAt == baselineRecordedAt else {
-                    break
-                }
-                if let summary = chatStoreSummaries[convID],
-                   Self.canConfirmSubmitViaChatStore(
-                    baselineUserTurns: baseline.userTurns,
-                    baselineAssistantTurns: baseline.assistantTurns,
-                    currentUserTurns: summary.userTurns,
-                    currentAssistantTurns: summary.assistantTurns,
-                    sidebarStatus: latestSidebar.entries[convID]?.status
-                   ) {
-                    submitBaselineTurns.removeValue(forKey: convID)
-                    if summary.assistantTurns > baseline.assistantTurns {
-                        chatStoreDirtyConvs.insert(convID)
-                        recentQueryResults.removeValue(forKey: convID)
-                        liveProgressSeq &+= 1
-                        condition.broadcast()
-                    }
-                    var upgraded = result
-                    upgraded["status"] = "running"
-                    upgraded["phase"] = "wal_delivery_confirmed"
-                    upgraded["turn_observed"] = true
-                    upgradedResult = upgraded
-                    confirmedLog = "BridgeDaemon wal_delivery_confirmed conv=\(convID) user_turns=\(baseline.userTurns)->\(summary.userTurns) assistant_turns=\(baseline.assistantTurns)->\(summary.assistantTurns)"
-                    break
-                }
-                let remaining = waitEnd - Date().timeIntervalSince1970
-                if remaining <= 0 { break }
-                let slice = Date(timeIntervalSinceNow: min(0.10, remaining))
-                condition.wait(until: slice)
-            }
-        }
-        condition.unlock()
-        if let confirmedLog {
-            allow.log(confirmedLog)
-        }
-        return upgradedResult ?? result
     }
 
     static func pickFairHighPriorityIndex(
@@ -767,75 +453,60 @@ final class BridgeDaemon {
         }
         return usesNativeLauncher ? 20.0 : 3.5
     }
-    private var highPriorityQueue: [ClientRequest] = []
-    private var normalQueue: [ClientRequest] = []
-    private var pendingSubmits = 0
-    private var pendingStops = 0
-    private var inFlightHighPriority = false
-    private var inFlightStop = false
-    private var draining = false
-    private var inFlightUI = false
-    private var inFlightQuery: (convID: String, identity: QueryIdentity, job: ClientRequest)?
-    private var lastActiveConvID: String?
-    private var consecutiveLocalityHits = 0
-    private var consecutiveLocalityElapsedMs = 0
-    private var activeHandlers = 0
-    private var axEventPending = false
-    private var lastAXWakeAt: TimeInterval = 0
-    private var diagnosticAllowPending = false
-    private var lastLightweightDiagAllowAt: TimeInterval = 0
-    private var diagnosticCompletionPending = false
+    var highPriorityQueue: [ClientRequest] = []
+    var normalQueue: [ClientRequest] = []
+    var pendingSubmits = 0
+    var pendingStops = 0
+    var inFlightHighPriority = false
+    var inFlightStop = false
+    var draining = false
+    var inFlightUI = false
+    var inFlightQuery: (convID: String, identity: QueryIdentity, job: ClientRequest)?
+    var lastActiveConvID: String?
+    var consecutiveLocalityHits = 0
+    var consecutiveLocalityElapsedMs = 0
+    var activeHandlers = 0
+    var axEventPending = false
+    var lastAXWakeAt: TimeInterval = 0
+    var diagnosticAllowPending = false
+    var lastLightweightDiagAllowAt: TimeInterval = 0
+    var diagnosticCompletionPending = false
 
-    enum DiagnosticAllowSignalKind: Equatable {
-        case none
-        case immediate
-        case lightweight
-    }
-
-    static func classifyDiagnosticAllowSignal(_ rawLine: String) -> DiagnosticAllowSignalKind {
-        if rawLine.contains("DesktopToolServiceImpl") || rawLine.contains("handleSessionRequest") {
-            return .immediate
-        }
-        if rawLine.contains("[RemoteControl] Received tool call") || rawLine.contains("RemyGoalActivity") {
-            return .lightweight
-        }
-        return .none
-    }
-    private var lastDiagnosticLogAliveAt: TimeInterval = 0
-    private var chatStoreDirtyConvs: Set<String> = []
-    private var chatStoreSummaries: [String: ChatStoreSummary] = [:]
-    private var chatStoreLastBytesGrowthAt: [String: TimeInterval] = [:]
-    private var submitBaselineTurns: [String: (userTurns: Int, assistantTurns: Int, recordedAt: TimeInterval)] = [:]
-    private var lastChatStoreAliveAt: TimeInterval = 0
-    private var lastChatStoreWriteAt: TimeInterval = 0
-    private var activeChatStorePath: String?
-    private var liveToolState = LiveToolState()
-    private var liveAppFlowStage: String = ""
-    private var liveAppFlowAt: TimeInterval = 0
-    private var liveProgressSeq: UInt64 = 0
-    private var recentMcpDetail: (tool: String, summary: String, phase: String, ms: Int, ok: Bool, at: TimeInterval)?
-    private var latestSidebar: SidebarSnapshot = .empty
-    private var sidebarVersion: UInt64 = 0
-    private var recentQueryResults: [String: QueryCooldownEntry] = [:]
-    private var watchedSessions: [String: WatchEntry] = [:]
-    private var watchSnapshotSeq: UInt64 = 0
-    private var completedReadCooldown: [String: TimeInterval] = [:]
-    private var lastUnboundMiss: (marker: String, selection: String?, delay: TimeInterval, until: TimeInterval)?
-    private var allowActionVersion: UInt64 = 0
-    private var lastScrollRevealAt: [String: TimeInterval] = [:]
-    private var lastActivityTime: TimeInterval = 0
-    private var lastSubmitAt: TimeInterval = 0
-    private var lastParkedAt: TimeInterval = 0
-    private var lastParkReason: String = ""
-    private var lastAction: String = ""
-    private var lastActionStatus: String = ""
-    private var lastActionMs: Int = 0
-    private var lastActionAt: TimeInterval = 0
-    private let executablePath: String
-    private let initialBinaryIdentity: BinaryIdentity?
-    private var listenFD: Int32 = -1
-    private var sigtermSource: DispatchSourceSignal?
-    private var sigintSource: DispatchSourceSignal?
+    var lastDiagnosticLogAliveAt: TimeInterval = 0
+    var chatStoreDirtyConvs: Set<String> = []
+    var chatStoreSummaries: [String: ChatStoreSummary] = [:]
+    var chatStoreLastBytesGrowthAt: [String: TimeInterval] = [:]
+    var submitBaselineTurns: [String: (userTurns: Int, assistantTurns: Int, recordedAt: TimeInterval)] = [:]
+    var lastChatStoreAliveAt: TimeInterval = 0
+    var lastChatStoreWriteAt: TimeInterval = 0
+    var activeChatStorePath: String?
+    var liveToolState = LiveToolState()
+    var liveAppFlowStage: String = ""
+    var liveAppFlowAt: TimeInterval = 0
+    var liveProgressSeq: UInt64 = 0
+    var recentMcpDetail: (tool: String, summary: String, phase: String, ms: Int, ok: Bool, at: TimeInterval)?
+    var latestSidebar: SidebarSnapshot = .empty
+    var sidebarVersion: UInt64 = 0
+    var recentQueryResults: [String: QueryCooldownEntry] = [:]
+    var watchedSessions: [String: WatchEntry] = [:]
+    var watchSnapshotSeq: UInt64 = 0
+    var completedReadCooldown: [String: TimeInterval] = [:]
+    var lastUnboundMiss: (marker: String, selection: String?, delay: TimeInterval, until: TimeInterval)?
+    var allowActionVersion: UInt64 = 0
+    var lastScrollRevealAt: [String: TimeInterval] = [:]
+    var lastActivityTime: TimeInterval = 0
+    var lastSubmitAt: TimeInterval = 0
+    var lastParkedAt: TimeInterval = 0
+    var lastParkReason: String = ""
+    var lastAction: String = ""
+    var lastActionStatus: String = ""
+    var lastActionMs: Int = 0
+    var lastActionAt: TimeInterval = 0
+    let executablePath: String
+    let initialBinaryIdentity: BinaryIdentity?
+    var listenFD: Int32 = -1
+    var sigtermSource: DispatchSourceSignal?
+    var sigintSource: DispatchSourceSignal?
 
     init(support: URL) {
         self.support = support
@@ -854,12 +525,12 @@ final class BridgeDaemon {
         daemonRef = self
     }
 
-    private func isBinaryStale() -> Bool {
+    func isBinaryStale() -> Bool {
         guard let initial = initialBinaryIdentity else { return false }
         return Self.binaryIdentityChanged(initial: initial, current: Self.readBinaryIdentity(path: executablePath))
     }
 
-    private func notifyAXEvent() {
+    func notifyAXEvent() {
         let now = ProcessInfo.processInfo.systemUptime
         condition.lock()
         if now - lastAXWakeAt >= 0.05 {
@@ -870,546 +541,7 @@ final class BridgeDaemon {
         condition.unlock()
     }
 
-    private func discoverChatStorePath() -> String? {
-        let base = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Gemini")
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-        ) else { return nil }
-        var bestPath: String?
-        var bestMtime: Double = -1
-        for dir in entries where dir.lastPathComponent.hasPrefix("user") {
-            let store = dir.appendingPathComponent("ChatInfo2.store")
-            var st = stat()
-            if stat(store.path, &st) == 0 {
-                var walSt = stat()
-                let mtime = (stat(store.path + "-wal", &walSt) == 0)
-                    ? Double(walSt.st_mtimespec.tv_sec) + Double(walSt.st_mtimespec.tv_nsec) / 1e9
-                    : Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
-                if mtime > bestMtime {
-                    bestMtime = mtime
-                    bestPath = store.path
-                }
-            }
-        }
-        return bestPath
-    }
-
-    private static func isWatchPushableStatus(_ status: String) -> Bool {
-        ["running", "attention_required", "completed", "ready"].contains(status)
-    }
-
-    private static func sameWatchTarget(_ lhs: Request?, _ rhs: Request) -> Bool {
-        guard let lhs else { return false }
-        return lhs.marker == rhs.marker && lhs.recoveryMarker == rhs.recoveryMarker
-    }
-
-    private func watchPayloadLocked(for convID: String, entry: WatchEntry?) -> [String: Any]? {
-        let rawPayload: [String: Any]?
-        if let last = entry?.lastPayload {
-            rawPayload = last
-        } else if let recent = recentQueryResults[convID],
-                  entry?.sampleRequest == nil || (
-                      recent.identity.marker == entry?.sampleRequest?.marker
-                      && recent.identity.recoveryMarker == entry?.sampleRequest?.recoveryMarker
-                  ) {
-            rawPayload = recent.payload
-        } else {
-            rawPayload = nil
-        }
-        return rawPayload.flatMap { Self.isWatchPushableStatus($0["status"] as? String ?? "") ? $0 : nil }
-    }
-
-    private func readChatStoreSummaries(at storePath: String) -> [String: ChatStoreSummary]? {
-        var db: OpaquePointer?
-        let uri = "file:\(storePath)?mode=ro"
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let handle = db else {
-            if let db { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(handle) }
-        sqlite3_busy_timeout(handle, 100)
-        let sql = """
-            WITH recent_chats AS (
-                SELECT c.Z_PK, c.ZCHATUUID,
-                       COALESCE(NULLIF(c.ZCHATUUID, ''), c.ZROBINCONVERSATIONID) AS cid,
-                       c.ZLASTUPDATEDTIME
-                FROM ZCHATINFOSTOREDMODEL c
-                WHERE (c.ZCHATUUID IS NOT NULL AND c.ZCHATUUID != '')
-                   OR (c.ZROBINCONVERSATIONID IS NOT NULL AND c.ZROBINCONVERSATIONID != '')
-                ORDER BY c.ZLASTUPDATEDTIME DESC
-                LIMIT 24
-            )
-            SELECT rc.cid, rc.ZLASTUPDATEDTIME,
-                   COUNT(m.Z_PK),
-                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 1 THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 0 THEN 1 ELSE 0 END), 0),
-                   COALESCE(MAX(m.ZMESSAGEINDEX), -1),
-                   COALESCE(SUM(m.ZBYTESIZE), 0),
-                   COALESCE((SELECT m2.ZISUSERTURN FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = rc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0),
-                   COALESCE((SELECT m2.ZMESSAGEUUID FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = rc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), ''),
-                   COALESCE((SELECT m2.ZBYTESIZE FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = rc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0),
-                   COALESCE((SELECT m2.Z_OPT FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = rc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0)
-            FROM recent_chats rc
-            LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON m.ZCHATUUID = rc.ZCHATUUID
-            GROUP BY rc.Z_PK
-            ORDER BY rc.ZLASTUPDATEDTIME DESC;
-            """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
-            return nil
-        }
-        defer { sqlite3_finalize(prepared) }
-        var result: [String: ChatStoreSummary] = [:]
-        while sqlite3_step(prepared) == SQLITE_ROW {
-            guard let cStr = sqlite3_column_text(prepared, 0) else { continue }
-            let rawID = String(cString: cStr)
-            let canon = canonicalKey(rawID)
-            if !canon.isEmpty {
-                let latestUUID = sqlite3_column_text(prepared, 8).map { String(cString: $0) } ?? ""
-                result[canon] = ChatStoreSummary(
-                    updatedAt: sqlite3_column_double(prepared, 1),
-                    totalMessages: Int(sqlite3_column_int64(prepared, 2)),
-                    userTurns: Int(sqlite3_column_int64(prepared, 3)),
-                    assistantTurns: Int(sqlite3_column_int64(prepared, 4)),
-                    maxIndex: Int(sqlite3_column_int64(prepared, 5)),
-                    totalBytes: sqlite3_column_int64(prepared, 6),
-                    latestMsgIsUser: sqlite3_column_int64(prepared, 7) != 0,
-                    latestMsgUUID: latestUUID,
-                    latestMsgBytes: sqlite3_column_int64(prepared, 9),
-                    latestMsgOpt: Int(sqlite3_column_int64(prepared, 10))
-                )
-            }
-        }
-        return result
-    }
-
-    private func readSingleChatStoreSummary(at storePath: String, rawConvID: String) -> ChatStoreSummary? {
-        let canon = canonicalKey(rawConvID)
-        let stripped = canon.hasPrefix("sidebar.conversation.")
-            ? String(canon.dropFirst("sidebar.conversation.".count))
-            : canon
-        var candidates: [String] = []
-        for cand in [rawConvID, canon, stripped] where !cand.isEmpty && !candidates.contains(cand) {
-            candidates.append(cand)
-        }
-        guard !candidates.isEmpty else { return nil }
-        var db: OpaquePointer?
-        let uri = "file:\(storePath)?mode=ro"
-        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
-        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let handle = db else {
-            if let db { sqlite3_close(db) }
-            return nil
-        }
-        defer { sqlite3_close(handle) }
-        sqlite3_busy_timeout(handle, 100)
-        let placeholders = Array(repeating: "?", count: candidates.count).joined(separator: ",")
-        let sql = """
-            WITH target_chat AS (
-                SELECT c.Z_PK, c.ZCHATUUID, c.ZLASTUPDATEDTIME
-                FROM ZCHATINFOSTOREDMODEL c
-                WHERE c.ZCHATUUID IN (\(placeholders)) OR c.ZROBINCONVERSATIONID IN (\(placeholders))
-                ORDER BY c.ZLASTUPDATEDTIME DESC
-                LIMIT 1
-            )
-            SELECT tc.ZLASTUPDATEDTIME,
-                   COUNT(m.Z_PK),
-                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 1 THEN 1 ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 0 THEN 1 ELSE 0 END), 0),
-                   COALESCE(MAX(m.ZMESSAGEINDEX), -1),
-                   COALESCE(SUM(m.ZBYTESIZE), 0),
-                   COALESCE((SELECT m2.ZISUSERTURN FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0),
-                   COALESCE((SELECT m2.ZMESSAGEUUID FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), ''),
-                   COALESCE((SELECT m2.ZBYTESIZE FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0),
-                   COALESCE((SELECT m2.Z_OPT FROM ZCHATMESSAGESTOREDMODEL m2
-                             WHERE m2.ZCHATUUID = tc.ZCHATUUID
-                             ORDER BY m2.ZMESSAGEINDEX DESC, m2.Z_PK DESC LIMIT 1), 0)
-            FROM target_chat tc
-            LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON m.ZCHATUUID = tc.ZCHATUUID
-            GROUP BY tc.Z_PK;
-            """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
-            return nil
-        }
-        defer { sqlite3_finalize(prepared) }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        var bindIdx: Int32 = 1
-        for _ in 0..<2 {
-            for cand in candidates {
-                sqlite3_bind_text(prepared, bindIdx, cand, -1, transient)
-                bindIdx += 1
-            }
-        }
-        guard sqlite3_step(prepared) == SQLITE_ROW else { return nil }
-        let latestUUID = sqlite3_column_text(prepared, 7).map { String(cString: $0) } ?? ""
-        return ChatStoreSummary(
-            updatedAt: sqlite3_column_double(prepared, 0),
-            totalMessages: Int(sqlite3_column_int64(prepared, 1)),
-            userTurns: Int(sqlite3_column_int64(prepared, 2)),
-            assistantTurns: Int(sqlite3_column_int64(prepared, 3)),
-            maxIndex: Int(sqlite3_column_int64(prepared, 4)),
-            totalBytes: sqlite3_column_int64(prepared, 5),
-            latestMsgIsUser: sqlite3_column_int64(prepared, 6) != 0,
-            latestMsgUUID: latestUUID,
-            latestMsgBytes: sqlite3_column_int64(prepared, 8),
-            latestMsgOpt: Int(sqlite3_column_int64(prepared, 9))
-        )
-    }
-
-    private static func mcpToolMatches(diagnosticTool: String, mcpTool: String) -> Bool {
-        guard !diagnosticTool.isEmpty, !mcpTool.isEmpty else { return false }
-        if diagnosticTool == mcpTool { return true }
-        return diagnosticTool.hasSuffix(":\(mcpTool)")
-    }
-
-    private func diagnosticLogLoop() {
-        let logsDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/com.google.GeminiMacOS/Logs")
-        let mcpEventsPath = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/share/gemini-mcp/terminal-bridge/tool-events.jsonl").path
-        var currentPath = ""
-        var currentOffset: off_t = 0
-        var diagLineRemainder: [UInt8] = []
-        var mcpEventsOffset: off_t = -1
-        var mcpLineRemainder: [UInt8] = []
-        var lastDirScanAt: TimeInterval = 0
-        var chatStorePath: String?
-        var lastChatStoreStamp: (Int64, Int64) = (0, 0)
-        var lastChatStoreAliveRefreshAt: TimeInterval = 0
-        var lastChatStoreMap: [String: ChatStoreSummary] = [:]
-        var chatStoreSeeded = false
-        var chunk = [UInt8](repeating: 0, count: 16384)
-        while true {
-            condition.lock()
-            let stop = draining
-            condition.unlock()
-            if stop { break }
-            let now = ProcessInfo.processInfo.systemUptime
-            if currentPath.isEmpty || now - lastDirScanAt >= 5.0 {
-                lastDirScanAt = now
-                if chatStorePath == nil {
-                    chatStorePath = discoverChatStorePath()
-                    if let foundPath = chatStorePath {
-                        condition.lock()
-                        activeChatStorePath = foundPath
-                        condition.unlock()
-                    }
-                }
-                if let entries = try? FileManager.default.contentsOfDirectory(
-                    at: logsDir,
-                    includingPropertiesForKeys: [.contentModificationDateKey],
-                    options: [.skipsHiddenFiles]
-                ) {
-                    let diagFiles = entries.filter {
-                        $0.lastPathComponent.hasPrefix("diagnostic") && $0.pathExtension == "log"
-                    }
-                    if let newest = diagFiles.max(by: { a, b in
-                        let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        return da < db
-                    }) {
-                        let newestMod = (try? newest.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        if Date().timeIntervalSince(newestMod) < 60.0 {
-                            condition.lock()
-                            lastDiagnosticLogAliveAt = now
-                            condition.unlock()
-                        }
-                        if newest.path != currentPath {
-                            currentPath = newest.path
-                            var st = stat()
-                            currentOffset = (stat(currentPath, &st) == 0) ? st.st_size : 0
-                            diagLineRemainder.removeAll(keepingCapacity: true)
-                        }
-                    }
-                }
-            }
-            // Tail optional terminal MCP tool-events.jsonl (sanitized command/file/host summaries).
-            var mcpSt = stat()
-            if stat(mcpEventsPath, &mcpSt) == 0 {
-                if mcpEventsOffset < 0 {
-                    mcpEventsOffset = mcpSt.st_size
-                    mcpLineRemainder.removeAll(keepingCapacity: true)
-                } else {
-                    if mcpSt.st_size < mcpEventsOffset {
-                        mcpEventsOffset = 0
-                        mcpLineRemainder.removeAll(keepingCapacity: true)
-                    }
-                    if mcpSt.st_size > mcpEventsOffset {
-                        let mfd = open(mcpEventsPath, O_RDONLY | O_NOFOLLOW)
-                        if mfd >= 0 {
-                            defer { close(mfd) }
-                            var parsedMcpEvents: [(phase: String, tool: String, summary: String, ms: Int, ok: Bool)] = []
-                            if lseek(mfd, mcpEventsOffset, SEEK_SET) == mcpEventsOffset {
-                                var totalRead = 0
-                                while totalRead < 65536 {
-                                    let n = Darwin.read(mfd, &chunk, chunk.count)
-                                    if n <= 0 { break }
-                                    mcpEventsOffset += off_t(n)
-                                    totalRead += n
-                                    let lines = Self.consumeCompleteUTF8Lines(
-                                        remainder: &mcpLineRemainder,
-                                        chunk: chunk[..<n]
-                                    )
-                                    for rawLine in lines where !rawLine.isEmpty {
-                                        if let data = String(rawLine).data(using: .utf8),
-                                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                                           let phase = obj["phase"] as? String,
-                                           let tool = obj["tool"] as? String {
-                                            let summary = obj["summary"] as? String ?? ""
-                                            let ms = obj["ms"] as? Int ?? 0
-                                            let ok = obj["ok"] as? Bool ?? true
-                                            parsedMcpEvents.append((phase, tool, summary, ms, ok))
-                                        }
-                                    }
-                                }
-                            }
-                            if !parsedMcpEvents.isEmpty {
-                                let uptimeNow = ProcessInfo.processInfo.systemUptime
-                                condition.lock()
-                                var wakeMcp = false
-                                for ev in parsedMcpEvents {
-                                    recentMcpDetail = (ev.tool, ev.summary, ev.phase, ev.ms, ev.ok, uptimeNow)
-                                    if Self.mcpToolMatches(diagnosticTool: liveToolState.tool, mcpTool: ev.tool),
-                                       uptimeNow - liveToolState.updatedAt < 30.0 {
-                                        if !ev.summary.isEmpty && ev.summary != liveToolState.detail {
-                                            liveToolState.detail = ev.summary
-                                            liveToolState.updatedAt = uptimeNow
-                                            liveProgressSeq &+= 1
-                                            wakeMcp = true
-                                        }
-                                        if ev.phase == "end" && liveToolState.phase == "running" {
-                                            liveToolState.ok = ev.ok
-                                            if ev.ms > 0 { liveToolState.durationMs = ev.ms }
-                                        }
-                                    }
-                                }
-                                if wakeMcp { condition.broadcast() }
-                                condition.unlock()
-                            }
-                        }
-                    }
-                }
-            }
-            if !currentPath.isEmpty {
-                var st = stat()
-                if stat(currentPath, &st) == 0 {
-                    if st.st_size < currentOffset {
-                        currentOffset = 0
-                        diagLineRemainder.removeAll(keepingCapacity: true)
-                    }
-                    if st.st_size > currentOffset {
-                        let fd = open(currentPath, O_RDONLY | O_NOFOLLOW)
-                        if fd >= 0 {
-                            defer { close(fd) }
-                            var immediateAllowSignal = false
-                            var lightweightAllowSignal = false
-                            var completionSignal = false
-                            var progressSignals: [DiagnosticProgressSignal] = []
-                            if lseek(fd, currentOffset, SEEK_SET) == currentOffset {
-                                var totalRead = 0
-                                while totalRead < 262144 {
-                                    let n = Darwin.read(fd, &chunk, chunk.count)
-                                    if n <= 0 { break }
-                                    currentOffset += off_t(n)
-                                    totalRead += n
-                                    let lines = Self.consumeCompleteUTF8Lines(
-                                        remainder: &diagLineRemainder,
-                                        chunk: chunk[..<n]
-                                    )
-                                    for rawLine in lines where !rawLine.isEmpty {
-                                        switch Self.classifyDiagnosticAllowSignal(rawLine) {
-                                        case .immediate:
-                                            immediateAllowSignal = true
-                                        case .lightweight:
-                                            lightweightAllowSignal = true
-                                        case .none:
-                                            break
-                                        }
-                                        if rawLine.contains("isMessageTreeCompleted=true") ||
-                                            rawLine.contains("removePollingConversation") ||
-                                            rawLine.contains("syncGoalStatusFromProcessingStates") {
-                                            completionSignal = true
-                                        }
-                                        if let sig = Self.parseDiagnosticProgressLine(rawLine) {
-                                            progressSignals.append(sig)
-                                        }
-                                    }
-                                }
-                            }
-                            let uptimeNow = ProcessInfo.processInfo.systemUptime
-                            condition.lock()
-                            lastDiagnosticLogAliveAt = uptimeNow
-                            var wake = false
-                            let lightweightCooldown: TimeInterval = usesNativeLauncher ? 1.0 : 0.5
-                            let allowSignal = immediateAllowSignal || (lightweightAllowSignal && (uptimeNow - lastLightweightDiagAllowAt) >= lightweightCooldown)
-                            if allowSignal {
-                                if !immediateAllowSignal {
-                                    lastLightweightDiagAllowAt = uptimeNow
-                                }
-                                if !diagnosticAllowPending {
-                                    diagnosticAllowPending = true
-                                    recentQueryResults.removeAll()
-                                    wake = true
-                                }
-                            }
-                            if completionSignal && !diagnosticCompletionPending {
-                                diagnosticCompletionPending = true
-                                chatStoreLastBytesGrowthAt.removeAll()
-                                wake = true
-                            }
-                            for sig in progressSignals {
-                                switch sig {
-                                case .toolStart(let toolName):
-                                    liveToolState.seq &+= 1
-                                    liveToolState.tool = toolName
-                                    liveToolState.phase = "running"
-                                    liveToolState.startedAt = uptimeNow
-                                    liveToolState.durationMs = 0
-                                    liveToolState.ok = true
-                                    liveToolState.detail = ""
-                                    if let mcp = recentMcpDetail,
-                                       uptimeNow - mcp.at < 2.5,
-                                       Self.mcpToolMatches(diagnosticTool: toolName, mcpTool: mcp.tool) {
-                                        liveToolState.detail = mcp.summary
-                                    }
-                                    liveToolState.updatedAt = uptimeNow
-                                    liveProgressSeq &+= 1
-                                    wake = true
-                                case .toolDone(let ok):
-                                    if liveToolState.phase == "running" {
-                                        liveToolState.phase = ok ? "completed" : "timeout"
-                                        liveToolState.ok = ok
-                                        if let mcp = recentMcpDetail,
-                                           uptimeNow - mcp.at < 5.0,
-                                           Self.mcpToolMatches(diagnosticTool: liveToolState.tool, mcpTool: mcp.tool) {
-                                            if !mcp.summary.isEmpty { liveToolState.detail = mcp.summary }
-                                            if !mcp.ok { liveToolState.ok = false }
-                                            if mcp.ms > 0 { liveToolState.durationMs = mcp.ms }
-                                        }
-                                        if liveToolState.durationMs == 0 && liveToolState.startedAt > 0 {
-                                            liveToolState.durationMs = max(1, Int((uptimeNow - liveToolState.startedAt) * 1000))
-                                        }
-                                        liveToolState.updatedAt = uptimeNow
-                                        liveProgressSeq &+= 1
-                                        wake = true
-                                    }
-                                case .appFlow(let stage):
-                                    liveAppFlowStage = stage
-                                    liveAppFlowAt = uptimeNow
-                                    liveProgressSeq &+= 1
-                                    wake = true
-                                }
-                            }
-                            if wake {
-                                condition.broadcast()
-                            }
-                            condition.unlock()
-                        }
-                    }
-                } else {
-                    currentPath = ""
-                    currentOffset = 0
-                    diagLineRemainder.removeAll(keepingCapacity: true)
-                }
-            }
-            if let storePath = chatStorePath {
-                var walSt = stat()
-                var mainSt = stat()
-                let stamp: (Int64, Int64)?
-                if stat(storePath + "-wal", &walSt) == 0 {
-                    stamp = (Int64(walSt.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(walSt.st_mtimespec.tv_nsec), Int64(walSt.st_size))
-                } else if stat(storePath, &mainSt) == 0 {
-                    stamp = (Int64(mainSt.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(mainSt.st_mtimespec.tv_nsec), Int64(mainSt.st_size))
-                } else {
-                    stamp = nil
-                }
-                if stamp == nil {
-                    chatStorePath = nil
-                    condition.lock()
-                    activeChatStorePath = nil
-                    condition.unlock()
-                } else if let stamp, stamp != lastChatStoreStamp {
-                    lastChatStoreStamp = stamp
-                    if let currentSummaries = readChatStoreSummaries(at: storePath) {
-                        var changed: [String] = []
-                        var bytesGrew: [String] = []
-                        if chatStoreSeeded {
-                            for (convID, summary) in currentSummaries {
-                                if let prev = lastChatStoreMap[convID] {
-                                    if summary.updatedAt > prev.updatedAt + 0.001 ||
-                                        summary.totalMessages != prev.totalMessages ||
-                                        summary.totalBytes != prev.totalBytes ||
-                                        summary.latestMsgUUID != prev.latestMsgUUID ||
-                                        summary.latestMsgOpt != prev.latestMsgOpt {
-                                        changed.append(convID)
-                                    }
-                                    if summary.totalBytes > prev.totalBytes && summary.assistantTurns >= prev.assistantTurns {
-                                        bytesGrew.append(convID)
-                                    }
-                                } else {
-                                    changed.append(convID)
-                                }
-                            }
-                        } else {
-                            chatStoreSeeded = true
-                        }
-                        lastChatStoreMap = currentSummaries
-                        let uptimeNow = ProcessInfo.processInfo.systemUptime
-                        lastChatStoreAliveRefreshAt = uptimeNow
-                        condition.lock()
-                        lastChatStoreAliveAt = uptimeNow
-                        lastChatStoreWriteAt = uptimeNow
-                        chatStoreSummaries = currentSummaries
-                        for convID in bytesGrew {
-                            chatStoreLastBytesGrowthAt[convID] = uptimeNow
-                        }
-                        if chatStoreLastBytesGrowthAt.count > 64 {
-                            chatStoreLastBytesGrowthAt = chatStoreLastBytesGrowthAt.filter { uptimeNow - $0.value < 30.0 }
-                        }
-                        if !changed.isEmpty {
-                            for convID in changed {
-                                chatStoreDirtyConvs.insert(convID)
-                                recentQueryResults.removeValue(forKey: convID)
-                            }
-                            if chatStoreDirtyConvs.count > 64 {
-                                chatStoreDirtyConvs = Set(changed)
-                            }
-                            liveProgressSeq &+= 1
-                            condition.broadcast()
-                        }
-                        condition.unlock()
-                    }
-                } else if chatStoreSeeded {
-                    let uptimeNow = ProcessInfo.processInfo.systemUptime
-                    if uptimeNow - lastChatStoreAliveRefreshAt >= 15.0 {
-                        lastChatStoreAliveRefreshAt = uptimeNow
-                        condition.lock()
-                        lastChatStoreAliveAt = uptimeNow
-                        condition.unlock()
-                    }
-                }
-            }
-            Thread.sleep(forTimeInterval: 0.25)
-        }
-    }
-
-    private func axObserverLoop() {
+    func axObserverLoop() {
         let notifications: [CFString] = [
             kAXSelectedRowsChangedNotification as CFString,
             kAXCreatedNotification as CFString,
@@ -1486,7 +618,7 @@ final class BridgeDaemon {
             !highPriorityQueue.isEmpty || inFlightHighPriority
     }
 
-    private func isCompletedResultQueryLocked(_ request: Request) -> Bool {
+    func isCompletedResultQueryLocked(_ request: Request) -> Bool {
         guard request.action == "query",
               let rawID = request.conversationID,
               let convID = canonicalConversationID(rawID),
@@ -1513,13 +645,13 @@ final class BridgeDaemon {
             (!allow.hasPendingSwitch && normalQueue.contains(where: { isCompletedResultQueryLocked($0.request) }))
     }
 
-    private func isDraining() -> Bool {
+    func isDraining() -> Bool {
         condition.lock()
         defer { condition.unlock() }
         return draining
     }
 
-    private func beginShutdown() {
+    func beginShutdown() {
         condition.lock()
         let alreadyDraining = draining
         draining = true
@@ -1557,7 +689,7 @@ final class BridgeDaemon {
         }
     }
 
-    private func bindSocket() throws -> Int32 {
+    func bindSocket() throws -> Int32 {
         Darwin.unlink(socketURL.path)
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -1675,7 +807,7 @@ final class BridgeDaemon {
         allow.log("BridgeDaemon stopped")
     }
 
-    private func acceptLoop() {
+    func acceptLoop() {
         while true {
             condition.lock()
             let fd = listenFD
@@ -1719,12 +851,12 @@ final class BridgeDaemon {
         }
     }
 
-    private func readLine(from fd: Int32, timeoutMs: Int32 = 2000) -> (line: Data, remainder: Data)? {
+    func readLine(from fd: Int32, timeoutMs: Int32 = 2000) -> (line: Data, remainder: Data)? {
         var empty = Data()
         return readLine(from: fd, pending: &empty, timeoutMs: timeoutMs)
     }
 
-    private func readLine(from fd: Int32, pending: inout Data, timeoutMs: Int32 = 2000) -> (line: Data, remainder: Data)? {
+    func readLine(from fd: Int32, pending: inout Data, timeoutMs: Int32 = 2000) -> (line: Data, remainder: Data)? {
         if let newline = pending.firstIndex(of: 0x0A) {
             let line = Data(pending[..<newline])
             let remainderStart = pending.index(after: newline)
@@ -1760,7 +892,7 @@ final class BridgeDaemon {
     }
 
     @discardableResult
-    private func sendJSON(_ payload: [String: Any], to fd: Int32) -> Bool {
+    func sendJSON(_ payload: [String: Any], to fd: Int32) -> Bool {
         guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return false }
         data.append(0x0A)
         var ok = true
@@ -1776,7 +908,7 @@ final class BridgeDaemon {
         return ok
     }
 
-    private func requiresKeyboardEvents(_ request: Request) -> Bool {
+    func requiresKeyboardEvents(_ request: Request) -> Bool {
         if request.action == "quota" { return true }
         if request.action == "submit" {
             // Any submission can fall back to paste or keyboard shortcuts.
@@ -1787,228 +919,7 @@ final class BridgeDaemon {
         return false
     }
 
-    private func canonicalKey(_ convID: String) -> String {
-        canonicalConversationID(convID) ?? convID
-    }
-
-    private func sidebarEntry(for convID: String) -> SidebarEntry? {
-        if let direct = latestSidebar.entries[convID] { return direct }
-        if let canonical = canonicalConversationID(convID), let entry = latestSidebar.entries[canonical] {
-            return entry
-        }
-        return nil
-    }
-
-    private func sidebarFingerprint(for convID: String) -> String {
-        guard let entry = sidebarEntry(for: convID) else { return "missing" }
-        return "\(entry.selected)|\(entry.status)|\(entry.description)"
-    }
-
-    private func cachedSidebarQueryResponse(_ request: Request) -> [String: Any]? {
-        guard request.bypassSidebarCache != true else { return nil }
-        guard request.action == "query", let convID = request.conversationID, request.marker?.isEmpty == false else { return nil }
-        let age = Date().timeIntervalSince1970 - latestSidebar.updatedAt
-        let maxAge: TimeInterval = usesNativeLauncher ? 6.0 : 3.5
-        guard latestSidebar.windowFound, age < maxAge, let entry = sidebarEntry(for: convID) else {
-            return nil
-        }
-        let allowUnlabelled = request.allowUnlabelledLookup != false
-        if entry.status == .running && ((request.recoveryMarker == nil && request.verifyDelivery != true) ||
-                                      (!entry.selected && !allowUnlabelled)) {
-            return ["status": "sidebar_waiting", "phase": "generating"]
-        }
-        if !entry.selected && !entry.status.hasResult && entry.status != .attention && !allowUnlabelled {
-            return ["status": "sidebar_waiting", "phase": "awaiting_sidebar_status"]
-        }
-        return nil
-    }
-
-    private func cachedSidebarSnapshotResponse(_ request: Request) -> [String: Any]? {
-        guard request.bypassSidebarCache != true else { return nil }
-        let now = Date().timeIntervalSince1970
-        let age = now - latestSidebar.updatedAt
-        let entry = request.conversationID.flatMap { sidebarEntry(for: $0) }
-        if let rawConvID = request.conversationID,
-           let canon = canonicalConversationID(rawConvID),
-           lastChatStoreAliveAt > 0,
-           let summary = chatStoreSummaries[canon],
-           summary.updatedAt > 0 {
-            let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
-            if (now - chatUpdatedUnix) >= 900.0 {
-                return nil
-            }
-        }
-        guard Self.shouldUseCachedSidebarSnapshot(
-            action: request.action,
-            followSidebar: request.followSidebar,
-            conversationID: request.conversationID,
-            limit: request.limit,
-            windowFound: latestSidebar.windowFound,
-            ageSeconds: age,
-            usesNativeLauncher: usesNativeLauncher,
-            entryStatus: entry?.status
-        ), let rawConvID = request.conversationID, let entry else {
-            return nil
-        }
-        let title: String
-        if let requestedTitle = request.conversationTitle, !requestedTitle.isEmpty {
-            title = requestedTitle
-        } else {
-            title = entry.title
-        }
-        return [
-            "status": "running",
-            "conversation_id": rawConvID,
-            "truncated": true,
-            "title": title,
-            "messages": [[String: String]](),
-            "unreadable_rows": 0,
-            "sidebar_cached": true,
-        ]
-    }
-
-    private func unboundMarker(_ request: Request) -> String? {
-        guard request.action == "query", request.nativeConversationID == nil, request.captureConversation == true,
-              request.windowTitle?.isEmpty != false, let marker = request.marker, !marker.isEmpty else { return nil }
-        return marker
-    }
-
-    private func shouldDeferUnboundLookup(_ request: Request, now: TimeInterval) -> Bool {
-        guard let miss = lastUnboundMiss, now < miss.until, miss.marker == unboundMarker(request) else { return false }
-        if let selected = latestSidebar.selectedID, selected != miss.selection { return false }
-        return true
-    }
-
-    private func recordUnboundMiss(marker: String, now: TimeInterval) {
-        let selection = latestSidebar.selectedID
-        var delay: TimeInterval = 5
-        if let last = lastUnboundMiss, last.marker == marker, last.selection == selection, now - last.until < 60 {
-            delay = min(25, last.delay * 2)
-        }
-        lastUnboundMiss = (marker, selection, delay, now + delay)
-    }
-
-    private func buildProgressPayloadLocked(
-        for convID: String,
-        now: TimeInterval,
-        uptimeNow: TimeInterval,
-        subscribeStartedUptime: TimeInterval,
-        sidebarStatus: String
-    ) -> (payload: [String: Any], sig: String, bytes: Int64)? {
-        var progress: [String: Any] = [:]
-        var stage = ""
-        var bytes: Int64 = 0
-        var flushes = 0
-
-        if let summary = chatStoreSummaries[convID] {
-            let baseline = submitBaselineTurns[convID]
-            let isStaleBeforeSubmit: Bool
-            if let base = baseline, (uptimeNow - base.recordedAt) < 600.0 {
-                isStaleBeforeSubmit = summary.userTurns <= base.userTurns && summary.assistantTurns <= base.assistantTurns
-            } else {
-                isStaleBeforeSubmit = false
-            }
-            if !isStaleBeforeSubmit {
-                let rawStage = Self.inferChatStage(
-                    latestIsUser: summary.latestMsgIsUser,
-                    latestMsgUUID: summary.latestMsgUUID,
-                    latestMsgBytes: summary.latestMsgBytes
-                )
-                let walRecent = (chatStoreLastBytesGrowthAt[convID].map { uptimeNow - $0 < 30.0 } ?? false)
-                let isActiveTurn = sidebarStatus == "running" || walRecent || rawStage == "thinking" || rawStage == "submitted" || baseline != nil
-                if isActiveTurn && !rawStage.isEmpty {
-                    stage = rawStage
-                    bytes = summary.latestMsgBytes
-                    flushes = summary.latestMsgOpt
-                    progress["stage"] = stage
-                    progress["bytes"] = bytes
-                    progress["flushes"] = flushes
-                    progress["assistant_turns"] = summary.assistantTurns
-                }
-            }
-        }
-
-        let activeWatched = Set(watchedSessions.values.filter { $0.expiresAt > now }.map(\.convID))
-        let sidebarRunning = Set(latestSidebar.entries.values.filter { $0.status == .running }.map(\.id))
-        let singleSession = Self.isSingleSessionAttributionSafe(
-            convID: convID,
-            watchedConvIDs: activeWatched,
-            sidebarRunningConvIDs: sidebarRunning
-        )
-        progress["single_session"] = singleSession
-
-        var toolName = ""
-        var toolPhase = ""
-        var toolDetail = ""
-        var toolSeq: UInt64 = 0
-        var appFlow = ""
-
-        if singleSession {
-            let chatSilentSeconds: TimeInterval?
-            if lastChatStoreAliveAt > 0,
-               let summary = chatStoreSummaries[convID],
-               summary.updatedAt > 0 {
-                let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
-                chatSilentSeconds = max(0.0, now - chatUpdatedUnix)
-            } else {
-                chatSilentSeconds = nil
-            }
-            let chatRecentlyActive = (chatSilentSeconds ?? 0.0) < 60.0
-            let toolAttributionAllowed =
-                chatRecentlyActive
-                || (uptimeNow - subscribeStartedUptime) < 60.0
-                || (liveToolState.phase == "running" && (chatSilentSeconds ?? 0.0) < 300.0)
-            if toolAttributionAllowed,
-               liveToolState.seq > 0,
-               (liveToolState.phase == "running" || liveToolState.updatedAt >= subscribeStartedUptime - 5.0),
-               uptimeNow - liveToolState.updatedAt < 180.0 {
-                toolName = liveToolState.tool
-                toolPhase = liveToolState.phase
-                toolDetail = liveToolState.detail
-                toolSeq = liveToolState.seq
-                progress["tool"] = toolName
-                progress["tool_phase"] = toolPhase
-                progress["tool_seq"] = toolSeq
-                progress["tool_ok"] = liveToolState.ok
-                if !toolDetail.isEmpty {
-                    progress["tool_detail"] = toolDetail
-                }
-                if liveToolState.durationMs > 0 {
-                    progress["tool_ms"] = liveToolState.durationMs
-                }
-            }
-            if !liveAppFlowStage.isEmpty,
-               (chatRecentlyActive || (uptimeNow - subscribeStartedUptime) < 60.0),
-               liveAppFlowAt >= subscribeStartedUptime - 2.0,
-               uptimeNow - liveAppFlowAt < 30.0 {
-                appFlow = liveAppFlowStage
-                progress["app_flow"] = appFlow
-            }
-        }
-
-        guard !stage.isEmpty || !toolName.isEmpty || !appFlow.isEmpty else {
-            return nil
-        }
-        let sig = "\(stage)|\(toolName)|\(toolPhase)|\(toolDetail)|\(toolSeq)|\(appFlow)|\(singleSession)"
-        return (progress, sig, bytes)
-    }
-
-    private func chatActivityFieldsLocked(for convID: String, now: TimeInterval) -> [String: Any] {
-        guard lastChatStoreAliveAt > 0,
-              let summary = chatStoreSummaries[convID],
-              summary.updatedAt > 0 else {
-            return [:]
-        }
-        let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
-        return [
-            "chat_updated_at": chatUpdatedUnix,
-            "chat_silent_seconds": max(0.0, now - chatUpdatedUnix),
-            "chat_total_bytes": summary.totalBytes,
-            "chat_assistant_turns": summary.assistantTurns,
-        ]
-    }
-
-    private func handleClient(_ fd: Int32) {
+    func handleClient(_ fd: Int32) {
         defer {
             Darwin.close(fd)
             condition.lock()
@@ -2030,7 +941,7 @@ final class BridgeDaemon {
         }
     }
 
-    private func handleSingleRequest(fd: Int32, frame: (line: Data, remainder: Data), pending: inout Data, request: Request) -> Bool {
+    func handleSingleRequest(fd: Int32, frame: (line: Data, remainder: Data), pending: inout Data, request: Request) -> Bool {
         if request.action == "watch_register" {
             pending = frame.remainder
             guard let rawConvID = request.conversationID, !rawConvID.isEmpty else {
@@ -2652,7 +1563,7 @@ final class BridgeDaemon {
         return sent && !job.isCancelled() && !isSubmit && !job.hasUnreadBytes
     }
 
-    private func uiWorkerLoop(priorityLock: Int32) {
+    func uiWorkerLoop(priorityLock: Int32) {
         var previousState = ""
         var ticks = 0
         var lastAllowScanAt: TimeInterval = 0
@@ -3103,7 +2014,7 @@ final class BridgeDaemon {
         }
     }
 
-    private func runQueuedJob(_ job: ClientRequest, allowDeadline: TimeInterval?) -> [String: Any] {
+    func runQueuedJob(_ job: ClientRequest, allowDeadline: TimeInterval?) -> [String: Any] {
         let readOnlyAction = ["query", "snapshot", "select", "models", "quota", "discover"].contains(job.request.action)
         let folder: URL
         if readOnlyAction {

@@ -83,10 +83,12 @@ icon="$project/assets/GeminiDesktopBridge.png"
 fingerprint="$(
   {
     /usr/bin/shasum -a 256 "$project/bridge/GeminiDesktopBridge.swift" \
-      "$project/bridge/HostProfile.swift" "$project/bridge/SidebarNavigator.swift" \
-      "$project/bridge/AXCore.swift" "$project/bridge/SidebarNavigator.swift" \
+      "$project/bridge/HostProfile.swift" "$project/bridge/AXCore.swift" \
+      "$project/bridge/SidebarNavigator.swift" \
       "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
-      "$project/bridge/AutomaticConfirmation.swift" "$project/bridge/BridgeDaemon.swift" \
+      "$project/bridge/ConfirmationRules.swift" "$project/bridge/AutomaticConfirmation.swift" \
+      "$project/bridge/ConversationDeletion.swift" "$project/bridge/BridgeDaemon.swift" \
+      "$project/bridge/DiagnosticObserver.swift" "$project/bridge/WatchHub.swift" \
       "$project/bridge/Info.plist" "$icon" | /usr/bin/awk '{print $1}'
     printf 'codesign:%s\n' "$codesign_identity"
   }
@@ -120,7 +122,9 @@ if [[ ! -x "$app/Contents/MacOS/GeminiDesktopBridge" ]] ||
     "$project/bridge/HostProfile.swift" "$project/bridge/AXCore.swift" \
     "$project/bridge/SidebarNavigator.swift" \
     "$project/bridge/ComposerActions.swift" "$project/bridge/ReplyExtractor.swift" \
-    "$project/bridge/AutomaticConfirmation.swift" "$project/bridge/BridgeDaemon.swift" \
+    "$project/bridge/ConfirmationRules.swift" "$project/bridge/AutomaticConfirmation.swift" \
+    "$project/bridge/ConversationDeletion.swift" "$project/bridge/BridgeDaemon.swift" \
+    "$project/bridge/DiagnosticObserver.swift" "$project/bridge/WatchHub.swift" \
     -lsqlite3 -o "$staged/Contents/MacOS/GeminiDesktopBridge"
   /usr/bin/codesign --force --sign "$codesign_identity" "$staged"
   /usr/bin/codesign --verify --strict "$staged"

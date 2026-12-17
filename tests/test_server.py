@@ -2601,8 +2601,12 @@ server.run_helper(folder, Path(sys.argv[3]))
                 str(project / "bridge/SidebarNavigator.swift"),
                 str(project / "bridge/ComposerActions.swift"),
                 str(project / "bridge/ReplyExtractor.swift"),
+                str(project / "bridge/ConfirmationRules.swift"),
                 str(project / "bridge/AutomaticConfirmation.swift"),
+                str(project / "bridge/ConversationDeletion.swift"),
                 str(project / "bridge/BridgeDaemon.swift"),
+                str(project / "bridge/DiagnosticObserver.swift"),
+                str(project / "bridge/WatchHub.swift"),
             ],
             check=True, timeout=60,
         )
@@ -2616,8 +2620,12 @@ server.run_helper(folder, Path(sys.argv[3]))
             "bridge/SidebarNavigator.swift",
             "bridge/ComposerActions.swift",
             "bridge/ReplyExtractor.swift",
+            "bridge/ConfirmationRules.swift",
             "bridge/AutomaticConfirmation.swift",
+            "bridge/ConversationDeletion.swift",
             "bridge/BridgeDaemon.swift",
+            "bridge/DiagnosticObserver.swift",
+            "bridge/WatchHub.swift",
         )
         source = "\n".join((project / name).read_text(encoding="utf-8") for name in swift_files)
         harness = r'''

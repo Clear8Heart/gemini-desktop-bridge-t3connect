@@ -211,7 +211,10 @@ struct Request: Decodable {
     let recoveryAfter: String?
     let restartNativeRecovery: Bool?
     let conversationID: String?
-    var nativeConversationID: String? { canonicalConversationID(conversationID) }
+    let conversation_id: String?
+    var nativeConversationID: String? { canonicalConversationID(conversationID ?? conversation_id) }
+    let dryRun: Bool?
+    let confirmed: Bool?
     let conversationTitle: String?
     let captureConversation: Bool?
     let priorMatches: Int?

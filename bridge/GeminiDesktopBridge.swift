@@ -492,6 +492,15 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
             result = nativeHealth(deadline: request.deadline)
             result["keyboard_events"] = cachedCGPreflightPostEventAccess()
             result["allow"] = AutomaticConfirmation.status(in: supportURL)
+        } else if request.action == "delete" {
+            let target = try DeleteTarget(request)
+            let deleter = try ConversationDeletion(
+                target: target,
+                support: supportURL,
+                deadline: request.deadline,
+                interrupted: { cancelCheck?() == true || yieldCheck?() == true }
+            )
+            result = try deleter.run()
         } else {
             let gemini = try Gemini(request, armedURL: armedURL, yieldCheck: yieldCheck, cancelCheck: cancelCheck)
             activeGemini = gemini

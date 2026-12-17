@@ -47,8 +47,12 @@ if [[ $SKIP_TESTS -eq 0 ]]; then
     "$REPO_ROOT/bridge/SidebarNavigator.swift"
     "$REPO_ROOT/bridge/ComposerActions.swift"
     "$REPO_ROOT/bridge/ReplyExtractor.swift"
+    "$REPO_ROOT/bridge/ConfirmationRules.swift"
     "$REPO_ROOT/bridge/AutomaticConfirmation.swift"
+    "$REPO_ROOT/bridge/ConversationDeletion.swift"
     "$REPO_ROOT/bridge/BridgeDaemon.swift"
+    "$REPO_ROOT/bridge/DiagnosticObserver.swift"
+    "$REPO_ROOT/bridge/WatchHub.swift"
   )
   cp "$REPO_ROOT/bridge/GeminiDesktopBridge.swift" "$SWIFT_TEST_TMP/main.swift"
   /usr/bin/swiftc -O -warnings-as-errors "$SWIFT_TEST_TMP/main.swift" "${SWIFT_LIB[@]}" -o "$SWIFT_TEST_TMP/bridge_check" -lsqlite3

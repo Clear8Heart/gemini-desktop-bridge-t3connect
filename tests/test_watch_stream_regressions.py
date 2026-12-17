@@ -528,11 +528,14 @@ class WatchStreamRegressionTests(unittest.TestCase):
         self.assertEqual(read_times, [2015.0, 2045.0])
 
     def test_bridge_daemon_swift_guards_chatuuid_and_watch_identity(self):
-        src = (BRIDGE_DIR / "BridgeDaemon.swift").read_text(encoding="utf-8")
+        src = "\n".join(
+            (BRIDGE_DIR / name).read_text(encoding="utf-8")
+            for name in ("BridgeDaemon.swift", "DiagnosticObserver.swift", "WatchHub.swift")
+        )
         self.assertIn("COALESCE(NULLIF(c.ZCHATUUID, ''), c.ZROBINCONVERSATIONID)", src)
-        self.assertIn("private static func isWatchPushableStatus", src)
-        self.assertIn("private static func sameWatchTarget", src)
-        self.assertIn("private func watchPayloadLocked", src)
+        self.assertIn("static func isWatchPushableStatus", src)
+        self.assertIn("static func sameWatchTarget", src)
+        self.assertIn("func watchPayloadLocked", src)
         self.assertNotIn('["running", "attention_required", "result_unavailable", "conversation_not_found"]', src)
 
     def test_watch_stream_preserves_progress_over_heartbeat_and_attaches_to_snapshot(self):
