@@ -306,22 +306,29 @@ class T3McpDispatcher:
         if session_id:
             headers["Mcp-Session-Id"] = session_id
 
-        # 2. Call delegate_task
+        # 2. Call delegate_task using T3 Code's exact live MCP schema
+        role_map = {
+            "planner": "design",
+            "coder": "implementation",
+            "reviewer": "review",
+            "auditor": "review",
+            "qa": "test",
+        }
         tool_args: dict[str, Any] = {
             "task": prompt,
             "title": f"[{spec.task_id}] {spec.title}",
-            "timeoutMs": max(30_000, int(spec.timeout_sec) * 1000),
+            "role": role_map.get(spec.role, "general"),
+            "isolation": "worktree" if spec.mode == "write_isolated" and not spec.worktree_path else "shared",
+            "mode": "wait",
+            "timeoutMs": min(45_000, max(5_000, int(spec.timeout_sec) * 1000)),
         }
+        target: dict[str, Any] = {}
         if spec.model:
-            tool_args["model"] = spec.model
+            target["model"] = spec.model
         if spec.provider:
-            tool_args["provider"] = spec.provider
-        if spec.reasoning_effort:
-            tool_args["reasoningEffort"] = spec.reasoning_effort
-        if spec.permission_mode:
-            tool_args["permissionMode"] = spec.permission_mode
-        if spec.worktree_path:
-            tool_args["cwd"] = spec.worktree_path
+            target["driverKind"] = spec.provider
+        if target:
+            tool_args["target"] = target
 
         call_body = json.dumps(
             {
