@@ -92,6 +92,52 @@ class TestAcpWatchReconcileGating(unittest.TestCase):
                 acp_watch.reconcile_sidebar_bindings(state, now + 3, acp_mod=fake_acp)
             self.assertEqual(fake_acp.t3_status.call_count, 2)
 
+    def test_persisted_watch_cooldown_blocks_redispatch_after_hot_reload_and_flicker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tasks_db = tmp_path / "tasks.sqlite3"
+            sock = tmp_path / "bridge.sock"
+            sock.write_text("")
+            t3_dir = tmp_path / "t3"
+            t3_dir.mkdir()
+            (t3_dir / "statev2.sqlite").write_bytes(b"v1")
+            self._make_journal_db(tasks_db, "sidebar.conversation.c_cool", "gemini-cool001")
+
+            fake_acp = mock.MagicMock()
+            fake_acp.remote_mode.return_value = False
+            fake_acp._bridge_locks_busy.return_value = False
+            fake_acp.t3_userdata.return_value = t3_dir
+            fake_acp.t3_status.return_value = {"running": False, "t3_status": "idle"}
+            fake_acp.resolve_t3_thread_id.return_value = "thread-cool"
+            now = 2000.0
+
+            def _open_db():
+                return sqlite3.connect(str(tasks_db))
+
+            sidebar_running = {
+                "status": "ready",
+                "version": 1,
+                "entries": [{"id": "sidebar.conversation.c_cool", "status": "running"}],
+            }
+            with mock.patch.object(acp_watch.server, "SUPPORT", tmp_path), \
+                 mock.patch.object(acp_watch.server, "daemon_socket_path", return_value=sock), \
+                 mock.patch.object(acp_watch.server, "read_journal", side_effect=_open_db), \
+                 mock.patch.object(acp_watch.server, "invoke_daemon", return_value=sidebar_running):
+                # Empty /sync persists 180s cooldown into watch-state.sqlite3
+                acp_watch.set_watch_cooldown("gemini-cool001", 180.0, now=now)
+                # Fresh sidebar_state simulates watch daemon hot-reload wiping in-memory state
+                acp_watch.reconcile_sidebar_bindings({}, now + 10.0, acp_mod=fake_acp)
+                self.assertEqual(fake_acp.run_t3_cli.call_count, 0)
+                # Still blocked at +170s
+                acp_watch.reconcile_sidebar_bindings({}, now + 170.0, acp_mod=fake_acp)
+                self.assertEqual(fake_acp.run_t3_cli.call_count, 0)
+                # After 180s expires, allowed to dispatch once
+                acp_watch.reconcile_sidebar_bindings({}, now + 185.0, acp_mod=fake_acp)
+                self.assertEqual(fake_acp.run_t3_cli.call_count, 1)
+                # Subsequent hot-reload within the new 180s dispatch cooldown is also blocked
+                acp_watch.reconcile_sidebar_bindings({}, now + 260.0, acp_mod=fake_acp)
+                self.assertEqual(fake_acp.run_t3_cli.call_count, 1)
+
 
 class TestWatchdogFourGateOverride(unittest.TestCase):
     def _base_proc(self, rss_mb=2250.0, uptime_hours=20.0):

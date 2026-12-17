@@ -111,6 +111,27 @@ def watch_cooldown_until(binding_id: str) -> float:
         return 0.0
 
 
+def set_watch_cooldown(binding_id: str, cooldown_seconds: float, *, now: float | None = None) -> None:
+    """Persist a cooldown_until timestamp for binding_id without disturbing an active lease."""
+    if not binding_id or cooldown_seconds <= 0:
+        return
+    ts = time.time() if now is None else float(now)
+    cool_until = ts + float(cooldown_seconds)
+    try:
+        with _watch_state_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO watch_leases(binding_id, owner, expires_at, cooldown_until, updated_at) "
+                "VALUES (?, 'cooldown', 0.0, ?, ?) "
+                "ON CONFLICT(binding_id) DO UPDATE SET "
+                "  cooldown_until=MAX(cooldown_until, excluded.cooldown_until), "
+                "  updated_at=excluded.updated_at",
+                (binding_id, cool_until, ts),
+            )
+    except sqlite3.Error:
+        pass
+
+
 def watch_daemon_plist():
     return Path.home() / "Library/LaunchAgents" / f"{WATCH_LABEL}.plist"
 
@@ -492,8 +513,8 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
             thread = acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
             if is_active and binding not in dispatched_running:
                 dispatched_running.add(binding)
-                cooldowns[binding] = now + 45.0
-                cool_s = 45.0
+                cooldowns[binding] = now + 180.0
+                cool_s = 180.0
                 try:
                     acp_mod.run_t3_cli("thread", "send", thread, "/sync")
                     acp_mod.log_auto_sync(

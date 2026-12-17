@@ -59,6 +59,16 @@ def _acp():
     raise RuntimeError("acp_sync requires acp_sync.bind_acp_module(acp_mod) before use")
 
 
+def _set_watch_cooldown(binding_id, seconds):
+    if not binding_id or seconds <= 0:
+        return
+    acp_watch_mod = getattr(_acp(), "acp_watch", None)
+    fn = getattr(acp_watch_mod, "set_watch_cooldown", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(binding_id, seconds)
+
+
 class SyncMixin:
     @staticmethod
     def _effective_live_state(live, cached_msgs):
@@ -742,6 +752,7 @@ class SyncMixin:
 
         mode, payload, missing_count, matched_count = _evaluate_once(live_messages, is_history_gap)
         if mode == "done":
+            _set_watch_cooldown(session, 180.0)
             return payload
 
         if (
@@ -776,6 +787,7 @@ class SyncMixin:
                 if n_status in {"ready", "running", "task_failed"}:
                     mode, payload, missing_count, matched_count = _evaluate_once(n_msgs, n_gap)
                     if mode == "done":
+                        _set_watch_cooldown(session, 180.0)
                         return payload
             if mode == "chatstore" and missing_count > matched_count:
                 refreshed_live = None
@@ -806,6 +818,7 @@ class SyncMixin:
                     if r_status in {"ready", "running", "task_failed"}:
                         mode, payload, missing_count, matched_count = _evaluate_once(r_msgs, r_gap)
                         if mode == "done":
+                            _set_watch_cooldown(session, 180.0)
                             return payload
 
         with acp_mod.server.journal(wait_seconds=4) as db:
@@ -830,6 +843,7 @@ class SyncMixin:
                         chatstore.record_synced_turns(stored, missing_turns)
                         stored["sync_cursor"] = messages
                         acp_mod.server.save_conversation(db, stored)
+                        _set_watch_cooldown(session, 180.0)
                         return empty_message
                     acp_mod.server.save_conversation(db, stored)
                     max_idx = missing_turns[-1]["index"]
@@ -870,10 +884,12 @@ class SyncMixin:
                             delivered.append(key)
                     stored["sync_gap_delivered"] = delivered[-20:]
                 acp_mod.server.save_conversation(db, stored)
+                _set_watch_cooldown(session, 20.0)
                 return "" if emit else reply
 
             delta, used_gap_tail = payload
             if not delta:
+                _set_watch_cooldown(session, 180.0)
                 return empty_message
             reply = SyncMixin._format_synced_messages(delta)
             if emit and reply:
@@ -887,6 +903,7 @@ class SyncMixin:
                 stored["sync_gap_delivered"] = delivered[-20:]
             stored["sync_cursor"] = messages
             acp_mod.server.save_conversation(db, stored)
+        _set_watch_cooldown(session, 20.0)
         return "" if emit else reply
 
     @staticmethod
