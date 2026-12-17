@@ -245,6 +245,10 @@ class ACPPoolRouter:
         })
 
     def _effective_default_node(self) -> str | None:
+        if self.config.default_node_from_cli:
+            if self.config.default_node and self.config.node_by_id(self.config.default_node) is not None:
+                return self.config.default_node
+            return None
         saved = self.state.get_setting("default_node")
         if saved is not None:
             if saved.strip().lower() == ENV_AUTO_VALUE:

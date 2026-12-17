@@ -156,6 +156,7 @@ class PoolConfig:
     account: str = "default"
     self_node: str | None = None
     default_node: str | None = None
+    default_node_from_cli: bool = False
     probe_timeout: float = DEFAULT_PROBE_TIMEOUT
     lease_ttl: float = DEFAULT_LEASE_TTL
     allow_failover: bool = True
@@ -326,8 +327,9 @@ def load_pool_config(options) -> PoolConfig:
     if "allow_failover" in data and not getattr(options, "strict_sticky", False):
         allow_failover = bool(data["allow_failover"])
 
+    cli_default_node = getattr(options, "default_node", None)
     raw_default_node = (
-        getattr(options, "default_node", None)
+        cli_default_node
         or os.environ.get("GEMINI_BRIDGE_POOL_DEFAULT_NODE")
         or data.get("default_node")
     )
@@ -336,6 +338,7 @@ def load_pool_config(options) -> PoolConfig:
         account=str(data.get("account") or "default"),
         self_node=self_node,
         default_node=None,
+        default_node_from_cli=cli_default_node is not None,
         probe_timeout=float(getattr(options, "probe_timeout", None) or data.get("probe_timeout_seconds") or DEFAULT_PROBE_TIMEOUT),
         lease_ttl=float(data.get("lease_ttl_seconds") or DEFAULT_LEASE_TTL),
         allow_failover=allow_failover,

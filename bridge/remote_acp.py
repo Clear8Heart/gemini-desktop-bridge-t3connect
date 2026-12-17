@@ -194,6 +194,17 @@ def parser():
         help="ACP script path on the remote Mac",
     )
     result.add_argument(
+        "--remote-arg",
+        action="append",
+        default=[],
+        help="Extra CLI argument forwarded to the remote ACP script (repeatable)",
+    )
+    result.add_argument(
+        "--fallback-local-acp",
+        default=os.environ.get("GEMINI_BRIDGE_FALLBACK_LOCAL_ACP"),
+        help="Local ACP script to run when the remote hub is unreachable at startup",
+    )
+    result.add_argument(
         "--remote-python",
         default=os.environ.get("GEMINI_BRIDGE_REMOTE_PYTHON", DEFAULT_REMOTE_PYTHON),
     )
@@ -241,6 +252,8 @@ def remote_command(options):
     if env_id:
         values.append(shlex.quote("T3CODE_ENVIRONMENT_ID=" + env_id))
     values.extend([shell_path(options.remote_python), shell_path(options.remote_acp)])
+    for extra in getattr(options, "remote_arg", None) or []:
+        values.append(shlex.quote(str(extra)))
     return " ".join(values)
 
 
@@ -407,6 +420,11 @@ def expose_t3_mcp(request):
     params = request.get("params")
     if not isinstance(params, dict):
         return request
+    existing_meta = params.get("_meta")
+    if isinstance(existing_meta, dict):
+        existing_t3 = existing_meta.get("t3Mcp")
+        if isinstance(existing_t3, dict) and isinstance(existing_t3.get("endpoint"), str) and existing_t3["endpoint"].strip():
+            return request
     env = {}
     servers = params.get("mcpServers")
     if isinstance(servers, list):
@@ -478,12 +496,39 @@ class RemoteTunnel:
         self.pending_requests = set()
         self.reconnects = 0
 
+    def _any_remote_host_reachable(self, timeout=2.0):
+        candidates = host_candidates(self.host_spec or getattr(self.options, "host", "")) or [self.options.host]
+        for host in candidates:
+            hostname, port, proxyjump = self.transport.resolve_ssh_host(self.options.ssh, host)
+            probe_host, probe_port = hostname, self.options.port or port
+            if proxyjump:
+                jump_alias = proxyjump.split(",")[0].strip().rsplit("@", 1)[-1]
+                jump_host, jump_port, _ = self.transport.resolve_ssh_host(self.options.ssh, jump_alias)
+                probe_host, probe_port = jump_host, jump_port
+            if self.transport.is_host_reachable(probe_host, probe_port, timeout=timeout):
+                return True
+        return False
+
     def _spawn(self):
         global _ACTIVE_CHILD
-        if self.host_spec and "," in self.host_spec:
-            self.options.host = self.transport.choose_host(self.options, self.host_spec)
+        fallback_local = getattr(self.options, "fallback_local_acp", None)
+        cmd = None
+        if fallback_local and not self._any_remote_host_reachable(timeout=2.0):
+            local_path = Path(str(fallback_local)).expanduser()
+            if local_path.is_file():
+                print(
+                    f"[remote_acp] remote hub {self.host_spec or self.options.host} unreachable; "
+                    f"falling back to local {local_path}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                cmd = [sys.executable, str(local_path)]
+        if cmd is None:
+            if self.host_spec and "," in self.host_spec:
+                self.options.host = self.transport.choose_host(self.options, self.host_spec)
+            cmd = self.transport.ssh_arguments(self.options)
         child = self.popen(
-            self.transport.ssh_arguments(self.options),
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

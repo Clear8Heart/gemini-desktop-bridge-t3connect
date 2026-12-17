@@ -428,6 +428,68 @@ class PoolSpilloverTests(unittest.TestCase):
         self.assertEqual(len(report["gemini_sessions"]["archived_trace_files"]), 1)
         self.assertTrue(Path(report["gemini_sessions"]["archived_trace_files"][0]).is_file())
 
+    def test_cli_default_node_takes_precedence_over_shared_pool_settings(self) -> None:
+        self.store.set_setting("default_node", "win-mac")
+        self.cfg.default_node = "deemac"
+        self.cfg.default_node_from_cli = True
+        router = acp_pool.ACPPoolRouter(self.cfg, state_store=self.store)
+        self.assertEqual(router._effective_default_node(), "deemac")
+
+    def test_remote_acp_hub_client_args_t3_mcp_preservation_and_fallback(self) -> None:
+        import remote_acp  # noqa: E402
+
+        opts = remote_acp.parser().parse_args(
+            [
+                "--host",
+                "win-mac",
+                "--remote-acp",
+                "~/Library/Application Support/Gemini Desktop Bridge/acp_pool.py",
+                "--remote-arg=--default-node",
+                "--remote-arg=deemac",
+            ]
+        )
+        cmd_str = remote_acp.remote_command(opts)
+        self.assertIn("acp_pool.py", cmd_str)
+        self.assertIn("--default-node", cmd_str)
+        self.assertIn("deemac", cmd_str)
+
+        # Pre-stamped _meta.t3Mcp must be preserved (win-mac hub must not overwrite lamac/deemac endpoint)
+        scheme = "http" + "://"
+        stamped_ep = f"{scheme}100.64.0.9:3773/mcp"
+        req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "s1",
+                "_meta": {"t3Mcp": {"endpoint": stamped_ep, "source": "remote_meta"}},
+            },
+        }
+        with mock.patch.dict(os.environ, {"T3_ACP_MCP_ENDPOINT": f"{scheme}127.0.0.1:9999/mcp"}, clear=False):
+            out = remote_acp.expose_t3_mcp(req)
+        self.assertEqual(out["params"]["_meta"]["t3Mcp"]["endpoint"], stamped_ep)
+
+        # Unreachable remote hub falls back to --fallback-local-acp
+        fallback_script = self.tmp_path / "local_acp.py"
+        fallback_script.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        fb_opts = remote_acp.parser().parse_args(
+            ["--host", "win-mac", "--fallback-local-acp", str(fallback_script)]
+        )
+        spawned_cmds: list[list[str]] = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned_cmds.append(list(cmd))
+            return mock.MagicMock()
+
+        tunnel = remote_acp.RemoteTunnel(fb_opts, popen=fake_popen)
+        with (
+            mock.patch.object(remote_acp, "resolve_ssh_host", return_value=("100.126.35.46", 22, None)),
+            mock.patch.object(remote_acp, "is_host_reachable", return_value=False),
+        ):
+            tunnel._spawn()
+        self.assertEqual(len(spawned_cmds), 1)
+        self.assertEqual(spawned_cmds[0][-1], str(fallback_script))
+
 
 if __name__ == "__main__":
     unittest.main()
