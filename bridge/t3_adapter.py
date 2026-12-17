@@ -558,17 +558,25 @@ def save_t3_acp_mcp_context(
                 reverse=True,
             )[:T3_MCP_MAX_SESSIONS]
 
+            primary = entry
+            if resolved_thread.startswith("thread:delegated-task:"):
+                for candidate in merged:
+                    cand_tid = str(candidate.get("thread_id") or "").strip()
+                    if not cand_tid.startswith("thread:delegated-task:"):
+                        primary = candidate
+                        break
+
             payload = {
-                "endpoint": endpoint,
-                "authorization": authorization,
+                "endpoint": primary["endpoint"],
+                "authorization": primary["authorization"],
                 "cli_path": os.environ.get("T3CODE_CLI_PATH") or str(t3_cli),
                 "node_path": os.environ.get("T3_ACP_MCP_NODE") or "",
                 "entrypoint": os.environ.get("T3_ACP_MCP_ENTRYPOINT") or "",
-                "pid": os.getpid(),
-                "thread_id": resolved_thread,
-                "environment_id": resolved_env,
-                "source": source,
-                "updated_at": now,
+                "pid": primary.get("pid", os.getpid()),
+                "thread_id": primary.get("thread_id", ""),
+                "environment_id": primary.get("environment_id", ""),
+                "source": primary.get("source", source),
+                "updated_at": primary.get("updated_at", now),
                 "sessions": merged,
             }
 

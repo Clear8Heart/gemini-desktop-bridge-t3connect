@@ -56,6 +56,41 @@ class TestT3McpContextAndForwarding(unittest.TestCase):
             self.assertEqual(data["sessions"][1]["authorization"], "Bearer tok-local-1")
             self.assertEqual(os.stat(state_path).st_mode & 0o777, 0o600)
 
+    def test_save_t3_acp_mcp_context_delegated_child_preserves_top_level_parent_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            support = Path(tmp)
+            state_path = support / "t3-acp-mcp.json"
+            t3_adapter.save_t3_acp_mcp_context(
+                support,
+                state_path,
+                override={
+                    "endpoint": "http://127.0.0.1:3773/mcp",
+                    "authorization": "Bearer tok-parent",
+                    "environment_id": "env-local",
+                    "thread_id": "mcp:a2e90755",
+                    "source": "local",
+                },
+            )
+            t3_adapter.save_t3_acp_mcp_context(
+                support,
+                state_path,
+                override={
+                    "endpoint": "http://127.0.0.1:3773/mcp",
+                    "authorization": "Bearer tok-child-1",
+                    "environment_id": "env-local",
+                    "thread_id": "thread:delegated-task:child-1",
+                    "source": "local",
+                },
+            )
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            # Root stays pinned to the top-level parent so parallel fan-out is never hijacked
+            self.assertEqual(data["thread_id"], "mcp:a2e90755")
+            self.assertEqual(data["authorization"], "Bearer tok-parent")
+            # Child token is still retained in sessions[] for explicit callerThreadId lookup
+            session_tids = [s["thread_id"] for s in data["sessions"]]
+            self.assertIn("thread:delegated-task:child-1", session_tids)
+            self.assertIn("mcp:a2e90755", session_tids)
+
     def test_expose_t3_mcp_rewrites_loopback_and_falls_back_to_env_on_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
             userdata = Path(tmp)
