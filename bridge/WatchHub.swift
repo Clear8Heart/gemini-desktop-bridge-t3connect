@@ -162,14 +162,17 @@ extension BridgeDaemon {
         let now = Date().timeIntervalSince1970
         let age = now - latestSidebar.updatedAt
         let entry = request.conversationID.flatMap { sidebarEntry(for: $0) }
+        var chatSilentSeconds: TimeInterval?
+        var walGrowthAgeSeconds: TimeInterval?
         if let rawConvID = request.conversationID,
            let canon = canonicalConversationID(rawConvID),
            lastChatStoreAliveAt > 0,
            let summary = chatStoreSummaries[canon],
            summary.updatedAt > 0 {
             let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
-            if (now - chatUpdatedUnix) >= 900.0 {
-                return nil
+            chatSilentSeconds = max(0.0, now - chatUpdatedUnix)
+            if let growthAt = chatStoreLastBytesGrowthAt[canon] {
+                walGrowthAgeSeconds = max(0.0, ProcessInfo.processInfo.systemUptime - growthAt)
             }
         }
         guard Self.shouldUseCachedSidebarSnapshot(
@@ -180,7 +183,9 @@ extension BridgeDaemon {
             windowFound: latestSidebar.windowFound,
             ageSeconds: age,
             usesNativeLauncher: usesNativeLauncher,
-            entryStatus: entry?.status
+            entryStatus: entry?.status,
+            chatSilentSeconds: chatSilentSeconds,
+            walGrowthAgeSeconds: walGrowthAgeSeconds
         ), let rawConvID = request.conversationID, let entry else {
             return nil
         }

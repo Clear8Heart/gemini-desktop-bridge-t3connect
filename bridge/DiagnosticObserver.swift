@@ -305,7 +305,8 @@ extension BridgeDaemon {
                 ORDER BY c.ZLASTUPDATEDTIME DESC
                 LIMIT 24
             )
-            SELECT rc.cid, rc.ZLASTUPDATEDTIME,
+            SELECT rc.cid,
+                   MAX(COALESCE(rc.ZLASTUPDATEDTIME, 0), COALESCE(MAX(m.ZCREATEDTIME), 0)) AS effective_updated_at,
                    COUNT(m.Z_PK),
                    COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 1 THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 0 THEN 1 ELSE 0 END), 0),
@@ -326,7 +327,7 @@ extension BridgeDaemon {
             FROM recent_chats rc
             LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON m.ZCHATUUID = rc.ZCHATUUID
             GROUP BY rc.Z_PK
-            ORDER BY rc.ZLASTUPDATEDTIME DESC;
+            ORDER BY effective_updated_at DESC;
             """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let prepared = stmt else {
@@ -385,7 +386,7 @@ extension BridgeDaemon {
                 ORDER BY c.ZLASTUPDATEDTIME DESC
                 LIMIT 1
             )
-            SELECT tc.ZLASTUPDATEDTIME,
+            SELECT MAX(COALESCE(tc.ZLASTUPDATEDTIME, 0), COALESCE(MAX(m.ZCREATEDTIME), 0)),
                    COUNT(m.Z_PK),
                    COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 1 THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN m.ZISUSERTURN = 0 THEN 1 ELSE 0 END), 0),

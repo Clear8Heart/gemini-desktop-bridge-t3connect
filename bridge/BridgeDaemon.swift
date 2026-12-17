@@ -324,7 +324,9 @@ final class BridgeDaemon {
         windowFound: Bool,
         ageSeconds: TimeInterval,
         usesNativeLauncher: Bool,
-        entryStatus: SidebarTaskStatus?
+        entryStatus: SidebarTaskStatus?,
+        chatSilentSeconds: TimeInterval? = nil,
+        walGrowthAgeSeconds: TimeInterval? = nil
     ) -> Bool {
         guard action == "snapshot",
               followSidebar == true,
@@ -335,7 +337,14 @@ final class BridgeDaemon {
         }
         let maxAge: TimeInterval = usesNativeLauncher ? 6.0 : 3.5
         guard ageSeconds >= 0 && ageSeconds < maxAge else { return false }
-        return entryStatus == .running
+        guard entryStatus == .running else { return false }
+        if let silent = chatSilentSeconds {
+            let recentWalGrowth = walGrowthAgeSeconds.map { $0 >= 0 && $0 < 15.0 } ?? false
+            if !recentWalGrowth && silent >= 45.0 {
+                return false
+            }
+        }
+        return true
     }
 
     /// Activity quiet window required before cold-parking an idle/completed conversation.
@@ -1876,6 +1885,10 @@ final class BridgeDaemon {
                         let isWatchPushable = Self.isWatchPushableStatus(status)
                         let isCacheable = isWatchPushable || status == "result_unavailable"
                         let isTerminal = ["completed", "ready"].contains(status)
+                        if isTerminal && latestSidebar.entries[convID]?.status == .running {
+                            latestSidebar = latestSidebar.clearingRunning(conversationID: convID)
+                            sidebarVersion &+= 1
+                        }
                         if var watched = watchedSessions[convID] {
                             watched.lastPolledAt = now
                             let targetMatches = watched.sampleRequest == nil || Self.sameWatchTarget(watched.sampleRequest, job.request)
@@ -1899,6 +1912,13 @@ final class BridgeDaemon {
                         } else {
                             recentQueryResults.removeValue(forKey: convID)
                             lastScrollRevealAt.removeValue(forKey: convID)
+                        }
+                    } else if job.request.action == "snapshot" {
+                        let status = result["status"] as? String ?? ""
+                        let isCached = result["sidebar_cached"] as? Bool == true
+                        if status == "ready" && !isCached && latestSidebar.entries[convID]?.status == .running {
+                            latestSidebar = latestSidebar.clearingRunning(conversationID: convID)
+                            sidebarVersion &+= 1
                         }
                     } else if ["submit", "answer-input", "stop"].contains(job.request.action) {
                         recentQueryResults.removeValue(forKey: convID)

@@ -100,6 +100,31 @@ struct SidebarSnapshot {
             isTransientSkip: false
         )
     }
+
+    func clearingRunning(conversationID: String) -> SidebarSnapshot {
+        guard windowFound,
+              let existing = entries[conversationID],
+              existing.status == .running else {
+            return self
+        }
+        var updated = entries
+        updated[conversationID] = SidebarEntry(
+            id: existing.id,
+            status: .unlabelled,
+            selected: existing.selected,
+            title: existing.title,
+            description: existing.description
+        )
+        return SidebarSnapshot(
+            entries: updated,
+            selectedID: selectedID,
+            updatedAt: updatedAt,
+            windowFound: true,
+            isFullScan: false,
+            isTransientSkip: false,
+            parkedTo: parkedTo
+        )
+    }
 }
 
 func maySwitchForConfirmation(tracked: Bool, trackedOnly: Bool, misses: Int,

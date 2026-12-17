@@ -705,4 +705,98 @@ do {
         "检查 BridgeDaemon 进度推送逻辑",
     ])
     precondition(normalizedThought == "查看 Swift 文件中的快照处理与运行窗口\n检查 BridgeDaemon 进度推送逻辑")
+
+    // Architectural stale-running & ChatStore timestamp regression tests
+    let staleRunningSnap = SidebarSnapshot(
+        entries: [
+            "sidebar.conversation.c_done": SidebarEntry(
+                id: "sidebar.conversation.c_done",
+                status: .running,
+                selected: true,
+                title: "Done",
+                description: "“Done”，进行中"
+            ),
+            "sidebar.conversation.c_other": SidebarEntry(
+                id: "sidebar.conversation.c_other",
+                status: .running,
+                selected: false,
+                title: "Other",
+                description: "“Other”，进行中"
+            ),
+        ],
+        selectedID: "sidebar.conversation.c_done",
+        updatedAt: 200,
+        windowFound: true,
+        isFullScan: true
+    )
+    let clearedSnap = staleRunningSnap.clearingRunning(conversationID: "sidebar.conversation.c_done")
+    precondition(clearedSnap.entries["sidebar.conversation.c_done"]?.status == .unlabelled)
+    precondition(clearedSnap.entries["sidebar.conversation.c_done"]?.selected == true)
+    precondition(clearedSnap.selectedID == "sidebar.conversation.c_done")
+    precondition(clearedSnap.entries["sidebar.conversation.c_other"]?.status == .running)
+    // Calling clearingRunning on non-running entry is a no-op
+    let clearedAgain = clearedSnap.clearingRunning(conversationID: "sidebar.conversation.c_done")
+    precondition(clearedAgain.entries["sidebar.conversation.c_done"]?.status == .unlabelled)
+
+    // Tightened sidebar snapshot cache: silent >= 45s without WAL growth forces authoritative AX snapshot
+    precondition(BridgeDaemon.shouldUseCachedSidebarSnapshot(
+        action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+        limit: nil, windowFound: true, ageSeconds: 1.0, usesNativeLauncher: false, entryStatus: .running,
+        chatSilentSeconds: 44.0, walGrowthAgeSeconds: nil
+    ))
+    precondition(!BridgeDaemon.shouldUseCachedSidebarSnapshot(
+        action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+        limit: nil, windowFound: true, ageSeconds: 1.0, usesNativeLauncher: false, entryStatus: .running,
+        chatSilentSeconds: 45.0, walGrowthAgeSeconds: nil
+    ))
+    precondition(BridgeDaemon.shouldUseCachedSidebarSnapshot(
+        action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+        limit: nil, windowFound: true, ageSeconds: 1.0, usesNativeLauncher: false, entryStatus: .running,
+        chatSilentSeconds: 60.0, walGrowthAgeSeconds: 10.0
+    ))
+    precondition(!BridgeDaemon.shouldUseCachedSidebarSnapshot(
+        action: "snapshot", followSidebar: true, conversationID: "sidebar.conversation.c_1",
+        limit: nil, windowFound: true, ageSeconds: 1.0, usesNativeLauncher: false, entryStatus: .running,
+        chatSilentSeconds: 60.0, walGrowthAgeSeconds: 20.0
+    ))
+
+    // ChatStore summary updatedAt must include MAX(ZCHATMESSAGESTOREDMODEL.ZCREATEDTIME)
+    let tmpStoreDir = FileManager.default.temporaryDirectory.appendingPathComponent("chatstore-ts-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpStoreDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpStoreDir) }
+    let tmpStorePath = tmpStoreDir.appendingPathComponent("ChatInfo2.store").path
+    let setupSQL = """
+    CREATE TABLE ZCHATINFOSTOREDMODEL (
+        Z_PK INTEGER PRIMARY KEY,
+        ZCHATUUID VARCHAR,
+        ZROBINCONVERSATIONID VARCHAR,
+        ZLASTUPDATEDTIME TIMESTAMP
+    );
+    CREATE TABLE ZCHATMESSAGESTOREDMODEL (
+        Z_PK INTEGER PRIMARY KEY,
+        Z_OPT INTEGER,
+        ZISUSERTURN INTEGER,
+        ZMESSAGEINDEX INTEGER,
+        ZBYTESIZE INTEGER,
+        ZCREATEDTIME TIMESTAMP,
+        ZCHATUUID VARCHAR,
+        ZMESSAGEUUID VARCHAR
+    );
+    INSERT INTO ZCHATINFOSTOREDMODEL (Z_PK, ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME)
+        VALUES (1, 'c_test_lag', 'c_test_lag', 100.0);
+    INSERT INTO ZCHATMESSAGESTOREDMODEL (Z_PK, Z_OPT, ZISUSERTURN, ZMESSAGEINDEX, ZBYTESIZE, ZCREATEDTIME, ZCHATUUID, ZMESSAGEUUID)
+        VALUES (1, 1, 1, 0, 50, 100.0, 'c_test_lag', 'u_1'),
+               (2, 3, 0, 1, 420, 393.5, 'c_test_lag', 'rc_1');
+    """
+    let sqlProc = Process()
+    sqlProc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+    sqlProc.arguments = [tmpStorePath, setupSQL]
+    try sqlProc.run()
+    sqlProc.waitUntilExit()
+    precondition(sqlProc.terminationStatus == 0)
+    let daemon = BridgeDaemon(support: tmpStoreDir)
+    let summaries = daemon.readChatStoreSummaries(at: tmpStorePath)
+    precondition(summaries?["sidebar.conversation.c_test_lag"]?.updatedAt == 393.5)
+    let singleSummary = daemon.readSingleChatStoreSummary(at: tmpStorePath, rawConvID: "sidebar.conversation.c_test_lag")
+    precondition(singleSummary?.updatedAt == 393.5)
 }
