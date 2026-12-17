@@ -421,9 +421,10 @@ struct SidebarSnapshot {
 }
 
 func maySwitchForConfirmation(tracked: Bool, trackedOnly: Bool, misses: Int,
-                              elapsed: TimeInterval, retry: TimeInterval) -> Bool {
+                              elapsed: TimeInterval, retry: TimeInterval,
+                              maxDelay: TimeInterval = 300) -> Bool {
     guard !trackedOnly || tracked else { return false }
-    let delay = min(300, retry * Double(1 << min(max(0, misses), 6)))
+    let delay = min(maxDelay, retry * Double(1 << min(max(0, misses), 6)))
     return elapsed >= max(retry, delay)
 }
 
@@ -472,6 +473,7 @@ func shouldPinWindowToVirtualDisplay(geminiActive: Bool, onVirtualDisplay: Bool,
 struct AXUnresponsiveBackoff {
     private(set) var consecutiveTimeouts = 0
     private(set) var backoffUntil: TimeInterval = 0
+    private(set) var lastTimeoutAt: TimeInterval = 0
     let delays: [TimeInterval]
 
     init(delays: [TimeInterval] = [0.5, 1.0, 2.0, 4.0, 6.0]) {
@@ -480,13 +482,20 @@ struct AXUnresponsiveBackoff {
 
     var isActive: Bool { consecutiveTimeouts > 0 }
 
-    func remaining(at now: TimeInterval) -> TimeInterval {
-        max(0, backoffUntil - now)
+    func remaining(at now: TimeInterval, maxDelay: TimeInterval? = nil) -> TimeInterval {
+        let target: TimeInterval
+        if let cap = maxDelay, lastTimeoutAt > 0 {
+            target = min(backoffUntil, lastTimeoutAt + cap)
+        } else {
+            target = backoffUntil
+        }
+        return max(0, target - now)
     }
 
     @discardableResult
     mutating func recordTimeout(at now: TimeInterval) -> TimeInterval {
         consecutiveTimeouts = min(5, consecutiveTimeouts + 1)
+        lastTimeoutAt = now
         let delay = delays[min(delays.count - 1, max(0, consecutiveTimeouts - 1))]
         backoffUntil = max(backoffUntil, now + delay)
         return delay
@@ -495,6 +504,7 @@ struct AXUnresponsiveBackoff {
     mutating func recordHealthy() {
         consecutiveTimeouts = 0
         backoffUntil = 0
+        lastTimeoutAt = 0
     }
 }
 
@@ -646,9 +656,14 @@ final class AutomaticConfirmation {
     private var _lastAxErrorAt: TimeInterval = 0
 
     var axBackoffRemaining: TimeInterval {
+        axBackoffRemaining(urgent: false)
+    }
+
+    func axBackoffRemaining(urgent: Bool) -> TimeInterval {
         axBackoffLock.lock()
         defer { axBackoffLock.unlock() }
-        return axBackoff.remaining(at: ProcessInfo.processInfo.systemUptime)
+        let cap: TimeInterval? = urgent ? (usesNativeLauncher ? 3.0 : 2.0) : nil
+        return axBackoff.remaining(at: ProcessInfo.processInfo.systemUptime, maxDelay: cap)
     }
 
     var axConsecutiveTimeouts: Int {
@@ -819,14 +834,17 @@ final class AutomaticConfirmation {
                 [$0.description, $0.title].contains(where: rules.needsAttentionOrFailed)
         }
         guard !flagged.isEmpty else { return false }
-        let tracked = usesNativeLauncher ? trackedSessions() : []
+        let tracked = trackedSessions()
         return flagged.contains { entry in
             if entry.selected {
                 return now - (lastVisit[entry.id] ?? -.infinity) >= 0.5
             }
-            return maySwitchForConfirmation(tracked: tracked.contains(entry.id), trackedOnly: usesNativeLauncher,
+            let isTracked = tracked.contains(entry.id)
+            return maySwitchForConfirmation(tracked: isTracked, trackedOnly: usesNativeLauncher,
                                             misses: emptyVisitCount[entry.id] ?? 0,
-                                            elapsed: now - (lastVisit[entry.id] ?? -.infinity), retry: rules.retrySeconds)
+                                            elapsed: now - (lastVisit[entry.id] ?? -.infinity),
+                                            retry: rules.retrySeconds,
+                                            maxDelay: isTracked ? 4.0 : 300)
         }
     }
 
@@ -1665,9 +1683,12 @@ final class AutomaticConfirmation {
             emptyVisitCount = emptyVisitCount.filter { lastVisit[$0.key] != nil }
         }
         let ready = candidates.filter {
-            maySwitchForConfirmation(tracked: tracked.contains($0.id), trackedOnly: usesNativeLauncher,
-                                     misses: emptyVisitCount[$0.id] ?? 0,
-                                     elapsed: now - (lastVisit[$0.id] ?? -.infinity), retry: rules.retrySeconds)
+            let isTracked = tracked.contains($0.id)
+            return maySwitchForConfirmation(tracked: isTracked, trackedOnly: usesNativeLauncher,
+                                            misses: emptyVisitCount[$0.id] ?? 0,
+                                            elapsed: now - (lastVisit[$0.id] ?? -.infinity),
+                                            retry: rules.retrySeconds,
+                                            maxDelay: isTracked ? 4.0 : 300)
         }
         guard !ready.isEmpty else { return false }
         guard let candidate = ready.min(by: { first, second in

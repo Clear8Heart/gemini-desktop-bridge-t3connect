@@ -2367,6 +2367,7 @@ server.run_helper(folder, Path(sys.argv[3]))
     def test_swift_accessibility_parsers(self):
         project = Path(__file__).resolve().parents[1]
         core_files = (
+            "bridge/HostProfile.swift",
             "bridge/AXCore.swift",
             "bridge/GeminiDesktopBridge.swift",
             "bridge/SidebarNavigator.swift",
@@ -2595,6 +2596,7 @@ server.run_helper(folder, Path(sys.argv[3]))
             [
                 "/usr/bin/swiftc", "-typecheck", "-warnings-as-errors",
                 str(main_swift),
+                str(project / "bridge/HostProfile.swift"),
                 str(project / "bridge/AXCore.swift"),
                 str(project / "bridge/SidebarNavigator.swift"),
                 str(project / "bridge/ComposerActions.swift"),
@@ -2608,6 +2610,7 @@ server.run_helper(folder, Path(sys.argv[3]))
     def test_swift_daemon_preserves_buffered_cancel_and_keyboard_fallback(self):
         project = Path(__file__).resolve().parents[1]
         swift_files = (
+            "bridge/HostProfile.swift",
             "bridge/AXCore.swift",
             "bridge/GeminiDesktopBridge.swift",
             "bridge/SidebarNavigator.swift",
@@ -2678,8 +2681,15 @@ precondition(backoff.recordTimeout(at: 102) == 2.0)
 precondition(backoff.recordTimeout(at: 104) == 4.0)
 precondition(backoff.recordTimeout(at: 108) == 6.0)
 precondition(backoff.recordTimeout(at: 114) == 6.0)
+precondition(backoff.remaining(at: 114, maxDelay: 2.0) == 2.0)
+precondition(backoff.remaining(at: 116, maxDelay: 2.0) == 0.0)
 backoff.recordHealthy()
 precondition(!backoff.isActive && backoff.remaining(at: 115) == 0)
+precondition(BridgeDaemon.classifyDiagnosticAllowSignal("DesktopToolServiceImpl execute") == .immediate)
+precondition(BridgeDaemon.classifyDiagnosticAllowSignal("handleSessionRequest id=1") == .immediate)
+precondition(BridgeDaemon.classifyDiagnosticAllowSignal("[RemoteControl] Received tool call foo") == .lightweight)
+precondition(BridgeDaemon.classifyDiagnosticAllowSignal("RemyGoalActivity updated") == .lightweight)
+precondition(BridgeDaemon.classifyDiagnosticAllowSignal("unrelated log line") == .none)
 let parkEntries: [String: SidebarEntry] = [
     "sidebar.conversation.c_run": SidebarEntry(id: "sidebar.conversation.c_run", status: .running, selected: true, title: "Run", description: "“Run”，进行中"),
     "sidebar.conversation.c_ready": SidebarEntry(id: "sidebar.conversation.c_ready", status: .ready, selected: false, title: "Ready", description: "“Ready”，准备就绪"),

@@ -783,7 +783,24 @@ final class BridgeDaemon {
     private var axEventPending = false
     private var lastAXWakeAt: TimeInterval = 0
     private var diagnosticAllowPending = false
+    private var lastLightweightDiagAllowAt: TimeInterval = 0
     private var diagnosticCompletionPending = false
+
+    enum DiagnosticAllowSignalKind: Equatable {
+        case none
+        case immediate
+        case lightweight
+    }
+
+    static func classifyDiagnosticAllowSignal(_ rawLine: String) -> DiagnosticAllowSignalKind {
+        if rawLine.contains("DesktopToolServiceImpl") || rawLine.contains("handleSessionRequest") {
+            return .immediate
+        }
+        if rawLine.contains("[RemoteControl] Received tool call") || rawLine.contains("RemyGoalActivity") {
+            return .lightweight
+        }
+        return .none
+    }
     private var lastDiagnosticLogAliveAt: TimeInterval = 0
     private var chatStoreDirtyConvs: Set<String> = []
     private var chatStoreSummaries: [String: ChatStoreSummary] = [:]
@@ -1200,7 +1217,8 @@ final class BridgeDaemon {
                         let fd = open(currentPath, O_RDONLY | O_NOFOLLOW)
                         if fd >= 0 {
                             defer { close(fd) }
-                            var allowSignal = false
+                            var immediateAllowSignal = false
+                            var lightweightAllowSignal = false
                             var completionSignal = false
                             var progressSignals: [DiagnosticProgressSignal] = []
                             if lseek(fd, currentOffset, SEEK_SET) == currentOffset {
@@ -1215,8 +1233,13 @@ final class BridgeDaemon {
                                         chunk: chunk[..<n]
                                     )
                                     for rawLine in lines where !rawLine.isEmpty {
-                                        if rawLine.contains("DesktopToolServiceImpl") || rawLine.contains("handleSessionRequest") {
-                                            allowSignal = true
+                                        switch Self.classifyDiagnosticAllowSignal(rawLine) {
+                                        case .immediate:
+                                            immediateAllowSignal = true
+                                        case .lightweight:
+                                            lightweightAllowSignal = true
+                                        case .none:
+                                            break
                                         }
                                         if rawLine.contains("isMessageTreeCompleted=true") ||
                                             rawLine.contains("removePollingConversation") ||
@@ -1233,10 +1256,17 @@ final class BridgeDaemon {
                             condition.lock()
                             lastDiagnosticLogAliveAt = uptimeNow
                             var wake = false
-                            if allowSignal && !diagnosticAllowPending {
-                                diagnosticAllowPending = true
-                                recentQueryResults.removeAll()
-                                wake = true
+                            let lightweightCooldown: TimeInterval = usesNativeLauncher ? 1.0 : 0.5
+                            let allowSignal = immediateAllowSignal || (lightweightAllowSignal && (uptimeNow - lastLightweightDiagAllowAt) >= lightweightCooldown)
+                            if allowSignal {
+                                if !immediateAllowSignal {
+                                    lastLightweightDiagAllowAt = uptimeNow
+                                }
+                                if !diagnosticAllowPending {
+                                    diagnosticAllowPending = true
+                                    recentQueryResults.removeAll()
+                                    wake = true
+                                }
                             }
                             if completionSignal && !diagnosticCompletionPending {
                                 diagnosticCompletionPending = true
@@ -2641,8 +2671,9 @@ final class BridgeDaemon {
             var isHigh = false
             var isSubmit = false
             var isCompletedRead = false
-            let backoffRemaining = allow.axBackoffRemaining
             let allowNeedsWindow = allow.hasPendingSwitch || confirmations.reservesWindow
+            let urgentConfirmationPending = allowNeedsWindow || diagnosticAllowPending
+            let backoffRemaining = allow.axBackoffRemaining(urgent: urgentConfirmationPending)
             let axTriggered = axEventPending && backoffRemaining <= 0
             let diagAllow = diagnosticAllowPending && backoffRemaining <= 0
             let diagComplete = diagnosticCompletionPending && backoffRemaining <= 0
@@ -2650,8 +2681,8 @@ final class BridgeDaemon {
             let urgentAllow = (allowNeedsWindow || diagAllow) && backoffRemaining <= 0
             let sinceAllow = ProcessInfo.processInfo.systemUptime - lastAllowScanAt
             let normalInterval: TimeInterval = usesNativeLauncher
-                ? (hasPins ? (diagHealthy ? 2.5 : 0.40) : 2.5)
-                : (hasPins ? (diagHealthy ? 1.0 : 0.25) : 1.5)
+                ? (hasPins ? (diagHealthy ? 1.0 : 0.40) : 2.5)
+                : (hasPins ? (diagHealthy ? 0.5 : 0.25) : 1.5)
             let allowInterval: TimeInterval = (axTriggered || diagAllow) ? 0.05 : (urgentAllow ? (allow.hasPendingSwitch && usesNativeLauncher ? 0.20 : 0.08) : normalInterval)
             let allowPreemptsNormal = !draining && backoffRemaining <= 0 && sinceAllow >= allowInterval
             let holdNormalForAllow = allowNeedsWindow || diagAllow || backoffRemaining > 0
@@ -3027,8 +3058,9 @@ final class BridgeDaemon {
             let now = Date().timeIntervalSince1970
             hasPins = allow.hasActivePins()
             let pendingSwitch = allow.hasPendingSwitch
-            let postBackoff = allow.axBackoffRemaining
             condition.lock()
+            let urgentConfirmationPost = pendingSwitch || confirmations.reservesWindow || diagnosticAllowPending
+            let postBackoff = allow.axBackoffRemaining(urgent: urgentConfirmationPost)
             let recentActivity = (now - lastActivityTime < 10)
             let activeRecent = recentActivity || hasPins
             let diagHealthyPost = lastDiagnosticLogAliveAt > 0 && (ProcessInfo.processInfo.systemUptime - lastDiagnosticLogAliveAt) < 60.0
@@ -3040,7 +3072,7 @@ final class BridgeDaemon {
             } else if confirmations.reservesWindow {
                 sleepSecs = 0.08
             } else if activeRecent {
-                sleepSecs = usesNativeLauncher ? (diagHealthyPost ? 2.5 : 0.40) : (diagHealthyPost ? 1.0 : 0.25)
+                sleepSecs = usesNativeLauncher ? (diagHealthyPost ? 1.0 : 0.40) : (diagHealthyPost ? 0.5 : 0.25)
             } else {
                 sleepSecs = usesNativeLauncher ? 2.5 : 1.5
             }

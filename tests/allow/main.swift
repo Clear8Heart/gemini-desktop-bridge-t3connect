@@ -668,4 +668,23 @@ do {
     precondition(r.hasSensitiveCardExclusion(texts: ["让 Gemini 帮你选购商品", "Gemini 会使用 Google 钱包中保存的信息"]))
     precondition(r.hasSensitiveCardExclusion(texts: ["Confirm purchase with Google Wallet"]))
     precondition(!r.hasSensitiveCardExclusion(texts: ["要让 Gemini 执行此操作来完成任务吗？", "继续", "取消"]))
+
+    // Tracked session empty-visit backoff cap (4.0s) vs untracked default (300s)
+    precondition(!maySwitchForConfirmation(tracked: true, trackedOnly: true, misses: 2, elapsed: 3.9, retry: 1.5, maxDelay: 4.0))
+    precondition(maySwitchForConfirmation(tracked: true, trackedOnly: true, misses: 2, elapsed: 4.0, retry: 1.5, maxDelay: 4.0))
+    precondition(maySwitchForConfirmation(tracked: true, trackedOnly: true, misses: 6, elapsed: 4.0, retry: 1.5, maxDelay: 4.0))
+    precondition(!maySwitchForConfirmation(tracked: false, trackedOnly: false, misses: 3, elapsed: 4.0, retry: 1.5))
+
+    // Urgent confirmation AX backoff cap (maclator 8.0s capped at 3.0s)
+    var maclatorBackoff = AXUnresponsiveBackoff(delays: [1.5, 2.5, 4.0, 6.0, 8.0])
+    _ = maclatorBackoff.recordTimeout(at: 100)
+    _ = maclatorBackoff.recordTimeout(at: 102)
+    _ = maclatorBackoff.recordTimeout(at: 105)
+    _ = maclatorBackoff.recordTimeout(at: 109)
+    precondition(maclatorBackoff.recordTimeout(at: 115) == 8.0)
+    precondition(maclatorBackoff.remaining(at: 115) == 8.0)
+    precondition(maclatorBackoff.remaining(at: 115, maxDelay: 3.0) == 3.0)
+    precondition(maclatorBackoff.remaining(at: 117.5, maxDelay: 3.0) == 0.5)
+    precondition(maclatorBackoff.remaining(at: 118.0, maxDelay: 3.0) == 0.0)
+    precondition(maclatorBackoff.remaining(at: 118.0) == 5.0)
 }
