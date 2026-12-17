@@ -72,6 +72,56 @@ BINDING_ID = re.compile(r"gemini-[a-f0-9]{24}")
 DEFAULT_SELECTION = (MODEL, "default")
 UI_QUEUE_SECONDS = 6 * 60
 TRACKING_STATES = {"running", "submission_unknown", "conversation_not_found", "result_unavailable", "attention_required"}
+ANSWER_INPUT_DEFERRED_STATUSES = frozenset({
+    "submission_pending",
+    "confirmation_pending",
+    "helper_busy",
+})
+ANSWER_INPUT_RETRYABLE_STATUSES = frozenset({
+    "conversation_not_selected",
+    "window_unavailable",
+    "ui_deadline",
+    "result_unavailable",
+    "helper_timeout",
+    "helper_exited_without_response",
+    "helper_launch_failed",
+    "helper_launch_uncertain",
+    "app_starting",
+})
+ANSWER_INPUT_MAX_RETRIES = 4
+ANSWER_INPUT_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 6.0)
+ELICITATION_TRANSIENT_CODES = frozenset({
+    "helper_busy",
+    "helper_timeout",
+    "helper_exited_without_response",
+    "helper_launch_failed",
+    "helper_launch_uncertain",
+    "submission_pending",
+    "confirmation_pending",
+    "stop_pending",
+})
+ELICITATION_TRANSIENT_PHASES = frozenset({
+    "read_yielded",
+    "sidebar_not_visible",
+    "awaiting_sidebar_status",
+    "verifying_delivery",
+})
+
+
+def should_reset_elicitation_state(result: dict) -> bool:
+    """Return True only when the task is confirmed running or terminal, never on transient read jitter."""
+    status = str(result.get("status") or "")
+    if status == "attention_required":
+        return False
+    if status in server.TERMINAL or status in {"timed_out", "failed", "cancelled"}:
+        return True
+    if status == "running":
+        if result.get("code") in ELICITATION_TRANSIENT_CODES:
+            return False
+        if result.get("phase") in ELICITATION_TRANSIENT_PHASES:
+            return False
+        return True
+    return False
 RESTART_NOTICE = "Continue where you left off. Your last turn was cut short"
 HISTORY_ITEM = re.compile(
     r"(?m)^\[Historical (?:user|assistant); ([\w-]+); thread=([^;\n]+); run=[^;\n]+; "
@@ -3366,6 +3416,8 @@ class Agent(acp_sync.SyncMixin):
             prior_progress = (None, ())
             asked_card = None
             answer = None
+            answer_retry_count = 0
+            answer_next_retry_at = 0.0
             tracking_deadline = time.monotonic() + args["timeout_seconds"]
             use_long_poll = server.daemon_socket_path().exists()
             interval = 1.0 if result["status"] == "submission_unknown" else (
@@ -3476,7 +3528,7 @@ class Agent(acp_sync.SyncMixin):
                         probing_silent_stall = False
                         soft_probe_10m = False
                         probed_silent_seconds = None
-                        waiting_elicitation = input_request is not None
+                        waiting_elicitation = input_request is not None or answer is not None
                         poll_wait = 0.35 if waiting_elicitation else 5.0
                         lp_ms = 350 if waiting_elicitation else 5000
                         if (watch_stream is not None and not watch_stream.closed
@@ -3760,24 +3812,76 @@ class Agent(acp_sync.SyncMixin):
                                         answer = (card, options[int(index)])
                                 elif value.get("action") in {"decline", "cancel"} and can_skip:
                                     answer = (card, "__skip__")
+                                if answer is not None:
+                                    answer_retry_count = 0
+                                    answer_next_retry_at = 0.0
                         if answer is not None:
-                            if answer[0] == card:
+                            if answer[0] != card:
+                                answer = None
+                                answer_retry_count = 0
+                                answer_next_retry_at = 0.0
+                            elif time.monotonic() < answer_next_retry_at:
+                                label = (
+                                    f"Retrying submitting your answer to Gemini Desktop "
+                                    f"({answer_retry_count}/{ANSWER_INPUT_MAX_RETRIES})"
+                                )
+                                options = ()
+                            else:
                                 outcome = server.answer_task_input(task_id, question, options, answer[1], cancelled=cancelled)
-                                if outcome["status"] in {"submission_pending", "confirmation_pending", "helper_busy"}:
+                                outcome_status = str(outcome.get("status") or "")
+                                if outcome_status in ANSWER_INPUT_DEFERRED_STATUSES:
                                     continue
-                                if outcome["status"] in {"input_selected", "input_submitted"}:
+                                if outcome_status in {"input_selected", "input_submitted"}:
                                     label = (
                                         "Skipped Gemini Desktop question"
                                         if answer[1] == "__skip__"
                                         else "Gemini Desktop received your answer"
                                     )
                                     options = ()
-                            answer = None
+                                    answer = None
+                                    answer_retry_count = 0
+                                    answer_next_retry_at = 0.0
+                                elif outcome_status in {"task_input_changed", "submission_cancelled"}:
+                                    answer = None
+                                    answer_retry_count = 0
+                                    answer_next_retry_at = 0.0
+                                elif (
+                                    outcome_status in ANSWER_INPUT_RETRYABLE_STATUSES
+                                    and answer_retry_count < ANSWER_INPUT_MAX_RETRIES
+                                    and not cancelled.is_set()
+                                ):
+                                    answer_retry_count += 1
+                                    backoff = ANSWER_INPUT_RETRY_BACKOFF_SECONDS[
+                                        min(answer_retry_count - 1, len(ANSWER_INPUT_RETRY_BACKOFF_SECONDS) - 1)
+                                    ]
+                                    answer_next_retry_at = time.monotonic() + backoff
+                                    interval = min(interval, max(0.25, backoff))
+                                    label = (
+                                        f"Gemini Desktop answer submission failed ({outcome_status}); "
+                                        f"retrying ({answer_retry_count}/{ANSWER_INPUT_MAX_RETRIES})"
+                                    )
+                                    options = ()
+                                else:
+                                    detail = str(outcome.get("detail") or outcome_status or "unknown_error")
+                                    acp_errors.record_diagnostic(
+                                        task_id=task_id,
+                                        phase="answer_input_failed",
+                                        code=outcome_status or "unknown_error",
+                                        recovery_action="reset_asked_card",
+                                    )
+                                    label = f"Failed to submit your answer ({outcome_status or 'unknown_error'}): {detail}"
+                                    options = ()
+                                    answer = None
+                                    answer_retry_count = 0
+                                    answer_next_retry_at = 0.0
+                                    asked_card = None
                         if input_request is not None and card == asked_card:
                             options = ()
-                elif result["status"] != "attention_required":
+                elif should_reset_elicitation_state(result):
                     asked_card = None
                     answer = None
+                    answer_retry_count = 0
+                    answer_next_retry_at = 0.0
                     if input_request is not None:
                         with self.state_lock:
                             self.elicitations.pop(input_request, None)

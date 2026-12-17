@@ -342,6 +342,8 @@ class SyncMixin:
         input_request = None
         asked_card = None
         answer = None
+        answer_retry_count = 0
+        answer_next_retry_at = 0.0
         target_session = session or binding
         try:
             while _acp().wait_to_poll(task_id, deadline, cancelled, interval):
@@ -349,7 +351,7 @@ class SyncMixin:
                 poll_started = time.monotonic()
                 try:
                     if use_long_poll:
-                        lp_ms = 350 if input_request is not None else 5000
+                        lp_ms = 350 if (input_request is not None or answer is not None) else 5000
                         result = _acp().server.get_result(task_id, cancelled=cancelled, long_poll_ms=lp_ms)
                     else:
                         result = _acp().server.get_result(task_id, cancelled=cancelled)
@@ -365,7 +367,7 @@ class SyncMixin:
                     interval = min(5.0, 1.5 * (2 ** min(yielded_streak - 1, 2))) + random.uniform(0.1, 0.6)
                 else:
                     yielded_streak = 0
-                    if input_request is not None:
+                    if input_request is not None or answer is not None:
                         interval = 0.2
                     else:
                         interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
@@ -419,14 +421,56 @@ class SyncMixin:
                                         answer = (card, options[int(index)])
                                 elif value.get("action") in {"decline", "cancel"} and can_skip:
                                     answer = (card, "__skip__")
+                                if answer is not None:
+                                    answer_retry_count = 0
+                                    answer_next_retry_at = 0.0
                         if answer is not None:
-                            if answer[0] == card:
-                                outcome = _acp().server.answer_task_input(
+                            acp_mod = _acp()
+                            if answer[0] != card:
+                                answer = None
+                                answer_retry_count = 0
+                                answer_next_retry_at = 0.0
+                            elif time.monotonic() < answer_next_retry_at:
+                                pass
+                            else:
+                                outcome = acp_mod.server.answer_task_input(
                                     task_id, question, options, answer[1], cancelled=cancelled
                                 )
-                                if outcome["status"] in {"submission_pending", "confirmation_pending", "helper_busy"}:
+                                outcome_status = str(outcome.get("status") or "")
+                                if outcome_status in acp_mod.ANSWER_INPUT_DEFERRED_STATUSES:
                                     continue
-                            answer = None
+                                if outcome_status in {"input_selected", "input_submitted", "task_input_changed", "submission_cancelled"}:
+                                    answer = None
+                                    answer_retry_count = 0
+                                    answer_next_retry_at = 0.0
+                                elif (
+                                    outcome_status in acp_mod.ANSWER_INPUT_RETRYABLE_STATUSES
+                                    and answer_retry_count < acp_mod.ANSWER_INPUT_MAX_RETRIES
+                                    and not cancelled.is_set()
+                                ):
+                                    answer_retry_count += 1
+                                    backoff = acp_mod.ANSWER_INPUT_RETRY_BACKOFF_SECONDS[
+                                        min(answer_retry_count - 1, len(acp_mod.ANSWER_INPUT_RETRY_BACKOFF_SECONDS) - 1)
+                                    ]
+                                    answer_next_retry_at = time.monotonic() + backoff
+                                    interval = min(interval, max(0.2, backoff))
+                                else:
+                                    detail = str(outcome.get("detail") or outcome_status or "unknown_error")
+                                    acp_mod.acp_errors.record_diagnostic(
+                                        task_id=task_id,
+                                        phase="answer_input_failed",
+                                        code=outcome_status or "unknown_error",
+                                        recovery_action="reset_asked_card",
+                                    )
+                                    print(
+                                        f"Failed to submit Gemini Desktop answer for {task_id} "
+                                        f"({outcome_status or 'unknown_error'}): {detail}",
+                                        file=sys.stderr,
+                                    )
+                                    answer = None
+                                    answer_retry_count = 0
+                                    answer_next_retry_at = 0.0
+                                    asked_card = None
                     elif not self.elicitation_supported and question:
                         opt_text = " / ".join(map(str, options[:6])) if options else "（自由文本输入）"
                         return (
@@ -437,9 +481,11 @@ class SyncMixin:
                                 "detail": f"Gemini 正在等待交互输入：{question}（选项：{opt_text}）",
                             },
                         )
-                elif result.get("status") != "attention_required":
+                elif _acp().should_reset_elicitation_state(result):
                     asked_card = None
                     answer = None
+                    answer_retry_count = 0
+                    answer_next_retry_at = 0.0
                     if input_request is not None:
                         with self.state_lock:
                             self.elicitations.pop(input_request, None)

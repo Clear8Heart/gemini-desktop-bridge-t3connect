@@ -1,0 +1,198 @@
+import io
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "bridge"))
+
+import acp  # noqa: E402
+import server  # noqa: E402
+
+
+class ElicitationRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.support = Path(self.tmp.name)
+        self.orig_support = server.SUPPORT
+        server.SUPPORT = self.support
+
+    def tearDown(self):
+        server.SUPPORT = self.orig_support
+        self.tmp.cleanup()
+
+    def _seed_binding(self, *, binding_id="gemini-elicit000000000000000001", conv_id="sidebar.conversation.c_elicit"):
+        with server.journal() as db:
+            server.save_conversation(db, {
+                "binding_id": binding_id,
+                "conversation_id": conv_id,
+                "title": "Elicitation Test",
+                "messages": [],
+                "unreadable_rows": 0,
+                "sync_cursor": [],
+                "updated_at": time.time(),
+            })
+        return binding_id
+
+    def _make_agent(self):
+        agent = acp.Agent()
+        agent.elicitation_supported = True
+        frames = []
+        agent.send = lambda msg: frames.append(msg)
+        return agent, frames
+
+    def test_should_reset_elicitation_state_preserves_transient_jitter(self):
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "attention_required"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "sidebar_waiting"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "helper_busy"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "submission_unknown"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "conversation_not_found"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "result_unavailable"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "running", "code": "helper_busy"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "running", "phase": "read_yielded"}))
+        self.assertFalse(acp.should_reset_elicitation_state({"status": "running", "phase": "sidebar_not_visible"}))
+        self.assertTrue(acp.should_reset_elicitation_state({"status": "running"}))
+        self.assertTrue(acp.should_reset_elicitation_state({"status": "completed"}))
+        self.assertTrue(acp.should_reset_elicitation_state({"status": "failed"}))
+        self.assertTrue(acp.should_reset_elicitation_state({"status": "timed_out"}))
+
+    def test_sync_retries_transient_answer_failure_across_sidebar_jitter_without_reasking(self):
+        binding = self._seed_binding()
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-retry-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_elicit",
+                "mode": "task",
+                "status": "running",
+                "prompt_text": "run check",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        card_state = {
+            "task_id": "acp-retry-1",
+            "binding_id": binding,
+            "status": "attention_required",
+            "phase": "user_input_required",
+            "input_question": "Choose approach",
+            "input_options": ["Option A", "Option B"],
+            "input_allows_custom_text": True,
+        }
+        poll_seq = [
+            card_state,
+            card_state,  # user answers; first answer_task_input returns conversation_not_selected
+            {"task_id": "acp-retry-1", "binding_id": binding, "status": "running", "phase": "sidebar_not_visible"},
+            {"task_id": "acp-retry-1", "binding_id": binding, "status": "result_unavailable", "code": "helper_busy"},
+            card_state,  # retry succeeds!
+            {"task_id": "acp-retry-1", "binding_id": binding, "status": "running"},
+            {"task_id": "acp-retry-1", "binding_id": binding, "status": "completed", "reply": "Done with custom answer."},
+        ]
+        idx = {"n": 0}
+        agent, frames = self._make_agent()
+
+        def fake_get_result(tid, **kwargs):
+            cur = poll_seq[min(idx["n"], len(poll_seq) - 1)]
+            idx["n"] += 1
+            if idx["n"] == 2:
+                elicit_frames = [f for f in frames if f.get("method") == "elicitation/create"]
+                self.assertEqual(len(elicit_frames), 1)
+                req_id = elicit_frames[0]["id"]
+                with agent.state_lock:
+                    agent.elicitations[req_id] = {
+                        "result": {"action": "accept", "content": {"choice": "1", "custom_text": "2 no opencli"}}
+                    }
+            return cur
+
+        outcomes = [
+            {"status": "conversation_not_selected", "detail": "AX contention"},
+            {"status": "input_submitted"},
+        ]
+        with mock.patch.object(server, "get_result", side_effect=fake_get_result), \
+             mock.patch.object(server, "answer_task_input", side_effect=outcomes) as answer_mock, \
+             mock.patch.object(acp, "ANSWER_INPUT_RETRY_BACKOFF_SECONDS", (0.0,)), \
+             mock.patch.object(acp, "wait_to_poll", return_value=True):
+            reply = agent.sync_task(binding, "acp-retry-1", threading.Event())
+
+        self.assertEqual(reply, "Done with custom answer.")
+        self.assertEqual(answer_mock.call_count, 2)
+        self.assertEqual(answer_mock.call_args_list[0].args[3], "2 no opencli")
+        self.assertEqual(answer_mock.call_args_list[1].args[3], "2 no opencli")
+        elicit_frames = [f for f in frames if f.get("method") == "elicitation/create"]
+        self.assertEqual(len(elicit_frames), 1, "Must not re-prompt during retry or sidebar_waiting jitter")
+
+    def test_sync_resets_asked_card_when_answer_retries_exhausted(self):
+        binding = self._seed_binding(binding_id="gemini-elicit000000000000000002")
+        with server.journal() as db:
+            server.save(db, {
+                "task_id": "acp-exhaust-1",
+                "binding_id": binding,
+                "conversation_id": "sidebar.conversation.c_elicit",
+                "mode": "task",
+                "status": "running",
+                "prompt_text": "run check",
+                "cached_prior_matches": 0,
+                "expires_at": time.time() + 300,
+            })
+
+        card_state = {
+            "task_id": "acp-exhaust-1",
+            "binding_id": binding,
+            "status": "attention_required",
+            "phase": "user_input_required",
+            "input_question": "Choose approach",
+            "input_options": ["Option A", "Option B"],
+        }
+        # 1: ask #1; 2: answer #1 fails (retry 1/2); 3: fails (retry 2/2); 4: fails (exhausted -> resets asked_card);
+        # 5: ask #2; 6: answer #2 succeeds; 7: completed
+        poll_seq = [
+            card_state,
+            card_state,
+            card_state,
+            card_state,
+            card_state,
+            card_state,
+            {"task_id": "acp-exhaust-1", "binding_id": binding, "status": "completed", "reply": "Recovered."},
+        ]
+        idx = {"n": 0}
+        answered_ids = set()
+        agent, frames = self._make_agent()
+
+        def fake_get_result(tid, **kwargs):
+            cur = poll_seq[min(idx["n"], len(poll_seq) - 1)]
+            idx["n"] += 1
+            for f in frames:
+                if f.get("method") == "elicitation/create" and f["id"] not in answered_ids:
+                    answered_ids.add(f["id"])
+                    with agent.state_lock:
+                        agent.elicitations[f["id"]] = {
+                            "result": {"action": "accept", "content": {"choice": "0"}}
+                        }
+            return cur
+
+        outcomes = [
+            {"status": "conversation_not_selected"},
+            {"status": "conversation_not_selected"},
+            {"status": "conversation_not_selected"},
+            {"status": "input_submitted"},
+        ]
+        with mock.patch.object(server, "get_result", side_effect=fake_get_result), \
+             mock.patch.object(server, "answer_task_input", side_effect=outcomes) as answer_mock, \
+             mock.patch.object(acp, "ANSWER_INPUT_MAX_RETRIES", 2), \
+             mock.patch.object(acp, "ANSWER_INPUT_RETRY_BACKOFF_SECONDS", (0.0,)), \
+             mock.patch.object(acp, "wait_to_poll", return_value=True):
+            reply = agent.sync_task(binding, "acp-exhaust-1", threading.Event())
+
+        self.assertEqual(reply, "Recovered.")
+        self.assertEqual(answer_mock.call_count, 4)
+        elicit_frames = [f for f in frames if f.get("method") == "elicitation/create"]
+        self.assertEqual(len(elicit_frames), 2, "Must re-prompt user once retries are exhausted instead of deadlocking")
+
+
+if __name__ == "__main__":
+    unittest.main()
