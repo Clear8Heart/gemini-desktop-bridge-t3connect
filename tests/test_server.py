@@ -4455,6 +4455,24 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         server.normalize_task_anchor(item)
         self.assertEqual(item["previous_prompt_text"], "line1 line2 line3")
 
+    def test_read_journal_handles_cleanly_closed_wal_without_shm_and_blocks_writes(self):
+        with server.journal() as db, db:
+            db.execute(
+                "INSERT INTO task(id, item, active) VALUES (?, ?, 0)",
+                ("t-wal-clean", json.dumps({"task_id": "t-wal-clean", "status": "completed"})),
+            )
+        # Simulate non-Apple SQLite clean WAL close that unlinks -wal and -shm
+        for suffix in ("tasks.sqlite3-wal", "tasks.sqlite3-shm"):
+            sidecar = server.SUPPORT / suffix
+            if sidecar.exists():
+                sidecar.unlink()
+        with server.read_journal() as db:
+            self.assertIsNotNone(db)
+            rows = db.execute("SELECT id FROM task WHERE id=?", ("t-wal-clean",)).fetchall()
+            self.assertEqual(rows, [("t-wal-clean",)])
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("DELETE FROM task WHERE id=?", ("t-wal-clean",))
+
 
 if __name__ == "__main__":
     unittest.main()

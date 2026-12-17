@@ -88,8 +88,19 @@ def read_journal(support_dir: Path):
     if not path.is_file():
         yield None
         return
-    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=5.0, uri=True)) as db:
+    # Avoid `?mode=ro` as primary open: when a non-Apple SQLite writer (e.g. Homebrew python3)
+    # closes a WAL-mode DB cleanly, it unlinks `-wal` and `-shm`; Apple's /usr/bin/python3
+    # SQLite then raises `SQLITE_CANTOPEN: unable to open database file` on first SELECT
+    # because a read-only handle refuses to create `-shm`. Opening with `mode=rw` (which never
+    # creates a missing DB) + `PRAGMA query_only=ON` permits `-shm` creation while strictly
+    # blocking all writes, falling back to `mode=ro` only if the file/dir is read-only.
+    try:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=rw", timeout=5.0, uri=True)
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=5.0, uri=True)
+    with contextlib.closing(conn) as db:
         db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA query_only=ON")
         yield db
 
 
