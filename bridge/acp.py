@@ -71,56 +71,26 @@ BINDING_ID = re.compile(r"gemini-[a-f0-9]{24}")
 DEFAULT_SELECTION = (MODEL, "default")
 UI_QUEUE_SECONDS = 6 * 60
 TRACKING_STATES = {"running", "submission_unknown", "conversation_not_found", "result_unavailable", "attention_required"}
-ANSWER_INPUT_DEFERRED_STATUSES = frozenset({
-    "submission_pending",
-    "confirmation_pending",
-    "helper_busy",
-})
-ANSWER_INPUT_RETRYABLE_STATUSES = frozenset({
-    "conversation_not_selected",
-    "window_unavailable",
-    "ui_deadline",
-    "result_unavailable",
-    "helper_timeout",
-    "helper_exited_without_response",
-    "helper_launch_failed",
-    "helper_launch_uncertain",
-    "app_starting",
-})
-ANSWER_INPUT_MAX_RETRIES = 4
-ANSWER_INPUT_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0, 6.0)
-ELICITATION_TRANSIENT_CODES = frozenset({
-    "helper_busy",
-    "helper_timeout",
-    "helper_exited_without_response",
-    "helper_launch_failed",
-    "helper_launch_uncertain",
-    "submission_pending",
-    "confirmation_pending",
-    "stop_pending",
-})
-ELICITATION_TRANSIENT_PHASES = frozenset({
-    "read_yielded",
-    "sidebar_not_visible",
-    "awaiting_sidebar_status",
-    "verifying_delivery",
-})
-
-
-def should_reset_elicitation_state(result: dict) -> bool:
-    """Return True only when the task is confirmed running or terminal, never on transient read jitter."""
-    status = str(result.get("status") or "")
-    if status == "attention_required":
-        return False
-    if status in server.TERMINAL or status in {"timed_out", "failed", "cancelled"}:
-        return True
-    if status == "running":
-        if result.get("code") in ELICITATION_TRANSIENT_CODES:
-            return False
-        if result.get("phase") in ELICITATION_TRANSIENT_PHASES:
-            return False
-        return True
-    return False
+from acp_turn_runner import (
+    ANSWER_INPUT_DEFERRED_STATUSES,
+    ANSWER_INPUT_MAX_RETRIES,
+    ANSWER_INPUT_RETRY_BACKOFF_SECONDS,
+    ANSWER_INPUT_RETRYABLE_STATUSES,
+    ELICITATION_TRANSIENT_CODES,
+    ELICITATION_TRANSIENT_PHASES,
+    LiveProgressTracker,
+    _extract_chat_activity_sig,
+    _mark_silent_running_stall,
+    _maybe_auto_stop_stale_composer_busy,
+    _should_probe_silent_running_stall,
+    _tool_kind_for_name,
+    should_reset_elicitation_state,
+)
+from acp_t3_bridge import (
+    _extract_t3_mcp_override,
+    save_t3_acp_mcp_context,
+)
+import hot_reload
 RESTART_NOTICE = "Continue where you left off. Your last turn was cut short"
 HISTORY_ITEM = re.compile(
     r"(?m)^\[Historical (?:user|assistant); ([\w-]+); thread=([^;\n]+); run=[^;\n]+; "
@@ -1277,351 +1247,10 @@ T3_ACP_MCP_STATE = server.SUPPORT / "t3-acp-mcp.json"
 SILENT_RUNNING_STALL_SECONDS = server.SILENT_RUNNING_STALL_SECONDS
 
 
-def _extract_chat_activity_sig(ev):
-    """Extract monotonic ChatStore activity signature from a BridgeDaemon watch event or get_result dict."""
-    if not isinstance(ev, dict):
-        return None
-    updated = ev.get("chat_updated_at")
-    if updated is None:
-        updated = ev.get("_chat_updated_at")
-    if not isinstance(updated, (int, float)) or updated <= 0:
-        return None
-    total_bytes = ev.get("chat_total_bytes")
-    if total_bytes is None:
-        total_bytes = ev.get("_chat_total_bytes")
-    turns = ev.get("chat_assistant_turns")
-    if turns is None:
-        turns = ev.get("_chat_assistant_turns")
-    return (
-        round(float(updated), 3),
-        int(total_bytes or 0),
-        int(turns or 0),
-    )
-
-
-def _should_probe_silent_running_stall(
-    now_mono,
-    last_real_activity_at,
-    chat_silent_seconds,
-    *,
-    threshold=SILENT_RUNNING_STALL_SECONDS,
-    waiting_for_user=False,
-    tool_running=False,
-):
-    """Return True when sidebar still says running but both local tracking and ChatStore have been silent."""
-    if waiting_for_user:
-        return False
-    if not isinstance(chat_silent_seconds, (int, float)):
-        return False
-    effective_threshold = float(threshold) * (2.0 if tool_running else 1.0)
-    if float(chat_silent_seconds) < effective_threshold:
-        return False
-    return (float(now_mono) - float(last_real_activity_at)) >= effective_threshold
-
-
-def _mark_silent_running_stall(task_id, silent_seconds, *, detail=None, partial_sample=None):
-    """Persist a terminal task_failed record and stop Gemini's stuck composer when sidebar stays silently stuck in running."""
-    minutes = max(1, int(round(float(silent_seconds) / 60.0)))
-    msg = detail or (
-        f"Gemini 侧栏虽仍显示运行中，但会话已连续约 {minutes} 分钟无任何流式写入或工具活动"
-        "（常见于原生 subagent 丢唤醒或服务端静默断流）。Bridge 已自动尝试停止该轮次并释放会话锁，可直接重试或发送新消息。"
-    )
-    snippet = str(partial_sample or "").strip()
-    if snippet and "停滞前最后可读进展" not in msg:
-        if len(snippet) > 600:
-            snippet = "…" + snippet[-600:].lstrip()
-        msg = f"{msg}\n\n停滞前最后可读进展：\n{snippet}"
-    conv_id = None
-    mode = "task"
-    try:
-        with server.journal(wait_seconds=6) as db:
-            item = server.read_task(db, task_id)
-            if item and item.get("status") not in server.TERMINAL:
-                conv_id = item.get("conversation_id")
-                mode = item.get("mode") or "task"
-                item.update(
-                    status="task_failed",
-                    code="gemini_silent_running_stall",
-                    phase="silent_running_stall",
-                    detail=msg,
-                )
-                server.save(db, item)
-    except (OSError, RuntimeError, sqlite3.Error):
-        pass
-    if conv_id and server.daemon_socket_path().exists():
-        try:
-            server.invoke("stop", 15, conversationID=conv_id, mode=mode)
-        except Exception:
-            pass
-    return {
-        "task_id": task_id,
-        "status": "task_failed",
-        "code": "gemini_silent_running_stall",
-        "phase": "silent_running_stall",
-        "detail": msg,
-    }
-
-
-def _maybe_auto_stop_stale_composer_busy(binding_id, *, conv_id=None, mode="task", threshold=None):
-    """When submit hits composer_busy, auto-stop only if ChatStore has been silent >= threshold."""
-    if not server.daemon_socket_path().exists():
-        return False, None
-    target_conv = conv_id
-    if not target_conv and binding_id:
-        try:
-            with server.read_journal() as db:
-                rec = server.binding(db, binding_id)
-                if rec:
-                    target_conv = rec.get("conversation_id")
-        except (OSError, ValueError, sqlite3.Error):
-            target_conv = None
-    if not target_conv:
-        return False, None
-    try:
-        snap = server.daemon_watch_snapshot(target_conv, since_version=0, long_poll_ms=0)
-    except Exception:
-        return False, None
-    chat_silent = snap.get("chat_silent_seconds") if isinstance(snap, dict) else None
-    limit = float(SILENT_RUNNING_STALL_SECONDS if threshold is None else threshold)
-    if not isinstance(chat_silent, (int, float)) or float(chat_silent) < limit:
-        return False, (float(chat_silent) if isinstance(chat_silent, (int, float)) else None)
-    try:
-        stop_res = server.invoke("stop", 15, conversationID=target_conv, mode=mode or "task")
-    except Exception:
-        return False, float(chat_silent)
-    stopped = isinstance(stop_res, dict) and stop_res.get("status") in {"stopped", "not_running"}
-    return stopped, float(chat_silent)
-
-
-def _extract_t3_mcp_override(params):
-    """Extract live T3 MCP credentials from _meta.t3Mcp (remote/pool) or mcpServers (local)."""
-    if not isinstance(params, dict):
-        return None
-    meta = params.get("_meta")
-    if isinstance(meta, dict):
-        t3_meta = meta.get("t3Mcp")
-        if isinstance(t3_meta, dict) and t3_meta.get("endpoint") and t3_meta.get("authorization"):
-            return dict(t3_meta)
-    servers = params.get("mcpServers")
-    if isinstance(servers, list):
-        env = {}
-        for item in servers:
-            if not isinstance(item, dict) or item.get("name") != "t3-code":
-                continue
-            for entry in item.get("env") or []:
-                if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-                    env[entry["name"]] = entry.get("value")
-        endpoint = str(env.get("T3_ACP_MCP_ENDPOINT") or "").strip()
-        auth = str(env.get("T3_ACP_MCP_AUTHORIZATION") or "").strip()
-        if endpoint and auth:
-            return {"endpoint": endpoint, "authorization": auth, "source": "mcp_servers"}
-    return None
-
-
-def save_t3_acp_mcp_context(*, override=None, thread_id=None):
-    return t3_adapter.save_t3_acp_mcp_context(
-        server.SUPPORT,
-        T3_ACP_MCP_STATE,
-        t3_cli=T3,
-        override=override,
-        thread_id=thread_id,
-    )
-
 
 acp_sync.bind_acp_module(sys.modules[__name__])
+
 server.register_status_provider(lambda binding_id: t3_status(binding_id))
-
-
-def _tool_kind_for_name(tool_name):
-    low = str(tool_name or "").lower()
-    if any(k in low for k in ("read", "view", "list", "search", "grep", "find", "status", "guide", "info", "get_")):
-        return "read"
-    if any(k in low for k in ("write", "edit", "move", "create", "delete", "replace", "patch")):
-        return "edit"
-    if any(k in low for k in ("command", "process", "exec", "task", "ego_run", "run", "shell")):
-        return "execute"
-    return "other"
-
-
-class LiveProgressTracker:
-    """Translates BridgeDaemon zero-AX progress events into deduplicated ACP thoughts & tool calls."""
-
-    def __init__(self, task_id, emit, *, title_prefix="", on_stage=None):
-        self.task_id = str(task_id)
-        self.emit = emit
-        self.title_prefix = str(title_prefix or "").strip()
-        self.on_stage = on_stage
-        self.last_stage = ""
-        self.last_app_flow = ""
-        self.last_thought_bytes = 0
-        self.last_plan_stage = ""
-        self.last_plan_bytes = 0
-        self.active_tool_seq = None
-        self.active_tool_id = None
-        self.active_tool_title = ""
-        self.completed_tool_seqs = set()
-        self.latest_title = None
-
-    def _format_title(self, raw_title):
-        if not raw_title:
-            return raw_title
-        if not self.title_prefix or raw_title.startswith(self.title_prefix):
-            return raw_title
-        return f"{self.title_prefix} {raw_title}"
-
-    def _notify_stage(self, stage_label, *, stage_kind="", bytes_val=0):
-        if self.on_stage is None or not stage_label:
-            return
-        if stage_kind == "responding":
-            if self.last_plan_stage == "responding" and (bytes_val - self.last_plan_bytes) < 16384:
-                return
-            self.last_plan_stage = "responding"
-            self.last_plan_bytes = bytes_val
-        else:
-            if stage_label == self.last_plan_stage:
-                return
-            self.last_plan_stage = stage_label
-            self.last_plan_bytes = 0
-        try:
-            self.on_stage(stage_label)
-        except Exception:
-            pass
-
-    def _emit_thought(self, text):
-        self.emit({
-            "sessionUpdate": "agent_thought_chunk",
-            "content": {"type": "text", "text": text},
-        })
-
-    def consume(self, progress):
-        if not isinstance(progress, dict):
-            return self.latest_title
-        stage = str(progress.get("stage") or "")
-        bytes_val = int(progress.get("bytes") or 0)
-        app_flow = str(progress.get("app_flow") or "")
-        tool_name = str(progress.get("tool") or "")
-        tool_phase = str(progress.get("tool_phase") or "")
-        tool_detail = str(progress.get("tool_detail") or "")
-        tool_seq = int(progress.get("tool_seq") or 0)
-        tool_ms = int(progress.get("tool_ms") or 0)
-        tool_ok = bool(progress.get("tool_ok", True))
-
-        if app_flow == "plan_received" and app_flow != self.last_app_flow:
-            self.last_app_flow = app_flow
-            self._emit_thought("Gemini received execution plan.\n")
-
-        if stage == "thinking" and self.last_stage != "thinking":
-            self.last_stage = "thinking"
-            self._emit_thought("Gemini is thinking...\n")
-        elif stage == "responding":
-            if self.last_stage != "responding":
-                self.last_stage = "responding"
-                self.last_thought_bytes = bytes_val
-                suffix = f" ({bytes_val / 1024:.1f} KB)" if bytes_val >= 1024 else ""
-                self._emit_thought(f"Gemini is writing response{suffix}...\n")
-            elif bytes_val - self.last_thought_bytes >= 4096:
-                self.last_thought_bytes = bytes_val
-                self._emit_thought(f"Gemini streaming response ({bytes_val / 1024:.1f} KB)...\n")
-
-        if tool_name and tool_seq > 0:
-            base_title = f"{tool_name}: {tool_detail}" if tool_detail else tool_name
-            if tool_phase == "running":
-                if self.active_tool_seq != tool_seq:
-                    if self.active_tool_id is not None:
-                        self.emit({
-                            "sessionUpdate": "tool_call_update",
-                            "toolCallId": self.active_tool_id,
-                            "title": self.active_tool_title,
-                            "status": "completed",
-                        })
-                    call_id = f"{self.task_id}:tool:{tool_seq}"
-                    self.active_tool_seq = tool_seq
-                    self.active_tool_id = call_id
-                    self.active_tool_title = base_title
-                    self.emit({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": call_id,
-                        "title": base_title,
-                        "status": "in_progress",
-                        "kind": _tool_kind_for_name(tool_name),
-                    })
-                elif base_title != self.active_tool_title and self.active_tool_id is not None:
-                    self.active_tool_title = base_title
-                    self.emit({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": self.active_tool_id,
-                        "title": base_title,
-                        "status": "in_progress",
-                    })
-            elif tool_phase in {"completed", "timeout"} and tool_seq not in self.completed_tool_seqs:
-                self.completed_tool_seqs.add(tool_seq)
-                dur = f" ({tool_ms / 1000:.1f}s)" if tool_ms >= 100 else ""
-                done_title = f"{base_title}{dur}"
-                done_status = "completed" if (tool_phase == "completed" and tool_ok) else "failed"
-                if self.active_tool_seq == tool_seq and self.active_tool_id is not None:
-                    self.emit({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": self.active_tool_id,
-                        "title": done_title,
-                        "status": done_status,
-                    })
-                    self.active_tool_seq = None
-                    self.active_tool_id = None
-                    self.active_tool_title = ""
-                else:
-                    call_id = f"{self.task_id}:tool:{tool_seq}"
-                    self.emit({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": call_id,
-                        "title": base_title,
-                        "status": "in_progress",
-                        "kind": _tool_kind_for_name(tool_name),
-                    })
-                    self.emit({
-                        "sessionUpdate": "tool_call_update",
-                        "toolCallId": call_id,
-                        "title": done_title,
-                        "status": done_status,
-                    })
-
-        if tool_phase == "running" and tool_name:
-            raw_title = f"Gemini running {tool_name} ({tool_detail})" if tool_detail else f"Gemini running {tool_name}"
-            self._notify_stage(raw_title, stage_kind="tool")
-        elif stage == "thinking":
-            raw_title = "Gemini is thinking..."
-            self._notify_stage("思考中", stage_kind="thinking")
-        elif stage == "responding":
-            raw_title = (
-                f"Gemini is writing response ({bytes_val / 1024:.1f} KB)"
-                if bytes_val >= 1024
-                else "Gemini is writing response..."
-            )
-            stage_text = f"正在输出回复 ({bytes_val / 1024:.1f} KB)" if bytes_val >= 1024 else "正在输出回复"
-            self._notify_stage(stage_text, stage_kind="responding", bytes_val=bytes_val)
-        elif app_flow == "plan_received":
-            raw_title = "Gemini received execution plan"
-            self._notify_stage("已生成执行计划", stage_kind="plan")
-        elif stage == "submitted":
-            raw_title = "Gemini received message, starting..."
-            self._notify_stage("已送达 Gemini，等待响应", stage_kind="submitted")
-        else:
-            raw_title = None
-        title = self._format_title(raw_title) if raw_title else self.latest_title
-        self.latest_title = title
-        return title
-
-    def close_open(self, status="completed"):
-        if self.active_tool_id is not None:
-            self.emit({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": self.active_tool_id,
-                "title": self.active_tool_title,
-                "status": status,
-            })
-            self.active_tool_seq = None
-            self.active_tool_id = None
-            self.active_tool_title = ""
-
 
 class Agent(acp_sync.SyncMixin):
     STEER_AFTER_CANCEL_WINDOW = 15.0
@@ -4277,7 +3906,6 @@ HOT_STATE_ENV = "GEMINI_BRIDGE_HOT_STATE_FILE"
 
 
 def _hot_reload_watch_paths():
-    paths = []
     here = Path(__file__).resolve()
     candidates = [here]
     if getattr(server, "__file__", None):
@@ -4287,110 +3915,40 @@ def _hot_reload_watch_paths():
             candidates.append(sibling.resolve())
     except OSError:
         pass
-    seen = set()
-    for p in candidates:
-        sp = str(p)
-        if sp not in seen and p.exists():
-            seen.add(sp)
-            paths.append(p)
-    return paths
+    return hot_reload.collect_watch_paths(candidates)
 
 
 def _hot_reload_snapshot(paths):
-    snap = {}
-    for p in paths:
-        try:
-            st = p.stat()
-            snap[str(p)] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            snap[str(p)] = None
-    return snap
+    return hot_reload.snapshot_paths(paths)
 
 
 def _hot_reload_changed(paths, baseline):
-    if os.environ.get(HOT_RELOAD_ENV) == "0":
-        return False
-    return _hot_reload_snapshot(paths) != baseline
+    return hot_reload.paths_changed(paths, baseline, env_vars=(HOT_RELOAD_ENV,))
 
 
 def _hot_reload_syntax_ok(paths):
-    self_path = Path(__file__).resolve()
-    for p in paths:
-        if not p.exists() and p.resolve() != self_path:
-            continue
-        try:
-            source = p.read_text(encoding="utf-8")
-            compile(source, str(p), "exec")
-        except (OSError, SyntaxError, ValueError) as err:
-            print(f"[acp hot-reload] skipped due to invalid {p.name}: {err}", file=sys.stderr)
-            return False
-    return True
+    return hot_reload.syntax_ok(
+        paths,
+        self_path=Path(__file__).resolve(),
+        log_fn=lambda msg: print(f"[acp hot-reload] {msg}", file=sys.stderr),
+    )
 
 
 def _execv_self():
-    sys.stdout.flush()
-    sys.stderr.flush()
-    script = str(Path(__file__).resolve())
-    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+    hot_reload.execv_script(Path(__file__).resolve())
 
 
-class _StdinLineReader:
-    """Unbuffered fd-0 line reader whose unread remainder can be serialized across os.execv."""
-
-    def __init__(self, initial_bytes=b""):
-        self.buf = bytearray(initial_bytes)
-        self.eof = False
-
-    def readline(self):
-        while True:
-            nl = self.buf.find(b"\n")
-            if nl != -1:
-                line = bytes(self.buf[: nl + 1])
-                del self.buf[: nl + 1]
-                return line.decode("utf-8", errors="replace")
-            if self.eof:
-                if self.buf:
-                    line = bytes(self.buf)
-                    self.buf.clear()
-                    return line.decode("utf-8", errors="replace")
-                return ""
-            chunk = os.read(0, 65536)
-            if not chunk:
-                self.eof = True
-            else:
-                self.buf.extend(chunk)
+_StdinLineReader = hot_reload.StdinLineReader
 
 
 def _save_hot_state(agent, pending_line, remainder_bytes):
-    payload = {
-        "agent": agent.export_hot_state(),
-        "pending_line": pending_line,
-        "remainder_b64": base64.b64encode(remainder_bytes).decode("ascii") if remainder_bytes else "",
-    }
-    fd, path = tempfile.mkstemp(prefix="gemini-acp-hot-", suffix=".json")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        raise
-    return path
+    return hot_reload.save_hot_state(
+        "agent", agent.export_hot_state(), pending_line, remainder_bytes, prefix="gemini-acp-hot-"
+    )
 
 
 def _load_hot_state():
-    path = os.environ.pop(HOT_STATE_ENV, None)
-    if not path:
-        return None
-    try:
-        raw = Path(path).read_text(encoding="utf-8")
-        return json.loads(raw)
-    except (OSError, ValueError):
-        return None
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
+    return hot_reload.load_hot_state(HOT_STATE_ENV)
 
 
 def _dispatch_json_line(agent, line):

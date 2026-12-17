@@ -74,8 +74,33 @@ MACLATOR_STDERR_LOG_PATH = Path("/tmp/maclator-gemini.stderr.log")
 MAX_MACLATOR_LOG_BYTES = 50 * 1024 * 1024
 
 
+def _load_host_profile_watchdog_overrides():
+    """Load declarative watchdog overrides from profiles/<host>.json when available."""
+    candidates = []
+    env_profile = os.environ.get("GEMINI_BRIDGE_HOST_PROFILE", "").strip()
+    if env_profile:
+        candidates.append(Path(env_profile))
+    repo_profiles = Path(__file__).resolve().parents[1] / "profiles"
+    host_short = os.uname().nodename.split(".")[0].lower()
+    if repo_profiles.is_dir():
+        candidates.append(repo_profiles / f"{host_short}.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                wd = data.get("watchdog")
+                if isinstance(wd, dict):
+                    return wd
+            except (OSError, ValueError):
+                pass
+    return {}
+
+
 def load_policy():
     cfg = dict(DEFAULT_POLICY)
+    for k, v in _load_host_profile_watchdog_overrides().items():
+        if k in cfg and v is not None:
+            cfg[k] = v
     env_map = {
         "GEMINI_WATCHDOG_MAX_UPTIME_HOURS": ("max_uptime_hours", float),
         "GEMINI_WATCHDOG_RSS_ROTATE_MB": ("rss_rotate_mb", float),

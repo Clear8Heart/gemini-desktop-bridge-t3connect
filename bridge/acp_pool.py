@@ -96,115 +96,14 @@ from pool_transport import (
 
 
 
-def _sticky_keys_for(
-    session_id: str | None = None,
-    *,
-    binding_id: str | None = None,
-    conversation_id: str | None = None,
-    robin_conversation_id: str | None = None,
-    thread_id: str | None = None,
-) -> list[str]:
-    keys: list[str] = []
-    if session_id:
-        if acp.BINDING_ID.fullmatch(session_id):
-            keys.append(f"binding:{session_id}")
-        keys.append(f"session:{session_id}")
-    if binding_id:
-        keys.append(f"binding:{binding_id}")
-    if robin_conversation_id:
-        keys.append(f"robin:{robin_conversation_id}")
-    if conversation_id:
-        keys.append(f"conv:{conversation_id}")
-        raw_cid = acp._strip_sidebar_prefix(conversation_id)
-        if raw_cid and raw_cid != robin_conversation_id:
-            keys.append(f"robin:{raw_cid}")
-    if thread_id and session_id:
-        keys.append(f"thread:{thread_id}")
-        if thread_id.startswith(acp.THREAD_PREFIX):
-            suffix = thread_id[len(acp.THREAD_PREFIX):]
-            if acp.BINDING_ID.fullmatch(suffix):
-                keys.append(f"binding:{suffix}")
-    return list(dict.fromkeys(keys))
-
-
-MAX_GOAL_DISCONNECT_RETRIES = 2
-LEASE_REFRESH_INTERVAL = 60.0
-_GOAL_THOUGHT_PREFIXES = (
-    "🎯 已启动 Goal",
-    "▶️ 恢复 Goal",
-    "▶️ 检测到断连重启，自动续跑 Goal",
-    "🎯 已注入补充指令",
-    "🎯 Goal 第 ",
+import hot_reload
+import pool_failover
+from pool_router import (
+    _extract_prompt_text_only,
+    _is_goal_prompt_request,
+    _parse_env_command,
+    _sticky_keys_for,
 )
-_GOAL_TURN_COMPLETE_PREFIX = "🎯 Goal 第 "
-
-
-_GOAL_BADGE_PREFIX_RE = re.compile(r"^\[Goal [^\]]+\]\s*")
-
-
-def _is_goal_prompt_request(params: dict) -> bool:
-    """Return True if a session/prompt payload initiates, steers, or resumes a /goal loop."""
-    parts = params.get("prompt")
-    if not isinstance(parts, list):
-        return False
-    texts = [
-        acp.unwrap_t3_prompt(p.get("text", ""))
-        for p in parts
-        if isinstance(p, dict)
-        and p.get("type") == "text"
-        and isinstance(p.get("text"), str)
-        and not p["text"].startswith("<runtime_info>In case you're asked: you are running in T3 Code")
-    ]
-    raw = acp.user_prompt("\n".join(texts)).strip()
-    if not raw:
-        return False
-    try:
-        parsed = acp._parse_goal_command(raw)
-    except ValueError:
-        return False
-    if not parsed:
-        return False
-    return parsed[0] in {"set", "resume", "steer"}
-
-
-def _extract_prompt_text_only(params: dict) -> str | None:
-    """Return unwrapped user prompt text if the prompt contains only text parts, else None."""
-    parts = params.get("prompt")
-    if not isinstance(parts, list) or not parts:
-        return None
-    if any(not isinstance(p, dict) or p.get("type") != "text" or not isinstance(p.get("text"), str) for p in parts):
-        return None
-    raw = "\n".join(
-        acp.unwrap_t3_prompt(p["text"])
-        for p in parts
-        if not p["text"].startswith("<runtime_info>In case you're asked: you are running in T3 Code")
-    )
-    return acp.user_prompt(raw).strip()
-
-
-def _parse_env_command(text: str | None) -> tuple[str, str] | None:
-    """Parse /env slash commands: status, set <target>, default_status, default_set <target>."""
-    if not isinstance(text, str):
-        return None
-    stripped = text.strip()
-    if not stripped:
-        return None
-    lower = stripped.lower()
-    if lower == "/env":
-        return ("status", "")
-    if not lower.startswith("/env") or not stripped[4:5].isspace():
-        return None
-    rest = stripped[4:].strip()
-    if not rest or rest.lower() == "status":
-        return ("status", "")
-    parts = rest.split(None, 1)
-    head = parts[0].lower()
-    if head == "default":
-        if len(parts) == 1 or not parts[1].strip():
-            return ("default_status", "")
-        return ("default_set", parts[1].strip())
-    return ("set", rest)
-
 
 class ACPPoolRouter:
     """Multiplexing ACP JSON-RPC router with 4D concurrency scheduling, binding leases, stickiness, and sync."""
@@ -2209,6 +2108,11 @@ def _pool_hot_reload_watch_paths() -> list[Path]:
         parent / "acp_sync.py",
         parent / "acp_context.py",
         parent / "acp_errors.py",
+        parent / "acp_turn_runner.py",
+        parent / "acp_t3_bridge.py",
+        parent / "hot_reload.py",
+        parent / "pool_router.py",
+        parent / "pool_failover.py",
         parent / "policy_shim.py",
         parent / "server.py",
         parent / "model_driver.py",
@@ -2216,84 +2120,33 @@ def _pool_hot_reload_watch_paths() -> list[Path]:
         parent / "pool_transport.py",
         parent / "acp_skills.py",
     ]
-    seen: set[str] = set()
-    paths: list[Path] = []
-    for p in candidates:
-        sp = str(p)
-        if sp not in seen and p.exists():
-            seen.add(sp)
-            paths.append(p)
-    return paths
+    return hot_reload.collect_watch_paths(candidates)
 
 
 def _pool_hot_reload_snapshot(paths: list[Path]) -> dict[str, tuple[int, int] | None]:
-    snap: dict[str, tuple[int, int] | None] = {}
-    for p in paths:
-        try:
-            st = p.stat()
-            snap[str(p)] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            snap[str(p)] = None
-    return snap
+    return hot_reload.snapshot_paths(paths)
 
 
 def _pool_hot_reload_changed(paths: list[Path], baseline: dict[str, tuple[int, int] | None]) -> bool:
-    if os.environ.get(POOL_HOT_RELOAD_ENV) == "0" or os.environ.get(acp.HOT_RELOAD_ENV) == "0":
-        return False
-    return _pool_hot_reload_snapshot(paths) != baseline
+    return hot_reload.paths_changed(paths, baseline, env_vars=(POOL_HOT_RELOAD_ENV, acp.HOT_RELOAD_ENV))
 
 
 def _pool_hot_reload_syntax_ok(paths: list[Path]) -> bool:
-    for p in paths:
-        try:
-            source = p.read_text(encoding="utf-8")
-            if p.suffix == ".py":
-                compile(source, str(p), "exec")
-            elif p.suffix == ".json":
-                json.loads(source)
-        except (OSError, SyntaxError, ValueError) as err:
-            _pool_log(f"hot-reload skipped due to invalid {p.name}: {err}")
-            return False
-    return True
+    return hot_reload.syntax_ok(paths, check_json=True, log_fn=_pool_log)
 
 
 def _save_pool_hot_state(router: ACPPoolRouter, pending_line: str, remainder_bytes: bytes) -> str:
-    payload = {
-        "router": router.export_hot_state(),
-        "pending_line": pending_line,
-        "remainder_b64": base64.b64encode(remainder_bytes).decode("ascii") if remainder_bytes else "",
-    }
-    fd, path = tempfile.mkstemp(prefix="gemini-acp-pool-hot-", suffix=".json")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
-        raise
-    return path
+    return hot_reload.save_hot_state(
+        "router", router.export_hot_state(), pending_line, remainder_bytes, prefix="gemini-acp-pool-hot-"
+    )
 
 
 def _load_pool_hot_state() -> dict | None:
-    path = os.environ.pop(POOL_HOT_STATE_ENV, None)
-    if not path:
-        return None
-    try:
-        raw = Path(path).read_text(encoding="utf-8")
-        return json.loads(raw)
-    except (OSError, ValueError):
-        return None
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
+    return hot_reload.load_hot_state(POOL_HOT_STATE_ENV)
 
 
 def _pool_execv_self() -> None:
-    sys.stdout.flush()
-    sys.stderr.flush()
-    script = str(Path(__file__).resolve())
-    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+    hot_reload.execv_script(Path(__file__).resolve())
 
 
 def build_parser() -> argparse.ArgumentParser:
