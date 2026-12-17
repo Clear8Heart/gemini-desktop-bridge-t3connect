@@ -378,15 +378,17 @@ def reconcile_synced_uuids_with_t3(binding, stored, *, userdata=None, resolve_th
                 (thread,),
             ).fetchone()
             max_completed_ord = int((comp_row[0] if comp_row else 0) or 0)
+            reconciled_ord = int(stored.get("reconciled_rolled_back_ordinal") or 0)
             rb_row = db.execute(
-                "SELECT COUNT(DISTINCT r.run_id) "
+                "SELECT COUNT(DISTINCT r.run_id), MAX(r.ordinal) "
                 "FROM orchestration_v2_projection_runs r "
                 "JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id "
                 "WHERE r.thread_id=? AND r.provider_instance_id='gemini-desktop-bridge' "
-                "AND r.status='rolled_back' AND a.status='completed' AND r.ordinal > ?",
-                (thread, max_completed_ord),
+                "AND r.status='rolled_back' AND a.status='completed' AND r.ordinal > ? AND r.ordinal > ?",
+                (thread, max_completed_ord, reconciled_ord),
             ).fetchone()
             rolled_completed = int((rb_row[0] if rb_row else 0) or 0)
+            max_rb_ord = int((rb_row[1] if rb_row else 0) or 0)
             if rolled_completed > 0:
                 ordered = sorted(
                     synced.items(),
@@ -396,6 +398,8 @@ def reconcile_synced_uuids_with_t3(binding, stored, *, userdata=None, resolve_th
                 for uid, _meta in ordered[: rolled_completed * 2]:
                     synced.pop(uid, None)
                     pruned.append(uid)
+                if max_rb_ord > reconciled_ord:
+                    stored["reconciled_rolled_back_ordinal"] = max_rb_ord
                 return pruned
             asst_row = db.execute(
                 "SELECT COUNT(*) FROM orchestration_v2_projection_messages "
@@ -404,11 +408,15 @@ def reconcile_synced_uuids_with_t3(binding, stored, *, userdata=None, resolve_th
             ).fetchone()
             t3_asst_count = int((asst_row[0] if asst_row else 0) or 0)
             if t3_asst_count == 0:
-                to_drop = [
-                    uid for uid, meta in synced.items()
-                    if isinstance(meta, dict) and meta.get("role") == "assistant"
-                ]
-                for uid in to_drop:
+                asst_entries = sorted(
+                    (
+                        (uid, meta) for uid, meta in synced.items()
+                        if isinstance(meta, dict) and meta.get("role") == "assistant"
+                    ),
+                    key=lambda kv: int((kv[1] or {}).get("index", -1)),
+                    reverse=True,
+                )
+                for uid, _meta in asst_entries[:1]:
                     synced.pop(uid, None)
                     pruned.append(uid)
     except (OSError, sqlite3.Error):

@@ -686,6 +686,28 @@ class SyncMixin:
                         candidates,
                         is_internal_fn=acp_mod._is_internal_tool_message,
                     )
+                    if not matched_msgs:
+                        synced_map = stored.get("synced_uuids") or {}
+                        max_synced_idx = max(
+                            (
+                                int(v.get("index", -1))
+                                for v in synced_map.values()
+                                if isinstance(v, dict)
+                            ),
+                            default=-1,
+                        )
+                        all_stale_metadata_or_holes = bool(cur_live_messages) and all(
+                            (
+                                t.get("uuid") in synced_map
+                                or (max_synced_idx >= 0 and int(t.get("index", 0)) < max_synced_idx)
+                            )
+                            for t in missing_turns
+                        )
+                        if all_stale_metadata_or_holes:
+                            chatstore.record_synced_turns(stored, missing_turns)
+                            stored["sync_cursor"] = messages
+                            acp_mod.server.save_conversation(db, stored)
+                            return ("done", empty_message, 0, 0)
                     return (
                         "chatstore",
                         (missing_turns, matched_turns, matched_msgs, used_gap_tail),
@@ -739,20 +761,19 @@ class SyncMixin:
             messages = stored["messages"]
             if mode == "chatstore":
                 missing_turns, matched_turns, matched_msgs, used_gap_tail = payload
+                synced_map = stored.get("synced_uuids") or {}
+                prior_max_synced_idx = max(
+                    (
+                        int(v.get("index", -1))
+                        for v in synced_map.values()
+                        if isinstance(v, dict)
+                    ),
+                    default=-1,
+                )
                 if not matched_msgs:
-                    synced_map = stored.get("synced_uuids") or {}
-                    max_synced_idx = max(
-                        (
-                            int(v.get("index", -1))
-                            for v in synced_map.values()
-                            if isinstance(v, dict)
-                        ),
-                        default=-1,
-                    )
                     if (
-                        max_synced_idx >= 0
-                        and len(missing_turns) > chatstore.HISTORICAL_GAP_THRESHOLD
-                        and int(missing_turns[-1].get("index", 0)) < max_synced_idx
+                        prior_max_synced_idx >= 0
+                        and int(missing_turns[-1].get("index", 0)) < prior_max_synced_idx
                     ):
                         chatstore.record_synced_turns(stored, missing_turns)
                         stored["sync_cursor"] = messages
@@ -773,16 +794,25 @@ class SyncMixin:
                     + acp_mod.server.best_message_text(m)
                     for m in matched_msgs
                 )
-                remaining = len(missing_turns) - len(matched_turns)
-                if remaining > 0:
+                matched_uuids = {t.get("uuid") for t in matched_turns}
+                unmatched_turns = [t for t in missing_turns if t.get("uuid") not in matched_uuids]
+                stale_holes = [
+                    t for t in unmatched_turns
+                    if prior_max_synced_idx >= 0 and int(t.get("index", 0)) < prior_max_synced_idx
+                ]
+                genuine_remaining = [
+                    t for t in unmatched_turns
+                    if not (prior_max_synced_idx >= 0 and int(t.get("index", 0)) < prior_max_synced_idx)
+                ]
+                if genuine_remaining:
                     reply += (
-                        f"\n\n> 注：Gemini App 中仍有 {remaining} 条更早未同步消息不在当前可见视口"
+                        f"\n\n> 注：Gemini App 中仍有 {len(genuine_remaining)} 条更早未同步消息不在当前可见视口"
                         f"（最新索引 #{missing_turns[-1]['index']}），未推进对应水位。"
                     )
                 if emit and reply:
                     emit(reply)
-                chatstore.record_synced_turns(stored, matched_turns)
-                if remaining == 0:
+                chatstore.record_synced_turns(stored, [*stale_holes, *matched_turns])
+                if not genuine_remaining:
                     stored["sync_cursor"] = messages
                 if used_gap_tail:
                     delivered = list(stored.get("sync_gap_delivered") or [])
@@ -1783,8 +1813,27 @@ class SyncMixin:
             if not pending_reply and latest and latest["status"] == "completed" and not latest.get("acp_delivered"):
                 claimed_at = latest.get("delivery_claimed_at")
                 if claimed_at and time.time() - claimed_at < _acp().DELIVERY_CLAIM_SECONDS:
-                    return "最新 Gemini 回复正在投递中，请稍后再试 `/sync`。"
-                pending_reply = latest
+                    wait_deadline = time.monotonic() + min(6.0, max(0.5, _acp().DELIVERY_CLAIM_SECONDS - (time.time() - claimed_at)))
+                    while time.monotonic() < wait_deadline:
+                        if cancelled and cancelled.is_set():
+                            return None
+                        if cancelled:
+                            if cancelled.wait(0.5):
+                                return None
+                        else:
+                            time.sleep(0.5)
+                        with _acp().server.read_journal() as poll_db:
+                            refreshed = _acp().server.read_task(poll_db, latest["task_id"])
+                        if not refreshed or refreshed.get("acp_delivered"):
+                            return "当前 Gemini 任务没有新的可读消息。"
+                        ref_claim = refreshed.get("delivery_claimed_at")
+                        if not ref_claim or time.time() - ref_claim >= _acp().DELIVERY_CLAIM_SECONDS:
+                            pending_reply = refreshed
+                            break
+                    else:
+                        return "最新 Gemini 回复正在投递中，请稍后再试 `/sync`。"
+                else:
+                    pending_reply = latest
         if pending_reply:
             was_completed = pending_reply.get("status") == "completed"
             delivered = self.sync_task(session, pending_reply["task_id"], cancelled, emit=emit, acp_session=acp_session)
@@ -1838,6 +1887,21 @@ class SyncMixin:
                 except (OSError, ValueError, sqlite3.Error, _acp().server.BridgeBusy):
                     pass
                 return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
+            wait_deadline = time.monotonic() + 6.0
+            while time.monotonic() < wait_deadline:
+                if cancelled and cancelled.is_set():
+                    return None
+                if cancelled:
+                    if cancelled.wait(0.5):
+                        return None
+                else:
+                    time.sleep(0.5)
+                with _acp().server.read_journal() as poll_db:
+                    refreshed = _acp().server.read_task(poll_db, latest["task_id"])
+                if not refreshed or refreshed.get("acp_delivered"):
+                    return "当前 Gemini 任务没有新的可读消息。"
+                if refreshed.get("status") not in _acp().TRACKING_STATES or not _acp()._pid_alive(refreshed.get("acp_owner_pid")):
+                    return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
             return f"另一个进程仍在处理 `{latest['task_id']}`，请稍后再试 `/sync`。"
         title = (stored_snapshot or {}).get("title")
         cached_msgs = (stored_snapshot or {}).get("messages") or []

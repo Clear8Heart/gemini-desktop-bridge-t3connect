@@ -465,6 +465,107 @@ class ChatStoreSyncTests(unittest.TestCase):
             stored = server.binding(db, binding)
         self.assertEqual(len(stored.get("synced_uuids", {})), 20)
 
+    def test_deliver_stored_delta_silently_refreshes_tail_metadata_churn_without_scroll(self):
+        msgs = [{"role": "user", "text": "q872"}, {"role": "assistant", "text": "a873 final reply"}]
+        binding = self._seed_conv(
+            messages=msgs,
+            sync_cursor=msgs,
+            synced_uuids={
+                "u872": {"index": 872, "role": "user", "opt": 119, "bytes": 1385, "synced_at": 1.0},
+                "a873": {"index": 873, "role": "assistant", "opt": 115, "bytes": 16202, "synced_at": 1.0},
+            },
+        )
+        # ChatInfo2.store bumped opt+bytes on a873 after delivery, while visible text is unchanged.
+        _make_fake_chatstore(
+            self.store_path,
+            "c_abc123",
+            "abc123",
+            [(872, "u872", 1, 1385, 121), (873, "a873", 0, 17367, 117)],
+        )
+        with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path), \
+             mock.patch.object(server, "read_conversation") as read_mock:
+            out = acp_sync.SyncMixin._deliver_stored_delta(
+                binding, live_messages=msgs, is_history_gap=False, allow_scroll_reveal=True
+            )
+        read_mock.assert_not_called()
+        self.assertEqual(out, "当前 Gemini 任务没有新的可读消息。")
+        with server.read_journal() as db:
+            stored = server.binding(db, binding)
+        self.assertEqual(stored["synced_uuids"]["a873"]["opt"], 117)
+        self.assertEqual(stored["synced_uuids"]["a873"]["bytes"], 17367)
+
+    def test_deliver_stored_delta_silently_heals_small_2_turn_historical_hole(self):
+        msgs = [{"role": "user", "text": "q10"}, {"role": "assistant", "text": "a10"}]
+        raw_turns = [
+            (i, f"{'u' if i % 2 == 1 else 'a'}{i}", 1 if i % 2 == 1 else 0, 100, 2)
+            for i in range(1, 11)
+        ]
+        # Only 2 holes (indices 5, 6) strictly below max_synced (10).
+        synced = {
+            f"{'u' if i % 2 == 1 else 'a'}{i}": {
+                "index": i, "role": "user" if i % 2 == 1 else "assistant", "opt": 2, "bytes": 100, "synced_at": 1.0
+            }
+            for i in range(1, 11)
+            if i not in (5, 6)
+        }
+        binding = self._seed_conv(messages=msgs, sync_cursor=msgs, synced_uuids=synced)
+        _make_fake_chatstore(self.store_path, "c_abc123", "abc123", raw_turns)
+        with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path):
+            out = acp_sync.SyncMixin._deliver_stored_delta(
+                binding, live_messages=msgs, is_history_gap=False, allow_scroll_reveal=False
+            )
+        self.assertEqual(out, "当前 Gemini 任务没有新的可读消息。")
+        with server.read_journal() as db:
+            stored = server.binding(db, binding)
+        self.assertEqual(len(stored["synced_uuids"]), 10)
+
+    def test_reconcile_t3_is_idempotent_on_rollback_and_caps_zero_asst_prune(self):
+        userdata = Path(self.tmp.name) / "t3_userdata_idempotent"
+        self._make_fake_t3_db(
+            userdata,
+            runs=[
+                ("run1", "thr-3", "gemini-desktop-bridge", "completed", 1),
+                ("run2", "thr-3", "gemini-desktop-bridge", "rolled_back", 2),
+            ],
+            attempts=[("att1", "run1", "completed"), ("att2", "run2", "completed")],
+            messages=[("m1", "thr-3", "assistant", 0)],
+        )
+        stored = {
+            "synced_uuids": {
+                "u0": {"index": 0, "role": "user", "opt": 1, "bytes": 10},
+                "a1": {"index": 1, "role": "assistant", "opt": 2, "bytes": 50},
+                "u2": {"index": 2, "role": "user", "opt": 1, "bytes": 10},
+                "a3": {"index": 3, "role": "assistant", "opt": 2, "bytes": 50},
+            }
+        }
+        first = t3_adapter.reconcile_synced_uuids_with_t3(
+            "gemini-test", stored, userdata=userdata, resolve_thread_fn=lambda b, persist=False: "thr-3"
+        )
+        self.assertEqual(set(first), {"u2", "a3"})
+        # Second call with same rolled_back ordinal must be a no-op (does not chew into u0/a1).
+        second = t3_adapter.reconcile_synced_uuids_with_t3(
+            "gemini-test", stored, userdata=userdata, resolve_thread_fn=lambda b, persist=False: "thr-3"
+        )
+        self.assertEqual(second, [])
+        self.assertIn("a1", stored["synced_uuids"])
+
+        # Zero assistant messages in T3 should only prune tailmost 1 assistant turn, not entire history.
+        userdata_zero = Path(self.tmp.name) / "t3_userdata_zero_cap"
+        self._make_fake_t3_db(userdata_zero, runs=[], attempts=[], messages=[])
+        stored2 = {
+            "synced_uuids": {
+                "a1": {"index": 1, "role": "assistant", "opt": 2, "bytes": 50},
+                "a3": {"index": 3, "role": "assistant", "opt": 2, "bytes": 50},
+                "a5": {"index": 5, "role": "assistant", "opt": 2, "bytes": 50},
+            }
+        }
+        pruned_zero = t3_adapter.reconcile_synced_uuids_with_t3(
+            "gemini-test", stored2, userdata=userdata_zero, resolve_thread_fn=lambda b, persist=False: "thr-4"
+        )
+        self.assertEqual(pruned_zero, ["a5"])
+        self.assertIn("a1", stored2["synced_uuids"])
+        self.assertIn("a3", stored2["synced_uuids"])
+
 
 if __name__ == "__main__":
     unittest.main()
