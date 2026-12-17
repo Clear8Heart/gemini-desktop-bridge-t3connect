@@ -13,6 +13,7 @@ import acp  # noqa: E402
 import acp_sync  # noqa: E402
 import chatstore  # noqa: E402
 import server  # noqa: E402
+import t3_adapter  # noqa: E402
 
 
 def _make_fake_chatstore(db_path: Path, chat_uuid: str, robin_id: str, turns: list[tuple]):
@@ -110,7 +111,9 @@ class ChatStoreSyncTests(unittest.TestCase):
             ],
         )
         with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path):
-            out = acp_sync.SyncMixin._deliver_stored_delta(binding, live_messages=[], is_history_gap=True)
+            out = acp_sync.SyncMixin._deliver_stored_delta(
+                binding, live_messages=[], is_history_gap=True, allow_scroll_reveal=False
+            )
         self.assertIn("2 条新消息尚未同步", out)
         self.assertIn("#3", out)
         with server.read_journal() as db:
@@ -181,7 +184,9 @@ class ChatStoreSyncTests(unittest.TestCase):
         )
         live_msgs = [{"role": "user", "text": "q4"}, {"role": "assistant", "text": "a5 text"}]
         with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path):
-            out = acp_sync.SyncMixin._deliver_stored_delta(binding, live_messages=live_msgs, is_history_gap=True)
+            out = acp_sync.SyncMixin._deliver_stored_delta(
+                binding, live_messages=live_msgs, is_history_gap=True, allow_scroll_reveal=False
+            )
         self.assertIn("a5 text", out)
         self.assertIn("仍有 2 条更早未同步消息", out)
         with server.read_journal() as db:
@@ -199,6 +204,195 @@ class ChatStoreSyncTests(unittest.TestCase):
         with mock.patch.object(chatstore, "discover_chatstore_path", return_value=None):
             out = acp_sync.SyncMixin._deliver_stored_delta(binding)
         self.assertIn("a1 fallback", out)
+
+    def test_phase2_auto_scroll_reveal_recovers_missing_turns(self):
+        msgs = [{"role": "user", "text": "q1"}, {"role": "assistant", "text": "a1"}]
+        binding = self._seed_conv(messages=msgs, sync_cursor=msgs)
+        _make_fake_chatstore(
+            self.store_path,
+            "c_abc123",
+            "abc123",
+            [
+                (0, "u0", 1, 10, 1),
+                (1, "a1", 0, 50, 2),
+                (2, "u2", 1, 12, 1),
+                (3, "a3", 0, 120, 4),
+            ],
+        )
+        recovered_live = {
+            "status": "ready",
+            "messages": [
+                {"role": "user", "text": "q2"},
+                {"role": "assistant", "text": "a3 recovered via scroll"},
+            ],
+        }
+        with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path), \
+             mock.patch.object(server, "read_conversation", return_value=recovered_live) as read_mock:
+            out = acp_sync.SyncMixin._deliver_stored_delta(
+                binding, live_messages=[], is_history_gap=True, allow_scroll_reveal=True
+            )
+        read_mock.assert_called_once()
+        self.assertTrue(read_mock.call_args.kwargs.get("allow_scroll_reveal"))
+        self.assertIn("a3 recovered via scroll", out)
+        with server.read_journal() as db:
+            stored = server.binding(db, binding)
+        self.assertIn("u2", stored.get("synced_uuids", {}))
+        self.assertIn("a3", stored.get("synced_uuids", {}))
+
+    def _make_fake_t3_db(self, userdata: Path, *, runs=(), attempts=(), messages=()):
+        userdata.mkdir(parents=True, exist_ok=True)
+        db_path = userdata / "statev2.sqlite"
+        con = sqlite3.connect(str(db_path))
+        con.execute("""
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider_instance_id TEXT,
+                status TEXT,
+                ordinal INTEGER
+            )
+        """)
+        con.execute("""
+            CREATE TABLE orchestration_v2_projection_run_attempts (
+                attempt_id TEXT PRIMARY KEY,
+                run_id TEXT,
+                status TEXT
+            )
+        """)
+        con.execute("""
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                role TEXT,
+                streaming INTEGER
+            )
+        """)
+        for row in runs:
+            con.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?)", row)
+        for row in attempts:
+            con.execute("INSERT INTO orchestration_v2_projection_run_attempts VALUES (?, ?, ?)", row)
+        for row in messages:
+            con.execute("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?)", row)
+        con.commit()
+        con.close()
+
+    def test_phase3a_reconcile_prunes_rolled_back_completed_run_and_replays(self):
+        msgs = [
+            {"role": "user", "text": "q1"},
+            {"role": "assistant", "text": "a1"},
+            {"role": "user", "text": "q2"},
+            {"role": "assistant", "text": "a3 rolled back reply"},
+        ]
+        binding = self._seed_conv(
+            messages=msgs,
+            sync_cursor=msgs,
+            synced_uuids={
+                "u0": {"index": 0, "role": "user", "opt": 1, "bytes": 10, "synced_at": 1.0},
+                "a1": {"index": 1, "role": "assistant", "opt": 2, "bytes": 50, "synced_at": 1.0},
+                "u2": {"index": 2, "role": "user", "opt": 1, "bytes": 12, "synced_at": 1.0},
+                "a3": {"index": 3, "role": "assistant", "opt": 4, "bytes": 120, "synced_at": 1.0},
+            },
+        )
+        _make_fake_chatstore(
+            self.store_path,
+            "c_abc123",
+            "abc123",
+            [
+                (0, "u0", 1, 10, 1),
+                (1, "a1", 0, 50, 2),
+                (2, "u2", 1, 12, 1),
+                (3, "a3", 0, 120, 4),
+            ],
+        )
+        userdata = Path(self.tmp.name) / "t3_userdata"
+        self._make_fake_t3_db(
+            userdata,
+            runs=[
+                ("run1", "thr-1", "gemini-desktop-bridge", "completed", 1),
+                ("run2", "thr-1", "gemini-desktop-bridge", "rolled_back", 2),
+            ],
+            attempts=[
+                ("att1", "run1", "completed"),
+                ("att2", "run2", "completed"),
+            ],
+            messages=[
+                ("m1", "thr-1", "assistant", 0),
+            ],
+        )
+        with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path), \
+             mock.patch.object(acp, "t3_userdata", return_value=userdata), \
+             mock.patch.object(acp, "resolve_t3_thread_id", return_value="thr-1"):
+            out = acp_sync.SyncMixin._deliver_stored_delta(binding, allow_scroll_reveal=False)
+        self.assertIn("a3 rolled back reply", out)
+
+    def test_phase3a_reconcile_prunes_assistant_uuids_when_t3_has_zero_assistant_messages(self):
+        userdata = Path(self.tmp.name) / "t3_userdata_empty"
+        self._make_fake_t3_db(
+            userdata,
+            runs=[("run1", "thr-2", "gemini-desktop-bridge", "completed", 1)],
+            attempts=[("att1", "run1", "completed")],
+            messages=[],
+        )
+        stored = {
+            "synced_uuids": {
+                "u0": {"index": 0, "role": "user", "opt": 1, "bytes": 10},
+                "a1": {"index": 1, "role": "assistant", "opt": 2, "bytes": 50},
+            }
+        }
+        pruned = t3_adapter.reconcile_synced_uuids_with_t3(
+            "gemini-test", stored, userdata=userdata, resolve_thread_fn=lambda b, persist=False: "thr-2"
+        )
+        self.assertEqual(pruned, ["a1"])
+        self.assertIn("u0", stored["synced_uuids"])
+        self.assertNotIn("a1", stored["synced_uuids"])
+
+    def test_phase3b_flush_completed_history_before_running_emits_prior_turns_only(self):
+        old_msgs = [{"role": "user", "text": "q1"}, {"role": "assistant", "text": "a1"}]
+        all_msgs = [
+            {"role": "user", "text": "q1"},
+            {"role": "assistant", "text": "a1"},
+            {"role": "user", "text": "q2"},
+            {"role": "assistant", "text": "a3 completed prior"},
+            {"role": "user", "text": "q4 running prompt"},
+            {"role": "assistant", "text": "a5 partial streaming"},
+        ]
+        binding = self._seed_conv(
+            messages=all_msgs,
+            sync_cursor=old_msgs,
+            synced_uuids={
+                "u0": {"index": 0, "role": "user", "opt": 1, "bytes": 10, "synced_at": 1.0},
+                "a1": {"index": 1, "role": "assistant", "opt": 2, "bytes": 50, "synced_at": 1.0},
+            },
+        )
+        _make_fake_chatstore(
+            self.store_path,
+            "c_abc123",
+            "abc123",
+            [
+                (0, "u0", 1, 10, 1),
+                (1, "a1", 0, 50, 2),
+                (2, "u2", 1, 12, 1),
+                (3, "a3", 0, 120, 4),
+                (4, "u4", 1, 15, 1),
+                (5, "a5", 0, 30, 1),
+            ],
+        )
+        emitted = []
+        with mock.patch.object(chatstore, "discover_chatstore_path", return_value=self.store_path):
+            flushed = acp_sync.SyncMixin._flush_completed_history_before_running(
+                binding, live_messages=all_msgs, is_history_gap=False, emit=emitted.append
+            )
+        self.assertTrue(flushed)
+        self.assertEqual(len(emitted), 1)
+        self.assertIn("a3 completed prior", emitted[0])
+        self.assertNotIn("a5 partial streaming", emitted[0])
+        with server.read_journal() as db:
+            stored = server.binding(db, binding)
+        synced_map = stored.get("synced_uuids", {})
+        self.assertIn("u2", synced_map)
+        self.assertIn("a3", synced_map)
+        self.assertNotIn("u4", synced_map)
+        self.assertNotIn("a5", synced_map)
 
 
 if __name__ == "__main__":

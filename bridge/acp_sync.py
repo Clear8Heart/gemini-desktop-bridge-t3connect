@@ -608,51 +608,143 @@ class SyncMixin:
         empty_message="当前 Gemini 任务没有新的可读消息。",
         live_messages=None,
         is_history_gap=False,
+        allow_scroll_reveal=True,
+        cancelled=None,
     ):
         if not session:
             return empty_message
-        with _acp().server.journal(wait_seconds=4) as db:
-            stored = _acp().server.binding(db, session)
-            previous = stored.get("sync_cursor", [])
-            messages = stored["messages"]
-            delta = _acp().unsynced_messages(
-                db,
-                session,
-                previous,
-                messages,
-                recovered_tail=stored.pop("sync_tail_recovered", False),
-            )
-            used_gap_tail = False
-            if not delta and is_history_gap and live_messages:
-                delta = SyncMixin._unmatched_visible_tail(messages, live_messages, stored.get("sync_gap_delivered"))
-                used_gap_tail = bool(delta)
+        acp_mod = _acp()
+        t3_adapter_mod = getattr(acp_mod, "t3_adapter", None)
+        t3_userdata_fn = getattr(acp_mod, "t3_userdata", None)
+        t3_userdata_val = (
+            t3_userdata_fn()
+            if callable(t3_userdata_fn)
+            else getattr(acp_mod, "T3_USERDATA", None)
+        )
+        resolve_fn = getattr(acp_mod, "resolve_t3_thread_id", None)
+        resolved_t3_thread = None
+        if t3_adapter_mod is not None and t3_userdata_val is not None and resolve_fn is not None:
+            try:
+                resolved_t3_thread = resolve_fn(session, persist=False)
+            except Exception:  # noqa: BLE001
+                resolved_t3_thread = None
 
-            cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
-            if cs and cs.get("turns"):
-                turns = cs["turns"]
-                if "synced_uuids" not in stored:
-                    stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
-                missing_turns = chatstore.compute_unsynced_turns(stored, turns)
-                if not missing_turns:
-                    stored["sync_cursor"] = messages
-                    _acp().server.save_conversation(db, stored)
-                    return empty_message
-                candidates = delta if delta else (
-                    SyncMixin._unmatched_visible_tail(messages, live_messages, stored.get("sync_gap_delivered"))
-                    if live_messages
-                    else []
+        def _evaluate_once(cur_live_messages, cur_is_gap):
+            with acp_mod.server.journal(wait_seconds=4) as db:
+                stored = acp_mod.server.binding(db, session)
+                previous = stored.get("sync_cursor", [])
+                messages = stored["messages"]
+                delta = acp_mod.unsynced_messages(
+                    db,
+                    session,
+                    previous,
+                    messages,
+                    recovered_tail=stored.pop("sync_tail_recovered", False),
                 )
-                matched_turns, matched_msgs = chatstore.match_tail_messages_for_turns(
-                    missing_turns,
-                    candidates,
-                    is_internal_fn=_acp()._is_internal_tool_message,
+                used_gap_tail = False
+                if not delta and cur_is_gap and cur_live_messages:
+                    delta = SyncMixin._unmatched_visible_tail(
+                        messages, cur_live_messages, stored.get("sync_gap_delivered")
+                    )
+                    used_gap_tail = bool(delta)
+
+                cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
+                if cs and cs.get("turns"):
+                    turns = cs["turns"]
+                    dirty = False
+                    if "synced_uuids" not in stored:
+                        stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
+                        dirty = True
+                    pruned = []
+                    if t3_adapter_mod is not None and t3_userdata_val is not None and resolved_t3_thread:
+                        pruned = t3_adapter_mod.reconcile_synced_uuids_with_t3(
+                            session,
+                            stored,
+                            userdata=t3_userdata_val,
+                            thread_id=resolved_t3_thread,
+                        )
+                        if pruned:
+                            dirty = True
+                    missing_turns = chatstore.compute_unsynced_turns(stored, turns)
+                    if not missing_turns:
+                        stored["sync_cursor"] = messages
+                        acp_mod.server.save_conversation(db, stored)
+                        return ("done", empty_message, 0, 0)
+                    if dirty:
+                        acp_mod.server.save_conversation(db, stored)
+                    candidates = delta if delta else (
+                        SyncMixin._unmatched_visible_tail(
+                            messages, cur_live_messages, stored.get("sync_gap_delivered")
+                        )
+                        if cur_live_messages
+                        else []
+                    )
+                    if not candidates and pruned and messages:
+                        candidates = list(messages)
+                    matched_turns, matched_msgs = chatstore.match_tail_messages_for_turns(
+                        missing_turns,
+                        candidates,
+                        is_internal_fn=acp_mod._is_internal_tool_message,
+                    )
+                    return (
+                        "chatstore",
+                        (missing_turns, matched_turns, matched_msgs, used_gap_tail),
+                        len(missing_turns),
+                        len(matched_turns),
+                    )
+                return ("legacy", (delta, used_gap_tail), len(delta), len(delta))
+
+        mode, payload, missing_count, matched_count = _evaluate_once(live_messages, is_history_gap)
+        if mode == "done":
+            return payload
+
+        if (
+            mode == "chatstore"
+            and missing_count > matched_count
+            and allow_scroll_reveal
+            and not (cancelled and cancelled.is_set())
+        ):
+            deep_live = None
+            try:
+                deep_live = acp_mod.server.read_conversation(
+                    session,
+                    follow_sidebar=True,
+                    select_bound=True,
+                    budget=40,
+                    wait_seconds=4,
+                    allow_scroll_reveal=True,
                 )
+            except TypeError:
+                try:
+                    deep_live = acp_mod.server.read_conversation(
+                        session,
+                        follow_sidebar=True,
+                        select_bound=True,
+                        budget=40,
+                        wait_seconds=4,
+                    )
+                except Exception:  # noqa: BLE001
+                    deep_live = None
+            except Exception:  # noqa: BLE001
+                deep_live = None
+            if isinstance(deep_live, dict):
+                deep_status, deep_msgs, deep_gap = SyncMixin._effective_live_state(deep_live, live_messages or [])
+                if deep_status in {"ready", "running", "task_failed"}:
+                    mode, payload, missing_count, matched_count = _evaluate_once(deep_msgs, deep_gap)
+                    if mode == "done":
+                        return payload
+
+        with acp_mod.server.journal(wait_seconds=4) as db:
+            stored = acp_mod.server.binding(db, session)
+            messages = stored["messages"]
+            if mode == "chatstore":
+                missing_turns, matched_turns, matched_msgs, used_gap_tail = payload
                 if not matched_msgs:
-                    _acp().server.save_conversation(db, stored)
+                    acp_mod.server.save_conversation(db, stored)
                     max_idx = missing_turns[-1]["index"]
                     gap_msg = (
                         f"检测到 Gemini App 中有 {len(missing_turns)} 条新消息尚未同步（最新索引 #{max_idx}），"
-                        "但当前窗口视口未读取到对应正文（未推进同步水位）。请确认 Gemini 窗口停留在对话底部且未锁屏后重试 `/sync`。"
+                        "自动滚屏读取后仍未提取到对应正文（未推进同步水位）。请确认 Gemini 窗口停留在对话底部且未锁屏后重试 `/sync`。"
                     )
                     if emit:
                         emit(gap_msg)
@@ -660,7 +752,7 @@ class SyncMixin:
                     return gap_msg
                 reply = "\n\n".join(
                     f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                    + _acp().server.best_message_text(m)
+                    + acp_mod.server.best_message_text(m)
                     for m in matched_msgs
                 )
                 remaining = len(missing_turns) - len(matched_turns)
@@ -677,18 +769,19 @@ class SyncMixin:
                 if used_gap_tail:
                     delivered = list(stored.get("sync_gap_delivered") or [])
                     for m in matched_msgs:
-                        key = list(_acp().server.message_identity(m))
+                        key = list(acp_mod.server.message_identity(m))
                         if key not in delivered:
                             delivered.append(key)
                     stored["sync_gap_delivered"] = delivered[-20:]
-                _acp().server.save_conversation(db, stored)
+                acp_mod.server.save_conversation(db, stored)
                 return "" if emit else reply
 
+            delta, used_gap_tail = payload
             if not delta:
                 return empty_message
             reply = "\n\n".join(
                 f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
-                + _acp().server.best_message_text(m)
+                + acp_mod.server.best_message_text(m)
                 for m in delta
             )
             if emit and reply:
@@ -696,13 +789,84 @@ class SyncMixin:
             if used_gap_tail:
                 delivered = list(stored.get("sync_gap_delivered") or [])
                 for m in delta:
-                    key = list(_acp().server.message_identity(m))
+                    key = list(acp_mod.server.message_identity(m))
                     if key not in delivered:
                         delivered.append(key)
                 stored["sync_gap_delivered"] = delivered[-20:]
             stored["sync_cursor"] = messages
-            _acp().server.save_conversation(db, stored)
+            acp_mod.server.save_conversation(db, stored)
         return "" if emit else reply
+
+    @staticmethod
+    def _flush_completed_history_before_running(
+        session,
+        *,
+        live_messages=None,
+        is_history_gap=False,
+        emit=None,
+    ):
+        """Emit any completed historical turns missed before the currently running Gemini turn."""
+        if not session or emit is None:
+            return False
+        acp_mod = _acp()
+        with acp_mod.server.journal(wait_seconds=4) as db:
+            stored = acp_mod.server.binding(db, session)
+            cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
+            if not cs or not cs.get("turns"):
+                return False
+            turns = cs["turns"]
+            if "synced_uuids" not in stored:
+                stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
+            missing_turns = chatstore.compute_unsynced_turns(stored, turns)
+            if len(missing_turns) < 2:
+                return False
+            # Exclude the actively running tail turn (or active [user, assistant] pair).
+            if (
+                len(missing_turns) >= 2
+                and missing_turns[-1].get("role") == "assistant"
+                and missing_turns[-2].get("role") == "user"
+            ):
+                completed_missing = missing_turns[:-2]
+            else:
+                completed_missing = missing_turns[:-1]
+            if not completed_missing:
+                return False
+            messages = stored["messages"]
+            candidates = acp_mod.unsynced_messages(
+                db,
+                session,
+                stored.get("sync_cursor", []),
+                messages,
+                recovered_tail=False,
+            )
+            if not candidates and live_messages:
+                candidates = SyncMixin._unmatched_visible_tail(
+                    messages, live_messages, stored.get("sync_gap_delivered")
+                )
+            if not candidates:
+                return False
+            # Trim active trailing message(s) from candidates if they correspond to the running turn
+            active_tail = missing_turns[len(completed_missing) :]
+            trimmed = list(candidates)
+            for active_turn in reversed(active_tail):
+                if trimmed and trimmed[-1].get("role") == active_turn.get("role"):
+                    trimmed.pop()
+            matched_turns, matched_msgs = chatstore.match_tail_messages_for_turns(
+                completed_missing,
+                trimmed,
+                is_internal_fn=acp_mod._is_internal_tool_message,
+            )
+            if not matched_msgs:
+                return False
+            reply = "\n\n".join(
+                f"**{'Gemini' if m['role'] == 'assistant' else '你在 Gemini 中发送'}**\n\n"
+                + acp_mod.server.best_message_text(m)
+                for m in matched_msgs
+            )
+            emit(reply)
+            chatstore.record_synced_turns(stored, matched_turns)
+            acp_mod.server.save_conversation(db, stored)
+            return True
 
     def _recover_failed_live_turn(
         self,
@@ -1716,6 +1880,12 @@ class SyncMixin:
                 next_cmd="已自动重试 2 次仍无法读取 Gemini 实时窗口。请确认 Mac 未锁屏且 Gemini 窗口可用后重试 `/sync`。",
             )
         if live_status == "running":
+            self._flush_completed_history_before_running(
+                session,
+                live_messages=live_messages,
+                is_history_gap=is_history_gap,
+                emit=emit,
+            )
             if latest and latest["status"] in _acp().TRACKING_STATES:
                 return self.sync_task(session, latest["task_id"], cancelled, emit=emit, acp_session=acp_session)
             return self._track_live_running_conversation(
@@ -1766,6 +1936,7 @@ class SyncMixin:
                     empty_message=None,
                     live_messages=live_messages,
                     is_history_gap=is_history_gap,
+                    cancelled=cancelled,
                 )
                 if delivered_delta is not None:
                     return delivered_delta
@@ -1785,6 +1956,7 @@ class SyncMixin:
             empty_message=empty_msg,
             live_messages=live_messages,
             is_history_gap=is_history_gap,
+            cancelled=cancelled,
         )
 
     def sync_retry(self, session, cancelled, *, pending=None, emit=None, acp_session=None):

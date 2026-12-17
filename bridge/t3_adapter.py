@@ -357,6 +357,65 @@ def detect_t3_divergence(binding, stored, *, userdata=None, resolve_thread_fn=No
     return False, ""
 
 
+def reconcile_synced_uuids_with_t3(binding, stored, *, userdata=None, resolve_thread_fn=None, thread_id=None):
+    """Prune synced_uuids entries that T3 Code rolled back or never persisted as assistant messages."""
+    synced = stored.get("synced_uuids") if isinstance(stored, dict) else None
+    if not binding or not isinstance(synced, dict) or not synced or userdata is None:
+        return []
+    database = Path(userdata) / "statev2.sqlite"
+    if not database.is_file():
+        return []
+    thread = thread_id or (resolve_thread_fn(binding, persist=False) if resolve_thread_fn is not None else None)
+    if not thread:
+        return []
+    pruned = []
+    try:
+        with contextlib.closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", timeout=0.25, uri=True)) as db:
+            comp_row = db.execute(
+                "SELECT MAX(CASE WHEN status='completed' THEN ordinal ELSE 0 END) "
+                "FROM orchestration_v2_projection_runs "
+                "WHERE thread_id=? AND provider_instance_id='gemini-desktop-bridge'",
+                (thread,),
+            ).fetchone()
+            max_completed_ord = int((comp_row[0] if comp_row else 0) or 0)
+            rb_row = db.execute(
+                "SELECT COUNT(DISTINCT r.run_id) "
+                "FROM orchestration_v2_projection_runs r "
+                "JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id "
+                "WHERE r.thread_id=? AND r.provider_instance_id='gemini-desktop-bridge' "
+                "AND r.status='rolled_back' AND a.status='completed' AND r.ordinal > ?",
+                (thread, max_completed_ord),
+            ).fetchone()
+            rolled_completed = int((rb_row[0] if rb_row else 0) or 0)
+            if rolled_completed > 0:
+                ordered = sorted(
+                    synced.items(),
+                    key=lambda kv: int((kv[1] or {}).get("index", -1)) if isinstance(kv[1], dict) else -1,
+                    reverse=True,
+                )
+                for uid, _meta in ordered[: rolled_completed * 2]:
+                    synced.pop(uid, None)
+                    pruned.append(uid)
+                return pruned
+            asst_row = db.execute(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_messages "
+                "WHERE thread_id=? AND role='assistant' AND streaming=0",
+                (thread,),
+            ).fetchone()
+            t3_asst_count = int((asst_row[0] if asst_row else 0) or 0)
+            if t3_asst_count == 0:
+                to_drop = [
+                    uid for uid, meta in synced.items()
+                    if isinstance(meta, dict) and meta.get("role") == "assistant"
+                ]
+                for uid in to_drop:
+                    synced.pop(uid, None)
+                    pruned.append(uid)
+    except (OSError, sqlite3.Error):
+        pass
+    return pruned
+
+
 def handoff_diffs(matches, threads, *, remote=False, userdata=None, max_bytes=HANDOFF_DIFF_BYTES):
     if remote or userdata is None:
         return {}
