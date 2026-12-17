@@ -103,24 +103,24 @@ class RouteProfile:
 DEFAULT_ROLE_ROUTES: dict[str, RouteProfile] = {
     "planner": RouteProfile(
         role="planner",
-        provider="gemini",
-        model="gemini-3.1-pro",
-        reasoning_effort="high",
+        provider="gemini-desktop-bridge",
+        model="gemini-8b0ee5cabd04d5ba",
+        reasoning_effort="medium",
         permission_mode="read-only",
         mode="read_only",
     ),
     "coder": RouteProfile(
         role="coder",
-        provider="codex",
-        model="gpt-5.4",
-        reasoning_effort="high",
+        provider="gemini-desktop-bridge",
+        model="gemini-8b0ee5cabd04d5ba",
+        reasoning_effort="medium",
         permission_mode="workspace-write",
         mode="write_isolated",
     ),
     "reviewer": RouteProfile(
         role="reviewer",
-        provider="codex",
-        model="gpt-5.4",
+        provider="magpie-codex",
+        model="vps/codex/gpt-6.3-astra",
         reasoning_effort="high",
         permission_mode="read-only",
         mode="read_only",
@@ -135,13 +135,24 @@ DEFAULT_ROLE_ROUTES: dict[str, RouteProfile] = {
     ),
     "qa": RouteProfile(
         role="qa",
-        provider="gemini",
-        model="gemini-3.1-pro",
+        provider="gemini-desktop-bridge",
+        model="gemini-8b0ee5cabd04d5ba",
         reasoning_effort="medium",
         permission_mode="read-only",
         mode="read_only",
     ),
 }
+
+
+def _provider_family(provider: str) -> str:
+    p = str(provider or "").strip().lower()
+    if "codex" in p or "openai" in p:
+        return "codex"
+    if "gemini" in p:
+        return "gemini"
+    if "claude" in p or "anthropic" in p:
+        return "claude"
+    return p
 
 
 def resolve_route(
@@ -178,16 +189,17 @@ def resolve_route(
             if "claude" in env_review.lower():
                 provider = "claude"
             elif "gemini" in env_review.lower():
-                provider = "gemini"
+                provider = "gemini-desktop-bridge"
             else:
-                provider = "codex"
-        # Ensure independent Checker uses a different provider than Maker when possible
-        if maker_provider and provider.lower() == maker_provider.strip().lower() and not env_review:
-            if maker_provider.strip().lower() == "codex":
+                provider = "magpie-codex"
+        # Ensure independent Checker uses a different provider family than Maker when possible
+        maker_fam = _provider_family(maker_provider)
+        if maker_fam and _provider_family(provider) == maker_fam and not env_review:
+            if maker_fam == "codex":
                 provider, model = "claude", "claude-opus-4-6"
             else:
-                provider, model = "codex", "gpt-5.4"
-        if maker_model and model == maker_model and provider == maker_provider and not env_review:
+                provider, model = "magpie-codex", "vps/codex/gpt-6.3-astra"
+        if maker_model and model == maker_model and _provider_family(provider) == maker_fam and not env_review:
             provider, model = "claude", "claude-opus-4-6"
 
     if norm_role == "coder" and not override_model:

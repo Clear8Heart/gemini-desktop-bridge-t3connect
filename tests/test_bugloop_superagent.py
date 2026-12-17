@@ -399,12 +399,32 @@ class BugloopSuperAgentTests(unittest.TestCase):
             )
             res = orch.run([node], require_checker=True)
             self.assertEqual(res.status, "completed")
-            self.assertEqual(seen_providers.get("coder"), "codex")
+            self.assertEqual(seen_providers.get("coder"), "gemini-desktop-bridge")
+            self.assertEqual(seen_providers.get("reviewer"), "magpie-codex")
             self.assertNotEqual(
                 seen_providers.get("reviewer"),
                 seen_providers.get("coder"),
                 "Independent checker must not use the same provider as the coder",
             )
+
+            # Also verify when coder explicitly uses codex, checker switches away from codex
+            seen_providers.clear()
+            codex_node = TaskNode(
+                spec=TaskSpec(
+                    task_id="t-coder-codex",
+                    title="Implement feature with codex",
+                    objective="Do work",
+                    caller_thread_id="thread-parent",
+                    mode="read_only",
+                    role="coder",
+                    provider="codex",
+                    model="vps/codex/gpt-6.3-astra",
+                )
+            )
+            res2 = orch.run([codex_node], require_checker=True)
+            self.assertEqual(res2.status, "completed")
+            self.assertEqual(seen_providers.get("coder"), "codex")
+            self.assertEqual(seen_providers.get("reviewer"), "claude")
 
     def test_bug8_verify_flag_double_quotes_survive_reparse(self):
         with tempfile.TemporaryDirectory() as tmp:

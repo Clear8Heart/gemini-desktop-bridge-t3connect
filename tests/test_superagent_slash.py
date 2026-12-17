@@ -148,6 +148,58 @@ class SuperAgentSlashTests(unittest.TestCase):
                 "/sync status",
             )
 
+    def test_default_hydrogen_worker_and_optional_astra_high_checker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            discover = self._make_fake_discover(Path(tmp))
+
+            # 1. Without --model or --checker: defaults to Gemini 4 Hydrogen, no checker gate
+            out_default = superagent_slash.compose_slash_message(
+                "/superagent 批量扫描仓库文档",
+                discover_fn=discover,
+                caller_thread_id="thread-def",
+            )
+            self.assertIn('"providerInstanceId": "gemini-desktop-bridge"', out_default)
+            self.assertIn('"model": "gemini-8b0ee5cabd04d5ba"', out_default)
+            self.assertIn("Gemini 4 Hydrogen", out_default)
+            self.assertNotIn("Independent Checker Gate: ENABLED", out_default)
+            self.assertNotIn("gpt-6.3-astra", out_default)
+
+            # 2. With --checker: enables GPT-6.3 Astra High independent reviewer
+            out_chk = superagent_slash.compose_slash_message(
+                "/superagent --checker 修复并发竞态",
+                discover_fn=discover,
+                caller_thread_id="thread-chk",
+            )
+            self.assertIn('"model": "gemini-8b0ee5cabd04d5ba"', out_chk)
+            self.assertIn("Independent Checker Gate: ENABLED", out_chk)
+            self.assertIn('"providerInstanceId": "magpie-codex"', out_chk)
+            self.assertIn('"model": "vps/codex/gpt-6.3-astra"', out_chk)
+            self.assertIn('"reasoningEffort": "high"', out_chk)
+
+            # 3. With explicit --model: overrides default worker model cleanly
+            out_override = superagent_slash.compose_slash_message(
+                "/superagent --model gemini-4bb5948c97f86429 复杂重构",
+                discover_fn=discover,
+                caller_thread_id="thread-ovr",
+            )
+            self.assertIn("Worker Target Model Override: `gemini-4bb5948c97f86429`", out_override)
+            self.assertNotIn("Default Worker Target:", out_override)
+
+            # 4. Pipeline `-> --checker` also carries Astra High reviewer metadata
+            out_pipe = superagent_slash.compose_slash_message(
+                "/superagent /find-bugs -> --checker 审计状态机",
+                discover_fn=discover,
+                caller_thread_id="thread-pipe-chk",
+            )
+            self.assertIn('"model": "vps/codex/gpt-6.3-astra"', out_pipe)
+            self.assertIn('"reasoningEffort": "high"', out_pipe)
+            self.assertIn("Wave 2: Independent Read-Only Checker (`magpie-codex` / `vps/codex/gpt-6.3-astra` · `high`)", out_pipe)
+
+            # 5. Help text documents both Hydrogen default and Astra High checker
+            help_txt = superagent_slash.handle_superagent_control("help", "", db_path=Path(tmp) / "sa.db")
+            self.assertIn("Gemini 4 Hydrogen", help_txt)
+            self.assertIn("GPT-6.3 Astra (high)", help_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

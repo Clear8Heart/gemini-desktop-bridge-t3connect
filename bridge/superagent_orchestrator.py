@@ -328,7 +328,12 @@ class T3McpDispatcher:
         if spec.model:
             target["model"] = spec.model
         if spec.provider:
-            target["driverKind"] = spec.provider
+            if spec.provider in {"codex", "gemini", "claude", "claudeAgent"}:
+                target["driverKind"] = spec.provider
+            else:
+                target["providerInstanceId"] = spec.provider
+        if spec.reasoning_effort and ("codex" in spec.provider.lower() or "astra" in spec.model.lower()):
+            target["options"] = {"reasoningEffort": spec.reasoning_effort}
         if target:
             tool_args["target"] = target
 

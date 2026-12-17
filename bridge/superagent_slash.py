@@ -26,6 +26,7 @@ deterministic composition pass (`compose_slash_message`) supporting:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -45,11 +46,37 @@ from superagent_orchestrator import OrchestrationLedger
 from superagent_worktree import PathClaimStore
 
 
+DEFAULT_WORKER_PROVIDER = "gemini-desktop-bridge"
+DEFAULT_WORKER_MODEL = "gemini-8b0ee5cabd04d5ba"  # Gemini 4 Hydrogen
+DEFAULT_WORKER_LABEL = "Gemini 4 Hydrogen"
+
+DEFAULT_CHECKER_PROVIDER = "magpie-codex"
+DEFAULT_CHECKER_MODEL = "vps/codex/gpt-6.3-astra"  # GPT-6.3 Astra
+DEFAULT_CHECKER_REASONING_EFFORT = "high"
+DEFAULT_CHECKER_LABEL = "GPT-6.3 Astra (high)"
+
+
+def _default_worker_target() -> tuple[str, str]:
+    provider = os.environ.get("SUPERAGENT_DEFAULT_PROVIDER", "").strip() or DEFAULT_WORKER_PROVIDER
+    model = os.environ.get("SUPERAGENT_DEFAULT_MODEL", "").strip() or DEFAULT_WORKER_MODEL
+    return provider, model
+
+
+def _default_checker_target() -> tuple[str, str, str]:
+    provider = os.environ.get("SUPERAGENT_CHECKER_PROVIDER", "").strip() or DEFAULT_CHECKER_PROVIDER
+    model = os.environ.get("SUPERAGENT_CHECKER_MODEL", "").strip() or DEFAULT_CHECKER_MODEL
+    effort = (
+        os.environ.get("SUPERAGENT_CHECKER_REASONING_EFFORT", "").strip()
+        or DEFAULT_CHECKER_REASONING_EFFORT
+    )
+    return provider, model, effort
+
+
 SUPERAGENT_COMMAND = {
     "name": "superagent",
-    "description": "多 Agent 并发编排（支持 +goal / +handoff / +<skill> / -> 流水线复合，或 status|list|claims|gc|trace）",
+    "description": "多 Agent 并发编排（默认 Hydrogen，可选 --checker 启用 Astra High 复核；支持 +goal / +handoff / +<skill> / -> 流水线）",
     "input": {
-        "hint": "[+goal --verify \"...\"] [+skill | /skill -> /skill] [--mode ...] [--checker] <目标> | gc [--apply] [--hours 24] | trace <id> | status <run_id> | list | claims"
+        "hint": "[+goal --verify \"...\"] [+skill | /skill -> /skill] [--mode ...] [--model M] [--checker] <目标> | gc [--apply] [--hours 24] | trace <id> | status <run_id> | list | claims"
     },
 }
 
@@ -99,9 +126,12 @@ def handle_superagent_control(
     db = Path(db_path)
     sup = Path(support_dir)
     if cmd == "help":
+        w_prov, w_model = _default_worker_target()
+        c_prov, c_model, c_effort = _default_checker_target()
         return (
             "### `/superagent` 用法与复合语法\n\n"
-            "- **并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--checker] <任务目标>`\n"
+            "- **并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--model M] [--checker] <任务目标>`\n"
+            f"- **默认模型策略**：Worker 默认 `{DEFAULT_WORKER_LABEL}`（`{w_prov}` / `{w_model}`，可用 `--model M` 覆盖）；加 `--checker` 时可选启用独立复核审查，默认 `{DEFAULT_CHECKER_LABEL}`（`{c_prov}` / `{c_model}` · `reasoningEffort={c_effort}`）\n"
             "- **复合 Skill**：`/superagent +find-bugs +apple-design <目标>`（也支持 `/find-bugs +apple-design <目标>` 多 Skill 串联）\n"
             "- **复合 `/goal`（跨轮硬验收）**：`/superagent +goal --verify \"<cmd>\" +find-bugs <目标>` 或 `/goal --verify \"<cmd>\" /superagent <目标>`\n"
             "- **复合 `/handoff`（干净会话转交）**：`/superagent +handoff [deemac|win-mac|lamac] +find-bugs <目标>` 或 `/handoff [node] /superagent <目标>`\n"
@@ -448,11 +478,33 @@ def _render_superagent_envelope(
         f"- Dispatch Tool: Prefer `t3_delegate_batch` (maxConcurrency={conc}, pinned `callerThreadId`) for parallel fan-out so all child subagents attach flatly to the parent thread.",
         f"- Isolation Mode: `{mode}` (`read_only` -> shared checkout; `write_isolated` -> disjoint `file_scope` + `WorktreePool` / `isolation:'worktree'` + serial `MergeQueue` with `git merge-tree` conflict radar & anti-cheat diff guard).",
     ]
+    default_w_prov, default_w_model = _default_worker_target()
+    chk_prov, chk_model, chk_effort = _default_checker_target()
     if model:
-        lines.append(f"- Worker Target Model Override: `{model}`")
-    if checker:
         lines.append(
-            "- Independent Checker Gate: ENABLED — after all worker waves complete/merge, spawn a fresh read-only `review` subagent (heterogeneous model) to audit the final diff & evidence before reporting completion."
+            f"- Worker Target Model Override: `{model}` (explicit `--model` override; pass in `target` for every child worker)"
+        )
+    else:
+        default_w_target_json = json.dumps(
+            {"providerInstanceId": default_w_prov, "model": default_w_model},
+            ensure_ascii=False,
+        )
+        lines.append(
+            f"- Default Worker Target: `target={default_w_target_json}` "
+            f"({DEFAULT_WORKER_LABEL}; pass in `target` for child workers unless overridden by `--model`)."
+        )
+    if checker:
+        chk_target_json = json.dumps(
+            {
+                "providerInstanceId": chk_prov,
+                "model": chk_model,
+                "options": {"reasoningEffort": chk_effort},
+            },
+            ensure_ascii=False,
+        )
+        lines.append(
+            f"- Independent Checker Gate: ENABLED — after all worker waves complete/merge, spawn a fresh read-only `review` subagent "
+            f"with `target={chk_target_json}` ({DEFAULT_CHECKER_LABEL}) to audit the final diff & evidence before reporting completion."
         )
     if skills:
         lines.append("- Attached Skills (load & pass relevant SKILL.md paths to corresponding workers):")
@@ -465,7 +517,7 @@ def _render_superagent_envelope(
             if st["skills"]:
                 parts.append("Skills: " + ", ".join(f"`/{s}`" for s in st["skills"]))
             if st["checker"]:
-                parts.append("Independent Read-Only Checker")
+                parts.append(f"Independent Read-Only Checker (`{chk_prov}` / `{chk_model}` · `{chk_effort}`)")
             if st["note"]:
                 parts.append(st["note"])
             lines.append(f"  - Wave {st['index']}: {' | '.join(parts) or 'Execute'}")
