@@ -20,6 +20,88 @@ import server
 
 WATCH_LABEL = "local.gemini-desktop-bridge.watch"
 AUTO_SYNC_LOG_MAX_BYTES = 2 * 1024 * 1024
+WATCH_LEASE_TTL_SECONDS = 90.0
+
+
+def _watch_state_db_path() -> Path:
+    return server.SUPPORT / "watch-state.sqlite3"
+
+
+@contextlib.contextmanager
+def _watch_state_db():
+    path = _watch_state_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(str(path), timeout=5.0)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS watch_leases ("
+            "  binding_id TEXT PRIMARY KEY,"
+            "  owner TEXT NOT NULL,"
+            "  expires_at REAL NOT NULL,"
+            "  cooldown_until REAL NOT NULL DEFAULT 0.0,"
+            "  updated_at REAL NOT NULL"
+            ")"
+        )
+        yield db
+        db.commit()
+
+
+def acquire_watch_lease(binding_id: str, owner: str, *, ttl: float = WATCH_LEASE_TTL_SECONDS, now: float | None = None) -> bool:
+    """Acquire or renew an exclusive watch/reconcile lease for binding_id with TTL and cooldown check."""
+    ts = time.time() if now is None else float(now)
+    expires = ts + max(1.0, float(ttl))
+    try:
+        with _watch_state_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT owner, expires_at, cooldown_until FROM watch_leases WHERE binding_id=?",
+                (binding_id,),
+            ).fetchone()
+            if row is not None:
+                cur_owner, cur_exp, cur_cool = row[0], float(row[1] or 0.0), float(row[2] or 0.0)
+                if cur_cool > ts:
+                    return False
+                if cur_owner != owner and cur_exp > ts:
+                    return False
+            db.execute(
+                "INSERT INTO watch_leases(binding_id, owner, expires_at, cooldown_until, updated_at) "
+                "VALUES (?, ?, ?, 0.0, ?) "
+                "ON CONFLICT(binding_id) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at, updated_at=excluded.updated_at",
+                (binding_id, owner, expires, ts),
+            )
+            return True
+    except sqlite3.Error:
+        return True
+
+
+def release_watch_lease(binding_id: str, owner: str, *, cooldown_seconds: float = 0.0, now: float | None = None) -> None:
+    """Release watch lease and optionally persist a cooldown_until timestamp across restarts."""
+    ts = time.time() if now is None else float(now)
+    cool_until = ts + max(0.0, float(cooldown_seconds)) if cooldown_seconds > 0 else 0.0
+    try:
+        with _watch_state_db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO watch_leases(binding_id, owner, expires_at, cooldown_until, updated_at) "
+                "VALUES (?, ?, 0.0, ?, ?) "
+                "ON CONFLICT(binding_id) DO UPDATE SET "
+                "  expires_at=CASE WHEN owner=? THEN 0.0 ELSE expires_at END, "
+                "  cooldown_until=MAX(cooldown_until, excluded.cooldown_until), "
+                "  updated_at=excluded.updated_at",
+                (binding_id, owner, cool_until, ts, owner),
+            )
+    except sqlite3.Error:
+        pass
+
+
+def watch_cooldown_until(binding_id: str) -> float:
+    try:
+        with _watch_state_db() as db:
+            row = db.execute("SELECT cooldown_until FROM watch_leases WHERE binding_id=?", (binding_id,)).fetchone()
+            return float(row[0] or 0.0) if row is not None else 0.0
+    except sqlite3.Error:
+        return 0.0
 
 
 def watch_daemon_plist():
@@ -460,13 +542,17 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
     task_attempts = reconcile_state.setdefault("task_attempts", {})
     dispatched_this_tick = 0
     for _, binding, conv in recent_bindings:
-        if now < cooldowns.get(binding, 0.0):
+        if now < max(cooldowns.get(binding, 0.0), watch_cooldown_until(binding)):
+            continue
+        if not acquire_watch_lease(binding, "reconcile_bound", now=now):
             continue
         try:
             st = acp_mod.t3_status(binding)
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
+            release_watch_lease(binding, "reconcile_bound", now=now)
             continue
         if st.get("running"):
+            release_watch_lease(binding, "reconcile_bound", now=now)
             continue
         thread = st.get("thread_id") or acp_mod.resolve_t3_thread_id(binding, persist=False) or (acp_mod.THREAD_PREFIX + binding)
         latest = latest_tasks.get(binding)
@@ -507,8 +593,10 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
                     )
                 except (OSError, subprocess.SubprocessError) as err:
                     acp_mod.log_auto_sync(f"periodic_reconcile send failed for {binding}: {err}")
+                release_watch_lease(binding, "reconcile_bound", cooldown_seconds=120.0, now=now)
                 continue
         cid = conv.get("conversation_id")
+        cool_s = 0.0
         if isinstance(cid, str) and cid:
             snap = server.daemon_watch_snapshot(cid, since_version=0, long_poll_ms=0)
             payload = snap.get("payload") if isinstance(snap, dict) else None
@@ -518,11 +606,13 @@ def reconcile_bound_sessions(reconcile_state, now, *, acp_mod, limit=12, max_age
                     delta = acp_mod.unsynced_messages(db, binding, conv.get("sync_cursor", []), visible) if db is not None else []
                 if delta:
                     cooldowns[binding] = now + 60.0
+                    cool_s = 60.0
                     try:
                         outcome = acp_mod.watch_once(binding)
                         acp_mod.log_auto_sync(f"periodic_reconcile synced WatchHub delta for {binding} ({outcome})")
                     except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as err:
                         acp_mod.log_auto_sync(f"periodic_reconcile watch_once failed for {binding}: {err}")
+        release_watch_lease(binding, "reconcile_bound", cooldown_seconds=cool_s, now=now)
 
 
 def run_watch_daemon(*, acp_mod):

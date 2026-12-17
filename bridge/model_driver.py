@@ -410,49 +410,6 @@ class MacOSAXDriver:
                 shutil.rmtree(folder, ignore_errors=True)
 
 
-class OfficialCLIDriver:
-    """Placeholder drop-in backend for a future official Gemini CLI / Direct API driver.
-
-    Implement `ping`, `invoke`, and `invoke_daemon` to replace MacOSAXDriver without
-    touching M1 (pool), M2 (/goal), M3 (journal/delivery), or M4 (host context).
-    """
-
-    name = "official_cli"
-    runtime_kind = "cli_headless"
-
-    def socket_path(self) -> Path:
-        return Path("/nonexistent/gemini-official-cli.sock")
-
-    def ping(self, timeout: float = 1.5) -> dict[str, Any] | None:
-        return {"status": "unconfigured", "driver": self.name, "detail": "OfficialCLIDriver not enabled yet."}
-
-    def watch_register(self, conv_id: str, **kwargs: Any) -> dict[str, Any] | None:
-        return None
-
-    def watch_unregister(self, conv_id: str) -> dict[str, Any] | None:
-        return None
-
-    def watch_snapshot(self, conv_id: str, **kwargs: Any) -> dict[str, Any] | None:
-        return None
-
-    def open_watch_stream(self, conv_id: str, **kwargs: Any) -> Any:
-        raise NotImplementedError("OfficialCLIDriver streams directly from subprocess stdout.")
-
-    def invoke_daemon(self, action: str, budget: float, **kwargs: Any) -> dict[str, Any] | None:
-        return None
-
-    def invoke(self, action: str, budget: float, **kwargs: Any) -> dict[str, Any]:
-        return {
-            "status": "driver_not_implemented",
-            "driver": self.name,
-            "detail": f"Action '{action}' is not yet implemented for {self.name}.",
-            "may_have_submitted": False,
-        }
-
-    def run_helper(self, folder: Path, helper: Path) -> None:
-        raise NotImplementedError("OfficialCLIDriver does not use macOS AX helper.")
-
-
 _DRIVERS: dict[str, ModelDriver] = {}
 _DEFAULT_DRIVER_NAME = "macos_ax"
 
@@ -470,11 +427,9 @@ def get_driver(name: str | None = None) -> ModelDriver:
     """Return the active ModelDriver (overridable via GEMINI_BRIDGE_DRIVER env var)."""
     chosen = (name or os.environ.get("GEMINI_BRIDGE_DRIVER") or _DEFAULT_DRIVER_NAME).strip()
     if chosen not in _DRIVERS:
-        if chosen == "official_cli":
-            return register_driver(OfficialCLIDriver())
         raise KeyError(f"Unknown ModelDriver '{chosen}' (registered: {sorted(_DRIVERS)})")
     return _DRIVERS[chosen]
 
 
 def list_drivers() -> list[str]:
-    return sorted(set(_DRIVERS) | {"official_cli"})
+    return sorted(_DRIVERS)

@@ -21,7 +21,6 @@ import time
 import bridge_gate
 import daemon_client
 import journal_store
-import media_store
 import model_driver
 import state_machine
 from state_machine import (
@@ -559,25 +558,25 @@ def set_default_shared_folder(path):
     return journal_store.set_default_shared_folder(SUPPORT, path)
 
 
-GEMINI_CACHE = media_store.GEMINI_CACHE
-GEMINI_MEDIA_URLS = media_store.GEMINI_MEDIA_URLS
-MAX_MEDIA_ITEMS = media_store.MAX_MEDIA_ITEMS
-MAX_MEDIA_BYTES = media_store.MAX_MEDIA_BYTES
-MEDIA_RETENTION_SECONDS = media_store.MEDIA_RETENTION_SECONDS
-CACHE_FILE = media_store.CACHE_FILE
-sniff_media = media_store.sniff_media
+GEMINI_CACHE = journal_store.GEMINI_CACHE
+GEMINI_MEDIA_URLS = journal_store.GEMINI_MEDIA_URLS
+MAX_MEDIA_ITEMS = journal_store.MAX_MEDIA_ITEMS
+MAX_MEDIA_BYTES = journal_store.MAX_MEDIA_BYTES
+MEDIA_RETENTION_SECONDS = journal_store.MEDIA_RETENTION_SECONDS
+CACHE_FILE = journal_store.CACHE_FILE
+sniff_media = journal_store.sniff_media
 
 
 def prune_media_outputs(root, now):
-    return media_store.prune_media_outputs(root, now, retention_seconds=MEDIA_RETENTION_SECONDS)
+    return journal_store.prune_media_outputs(root, now, retention_seconds=MEDIA_RETENTION_SECONDS)
 
 
 def prune_acp_attachments(root, now, *, keep_task_ids=()):
-    return media_store.prune_acp_attachments(root, now, keep_task_ids=keep_task_ids, max_age_seconds=MAX_TRACKING_SECONDS)
+    return journal_store.prune_acp_attachments(root, now, keep_task_ids=keep_task_ids, max_age_seconds=MAX_TRACKING_SECONDS)
 
 
 def collect_generated_media(task_id, reply_urls, *, cache=None, output=None):
-    return media_store.collect_generated_media(
+    return journal_store.collect_generated_media(
         task_id,
         reply_urls,
         cache=cache,

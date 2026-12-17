@@ -119,7 +119,6 @@ class Phase2ArchitectureTests(unittest.TestCase):
 
     def test_model_driver_protocol_and_pluggable_switching(self):
         self.assertIsInstance(server.active_driver(), model_driver.ModelDriver)
-        self.assertIsInstance(model_driver.OfficialCLIDriver(), model_driver.ModelDriver)
         self.assertEqual(server.active_driver().name, "macos_ax")
 
         mock = MockDriver()

@@ -36,7 +36,6 @@ import acp_skills
 import acp_sync
 import acp_watch
 import bridge_gate
-import host_adapter
 import server
 import t3_adapter
 
@@ -4622,7 +4621,7 @@ def watch(action, session):
 
 
 def get_host_adapter():
-    return host_adapter.select_adapter(
+    return t3_adapter.select_adapter(
         remote=remote_mode(),
         userdata_fn=t3_userdata,
         resolve_thread_fn=resolve_t3_thread_id,

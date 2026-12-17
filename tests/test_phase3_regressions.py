@@ -17,7 +17,7 @@ if str(BRIDGE_DIR) not in sys.path:
 
 import acp  # noqa: E402
 import bridge_gate  # noqa: E402
-import host_adapter  # noqa: E402
+import t3_adapter  # noqa: E402
 import policy_shim  # noqa: E402
 import server  # noqa: E402
 import state_machine  # noqa: E402
@@ -94,13 +94,13 @@ class Phase3RegressionTests(unittest.TestCase):
     def test_host_adapter_selects_null_in_remote_and_local_otherwise(self):
         with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_REMOTE": "1"}, clear=False):
             adapter = acp.get_host_adapter()
-            self.assertIsInstance(adapter, host_adapter.NullAdapter)
+            self.assertIsInstance(adapter, t3_adapter.NullAdapter)
             self.assertTrue(adapter.is_remote())
             self.assertFalse(adapter.supports_local_watch())
 
         with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_REMOTE": "0"}, clear=False):
             adapter = acp.get_host_adapter()
-            self.assertIsInstance(adapter, host_adapter.T3LocalAdapter)
+            self.assertIsInstance(adapter, t3_adapter.T3LocalAdapter)
             self.assertFalse(adapter.is_remote())
             self.assertTrue(adapter.supports_local_watch())
 
@@ -126,7 +126,7 @@ class Phase3RegressionTests(unittest.TestCase):
                 cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
-            self.assertTrue((support / "host_adapter.py").is_file())
+            self.assertTrue((support / "t3_adapter.py").is_file())
             self.assertTrue((support / "bridge_gate.py").is_file())
             # Mutate installed tasks.json, reinstall to create backup with mutated content, then rollback
             sentinel = support / "tasks.json"

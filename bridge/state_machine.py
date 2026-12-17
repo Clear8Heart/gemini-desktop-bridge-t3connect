@@ -57,50 +57,25 @@ CONVERGENCE_TRACKING_KEYS = (
 )
 
 
-def _has_recent_gemini_stream_activity(max_age_seconds=IDLE_WITHOUT_REPLY_STREAM_ACTIVE_SECONDS, *, now=None, logs_dir=None):
-    """Return True if Gemini's newest diagnostic log shows active streaming/tool execution within max_age_seconds."""
+def _has_recent_gemini_stream_activity(
+    max_age_seconds=IDLE_WITHOUT_REPLY_STREAM_ACTIVE_SECONDS,
+    *,
+    now=None,
+    observed=None,
+    item=None,
+):
+    """Return True when structured daemon/observer telemetry indicates recent stream activity (never reads diagnostic*.log)."""
     check_now = time.time() if now is None else now
-    target_dir = Path(logs_dir) if logs_dir is not None else (Path.home() / "Library/Caches/com.google.GeminiMacOS/Logs")
-    if not target_dir.is_dir():
-        return False
-    latest = None
-    latest_mtime = -1.0
-    try:
-        for entry in target_dir.iterdir():
-            name = entry.name
-            if name.startswith("diagnostic") and name.endswith(".log"):
-                st = entry.stat()
-                if st.st_mtime > latest_mtime:
-                    latest_mtime = st.st_mtime
-                    latest = entry
-    except OSError:
-        return False
-    if latest is None or (check_now - latest_mtime) > max_age_seconds:
-        return False
-    try:
-        with latest.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - 32768), os.SEEK_SET)
-            text = fh.read().decode("utf-8", errors="ignore")
-    except OSError:
-        return False
-    for line in reversed(text.splitlines()):
-        if not any(marker in line for marker in _DIAG_STREAM_MARKERS):
-            continue
-        m_ts = _DIAG_TS_RE.match(line)
-        if not m_ts:
-            continue
-        ts_raw = m_ts.group(1)
-        try:
-            ts = time.mktime(time.strptime(ts_raw[:15], "%Y%m%d-%H%M%S")) + int(ts_raw[16:19]) / 1000.0
-        except Exception:
-            continue
-        age = check_now - ts
-        if -5.0 <= age <= max_age_seconds:
+    if isinstance(observed, dict):
+        if observed.get("stream_active") or observed.get("native_stream_observed"):
             return True
-        if age > max_age_seconds:
-            return False
+        chat_silent = observed.get("chat_silent_seconds")
+        if isinstance(chat_silent, (int, float)) and 0.0 <= float(chat_silent) <= max_age_seconds:
+            return True
+    if isinstance(item, dict):
+        last_live = item.get("last_liveness_at")
+        if isinstance(last_live, (int, float)) and 0.0 <= (check_now - float(last_live)) <= max_age_seconds:
+            return True
     return False
 
 
@@ -174,7 +149,7 @@ def apply_convergence(item, target, observed, *, raw_status, status, now, focus_
                 if (
                     not was_stopped
                     and stream_deferrals < IDLE_WITHOUT_REPLY_MAX_STREAM_DEFERRALS
-                    and _has_recent_gemini_stream_activity(now=now)
+                    and _has_recent_gemini_stream_activity(now=now, observed=observed, item=item)
                 ):
                     item["idle_without_reply_stream_deferrals"] = stream_deferrals + 1
                     item["last_liveness_at"] = now
