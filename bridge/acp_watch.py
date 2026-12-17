@@ -80,7 +80,7 @@ def acquire_watch_lease(
             )
             return True
     except sqlite3.Error:
-        return True
+        return False
 
 
 def release_watch_lease(binding_id: str, owner: str, *, cooldown_seconds: float = 0.0, now: float | None = None) -> None:
@@ -551,15 +551,17 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
                 if sb_status in {"running", "generating"} and _is_stale_completed_sidebar_running(binding, acp_mod=acp_mod):
                     dispatched_running.add(binding)
                     continue
-                dispatched_running.add(binding)
-                cooldowns[binding] = now + 180.0
-                cool_s = 180.0
                 try:
                     acp_mod.run_t3_cli("thread", "send", thread, "/sync")
+                    dispatched_running.add(binding)
+                    cooldowns[binding] = now + 180.0
+                    cool_s = 180.0
                     acp_mod.log_auto_sync(
                         f"sidebar_reconcile dispatched /sync for active {binding} (gemini={sb_status}, t3={st.get('t3_status')})"
                     )
                 except (OSError, subprocess.SubprocessError) as err:
+                    cooldowns[binding] = now + 15.0
+                    cool_s = 15.0
                     acp_mod.log_auto_sync(f"sidebar_reconcile send failed for {binding}: {err}")
             elif was_active and not is_active:
                 cooldowns[binding] = now + 20.0
@@ -721,10 +723,33 @@ def run_watch_daemon(*, acp_mod):
         signal.signal(signal.SIGINT, request_stop)
         previous_errors = {}
         error_streaks = {}
+        dispatch_streaks = {}
         sidebar_state = {}
         reconcile_state = {}
         last_sidebar_reconcile = 0.0
         last_bound_reconcile = 0.0
+        dispatch_backoff_steps = (15.0, 30.0, 60.0)
+        max_unchanged_dispatches = len(dispatch_backoff_steps)
+
+        def _watch_progress_key(binding_id, watch_mode):
+            try:
+                with server.read_journal() as db:
+                    if db is None:
+                        return (watch_mode, None, None, None)
+                    pending = acp_mod.detached_task(db, binding_id)
+                    task_id = pending.get("task_id") if isinstance(pending, dict) else None
+                    conv_updated = None
+                    cursor_len = None
+                    try:
+                        conv = server.binding(db, binding_id)
+                        conv_updated = conv.get("updated_at")
+                        cursor = conv.get("sync_cursor")
+                        cursor_len = len(cursor) if isinstance(cursor, list) else None
+                    except ValueError:
+                        pass
+                    return (watch_mode, task_id, conv_updated, cursor_len)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                return (watch_mode, None, None, None)
         try:
             acp_mod.log_auto_sync(f"Watch daemon started pid={os.getpid()}")
             while not stop_event.is_set():
@@ -768,6 +793,7 @@ def run_watch_daemon(*, acp_mod):
                     ):
                         earliest_next = min(earliest_next, now + 5.0)
                         continue
+                    daemon_cooldown_s = 0.0
                     try:
                         if mode == "detached":
                             status = acp_mod.t3_status(binding)
@@ -777,23 +803,57 @@ def run_watch_daemon(*, acp_mod):
                                 acp_mod.remove_watch(binding)
                                 previous_errors.pop(binding, None)
                                 error_streaks.pop(binding, None)
+                                dispatch_streaks.pop(binding, None)
+                                continue
+                            prog_key = _watch_progress_key(binding, mode)
+                            prev_key, prev_streak = dispatch_streaks.get(binding, (None, 0))
+                            if prev_key == prog_key and prev_streak >= max_unchanged_dispatches:
+                                daemon_cooldown_s = dispatch_backoff_steps[-1]
+                                next_at = time.time() + daemon_cooldown_s
+                                acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
+                                earliest_next = min(earliest_next, next_at)
                                 continue
                             outcome = acp_mod.watch_once(binding)
-                            next_at = time.time() + (5.0 if outcome == "busy_yield" else 3.0)
-                            acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
+                            now_after = time.time()
+                            if outcome in {"changed", "detached_dispatched"}:
+                                prog_key_after = _watch_progress_key(binding, mode)
+                                streak = (prev_streak + 1) if prev_key == prog_key_after else 1
+                                dispatch_streaks[binding] = (prog_key_after, streak)
+                                daemon_cooldown_s = dispatch_backoff_steps[min(streak - 1, len(dispatch_backoff_steps) - 1)]
+                                next_at = now_after + daemon_cooldown_s
+                                acp_mod.update_watch_schedule(
+                                    binding, checked_at=now_after, changed_at=now_after, next_check_at=next_at
+                                )
+                            else:
+                                dispatch_streaks.pop(binding, None)
+                                next_at = now_after + (5.0 if outcome == "busy_yield" else 3.0)
+                                acp_mod.update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
                             earliest_next = min(earliest_next, next_at)
                         else:
+                            prog_key = _watch_progress_key(binding, mode)
+                            prev_key, prev_streak = dispatch_streaks.get(binding, (None, 0))
+                            if prev_key == prog_key and prev_streak >= max_unchanged_dispatches:
+                                daemon_cooldown_s = dispatch_backoff_steps[-1]
+                                next_at = time.time() + daemon_cooldown_s
+                                acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
+                                earliest_next = min(earliest_next, next_at)
+                                continue
                             outcome = acp_mod.watch_once(binding)
                             now_after = time.time()
                             if outcome == "busy_yield":
                                 next_at = now_after + 5.0
                                 acp_mod.update_watch_schedule(binding, checked_at=now_after, next_check_at=next_at)
-                            elif outcome == "changed":
-                                next_at = now_after + 8.0
+                            elif outcome in {"changed", "detached_dispatched"}:
+                                prog_key_after = _watch_progress_key(binding, mode)
+                                streak = (prev_streak + 1) if prev_key == prog_key_after else 1
+                                dispatch_streaks[binding] = (prog_key_after, streak)
+                                daemon_cooldown_s = dispatch_backoff_steps[min(streak - 1, len(dispatch_backoff_steps) - 1)]
+                                next_at = now_after + daemon_cooldown_s
                                 acp_mod.update_watch_schedule(
                                     binding, checked_at=now_after, changed_at=now_after, next_check_at=next_at
                                 )
                             else:
+                                dispatch_streaks.pop(binding, None)
                                 baseline = entry["last_changed_at"] or entry["created_at"]
                                 idle = max(0.0, now_after - baseline)
                                 next_at = now_after + acp_mod.manual_backoff_seconds(idle)
@@ -833,7 +893,7 @@ def run_watch_daemon(*, acp_mod):
                             acp_mod.update_watch_schedule(binding, checked_at=time.time(), next_check_at=next_at)
                         earliest_next = min(earliest_next, next_at)
                     finally:
-                        release_watch_lease(binding, daemon_owner, now=time.time())
+                        release_watch_lease(binding, daemon_owner, cooldown_seconds=daemon_cooldown_s, now=time.time())
                 sleep_for = max(0.5, min(5.0, earliest_next - time.time()))
                 stop_event.wait(sleep_for)
             if not should_hot_reload:

@@ -258,7 +258,7 @@ class SyncMixin:
                         stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
                     missing = chatstore.compute_unsynced_turns(stored, turns)
                     if missing:
-                        to_mark = missing[:max(1, int(delivered_turns_count))]
+                        to_mark = missing[-max(1, int(delivered_turns_count)):]
                         chatstore.record_synced_turns(stored, to_mark)
                 stored["sync_cursor"] = stored["messages"]
                 stored.pop("sync_tail_recovered", None)
@@ -1076,6 +1076,18 @@ class SyncMixin:
                     stored.pop("robin_conversation_id", None)
                 if new_title and new_title != "Gemini Task":
                     stored["title"] = new_title
+                for stale_key in (
+                    "synced_uuids",
+                    "sync_cursor",
+                    "sync_gap_delivered",
+                    "sync_tail_recovered",
+                    "reconciled_rolled_back_ordinal",
+                    "reconciled_zero_asst_thread",
+                    "diverged_from_t3",
+                    "diverged_detail",
+                ):
+                    stored.pop(stale_key, None)
+                stored["messages"] = []
                 stored["updated_at"] = time.time()
                 _acp().server.save_conversation(db, stored)
             if rec and (rec.get("binding_id") != old_binding_id or (new_conv_id and rec.get("conversation_id") != new_conv_id)):
@@ -1495,7 +1507,7 @@ class SyncMixin:
                 next_cmd="自动补发未成功。请发送 `/sync retry` 手动重试，或 `/sync status` 检查状态。",
             )
         outcome, payload = self._poll_task_with_elicitation(
-            session or binding,
+            acp_session or session or binding,
             new_task_id,
             cancelled,
             emit=emit,
@@ -2972,7 +2984,7 @@ class SyncMixin:
             )
 
         outcome, payload = self._poll_task_with_elicitation(
-            session,
+            acp_session or session,
             task_id,
             cancelled,
             emit=emit,

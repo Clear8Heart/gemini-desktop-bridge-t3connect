@@ -3737,12 +3737,29 @@ class Agent(acp_sync.SyncMixin):
                     "timeout_seconds": server.MAX_TRACKING_SECONDS,
                     "continue_from_task_id": task_id,
                 }
-                follow_result = self.submit_tool_followup(session, follow_args, cancelled, tool)
+                with self.state_lock:
+                    prev_active_task_id = self.active_task_ids.get(session)
+                    self.active_task_ids[session] = follow_id
+                try:
+                    follow_result = self.submit_tool_followup(session, follow_args, cancelled, tool)
+                except Exception:
+                    with self.state_lock:
+                        if prev_active_task_id is None:
+                            self.active_task_ids.pop(session, None)
+                        else:
+                            self.active_task_ids[session] = prev_active_task_id
+                    raise
                 if isinstance(follow_result, dict) and follow_result.get("status") == "completed":
                     result = follow_result
                     task_id = follow_id
                     binding = binding or result.get("binding_id")
                     ran_tool_loop = True
+                elif not isinstance(follow_result, dict) or follow_result.get("status") in {"not_submitted", "busy", "task_failed"}:
+                    with self.state_lock:
+                        if prev_active_task_id is None:
+                            self.active_task_ids.pop(session, None)
+                        else:
+                            self.active_task_ids[session] = prev_active_task_id
             raw_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply", ""))
             with self.state_lock:
                 turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""
