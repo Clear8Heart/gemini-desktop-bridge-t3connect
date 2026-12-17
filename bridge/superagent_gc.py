@@ -193,21 +193,28 @@ def export_gemini_session_trace(
 
         events: list[dict[str, Any]] = []
         if matched_task_ids:
+            conn.row_factory = sqlite3.Row
             placeholders = ",".join("?" for _ in matched_task_ids)
             ev_rows = conn.execute(
-                f"SELECT task_id, ts, actor, from_status, to_status, reason "
-                f"FROM task_events WHERE task_id IN ({placeholders}) ORDER BY ts ASC",
+                f"SELECT * FROM task_events WHERE task_id IN ({placeholders}) ORDER BY ts ASC",
                 matched_task_ids,
             ).fetchall()
             for r in ev_rows:
+                rd = dict(r)
+                reason = rd.get("phase") or rd.get("reason") or rd.get("code") or ""
+                detail = rd.get("detail") or ""
+                if detail and reason:
+                    reason = f"{reason}: {detail}"
+                elif detail:
+                    reason = str(detail)
                 events.append(
                     {
-                        "task_id": r[0],
-                        "ts": r[1],
-                        "actor": r[2],
-                        "from_status": r[3],
-                        "to_status": r[4],
-                        "reason": r[5],
+                        "task_id": rd.get("task_id"),
+                        "ts": rd.get("ts"),
+                        "actor": rd.get("actor"),
+                        "from_status": rd.get("from_status"),
+                        "to_status": rd.get("to_status"),
+                        "reason": reason,
                     }
                 )
     finally:
