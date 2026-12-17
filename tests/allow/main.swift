@@ -691,6 +691,9 @@ do {
     // Allow-time native thought snippet normalization (dedupe + boilerplate filtering + truncation)
     let normalizedThought = AutomaticConfirmation.normalizeThoughtSnippets([
         "正在深入思考",
+        "正在核对实时流式传输的代码更新日志",
+        "整理您的研究步骤",
+        "Gemini Cloud Terminal Mesh",
         "运行命令 · 允许",
         "Run command · Allow",
         "Thought for 4s",

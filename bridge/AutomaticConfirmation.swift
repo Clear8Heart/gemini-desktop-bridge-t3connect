@@ -836,6 +836,11 @@ final class AutomaticConfirmation {
             "运行命令", "执行命令", "调用工具", "工具调用", "等待确认", "需要确认",
             "run command", "running command", "tool call", "calling tool",
             "waiting for confirmation", "waiting for approval",
+            "gemini cloud terminal mesh", "cloud terminal", "desktop commander",
+            "整理您的研究步骤", "整理你的研究步骤",
+        ]
+        let ignoredPrefixes: [String] = [
+            "正在核对", "核对你的", "核对您的", "整理你的", "整理您的",
         ]
         let statusSuffixTokens: Set<String> = [
             "允许", "已允许", "允许一次", "始终允许", "拒绝", "已拒绝", "取消", "确认", "等待确认",
@@ -849,6 +854,7 @@ final class AutomaticConfirmation {
             let stripped = low.trimmingCharacters(in: trimNoiseChars)
             if stripped.count < 2 { return true }
             if ignoredExact.contains(low) || ignoredExact.contains(stripped) { return true }
+            if ignoredPrefixes.contains(where: { stripped.hasPrefix($0) }) { return true }
             for sep in ["·", "•"] {
                 if let range = low.range(of: sep, options: .backwards) {
                     let tail = String(low[range.upperBound...]).trimmingCharacters(in: trimNoiseChars)
@@ -898,7 +904,6 @@ final class AutomaticConfirmation {
         let scanDeadline = ProcessInfo.processInfo.systemUptime + 0.65
         let attrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXChildren"] as CFArray
         var snippets: [String] = []
-        let disclosureValues: Set<String> = ["已收起", "已展开", "Collapsed", "Expanded"]
 
         // Scan recent rows from newest to oldest, stopping at the latest user prompt boundary
         // so we only extract native thinking/step text from the currently running assistant turn.
@@ -934,12 +939,7 @@ final class AutomaticConfirmation {
                     isCompletedAssistantRow = true
                     break
                 }
-                if role == "AXButton" {
-                    if disclosureValues.contains(val) {
-                        let labelText = !desc.isEmpty ? desc : title
-                        if !labelText.isEmpty { collected.append(labelText) }
-                    }
-                } else if role == "AXStaticText" {
+                if role == "AXStaticText" {
                     let text = !val.isEmpty ? val : (!desc.isEmpty ? desc : title)
                     if !text.isEmpty { collected.append(text) }
                 }

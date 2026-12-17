@@ -619,7 +619,7 @@ class WatchStreamRegressionTests(unittest.TestCase):
         emitted = []
         tracker = acp.LiveProgressTracker("sync-live-test", emitted.append)
         tracker.consume({
-            "thought_text": "正在深入思考\n运行命令 · 允许\nThought for 3s\n检查 BridgeDaemon 快照逻辑",
+            "thought_text": "正在深入思考\n正在核对实时流式传输的代码更新日志\n整理您的研究步骤\nGemini Cloud Terminal Mesh\n运行命令 · 允许\nThought for 3s\n检查 BridgeDaemon 快照逻辑",
             "thought_seq": 1,
             "thought_source": "allow:允许",
         })

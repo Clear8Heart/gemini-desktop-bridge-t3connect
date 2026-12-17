@@ -203,7 +203,12 @@ _THOUGHT_NOISE_EXACT = frozenset({
     "运行命令", "执行命令", "调用工具", "工具调用", "等待确认", "需要确认",
     "run command", "running command", "tool call", "calling tool",
     "waiting for confirmation", "waiting for approval",
+    "gemini cloud terminal mesh", "cloud terminal", "desktop commander",
+    "整理您的研究步骤", "整理你的研究步骤",
 })
+_THOUGHT_NOISE_PREFIXES = (
+    "正在核对", "核对你的", "核对您的", "整理你的", "整理您的",
+)
 _THOUGHT_STATUS_SUFFIXES = frozenset({
     "允许", "已允许", "允许一次", "始终允许", "拒绝", "已拒绝", "取消", "确认", "等待确认",
     "allow", "allowed", "allow once", "allow always", "deny", "denied",
@@ -217,6 +222,8 @@ def _is_thought_boilerplate(line):
     if len(stripped) < 2:
         return True
     if low in _THOUGHT_NOISE_EXACT or stripped in _THOUGHT_NOISE_EXACT:
+        return True
+    if any(stripped.startswith(p) for p in _THOUGHT_NOISE_PREFIXES):
         return True
     for sep in ("·", "•"):
         if sep in low:
