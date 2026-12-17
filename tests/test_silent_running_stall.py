@@ -183,6 +183,44 @@ class SilentRunningStallTests(unittest.TestCase):
                 self.assertEqual(captured.get("action"), "query")
                 self.assertTrue(captured.get("kwargs", {}).get("bypassSidebarCache"))
 
+    def test_mark_silent_running_stall_includes_partial_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(server, "SUPPORT", Path(tmp)):
+                res = acp._mark_silent_running_stall(
+                    "acp-sample-1", 960.0, partial_sample="已完成调研票 01-03，正在汇总 PRD 章节。"
+                )
+                self.assertIn("停滞前最后可读进展", res["detail"])
+                self.assertIn("已完成调研票 01-03", res["detail"])
+
+    def test_maybe_auto_stop_stale_composer_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = Path(tmp) / "bridge.sock"
+            sock.write_text("")
+            with mock.patch.object(server, "daemon_socket_path", return_value=sock):
+                # Truly busy (silent 15s) -> must NOT stop
+                with mock.patch.object(
+                    server, "daemon_watch_snapshot", return_value={"chat_silent_seconds": 15.0}
+                ), mock.patch.object(server, "invoke") as m_invoke:
+                    stopped, silent_s = acp._maybe_auto_stop_stale_composer_busy(
+                        "b-1", conv_id="sidebar.conversation.c_live", threshold=900
+                    )
+                    self.assertFalse(stopped)
+                    self.assertEqual(silent_s, 15.0)
+                    m_invoke.assert_not_called()
+
+                # Stale (silent 1200s) -> MUST stop and return True
+                with mock.patch.object(
+                    server, "daemon_watch_snapshot", return_value={"chat_silent_seconds": 1200.0}
+                ), mock.patch.object(
+                    server, "invoke", return_value={"status": "stopped"}
+                ) as m_invoke:
+                    stopped, silent_s = acp._maybe_auto_stop_stale_composer_busy(
+                        "b-1", conv_id="sidebar.conversation.c_stale", threshold=900
+                    )
+                    self.assertTrue(stopped)
+                    self.assertEqual(silent_s, 1200.0)
+                    m_invoke.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

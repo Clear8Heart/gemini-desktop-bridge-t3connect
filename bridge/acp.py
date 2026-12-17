@@ -1270,13 +1270,18 @@ def _should_probe_silent_running_stall(
     return (float(now_mono) - float(last_real_activity_at)) >= effective_threshold
 
 
-def _mark_silent_running_stall(task_id, silent_seconds, *, detail=None):
+def _mark_silent_running_stall(task_id, silent_seconds, *, detail=None, partial_sample=None):
     """Persist a terminal task_failed record and stop Gemini's stuck composer when sidebar stays silently stuck in running."""
     minutes = max(1, int(round(float(silent_seconds) / 60.0)))
     msg = detail or (
         f"Gemini 侧栏虽仍显示运行中，但会话已连续约 {minutes} 分钟无任何流式写入或工具活动"
         "（常见于原生 subagent 丢唤醒或服务端静默断流）。Bridge 已自动尝试停止该轮次并释放会话锁，可直接重试或发送新消息。"
     )
+    snippet = str(partial_sample or "").strip()
+    if snippet and "停滞前最后可读进展" not in msg:
+        if len(snippet) > 600:
+            snippet = "…" + snippet[-600:].lstrip()
+        msg = f"{msg}\n\n停滞前最后可读进展：\n{snippet}"
     conv_id = None
     mode = "task"
     try:
@@ -1306,6 +1311,37 @@ def _mark_silent_running_stall(task_id, silent_seconds, *, detail=None):
         "phase": "silent_running_stall",
         "detail": msg,
     }
+
+
+def _maybe_auto_stop_stale_composer_busy(binding_id, *, conv_id=None, mode="task", threshold=None):
+    """When submit hits composer_busy, auto-stop only if ChatStore has been silent >= threshold."""
+    if not server.daemon_socket_path().exists():
+        return False, None
+    target_conv = conv_id
+    if not target_conv and binding_id:
+        try:
+            with server.read_journal() as db:
+                rec = server.binding(db, binding_id)
+                if rec:
+                    target_conv = rec.get("conversation_id")
+        except (OSError, ValueError, sqlite3.Error):
+            target_conv = None
+    if not target_conv:
+        return False, None
+    try:
+        snap = server.daemon_watch_snapshot(target_conv, since_version=0, long_poll_ms=0)
+    except Exception:
+        return False, None
+    chat_silent = snap.get("chat_silent_seconds") if isinstance(snap, dict) else None
+    limit = float(SILENT_RUNNING_STALL_SECONDS if threshold is None else threshold)
+    if not isinstance(chat_silent, (int, float)) or float(chat_silent) < limit:
+        return False, (float(chat_silent) if isinstance(chat_silent, (int, float)) else None)
+    try:
+        stop_res = server.invoke("stop", 15, conversationID=target_conv, mode=mode or "task")
+    except Exception:
+        return False, float(chat_silent)
+    stopped = isinstance(stop_res, dict) and stop_res.get("status") in {"stopped", "not_running"}
+    return stopped, float(chat_silent)
 
 
 def _extract_t3_mcp_override(params):
@@ -3148,6 +3184,7 @@ class Agent(acp_sync.SyncMixin):
             waiting_for_binding = False
             transient_retries = 0
             rebind_attempted = False
+            composer_busy_stop_retried = False
             orig_rehome_binding = None
             rehome_acp_session = None
             while True:
@@ -3174,6 +3211,42 @@ class Agent(acp_sync.SyncMixin):
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
                                               "title": _with_goal_badge("Waiting for the Gemini Desktop window")})
                         continue
+                    if (
+                        binding
+                        and result.get("status") == "not_submitted"
+                        and not result.get("may_have_submitted")
+                        and result.get("code") == "composer_busy"
+                        and not composer_busy_stop_retried
+                        and not cancelled.is_set()
+                    ):
+                        composer_busy_stop_retried = True
+                        stopped_stale, stale_s = _maybe_auto_stop_stale_composer_busy(
+                            binding,
+                            conv_id=result.get("conversation_id"),
+                            mode=args.get("mode") or "task",
+                        )
+                        if stopped_stale:
+                            stale_min = max(1, int(round((stale_s or SILENT_RUNNING_STALL_SECONDS) / 60.0)))
+                            acp_errors.record_diagnostic(
+                                task_id=task_id,
+                                phase="submit",
+                                code="composer_busy_stale_auto_stop",
+                                recovery_action="auto_stop_and_retry_submit",
+                                detail=f"silent_s={int(stale_s or 0)}",
+                            )
+                            self.update(session, {
+                                "sessionUpdate": "tool_call_update", **tool,
+                                "status": "pending",
+                                "title": _with_goal_badge(
+                                    f"检测到 Gemini 输入框已静默卡住约 {stale_min} 分钟，已自动停止并重试提交…"
+                                ),
+                            })
+                            task_id = f"acp-{uuid.uuid4().hex}"
+                            args["task_id"] = task_id
+                            with self.state_lock:
+                                self.active_task_ids[session] = task_id
+                            if not cancelled.wait(0.8):
+                                continue
                     if (
                         binding
                         and result.get("status") == "not_submitted"
@@ -3318,6 +3391,8 @@ class Agent(acp_sync.SyncMixin):
             last_chat_activity_sig = None
             last_stream_sample = None
             silent_stall_probed = False
+            silent_warned_5m = False
+            silent_mid_probed_10m = False
             while result["status"] in TRACKING_STATES and wait_to_poll(
                 task_id, tracking_deadline, cancelled, interval=interval,
             ):
@@ -3399,6 +3474,7 @@ class Agent(acp_sync.SyncMixin):
                         pushed_payload = None
                         skip_query_this_tick = False
                         probing_silent_stall = False
+                        soft_probe_10m = False
                         probed_silent_seconds = None
                         waiting_elicitation = input_request is not None
                         poll_wait = 0.35 if waiting_elicitation else 5.0
@@ -3415,6 +3491,8 @@ class Agent(acp_sync.SyncMixin):
                                     if last_chat_activity_sig is not None and chat_sig != last_chat_activity_sig:
                                         last_real_activity_at = time.monotonic()
                                         silent_stall_probed = False
+                                        silent_warned_5m = False
+                                        silent_mid_probed_10m = False
                                     last_chat_activity_sig = chat_sig
                                 ev_progress_batch = ev.get("_progress_events")
                                 if isinstance(ev_progress_batch, list):
@@ -3423,10 +3501,14 @@ class Agent(acp_sync.SyncMixin):
                                     if ev_progress_batch:
                                         last_real_activity_at = time.monotonic()
                                         silent_stall_probed = False
+                                        silent_warned_5m = False
+                                        silent_mid_probed_10m = False
                                 elif ev.get("event") == "progress" and isinstance(ev.get("progress"), dict):
                                     live_progress.consume(ev["progress"])
                                     last_real_activity_at = time.monotonic()
                                     silent_stall_probed = False
+                                    silent_warned_5m = False
+                                    silent_mid_probed_10m = False
                                 ev_payload = ev.get("payload")
                                 if (ev.get("event") == "snapshot"
                                         and isinstance(ev_payload, dict)
@@ -3440,26 +3522,65 @@ class Agent(acp_sync.SyncMixin):
                                       and ev.get("sidebar_status") in {"running", "generating"}
                                       and result.get("turn_observed")):
                                     chat_silent = ev.get("chat_silent_seconds")
+                                    now_m = time.monotonic()
+                                    tool_active = live_progress.active_tool_id is not None
                                     if _should_probe_silent_running_stall(
-                                        time.monotonic(),
+                                        now_m,
                                         last_real_activity_at,
                                         chat_silent,
                                         waiting_for_user=waiting_elicitation,
-                                        tool_running=live_progress.active_tool_id is not None,
+                                        tool_running=tool_active,
                                     ):
                                         probing_silent_stall = True
                                         probed_silent_seconds = float(chat_silent)
                                     else:
-                                        skip_query_this_tick = True
+                                        warn_thr = max(60.0, float(SILENT_RUNNING_STALL_SECONDS) / 3.0)
+                                        mid_thr = max(120.0, float(SILENT_RUNNING_STALL_SECONDS) * 2.0 / 3.0)
+                                        if (
+                                            not silent_warned_5m
+                                            and _should_probe_silent_running_stall(
+                                                now_m,
+                                                last_real_activity_at,
+                                                chat_silent,
+                                                threshold=warn_thr,
+                                                waiting_for_user=waiting_elicitation,
+                                                tool_running=tool_active,
+                                            )
+                                        ):
+                                            silent_warned_5m = True
+                                            w_min = max(1, int(round(float(chat_silent) / 60.0)))
+                                            self.update(session, {
+                                                "sessionUpdate": "tool_call_update", **tool,
+                                                "status": "in_progress",
+                                                "title": _with_goal_badge(
+                                                    f"Gemini 已静默约 {w_min} 分钟，持续观察中…"
+                                                ),
+                                            })
+                                        if (
+                                            not silent_mid_probed_10m
+                                            and _should_probe_silent_running_stall(
+                                                now_m,
+                                                last_real_activity_at,
+                                                chat_silent,
+                                                threshold=mid_thr,
+                                                waiting_for_user=waiting_elicitation,
+                                                tool_running=tool_active,
+                                            )
+                                        ):
+                                            silent_mid_probed_10m = True
+                                            soft_probe_10m = True
+                                        else:
+                                            skip_query_this_tick = True
                         if not skip_query_this_tick:
+                            force_live = probing_silent_stall or soft_probe_10m
                             get_kwargs = {
                                 "cancelled": cancelled,
                                 "long_poll_ms": lp_ms,
-                                "use_watch_snapshot": bool(registered_watch_conv_id) and pushed_payload is None and not probing_silent_stall,
+                                "use_watch_snapshot": bool(registered_watch_conv_id) and pushed_payload is None and not force_live,
                                 "watch_version": watch_version,
-                                "pre_observed": None if probing_silent_stall else pushed_payload,
+                                "pre_observed": None if force_live else pushed_payload,
                             }
-                            if probing_silent_stall or (result.get("status") == "submission_unknown" and submission_unknown_checks >= 2):
+                            if force_live or (result.get("status") == "submission_unknown" and submission_unknown_checks >= 2):
                                 get_kwargs["force_lookup"] = True
                             result = server.get_result(task_id, **get_kwargs)
                             if isinstance(result.get("_watch_version"), int):
@@ -3469,6 +3590,8 @@ class Agent(acp_sync.SyncMixin):
                                 if last_chat_activity_sig is not None and res_chat_sig != last_chat_activity_sig:
                                     last_real_activity_at = time.monotonic()
                                     silent_stall_probed = False
+                                    silent_warned_5m = False
+                                    silent_mid_probed_10m = False
                                 last_chat_activity_sig = res_chat_sig
                             res_chat_silent = result.get("_chat_silent_seconds")
                             if not probing_silent_stall and isinstance(res_chat_silent, (int, float)):
@@ -3486,12 +3609,16 @@ class Agent(acp_sync.SyncMixin):
                                 last_stream_sample = sample
                                 last_real_activity_at = time.monotonic()
                                 silent_stall_probed = False
+                                silent_warned_5m = False
+                                silent_mid_probed_10m = False
                             elif result.get("phase") in {
                                 "native_recovery_sending", "native_recovery_waiting",
                                 "waiting_for_input", "user_input_required",
                             }:
                                 last_real_activity_at = time.monotonic()
                                 silent_stall_probed = False
+                                silent_warned_5m = False
+                                silent_mid_probed_10m = False
                             elif probing_silent_stall and result.get("status") in {"running", "sidebar_waiting"}:
                                 if silent_stall_probed:
                                     acp_errors.record_diagnostic(
@@ -3500,7 +3627,11 @@ class Agent(acp_sync.SyncMixin):
                                         code="gemini_silent_running_stall",
                                         recovery_action="fail_and_unlock",
                                     )
-                                    result = _mark_silent_running_stall(task_id, probed_silent_seconds or SILENT_RUNNING_STALL_SECONDS)
+                                    result = _mark_silent_running_stall(
+                                        task_id,
+                                        probed_silent_seconds or SILENT_RUNNING_STALL_SECONDS,
+                                        partial_sample=result.get("stream_sample") or last_stream_sample,
+                                    )
                                     break
                                 silent_stall_probed = True
                     else:
