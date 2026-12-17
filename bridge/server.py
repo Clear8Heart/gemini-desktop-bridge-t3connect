@@ -53,6 +53,10 @@ TASK_EVENTS_MAX_ROWS = journal_store.TASK_EVENTS_MAX_ROWS
 _INITIALIZED_DBS = journal_store._INITIALIZED_DBS
 EXPAND_CONTROL_IDS = {"userMessage.expandButton", "userMessage.expandButton-userMessage.expandButton"}
 MAX_TRACKING_SECONDS = 24 * 60 * 60
+SILENT_RUNNING_STALL_SECONDS = max(
+    120,
+    int(os.environ.get("GEMINI_BRIDGE_SILENT_STALL_SECONDS", "900") or "900"),
+)
 MAX_MESSAGE_CHARS = 16_000
 BOUND_READ_SECONDS = 5 * 60
 BRIDGE_FILE_HEADER = (
@@ -1402,6 +1406,7 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
         else None
     )
     snapshot_version = watch_version
+    snap_chat_activity = {}
     if (observed is None and use_watch_snapshot and not force_lookup and not recheck_delivery
             and not target.get("verifyDelivery")
             and item.get("conversation_id") and daemon_socket_path().exists()):
@@ -1414,6 +1419,9 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
             ver = int(snap.get("version") or 0)
             if ver > snapshot_version:
                 snapshot_version = ver
+            for k in ("chat_updated_at", "chat_silent_seconds", "chat_total_bytes", "chat_assistant_turns"):
+                if snap.get(k) is not None:
+                    snap_chat_activity[f"_{k}"] = snap[k]
             payload = snap.get("payload")
             if (snap.get("status") == "ready"
                     and isinstance(payload, dict)
@@ -1423,10 +1431,17 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
             elif (snap.get("status") == "unchanged"
                   and snap.get("sidebar_status") in {"running", "generating"}
                   and item.get("turn_observed")):
-                exposed = expose(item)
-                exposed["_watch_version"] = snapshot_version
-                return exposed
+                chat_silent = snap.get("chat_silent_seconds")
+                if not (isinstance(chat_silent, (int, float)) and float(chat_silent) >= float(SILENT_RUNNING_STALL_SECONDS)):
+                    exposed = expose(item)
+                    exposed["_watch_version"] = snapshot_version
+                    if snap_chat_activity:
+                        exposed.update(snap_chat_activity)
+                    return exposed
+                force_lookup = True
     if observed is None:
+        if force_lookup:
+            target["bypassSidebarCache"] = True
         observed = invoke("query", budget, **query, **target, **extra)
     observed_launch = observed.pop("observed_launch", None)
     recovery_tail = observed.pop("recovery_tail", None)
@@ -1460,6 +1475,8 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
         return continue_native_turn(item, recovery_tail, cancelled=cancelled)
     if use_watch_snapshot and snapshot_version > 0 and isinstance(result, dict):
         result["_watch_version"] = snapshot_version
+    if snap_chat_activity and isinstance(result, dict):
+        result.update(snap_chat_activity)
     return result
 
 
@@ -1476,6 +1493,7 @@ def _has_live_blocking_running_task(db, task_id, now):
     if not rows:
         return False
     sb_statuses = None
+    sb_silent = {}
     if daemon_socket_path().exists():
         try:
             sb = invoke_daemon("sidebar-status", 2)
@@ -1493,9 +1511,14 @@ def _has_live_blocking_running_task(db, task_id, now):
                     continue
                 raw_id = str(entry.get("id") or "")
                 st = str(entry.get("status") or "")
+                silent = entry.get("chat_silent_seconds")
                 if raw_id:
+                    canon_id = raw_id.split("sidebar.conversation.", 1)[-1]
                     sb_statuses[raw_id] = st
-                    sb_statuses[raw_id.split("sidebar.conversation.", 1)[-1]] = st
+                    sb_statuses[canon_id] = st
+                    if isinstance(silent, (int, float)):
+                        sb_silent[raw_id] = float(silent)
+                        sb_silent[canon_id] = float(silent)
     if sb_statuses is None:
         return True
     active_sidebar = {"running", "generating", "attention"}
@@ -1504,6 +1527,12 @@ def _has_live_blocking_running_task(db, task_id, now):
             return True
         canon = conv_id.split("sidebar.conversation.", 1)[-1]
         sb_st = sb_statuses.get(conv_id) or sb_statuses.get(canon)
+        silent_s = sb_silent.get(conv_id)
+        if silent_s is None:
+            silent_s = sb_silent.get(canon)
+        # Exempt tasks whose ChatStore has been silent past the stall threshold even if sidebar still shows running.
+        if silent_s is not None and silent_s >= float(SILENT_RUNNING_STALL_SECONDS):
+            continue
         # Conservative fallback: only exempt a task when it is explicitly visible in sidebar and non-active.
         if sb_st is None or sb_st in active_sidebar:
             return True

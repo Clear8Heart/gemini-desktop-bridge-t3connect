@@ -267,7 +267,12 @@ class SyncMixin:
                     }
                     return live, False, None
                 if snap.get("sidebar_status") in {"running", "generating"}:
-                    return {**_acp().server.expose_conversation(conv, "running"), "messages": conv.get("messages", [])}, False, None
+                    chat_silent = snap.get("chat_silent_seconds")
+                    if not (
+                        isinstance(chat_silent, (int, float))
+                        and float(chat_silent) >= float(_acp().server.SILENT_RUNNING_STALL_SECONDS)
+                    ):
+                        return {**_acp().server.expose_conversation(conv, "running"), "messages": conv.get("messages", [])}, False, None
         deadline = time.monotonic() + max(0.0, float(queue_wait_seconds or 0.0))
         wait_tool = None
         last_live = None
@@ -1139,6 +1144,9 @@ class SyncMixin:
         watch_version = 0
         transient_read_streak = 0
         unavailable_streak = 0
+        last_real_activity_at = time.monotonic()
+        last_chat_sig = None
+        silent_stall_probed = False
         while time.monotonic() < deadline:
             if cancelled.wait(interval):
                 if acp_session:
@@ -1152,10 +1160,19 @@ class SyncMixin:
                 return None
             need_full_read = False
             sidebar_confirms_running = False
+            snap_silent_seconds = None
             if conv_id and _acp().server.daemon_socket_path().exists():
                 snap = _acp().server.daemon_watch_snapshot(conv_id, since_version=watch_version, long_poll_ms=2000)
                 checked_sidebar = False
                 if isinstance(snap, dict):
+                    chat_sig = _acp()._extract_chat_activity_sig(snap)
+                    if chat_sig is not None:
+                        if last_chat_sig is not None and chat_sig != last_chat_sig:
+                            last_real_activity_at = time.monotonic()
+                            silent_stall_probed = False
+                        last_chat_sig = chat_sig
+                    if isinstance(snap.get("chat_silent_seconds"), (int, float)):
+                        snap_silent_seconds = float(snap["chat_silent_seconds"])
                     if snap.get("status") in {"ready", "ok"}:
                         watch_version = max(watch_version, int(snap.get("version") or 0))
                         payload = (
@@ -1192,10 +1209,37 @@ class SyncMixin:
                                 break
                         if matched is not None:
                             st = str(matched.get("status") or "")
+                            if isinstance(matched.get("chat_silent_seconds"), (int, float)):
+                                snap_silent_seconds = float(matched["chat_silent_seconds"])
                             if st in {"running", "generating"}:
                                 sidebar_confirms_running = True
                             elif st:
                                 need_full_read = True
+            if (
+                sidebar_confirms_running
+                and snap_silent_seconds is not None
+                and _acp()._should_probe_silent_running_stall(
+                    time.monotonic(), last_real_activity_at, snap_silent_seconds
+                )
+            ):
+                if silent_stall_probed:
+                    minutes = max(1, int(round(snap_silent_seconds / 60.0)))
+                    if acp_session:
+                        self.update(acp_session, {
+                            "sessionUpdate": "tool_call_update",
+                            **tool,
+                            "title": f"Gemini 侧栏持续运行但已静默约 {minutes} 分钟，已退出实时追踪",
+                            "status": "completed",
+                        })
+                    return self._format_sync_diagnostic_zh(
+                        title=title,
+                        live_status="running",
+                        landed="unknown",
+                        error_detail=f"Gemini 侧栏仍显示运行中，但 ChatStore 已连续静默约 {minutes} 分钟（疑似原生 subagent 丢唤醒或静默断流）。",
+                        next_cmd="已自动结束等待，可直接重试或发送新消息。",
+                    )
+                silent_stall_probed = True
+                need_full_read = True
             if not need_full_read:
                 if sidebar_confirms_running:
                     full_read_cadence = min(120.0, 60.0 + min(transient_read_streak, 4) * 30.0)

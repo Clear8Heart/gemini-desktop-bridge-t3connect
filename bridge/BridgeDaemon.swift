@@ -1775,6 +1775,7 @@ final class BridgeDaemon {
     }
 
     private func cachedSidebarQueryResponse(_ request: Request) -> [String: Any]? {
+        guard request.bypassSidebarCache != true else { return nil }
         guard request.action == "query", let convID = request.conversationID, request.marker?.isEmpty == false else { return nil }
         let age = Date().timeIntervalSince1970 - latestSidebar.updatedAt
         let maxAge: TimeInterval = usesNativeLauncher ? 6.0 : 3.5
@@ -1793,8 +1794,20 @@ final class BridgeDaemon {
     }
 
     private func cachedSidebarSnapshotResponse(_ request: Request) -> [String: Any]? {
-        let age = Date().timeIntervalSince1970 - latestSidebar.updatedAt
+        guard request.bypassSidebarCache != true else { return nil }
+        let now = Date().timeIntervalSince1970
+        let age = now - latestSidebar.updatedAt
         let entry = request.conversationID.flatMap { sidebarEntry(for: $0) }
+        if let rawConvID = request.conversationID,
+           let canon = canonicalConversationID(rawConvID),
+           lastChatStoreAliveAt > 0,
+           let summary = chatStoreSummaries[canon],
+           summary.updatedAt > 0 {
+            let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
+            if (now - chatUpdatedUnix) >= 900.0 {
+                return nil
+            }
+        }
         guard Self.shouldUseCachedSidebarSnapshot(
             action: request.action,
             followSidebar: request.followSidebar,
@@ -1901,7 +1914,22 @@ final class BridgeDaemon {
         var appFlow = ""
 
         if singleSession {
-            if liveToolState.seq > 0,
+            let chatSilentSeconds: TimeInterval?
+            if lastChatStoreAliveAt > 0,
+               let summary = chatStoreSummaries[convID],
+               summary.updatedAt > 0 {
+                let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
+                chatSilentSeconds = max(0.0, now - chatUpdatedUnix)
+            } else {
+                chatSilentSeconds = nil
+            }
+            let chatRecentlyActive = (chatSilentSeconds ?? 0.0) < 60.0
+            let toolAttributionAllowed =
+                chatRecentlyActive
+                || (uptimeNow - subscribeStartedUptime) < 60.0
+                || (liveToolState.phase == "running" && (chatSilentSeconds ?? 0.0) < 300.0)
+            if toolAttributionAllowed,
+               liveToolState.seq > 0,
                (liveToolState.phase == "running" || liveToolState.updatedAt >= subscribeStartedUptime - 5.0),
                uptimeNow - liveToolState.updatedAt < 180.0 {
                 toolName = liveToolState.tool
@@ -1918,13 +1946,6 @@ final class BridgeDaemon {
                 if liveToolState.durationMs > 0 {
                     progress["tool_ms"] = liveToolState.durationMs
                 }
-            }
-            let chatRecentlyActive: Bool
-            if let summary = chatStoreSummaries[convID], summary.updatedAt > 0 {
-                let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
-                chatRecentlyActive = (now - chatUpdatedUnix) < 60.0
-            } else {
-                chatRecentlyActive = true
             }
             if !liveAppFlowStage.isEmpty,
                (chatRecentlyActive || (uptimeNow - subscribeStartedUptime) < 60.0),
@@ -2344,17 +2365,27 @@ final class BridgeDaemon {
             let version = sidebarVersion
             let busy = inFlightUI
             let queued = highPriorityQueue.count + normalQueue.count
+            let chatAlive = lastChatStoreAliveAt > 0
+            let chatSummaries = chatAlive ? chatStoreSummaries : [:]
             condition.unlock()
             let entries: [[String: Any]] = snap.entries.values
                 .sorted { ($0.selected ? 0 : 1, $0.id) < ($1.selected ? 0 : 1, $1.id) }
                 .map { entry in
-                    [
+                    var dict: [String: Any] = [
                         "id": entry.id,
                         "status": "\(entry.status)",
                         "selected": entry.selected,
                         "title": entry.title,
                         "description": entry.description,
                     ]
+                    if let canon = canonicalConversationID(entry.id),
+                       let summary = chatSummaries[canon],
+                       summary.updatedAt > 0 {
+                        let chatUpdatedUnix = Date(timeIntervalSinceReferenceDate: summary.updatedAt).timeIntervalSince1970
+                        dict["chat_updated_at"] = chatUpdatedUnix
+                        dict["chat_silent_seconds"] = max(0.0, now - chatUpdatedUnix)
+                    }
+                    return dict
                 }
             var result: [String: Any] = [
                 "status": "ready",

@@ -23,8 +23,12 @@ class SilentRunningStallTests(unittest.TestCase):
         sig2 = acp._extract_chat_activity_sig(
             {"chat_updated_at": 1700000005.0, "chat_total_bytes": 1450, "chat_assistant_turns": 3}
         )
+        sig3 = acp._extract_chat_activity_sig(
+            {"_chat_updated_at": 1700000005.0, "_chat_total_bytes": 1450, "_chat_assistant_turns": 3}
+        )
         self.assertEqual(sig1, (1700000000.123, 1200, 3))
         self.assertNotEqual(sig1, sig2)
+        self.assertEqual(sig2, sig3)
 
     def test_should_probe_silent_running_stall_thresholds(self):
         # Neither side silent enough
@@ -94,6 +98,90 @@ class SilentRunningStallTests(unittest.TestCase):
                 with server.journal(wait_seconds=2) as db:
                     done_after = server.read_task(db, "acp-done-1")
                 self.assertEqual(done_after["status"], "completed")
+
+    def test_has_live_blocking_running_task_exempts_silent_stalled_task(self):
+        now = 1700005000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(server, "SUPPORT", Path(tmp)), mock.patch.object(
+                server, "daemon_socket_path", return_value=Path(tmp) / "bridge.sock"
+            ):
+                (Path(tmp) / "bridge.sock").write_text("")
+                with server.journal(wait_seconds=2) as db:
+                    server.save(
+                        db,
+                        {
+                            "task_id": "acp-other",
+                            "status": "running",
+                            "conversation_id": "sidebar.conversation.c_stalled",
+                            "updated_at": now - 10.0,
+                            "expires_at": now + 3600.0,
+                        },
+                    )
+                    # Stalled > threshold: should NOT block recovery
+                    with mock.patch.object(
+                        server,
+                        "invoke_daemon",
+                        return_value={
+                            "status": "ready",
+                            "window_found": True,
+                            "age_s": 1.0,
+                            "entries": [
+                                {
+                                    "id": "sidebar.conversation.c_stalled",
+                                    "status": "running",
+                                    "chat_silent_seconds": float(server.SILENT_RUNNING_STALL_SECONDS) + 60.0,
+                                }
+                            ],
+                        },
+                    ):
+                        self.assertFalse(server._has_live_blocking_running_task(db, "acp-self", now))
+
+                    # Freshly active (< threshold): MUST still block recovery
+                    with mock.patch.object(
+                        server,
+                        "invoke_daemon",
+                        return_value={
+                            "status": "ready",
+                            "window_found": True,
+                            "age_s": 1.0,
+                            "entries": [
+                                {
+                                    "id": "sidebar.conversation.c_stalled",
+                                    "status": "running",
+                                    "chat_silent_seconds": 30.0,
+                                }
+                            ],
+                        },
+                    ):
+                        self.assertTrue(server._has_live_blocking_running_task(db, "acp-self", now))
+
+    def test_get_result_force_lookup_passes_bypass_sidebar_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(server, "SUPPORT", Path(tmp)):
+                with server.journal(wait_seconds=2) as db:
+                    server.save(
+                        db,
+                        {
+                            "task_id": "acp-probe-1",
+                            "status": "running",
+                            "mode": "task",
+                            "marker": "m-1",
+                            "conversation_id": "sidebar.conversation.c_probe",
+                            "turn_observed": True,
+                            "expires_at": 2000000000.0,
+                        },
+                    )
+                captured = {}
+
+                def fake_invoke(action, budget, **kwargs):
+                    captured["action"] = action
+                    captured["kwargs"] = kwargs
+                    return {"status": "running", "turn_observed": True}
+
+                with mock.patch.object(server, "invoke", side_effect=fake_invoke):
+                    server.get_result("acp-probe-1", force_lookup=True, use_watch_snapshot=False)
+                self.assertEqual(captured.get("action"), "query")
+                self.assertTrue(captured.get("kwargs", {}).get("bypassSidebarCache"))
 
 
 if __name__ == "__main__":

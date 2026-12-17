@@ -1225,23 +1225,28 @@ localize_error_zh = acp_errors.localize_error_zh
 
 T3_ACP_MCP_STATE = server.SUPPORT / "t3-acp-mcp.json"
 
-SILENT_RUNNING_STALL_SECONDS = max(
-    120,
-    int(os.environ.get("GEMINI_BRIDGE_SILENT_STALL_SECONDS", "900") or "900"),
-)
+SILENT_RUNNING_STALL_SECONDS = server.SILENT_RUNNING_STALL_SECONDS
 
 
 def _extract_chat_activity_sig(ev):
-    """Extract monotonic ChatStore activity signature from a BridgeDaemon watch event."""
+    """Extract monotonic ChatStore activity signature from a BridgeDaemon watch event or get_result dict."""
     if not isinstance(ev, dict):
         return None
     updated = ev.get("chat_updated_at")
+    if updated is None:
+        updated = ev.get("_chat_updated_at")
     if not isinstance(updated, (int, float)) or updated <= 0:
         return None
+    total_bytes = ev.get("chat_total_bytes")
+    if total_bytes is None:
+        total_bytes = ev.get("_chat_total_bytes")
+    turns = ev.get("chat_assistant_turns")
+    if turns is None:
+        turns = ev.get("_chat_assistant_turns")
     return (
         round(float(updated), 3),
-        int(ev.get("chat_total_bytes") or 0),
-        int(ev.get("chat_assistant_turns") or 0),
+        int(total_bytes or 0),
+        int(turns or 0),
     )
 
 
@@ -2010,20 +2015,42 @@ class Agent(acp_sync.SyncMixin):
         previous_title = title
         use_long_poll = server.daemon_socket_path().exists()
         interval = 0
+        last_real_activity_at = time.monotonic()
+        last_chat_sig = None
+        last_stream_sample = None
+        silent_stall_probed = False
+        probing_silent_stall = False
         while wait_to_poll(task_id, deadline, cancelled, interval=interval):
             use_long_poll = server.daemon_socket_path().exists()
             poll_started = time.monotonic()
             try:
                 result = (
-                    server.get_result(task_id, cancelled=cancelled, long_poll_ms=5000, use_watch_snapshot=True)
+                    server.get_result(
+                        task_id,
+                        cancelled=cancelled,
+                        long_poll_ms=5000,
+                        use_watch_snapshot=not probing_silent_stall,
+                        force_lookup=probing_silent_stall,
+                    )
                     if use_long_poll
-                    else server.get_result(task_id, cancelled=cancelled)
+                    else server.get_result(task_id, cancelled=cancelled, force_lookup=probing_silent_stall)
                 )
             except server.BridgeBusy:
                 interval = 0.5
                 continue
             elapsed = time.monotonic() - poll_started
             interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
+            chat_sig = _extract_chat_activity_sig(result)
+            if chat_sig is not None:
+                if last_chat_sig is not None and chat_sig != last_chat_sig:
+                    last_real_activity_at = time.monotonic()
+                    silent_stall_probed = False
+                last_chat_sig = chat_sig
+            sample = result.get("stream_sample")
+            if sample and sample != last_stream_sample:
+                last_stream_sample = sample
+                last_real_activity_at = time.monotonic()
+                silent_stall_probed = False
             status = result["status"]
             if status in server.TERMINAL or status == "timed_out":
                 if status == "completed" and not cancelled.is_set():
@@ -2034,6 +2061,26 @@ class Agent(acp_sync.SyncMixin):
                 return True
             if status not in TRACKING_STATES:
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or status}")
+            chat_silent = result.get("_chat_silent_seconds")
+            if status == "attention_required":
+                last_real_activity_at = time.monotonic()
+                silent_stall_probed = False
+                probing_silent_stall = False
+            elif probing_silent_stall and status in {"running", "sidebar_waiting"}:
+                if silent_stall_probed:
+                    acp_errors.record_diagnostic(
+                        task_id=task_id,
+                        phase="silent_running_stall_wait_prev",
+                        code="gemini_silent_running_stall",
+                        recovery_action="fail_and_unlock",
+                    )
+                    _mark_silent_running_stall(task_id, chat_silent or SILENT_RUNNING_STALL_SECONDS)
+                    return True
+                silent_stall_probed = True
+            else:
+                probing_silent_stall = _should_probe_silent_running_stall(
+                    time.monotonic(), last_real_activity_at, chat_silent
+                )
             title = ("Queued behind the previous Gemini turn, which needs attention in Gemini Desktop"
                      if status == "attention_required" else "Queued behind the previous Gemini turn")
             if title != previous_title:
@@ -2082,16 +2129,56 @@ class Agent(acp_sync.SyncMixin):
             0.2 if server.daemon_socket_path().exists() else 2
         )
         unconfirmed_streak = 0
+        last_real_activity_at = time.monotonic()
+        last_chat_sig = None
+        last_stream_sample = None
+        silent_stall_probed = False
+        probing_silent_stall = False
         while result["status"] in TRACKING_STATES and wait_to_poll(
             task_id, deadline, cancelled, interval=interval,
         ):
             started = time.monotonic()
-            result = (
-                server.call("gemini_get_result", {"task_id": task_id},
-                            cancelled=cancelled, long_poll_ms=2000)
-                if server.daemon_socket_path().exists()
-                else server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled)
-            )
+            if server.daemon_socket_path().exists():
+                result = server.get_result(
+                    task_id,
+                    cancelled=cancelled,
+                    long_poll_ms=2000,
+                    use_watch_snapshot=not probing_silent_stall,
+                    force_lookup=probing_silent_stall,
+                )
+            else:
+                result = server.call("gemini_get_result", {"task_id": task_id}, cancelled=cancelled)
+            chat_sig = _extract_chat_activity_sig(result)
+            if chat_sig is not None:
+                if last_chat_sig is not None and chat_sig != last_chat_sig:
+                    last_real_activity_at = time.monotonic()
+                    silent_stall_probed = False
+                last_chat_sig = chat_sig
+            sample = result.get("stream_sample")
+            if sample and sample != last_stream_sample:
+                last_stream_sample = sample
+                last_real_activity_at = time.monotonic()
+                silent_stall_probed = False
+            chat_silent = result.get("_chat_silent_seconds")
+            if result.get("status") == "attention_required":
+                last_real_activity_at = time.monotonic()
+                silent_stall_probed = False
+                probing_silent_stall = False
+            elif probing_silent_stall and result.get("status") in {"running", "sidebar_waiting"}:
+                if silent_stall_probed:
+                    acp_errors.record_diagnostic(
+                        task_id=task_id,
+                        phase="silent_running_stall_followup",
+                        code="gemini_silent_running_stall",
+                        recovery_action="fail_and_unlock",
+                    )
+                    result = _mark_silent_running_stall(task_id, chat_silent or SILENT_RUNNING_STALL_SECONDS)
+                    break
+                silent_stall_probed = True
+            else:
+                probing_silent_stall = _should_probe_silent_running_stall(
+                    time.monotonic(), last_real_activity_at, chat_silent
+                )
             if maclator_host and result.get("status") in {"submission_unknown", "conversation_not_found"}:
                 unconfirmed_streak += 1
                 interval = (1.5, 2.5, 4.0)[min(unconfirmed_streak - 1, 2)]
@@ -3368,6 +3455,23 @@ class Agent(acp_sync.SyncMixin):
                             result = server.get_result(task_id, **get_kwargs)
                             if isinstance(result.get("_watch_version"), int):
                                 watch_version = result.pop("_watch_version")
+                            res_chat_sig = _extract_chat_activity_sig(result)
+                            if res_chat_sig is not None:
+                                if last_chat_activity_sig is not None and res_chat_sig != last_chat_activity_sig:
+                                    last_real_activity_at = time.monotonic()
+                                    silent_stall_probed = False
+                                last_chat_activity_sig = res_chat_sig
+                            res_chat_silent = result.get("_chat_silent_seconds")
+                            if not probing_silent_stall and isinstance(res_chat_silent, (int, float)):
+                                if _should_probe_silent_running_stall(
+                                    time.monotonic(),
+                                    last_real_activity_at,
+                                    res_chat_silent,
+                                    waiting_for_user=waiting_elicitation,
+                                    tool_running=live_progress.active_tool_id is not None,
+                                ):
+                                    probing_silent_stall = True
+                                    probed_silent_seconds = float(res_chat_silent)
                             sample = result.get("stream_sample")
                             if sample and sample != last_stream_sample:
                                 last_stream_sample = sample

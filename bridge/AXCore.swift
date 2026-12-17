@@ -222,6 +222,7 @@ struct Request: Decodable {
     let requireTrailingPrompt: Bool?
     let verifyDelivery: Bool?
     let allowUnlabelledLookup: Bool?
+    let bypassSidebarCache: Bool?
     let followSidebar: Bool?
     var allowScrollReveal: Bool?
     let longPollMs: Int?
