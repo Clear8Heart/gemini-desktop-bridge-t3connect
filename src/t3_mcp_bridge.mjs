@@ -193,6 +193,37 @@ export const T3_BRIDGE_TOOLS = [
       required: ['name'],
     },
   },
+  {
+    name: 't3_delegate_batch',
+    description: 'Fan out multiple parallel T3 Code delegate_task calls in one batch, strictly pinned to the same parent callerThreadId (or top-level parent) so child subagents run concurrently instead of chaining.',
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    inputSchema: {
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      type: 'object',
+      properties: {
+        callerThreadId: {
+          type: 'string',
+          description: 'Optional parent T3 thread ID (or t3-thread://v2 URI) to pin all child delegations to. When omitted, defaults to the top-level non-delegated parent session.',
+        },
+        environmentId: {
+          type: 'string',
+          description: 'Optional linked environment UUID.',
+        },
+        maxConcurrency: {
+          type: 'integer',
+          description: 'Maximum concurrent delegate_task calls (default 4, max 8).',
+        },
+        tasks: {
+          type: 'array',
+          description: 'List of delegate_task argument objects (each with at least "task", optional "taskId", "title", "model", "provider", "permissionMode", "cwd", "timeoutMs", etc.).',
+          items: {
+            type: 'object',
+          },
+        },
+      },
+      required: ['tasks'],
+    },
+  },
 ]
 
 export const T3_BRIDGE_TOOL_NAMES = new Set(T3_BRIDGE_TOOLS.map(t => t.name))
@@ -648,6 +679,105 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
       const payload = searchTools(upstreamTools, args.query, args.limit)
       return {
         content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+      }
+    }
+
+    if (toolName === 't3_delegate_batch') {
+      if (!Array.isArray(args.tasks) || !args.tasks.length) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 't3_delegate_batch requires a non-empty "tasks" array.' }],
+        }
+      }
+      const parsedCaller = parseThreadRef(typeof args.callerThreadId === 'string' ? args.callerThreadId : '')
+      const callerThreadId = parsedCaller.threadId
+      const preferredEnvId = (typeof args.environmentId === 'string' && args.environmentId.trim())
+        || parsedCaller.environmentId
+        || ''
+      const strictCaller = Boolean(callerThreadId)
+      const preferTopLevel = !callerThreadId
+      const maxConcurrency = Math.max(1, Math.min(Number(args.maxConcurrency) || 4, 8))
+
+      // Pre-validate caller token exists before fanning out so an invalid callerThreadId fails fast
+      const preflight = await loadT3Candidates(preferredEnvId, statePath, {
+        callerThreadId,
+        preferTopLevel,
+        strictCaller,
+      })
+      if (!preflight.length) {
+        throw new Error(
+          strictCaller
+            ? `No active T3 Code ACP MCP session token found for callerThreadId "${callerThreadId}" in t3-acp-mcp.json.`
+            : 'No active T3 Code ACP MCP credentials found in t3-acp-mcp.json.',
+        )
+      }
+      const resolvedCaller = callerThreadId || preflight[0].threadId || ''
+
+      const results = new Array(args.tasks.length)
+      let cursor = 0
+      const runWorker = async () => {
+        while (cursor < args.tasks.length) {
+          const idx = cursor++
+          const rawItem = args.tasks[idx]
+          const item = cleanArgs(rawItem)
+          const taskId = typeof item.taskId === 'string' ? item.taskId : `task-${idx + 1}`
+          const upstreamTaskArgs = { ...item }
+          delete upstreamTaskArgs.taskId
+          if (typeof upstreamTaskArgs.task !== 'string' || !upstreamTaskArgs.task.trim()) {
+            results[idx] = { index: idx, taskId, ok: false, error: 'Missing non-empty "task" string.' }
+            continue
+          }
+          try {
+            const timeoutMs = computeCallTimeout('delegate_task', upstreamTaskArgs)
+            const { result } = await executeUpstream(
+              'tools/call',
+              { name: 'delegate_task', arguments: upstreamTaskArgs },
+              {
+                preferredEnvId: (typeof upstreamTaskArgs.environmentId === 'string' && upstreamTaskArgs.environmentId) || preferredEnvId,
+                callerThreadId: resolvedCaller,
+                preferTopLevel: !resolvedCaller,
+                strictCaller: Boolean(resolvedCaller),
+                timeoutMs,
+                statePath,
+              },
+            )
+            const textParts = Array.isArray(result?.content)
+              ? result.content.filter(c => c && c.type === 'text').map(c => String(c.text || ''))
+              : [JSON.stringify(result ?? null)]
+            results[idx] = {
+              index: idx,
+              taskId,
+              ok: !result?.isError,
+              output: textParts.join('\n'),
+            }
+          } catch (err) {
+            results[idx] = {
+              index: idx,
+              taskId,
+              ok: false,
+              error: String(err?.message || err),
+            }
+          }
+        }
+      }
+
+      const workers = Array.from({ length: Math.min(maxConcurrency, args.tasks.length) }, () => runWorker())
+      await Promise.all(workers)
+
+      const succeeded = results.filter(r => r && r.ok).length
+      const failed = results.length - succeeded
+      return {
+        isError: failed > 0 && succeeded === 0 ? true : undefined,
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            callerThreadId: resolvedCaller,
+            total: results.length,
+            succeeded,
+            failed,
+            results,
+          }, null, 2),
+        }],
       }
     }
 

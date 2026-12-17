@@ -440,6 +440,30 @@ test('t3_mcp_bridge: parallel delegate_task stays pinned to top-level parent and
     )
     assert.equal(missingPinRes.isError, true)
     assert.match(missingPinRes.content[0].text, /callerThreadId "thread-does-not-exist"/)
+
+    // 5. t3_delegate_batch fans out N parallel tasks pinned to top-level parent in a single call
+    const batchRes = await handleT3BridgeToolCall(
+      't3_delegate_batch',
+      {
+        maxConcurrency: 3,
+        tasks: [
+          { taskId: 'BLU-66', task: 'audit path page' },
+          { taskId: 'BLU-67', task: 'audit whiteboard' },
+          { taskId: 'BLU-68', task: 'audit dock' },
+        ],
+      },
+      { statePath },
+    )
+    assert.equal(batchRes.isError, undefined)
+    const batchPayload = JSON.parse(batchRes.content[0].text)
+    assert.equal(batchPayload.callerThreadId, 'mcp:a2e90755')
+    assert.equal(batchPayload.total, 3)
+    assert.equal(batchPayload.succeeded, 3)
+    assert.equal(batchPayload.failed, 0)
+    for (const r of batchPayload.results) {
+      assert.equal(r.ok, true)
+      assert.equal(JSON.parse(r.output).token, 'token-parent')
+    }
   } finally {
     await parentSrv.close()
     await childSrv.close()
