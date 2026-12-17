@@ -1146,6 +1146,7 @@ class SyncMixin:
         unavailable_streak = 0
         last_real_activity_at = time.monotonic()
         last_chat_sig = None
+        saw_activity_since_attach = False
         silent_stall_probed = False
         while time.monotonic() < deadline:
             if cancelled.wait(interval):
@@ -1169,6 +1170,7 @@ class SyncMixin:
                     if chat_sig is not None:
                         if last_chat_sig is not None and chat_sig != last_chat_sig:
                             last_real_activity_at = time.monotonic()
+                            saw_activity_since_attach = True
                             silent_stall_probed = False
                         last_chat_sig = chat_sig
                     if isinstance(snap.get("chat_silent_seconds"), (int, float)):
