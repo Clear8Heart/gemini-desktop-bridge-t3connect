@@ -20,6 +20,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import doctor
+try:
+    import peer_lease
+except ImportError:  # pragma: no cover - optional in standalone runs
+    peer_lease = None
 import server
 
 GEMINI_APP_PATH = "/Applications/Gemini.app"
@@ -1323,6 +1327,25 @@ def run_once(*, dry_run=False, verbose=False):
             pass
         if not proc.get("running"):
             maintain_offline_chat_store()
+        if proc.get("running") and peer_lease is not None:
+            try:
+                takeover = peer_lease.reconcile_peer_takeovers(
+                    server.SUPPORT,
+                    sidebar_status=sidebar_status,
+                    pin_fn=server.pin_conversation,
+                    now=now,
+                )
+                decision["peer_takeover"] = takeover
+                if takeover.get("taken_over"):
+                    for entry in takeover["taken_over"]:
+                        log_line(
+                            f"PEER_TAKEOVER owner={entry.get('owner_node')} "
+                            f"task={entry.get('task_id')} conv={entry.get('conversation_id')}"
+                        )
+                if takeover.get("released"):
+                    log_line(f"PEER_TAKEOVER_RELEASED tasks={','.join(takeover['released'])}")
+            except Exception as err:
+                log_line(f"PEER_TAKEOVER_ERROR err={err}")
         if proc.get("running") and proc.get("pid") and decision["action"] != "restart":
             target_nice = int(policy["target_nice"])
             if ensure_nice(int(proc["pid"]), target_nice=target_nice):

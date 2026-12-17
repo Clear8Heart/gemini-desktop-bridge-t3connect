@@ -1524,9 +1524,58 @@ class SyncMixin:
     def _track_live_running_conversation(self, binding_id, cancelled, *, emit=None, acp_session=None, title=None):
         """Attach an active T3 turn to an already-running Native Task until it settles or T3 cancels.
 
-        On cancellation in T3 Code, detaches cleanly without stopping the Native Task and ensures
-        background Auto-Sync Watch delivers the final reply once Gemini finishes.
+        Pins the conversation locally so AutomaticConfirmation.swift can keep clicking Allow on
+        this host (critical for win-mac trackedOnly mode and fast 4s failover takeover).
         """
+        conv_id = None
+        with _acp().server.read_journal() as db:
+            if db is not None:
+                with contextlib.suppress(ValueError):
+                    conv_id = _acp().server.binding(db, binding_id).get("conversation_id")
+        pin_task_id = f"sync-live-{binding_id}"
+        if conv_id:
+            with contextlib.suppress(Exception):
+                _acp().server.pin_conversation({
+                    "task_id": pin_task_id,
+                    "conversation_id": conv_id,
+                    "binding_id": binding_id,
+                    "title": title or "",
+                    "expires_at": time.time() + _acp().server.MAX_TRACKING_SECONDS,
+                })
+        try:
+            return self._track_live_running_conversation_loop(
+                binding_id,
+                cancelled,
+                emit=emit,
+                acp_session=acp_session,
+                title=title,
+                conv_id=conv_id,
+            )
+        finally:
+            if conv_id:
+                if cancelled.is_set():
+                    with contextlib.suppress(Exception):
+                        _acp().server.pin_conversation({
+                            "task_id": pin_task_id,
+                            "conversation_id": conv_id,
+                            "binding_id": binding_id,
+                            "title": title or "",
+                            "expires_at": time.time() + 900.0,
+                        })
+                else:
+                    with contextlib.suppress(OSError):
+                        (_acp().server.SUPPORT / "conversation-pins" / (pin_task_id + ".json")).unlink(missing_ok=True)
+                    peer_mod = getattr(_acp().server, "peer_lease", None)
+                    if peer_mod is not None:
+                        with contextlib.suppress(Exception):
+                            peer_mod.clear_active_run(
+                                _acp().server.SUPPORT,
+                                {"task_id": pin_task_id, "binding_id": binding_id, "conversation_id": conv_id},
+                            )
+
+    def _track_live_running_conversation_loop(
+        self, binding_id, cancelled, *, emit=None, acp_session=None, title=None, conv_id=None
+    ):
         tool = {"toolCallId": f"sync-live-{binding_id}", "kind": "other"}
         if acp_session:
             self.update(acp_session, {
@@ -1535,11 +1584,11 @@ class SyncMixin:
                 "title": f"Gemini 正在运行中（{title or binding_id}），正在同步进度",
                 "status": "in_progress",
             })
-        conv_id = None
-        with _acp().server.read_journal() as db:
-            if db is not None:
-                with contextlib.suppress(ValueError):
-                    conv_id = _acp().server.binding(db, binding_id).get("conversation_id")
+        if not conv_id:
+            with _acp().server.read_journal() as db:
+                if db is not None:
+                    with contextlib.suppress(ValueError):
+                        conv_id = _acp().server.binding(db, binding_id).get("conversation_id")
         canon_conv = conv_id.split("sidebar.conversation.", 1)[-1] if isinstance(conv_id, str) else None
         deadline = time.monotonic() + _acp().server.MAX_TRACKING_SECONDS
         last_full_read = time.monotonic()

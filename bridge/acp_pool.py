@@ -788,6 +788,7 @@ class ACPPoolRouter:
         released_leases: list[str] = []
         goal_resumes: list[tuple] = []
         silent_failovers: list[tuple] = []
+        running_takeovers: list[tuple] = []
         regular_errors: list = []
         with self.lock:
             if self.workers.get(node_id) is worker:
@@ -815,6 +816,15 @@ class ACPPoolRouter:
                 elif self.config.allow_failover and fmeta and not fmeta.get("submitted_progress"):
                     self._degraded_until[node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
                     silent_failovers.append((req_id, fmeta))
+                elif (
+                    self.config.allow_failover
+                    and fmeta
+                    and fmeta.get("submitted_progress")
+                    and int(fmeta.get("takeover_retries", 0)) < 1
+                    and len(self.config.nodes) > 1
+                ):
+                    self._degraded_until[node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
+                    running_takeovers.append((req_id, fmeta))
                 else:
                     regular_errors.append(req_id)
         for lid in released_leases:
@@ -833,6 +843,12 @@ class ACPPoolRouter:
                 target=self._attempt_silent_failover,
                 args=(req_id, fmeta),
                 kwargs={"original_error_msg": fallback_err, "reason": f"worker_disconnected:{node_id}"},
+                daemon=True,
+            ).start()
+        for req_id, fmeta in running_takeovers:
+            threading.Thread(
+                target=self._auto_takeover_running_after_disconnect,
+                args=(req_id, fmeta, node_id),
                 daemon=True,
             ).start()
         for req_id, meta in goal_resumes:
@@ -979,6 +995,150 @@ class ACPPoolRouter:
                 detail=str(error),
             )
             _send_json(original_error_msg)
+
+    def _auto_takeover_running_after_disconnect(self, req_id, fmeta: dict, failed_node_id: str) -> None:
+        """Take over a mid-turn running prompt on an online peer via /sync without dropping the T3 turn."""
+        session_id = fmeta.get("session_id") or ""
+        tried_nodes = list(fmeta.get("tried_nodes") or ([failed_node_id] if failed_node_id else []))
+        takeover_retries = int(fmeta.get("takeover_retries", 0)) + 1
+        if not session_id:
+            _send_error(req_id, f"Gemini node '{failed_node_id}' disconnected. Use /sync or retry.")
+            return
+        self._emit_thought(
+            session_id,
+            f"⚠️ 节点 {self._node_display(failed_node_id)} 断开连接，正在自动切换到同账号在线节点接管运行中的任务与自动确认…",
+        )
+        try:
+            with self._session_lock(session_id):
+                with self.lock:
+                    known_bid = (
+                        self.session_bindings.get(session_id)
+                        or self.session_failover_aliases.get(session_id)
+                        or fmeta.get("binding_id")
+                        or (session_id if acp.BINDING_ID.fullmatch(session_id) else None)
+                    )
+                probes = probe_all_nodes(
+                    self.config.nodes,
+                    with_bindings=False,
+                    find_session=known_bid or session_id,
+                    timeout=self.config.probe_timeout,
+                    probe_fn=lambda n, **kw: self.probe_fn(n, run_fn=self.run_fn, **kw),
+                )
+                degraded = self._update_circuit_breaker(probes)
+                try:
+                    fallback = select_idle_node(
+                        probes,
+                        self.state,
+                        prefer_local=self.config.prefer_local,
+                        exclude_nodes=degraded | {failed_node_id},
+                    )
+                except PoolError:
+                    acp_errors.record_diagnostic(
+                        task_id=str(req_id),
+                        host_node=failed_node_id,
+                        phase="pool_failover",
+                        code="running_takeover_no_peer",
+                        recovery_action="surface_disconnect_error",
+                        detail=f"failed_node={failed_node_id}",
+                    )
+                    _send_error(req_id, f"Gemini node '{failed_node_id}' disconnected. Use /sync or retry.")
+                    return
+
+                new_owner = fallback["node_id"]
+                _pool_log(
+                    f"running_takeover req={req_id} session={session_id} "
+                    f"{failed_node_id} -> {new_owner} binding={known_bid or '-'}"
+                )
+                thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+                sticky = self.state.lookup_sticky(
+                    _sticky_keys_for(session_id, binding_id=known_bid, thread_id=thread_id)
+                )
+                failover_bid = self._failover_binding(session_id, failed_node_id, new_owner, probes, sticky)
+                eff_bid = failover_bid or known_bid
+                self.state.record_sticky(
+                    _sticky_keys_for(
+                        session_id,
+                        binding_id=eff_bid,
+                        conversation_id=(sticky or {}).get("conversation_id"),
+                        robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                        thread_id=thread_id,
+                    ),
+                    new_owner,
+                    binding_id=eff_bid,
+                    conversation_id=(sticky or {}).get("conversation_id"),
+                    robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                    title=(sticky or {}).get("title"),
+                )
+                with self.lock:
+                    self.session_nodes[session_id] = new_owner
+                    if eff_bid and eff_bid != session_id:
+                        self.session_failover_aliases[session_id] = eff_bid
+                        self.session_bindings[session_id] = eff_bid
+                self._emit_thought(
+                    session_id,
+                    f"🔄 已切换至 {self._node_display(new_owner)} 接管运行中的 Gemini 任务（自动 Allow + 同步输出）。",
+                )
+
+                node = self.config.node_by_id(new_owner)
+                worker = self._get_worker(new_owner)
+                self._ensure_worker_session_state(new_owner, session_id, worker)
+                sync_req = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": session_id,
+                        "prompt": [{"type": "text", "text": "/sync"}],
+                    },
+                }
+                forwarded = self._prepare_request_for_node(node, sync_req)
+                with self.lock:
+                    self.inflight_prompts[req_id] = (new_owner, session_id, eff_bid)
+                    self.inflight_failover_meta[req_id] = {
+                        "request": sync_req,
+                        "session_id": session_id,
+                        "node_id": new_owner,
+                        "binding_id": eff_bid,
+                        "tried_nodes": [*tried_nodes, new_owner],
+                        "submitted_progress": True,
+                        "post_submit_synced": True,
+                        "takeover_retries": takeover_retries,
+                    }
+                acquired_lease: str | None = None
+                if eff_bid:
+                    self.state.acquire_binding_lease(eff_bid, new_owner, session_key=session_id)
+                else:
+                    acquired_lease = self.state.acquire_lease(
+                        new_owner, session_key=session_id, ttl=self.config.lease_ttl
+                    )
+                    with self.lock:
+                        self.session_leases[session_id] = acquired_lease
+                try:
+                    worker.send(forwarded)
+                except Exception:
+                    with self.lock:
+                        self.inflight_prompts.pop(req_id, None)
+                        self.inflight_failover_meta.pop(req_id, None)
+                        if acquired_lease and self.session_leases.get(session_id) == acquired_lease:
+                            self.session_leases.pop(session_id, None)
+                    if acquired_lease:
+                        self.state.release_lease(acquired_lease)
+                    if eff_bid:
+                        self.state.release_binding_lease(eff_bid, owner_node=new_owner)
+                    raise
+        except Exception as error:  # noqa: BLE001
+            acp_errors.record_diagnostic(
+                task_id=str(req_id),
+                host_node=failed_node_id,
+                phase="pool_failover",
+                code="running_takeover_error",
+                recovery_action="surface_disconnect_error",
+                detail=str(error),
+            )
+            _send_error(
+                req_id,
+                f"Gemini node '{failed_node_id}' disconnected and auto-takeover failed: {error}. Use /sync or retry.",
+            )
 
     def _auto_resume_goal_after_disconnect(self, req_id, meta: dict, failed_node_id: str) -> None:
         session_id = meta.get("session_id") or ""
@@ -1188,10 +1348,14 @@ class ACPPoolRouter:
                     )
                 )
                 with self.lock:
+                    trigger_post_submit_sync = False
                     if is_post_submit:
                         for fm in self.inflight_failover_meta.values():
                             if fm.get("node_id") == node_id and fm.get("session_id") == sid:
                                 fm["submitted_progress"] = True
+                                if not fm.get("post_submit_synced") and self.config.sync_on_complete:
+                                    fm["post_submit_synced"] = True
+                                    trigger_post_submit_sync = True
                     trigger_mid_goal_sync = False
                     if upd_kind == "agent_thought_chunk":
                         text = ((update.get("content") or {}).get("text") or "")
@@ -1209,7 +1373,7 @@ class ACPPoolRouter:
                                 break
                 if refresh_bid:
                     self.state.acquire_binding_lease(refresh_bid, node_id, session_key=sid)
-                if trigger_mid_goal_sync:
+                if trigger_mid_goal_sync or trigger_post_submit_sync:
                     threading.Thread(
                         target=self._post_prompt_sync,
                         args=(node_id, sid),

@@ -22,6 +22,10 @@ import bridge_gate
 import daemon_client
 import journal_store
 import model_driver
+try:
+    import peer_lease
+except ImportError:  # pragma: no cover - optional in standalone tests
+    peer_lease = None
 import state_machine
 from state_machine import (
     CONVERGENCE_TRACKING_KEYS,
@@ -740,10 +744,17 @@ def save(db, item):
                 pin.unlink()
         except FileNotFoundError:
             pass
+        if peer_lease is not None:
+            with contextlib.suppress(Exception):
+                peer_lease.clear_active_run(SUPPORT, item)
 
 
 def pin_conversation(item):
-    return journal_store.pin_conversation(SUPPORT, item)
+    result = journal_store.pin_conversation(SUPPORT, item)
+    if peer_lease is not None:
+        with contextlib.suppress(Exception):
+            peer_lease.publish_active_run(SUPPORT, item)
+    return result
 
 
 def resume_tracking(db, item, *, recheck_failure=False):
