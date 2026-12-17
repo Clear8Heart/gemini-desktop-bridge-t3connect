@@ -47,7 +47,14 @@ def _watch_state_db():
         db.commit()
 
 
-def acquire_watch_lease(binding_id: str, owner: str, *, ttl: float = WATCH_LEASE_TTL_SECONDS, now: float | None = None) -> bool:
+def acquire_watch_lease(
+    binding_id: str,
+    owner: str,
+    *,
+    ttl: float = WATCH_LEASE_TTL_SECONDS,
+    now: float | None = None,
+    ignore_cooldown: bool = False,
+) -> bool:
     """Acquire or renew an exclusive watch/reconcile lease for binding_id with TTL and cooldown check."""
     ts = time.time() if now is None else float(now)
     expires = ts + max(1.0, float(ttl))
@@ -60,7 +67,7 @@ def acquire_watch_lease(binding_id: str, owner: str, *, ttl: float = WATCH_LEASE
             ).fetchone()
             if row is not None:
                 cur_owner, cur_exp, cur_cool = row[0], float(row[1] or 0.0), float(row[2] or 0.0)
-                if cur_cool > ts:
+                if not ignore_cooldown and cur_cool > ts:
                     return False
                 if cur_owner != owner and cur_exp > ts:
                     return False
@@ -693,7 +700,12 @@ def run_watch_daemon(*, acp_mod):
                         earliest_next = min(earliest_next, cd_until)
                         continue
                     daemon_owner = f"watch_daemon:{os.getpid()}"
-                    if not acquire_watch_lease(binding, daemon_owner, now=now):
+                    if not acquire_watch_lease(
+                        binding,
+                        daemon_owner,
+                        now=now,
+                        ignore_cooldown=(mode == "detached"),
+                    ):
                         earliest_next = min(earliest_next, now + 5.0)
                         continue
                     try:

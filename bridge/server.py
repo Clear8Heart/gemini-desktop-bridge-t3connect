@@ -1447,6 +1447,20 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
     can_recover = (recovery_tail and observed.get("code") == NATIVE_TURN_ERROR
                    and item.get("mode") == "task" and item.get("binding_id")
                    and (cancelled is None or not cancelled.is_set()))
+    if (
+        observed.get("phase") == "idle_without_reply"
+        and observed.get("chat_silent_seconds") is None
+    ):
+        chat_silent = snap_chat_activity.get("_chat_silent_seconds")
+        if chat_silent is None and item.get("conversation_id") and daemon_socket_path().exists():
+            try:
+                probe_snap = daemon_watch_snapshot(item["conversation_id"], since_version=0, long_poll_ms=0)
+                if isinstance(probe_snap, dict) and probe_snap.get("chat_silent_seconds") is not None:
+                    chat_silent = probe_snap.get("chat_silent_seconds")
+            except Exception:
+                chat_silent = None
+        if isinstance(chat_silent, (int, float)):
+            observed["chat_silent_seconds"] = float(chat_silent)
     with journal(wait_seconds=4) as db:
         current = read_task(db, task_id)
         if recheck_delivery:
@@ -1464,20 +1478,6 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
         item.pop("recovery_tail", None)
         if can_recover:
             observed.update(status="attention_required", phase="native_recovery_waiting")
-        if (
-            observed.get("phase") == "idle_without_reply"
-            and observed.get("chat_silent_seconds") is None
-        ):
-            chat_silent = snap_chat_activity.get("_chat_silent_seconds")
-            if chat_silent is None and item.get("conversation_id") and daemon_socket_path().exists():
-                try:
-                    probe_snap = daemon_watch_snapshot(item["conversation_id"], since_version=0, long_poll_ms=0)
-                    if isinstance(probe_snap, dict) and probe_snap.get("chat_silent_seconds") is not None:
-                        chat_silent = probe_snap.get("chat_silent_seconds")
-                except Exception:
-                    chat_silent = None
-            if isinstance(chat_silent, (int, float)):
-                observed["chat_silent_seconds"] = float(chat_silent)
         result = record_observation(db, item, target, observed)
         if (result["status"] == "conversation_not_found" and not item.get("recovery_attempted")
                 and not item.get("native_failure_observed")

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import glob
+import json
 import os
 from pathlib import Path
 import sys
@@ -251,6 +252,25 @@ class Phase2ArchitectureTests(unittest.TestCase):
         sf = server.call("gemini_list_shared_folders", {})
         self.assertEqual(sf["status"], "ready")
         self.assertIsInstance(sf["folders"], list)
+
+        # 9. Round 2 regressions: win-mac profile budgets + detached ignore_cooldown
+        win_prof = json.loads((BRIDGE_DIR.parent / "profiles" / "win-mac.json").read_text(encoding="utf-8"))
+        self.assertEqual(win_prof["launcher"]["native_launcher_path"], "~/bin/launch-gemini-native")
+        self.assertEqual(win_prof["swift_budgets"]["root_ax_timeout_s"], 8.0)
+        self.assertEqual(win_prof["swift_budgets"]["window_lease_base_ms"], 26000)
+        self.assertTrue(win_prof["swift_budgets"]["confirmation_tracked_only"])
+        self.assertEqual(win_prof["swift_budgets"]["confirmation_retry_delays_s"], [1.5, 2.5, 4.0, 6.0, 8.0])
+
+        import acp_watch
+        with tempfile.TemporaryDirectory() as tmp_w:
+            old_sup = server.SUPPORT
+            server.SUPPORT = Path(tmp_w)
+            try:
+                acp_watch.release_watch_lease("b-cool", "owner-a", cooldown_seconds=120.0, now=1000.0)
+                self.assertFalse(acp_watch.acquire_watch_lease("b-cool", "owner-b", now=1010.0))
+                self.assertTrue(acp_watch.acquire_watch_lease("b-cool", "owner-b", now=1010.0, ignore_cooldown=True))
+            finally:
+                server.SUPPORT = old_sup
 
 
 if __name__ == "__main__":

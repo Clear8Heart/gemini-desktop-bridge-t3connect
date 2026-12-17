@@ -3506,9 +3506,15 @@ class Agent(acp_sync.SyncMixin):
                                         recovery_action="reset_asked_card",
                                     )
                                     label = f"Failed to submit your answer ({outcome_status or 'unknown_error'}): {detail}"
-                                    self.thought(
+                                    self.update(
                                         session,
-                                        f"⚠️ 无法提交你对确认卡片的回复（{outcome_status or 'unknown_error'}）：{detail}；将重新请求确认。",
+                                        {
+                                            "sessionUpdate": "agent_thought_chunk",
+                                            "content": {
+                                                "type": "text",
+                                                "text": f"⚠️ 无法提交你对确认卡片的回复（{outcome_status or 'unknown_error'}）：{detail}；将重新请求确认。\n",
+                                            },
+                                        },
                                     )
                                     options = ()
                                     answer = None

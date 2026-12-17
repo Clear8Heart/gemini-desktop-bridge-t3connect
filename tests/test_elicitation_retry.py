@@ -193,6 +193,10 @@ class ElicitationRetryTests(unittest.TestCase):
         elicit_frames = [f for f in frames if f.get("method") == "elicitation/create"]
         self.assertEqual(len(elicit_frames), 2, "Must re-prompt user once retries are exhausted instead of deadlocking")
 
+    def test_no_undefined_self_thought_calls_in_acp(self):
+        src = (ROOT / "bridge" / "acp.py").read_text(encoding="utf-8")
+        self.assertNotIn("self.thought(", src, "Agent has no thought() method; must use self.update(..., agent_thought_chunk)")
+
 
 if __name__ == "__main__":
     unittest.main()

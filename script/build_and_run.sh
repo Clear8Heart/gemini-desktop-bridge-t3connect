@@ -141,10 +141,31 @@ if $open_settings; then
 fi
 if $enable_allow || [[ -f "$allow_plist" ]]; then
   domain="gui/$(id -u)"
-  host_short="$(hostname -s | tr '[:upper:]' '[:lower:]')"
-  host_profile_json="$support/profiles/${host_short}.json"
-  if [[ ! -f "$host_profile_json" && -f "$project/profiles/${host_short}.json" ]]; then
-    host_profile_json="$project/profiles/${host_short}.json"
+  host_profile_json=""
+  if [[ -f "$project/.host-deploy.env" ]]; then
+    env_host_name="$(awk -F= '/^HOST_NAME=/{gsub(/^["'\'']|["'\'']$/, "", $2); print $2; exit}' "$project/.host-deploy.env")"
+    env_host_profile="$(awk -F= '/^HOST_PROFILE=/{gsub(/^["'\'']|["'\'']$/, "", $2); print $2; exit}' "$project/.host-deploy.env")"
+    if [[ -n "$env_host_name" && -f "$support/profiles/${env_host_name}.json" ]]; then
+      host_profile_json="$support/profiles/${env_host_name}.json"
+    elif [[ -n "$env_host_profile" ]]; then
+      if [[ "$env_host_profile" = /* && -f "$env_host_profile" ]]; then
+        host_profile_json="$env_host_profile"
+      elif [[ -f "$support/$env_host_profile" ]]; then
+        host_profile_json="$support/$env_host_profile"
+      elif [[ -f "$project/$env_host_profile" ]]; then
+        host_profile_json="$project/$env_host_profile"
+      fi
+    elif [[ -n "$env_host_name" && -f "$project/profiles/${env_host_name}.json" ]]; then
+      host_profile_json="$project/profiles/${env_host_name}.json"
+    fi
+  fi
+  if [[ -z "$host_profile_json" ]]; then
+    host_short="$(hostname -s | tr '[:upper:]' '[:lower:]')"
+    if [[ -f "$support/profiles/${host_short}.json" ]]; then
+      host_profile_json="$support/profiles/${host_short}.json"
+    elif [[ -f "$project/profiles/${host_short}.json" ]]; then
+      host_profile_json="$project/profiles/${host_short}.json"
+    fi
   fi
   plist_state="$(/usr/bin/python3 - "$allow_plist" "$allow_label" "$app" "$HOME/Library/Logs" "$host_profile_json" <<'PY'
 from pathlib import Path
