@@ -2191,7 +2191,12 @@ class Agent(acp_sync.SyncMixin):
             )
             if superagent_ctrl:
                 sa_cmd, sa_arg = superagent_ctrl
-                reply = acp_skills.superagent_slash.handle_superagent_control(sa_cmd, sa_arg)
+                protected = tuple(x for x in (binding, pending) if x)
+                reply = acp_skills.superagent_slash.handle_superagent_control(
+                    sa_cmd,
+                    sa_arg,
+                    protected_bindings=protected,
+                )
                 self.text(session, "assistant", reply)
                 self.result(request_id, {"stopReason": "end_turn"})
                 return

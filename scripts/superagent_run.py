@@ -24,6 +24,14 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 from superagent_contract import ContractError, TaskSpec  # noqa: E402
+from superagent_gc import (  # noqa: E402
+    DEFAULT_SUPPORT_DIR,
+    export_gemini_session_trace,
+    export_run_trace,
+    format_trace_markdown,
+    gc_gemini_sessions,
+    gc_superagent,
+)
 from superagent_orchestrator import (  # noqa: E402
     OrchestrationError,
     OrchestrationLedger,
@@ -158,6 +166,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_claims = sub.add_parser("claims", help="List active SQLite file_scope claims")
     p_claims.add_argument("--repo", default="", help="Optional repo path filter")
 
+    p_gc = sub.add_parser("gc", help="Garbage-collect expired SuperAgent worktrees/runs and discarded Gemini sessions")
+    p_gc.add_argument("--apply", action="store_true", help="Actually execute deletions (default is dry-run)")
+    p_gc.add_argument("--hours", type=float, default=24.0, help="Min age in hours for discarded Gemini sessions")
+    p_gc.add_argument("--support-dir", default=str(DEFAULT_SUPPORT_DIR), help="Bridge Application Support dir")
+
+    p_trace = sub.add_parser("trace", help="Export Agent Trace (JSON + Markdown) for a run_id or gemini binding_id")
+    p_trace.add_argument("--id", required=True, help="SuperAgent run_id or Gemini binding_id")
+    p_trace.add_argument("--support-dir", default=str(DEFAULT_SUPPORT_DIR), help="Bridge Application Support dir")
+    p_trace.add_argument("--markdown", action="store_true", help="Print compact Markdown trace card for T3 Code")
+
     args = parser.parse_args(argv)
     db_path = Path(args.db)
 
@@ -233,6 +251,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             store = PathClaimStore(db_path)
             claims = store.list_active_claims(args.repo or None)
             print(json.dumps({"claims": claims}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "gc":
+            sup = Path(args.support_dir)
+            traces_dir = sup / "traces"
+            sa = gc_superagent(db_path, dry_run=not args.apply, traces_dir=traces_dir)
+            gs = gc_gemini_sessions(
+                sup,
+                dry_run=not args.apply,
+                max_age_hours=args.hours,
+                traces_dir=traces_dir,
+            )
+            print(json.dumps({"superagent": sa.to_dict(), "gemini_sessions": gs.to_dict()}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "trace":
+            sup = Path(args.support_dir)
+            traces_dir = sup / "traces"
+            trace, out_path = export_run_trace(db_path, args.id, traces_dir=traces_dir)
+            if trace is None:
+                trace, out_path = export_gemini_session_trace(sup / "tasks.sqlite3", args.id, traces_dir=traces_dir)
+            if trace is None:
+                print(json.dumps({"error": f"No run or Gemini session found for {args.id}"}), file=sys.stderr)
+                return 2
+            if args.markdown:
+                print(format_trace_markdown(trace, archive_path=out_path))
+            else:
+                print(json.dumps({"archive_path": str(out_path), "trace": trace}, ensure_ascii=False, indent=2))
             return 0
 
     except (ContractError, OrchestrationError, OSError, ValueError) as exc:

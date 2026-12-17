@@ -33,15 +33,23 @@ import sqlite3
 from typing import Any, Callable, Mapping
 
 import acp_goal
+from superagent_gc import (
+    DEFAULT_SUPPORT_DIR,
+    export_gemini_session_trace,
+    export_run_trace,
+    format_trace_markdown,
+    gc_gemini_sessions,
+    gc_superagent,
+)
 from superagent_orchestrator import OrchestrationLedger
 from superagent_worktree import PathClaimStore
 
 
 SUPERAGENT_COMMAND = {
     "name": "superagent",
-    "description": "多 Agent 并发编排（支持 +goal / +handoff / +<skill> / -> 流水线复合，或 status|list|claims 查台账）",
+    "description": "多 Agent 并发编排（支持 +goal / +handoff / +<skill> / -> 流水线复合，或 status|list|claims|gc|trace）",
     "input": {
-        "hint": "[+goal --verify \"...\"] [+skill | /skill -> /skill] [--mode read_only|write_isolated] [--concurrency N] [--checker] <目标> | status <run_id> | list | claims"
+        "hint": "[+goal --verify \"...\"] [+skill | /skill -> /skill] [--mode ...] [--checker] <目标> | gc [--apply] [--hours 24] | trace <id> | status <run_id> | list | claims"
     },
 }
 
@@ -54,7 +62,7 @@ DEFAULT_SUPERAGENT_DB = (
 )
 
 _BUILTINS = frozenset({"sync", "goal", "handoff", "superagent"})
-_CONTROL_SUBCMDS = frozenset({"status", "list", "claims", "help"})
+_CONTROL_SUBCMDS = frozenset({"status", "list", "claims", "gc", "trace", "help"})
 _KNOWN_NODES = frozenset({"deemac", "lamac", "win-mac"})
 
 
@@ -84,9 +92,12 @@ def handle_superagent_control(
     arg: str,
     *,
     db_path: Path | str = DEFAULT_SUPERAGENT_DB,
+    support_dir: Path | str = DEFAULT_SUPPORT_DIR,
+    protected_bindings: tuple[str, ...] = (),
 ) -> str:
     """Execute a local zero-token `/superagent` control command and return Markdown text."""
     db = Path(db_path)
+    sup = Path(support_dir)
     if cmd == "help":
         return (
             "### `/superagent` 用法与复合语法\n\n"
@@ -95,7 +106,8 @@ def handle_superagent_control(
             "- **复合 `/goal`（跨轮硬验收）**：`/superagent +goal --verify \"<cmd>\" +find-bugs <目标>` 或 `/goal --verify \"<cmd>\" /superagent <目标>`\n"
             "- **复合 `/handoff`（干净会话转交）**：`/superagent +handoff [deemac|win-mac|lamac] +find-bugs <目标>` 或 `/handoff [node] /superagent <目标>`\n"
             "- **多阶段流水线（`->`）**：`/superagent /find-bugs -> /code-simplifier -> --checker <目标>`\n"
-            "- **台账与租约巡检（0 Token）**：`/superagent list [N]` · `/superagent status <run_id>` · `/superagent claims [repo]`"
+            "- **台账与租约巡检（0 Token）**：`/superagent list [N]` · `/superagent status <run_id>` · `/superagent claims [repo]`\n"
+            "- **回收与 Trace 归档（0 Token）**：`/superagent gc [--apply] [--hours 24]` · `/superagent trace <run_id|binding_id>`"
         )
 
     if cmd == "list":
@@ -161,6 +173,55 @@ def handle_superagent_control(
         for c in claims:
             lines.append(f"- `{c['task_id']}` 锁定 `{c['pattern']}`（仓库：`{c['repo_path']}`）")
         return "\n".join(lines)
+
+    if cmd == "gc":
+        tokens = arg.split()
+        apply_gc = "--apply" in tokens
+        max_age_hours = 24.0
+        for idx, tok in enumerate(tokens):
+            if tok == "--hours" and idx + 1 < len(tokens):
+                try:
+                    max_age_hours = max(0.0, float(tokens[idx + 1]))
+                except ValueError:
+                    pass
+            elif tok.startswith("--hours="):
+                try:
+                    max_age_hours = max(0.0, float(tok.split("=", 1)[1]))
+                except ValueError:
+                    pass
+        traces_dir = sup / "traces"
+        sa_rep = gc_superagent(db, dry_run=not apply_gc, traces_dir=traces_dir)
+        gs_rep = gc_gemini_sessions(
+            sup,
+            dry_run=not apply_gc,
+            max_age_hours=max_age_hours,
+            protected_bindings=protected_bindings,
+            traces_dir=traces_dir,
+        )
+        mode_label = "已执行回收（含删除前 Trace 归档）" if apply_gc else "干跑预览（加 `--apply` 才会真正删除）"
+        lines = [
+            f"### 🧹 SuperAgent & 废弃 Gemini 会话回收 · {mode_label}",
+            f"- **SuperAgent 回收**：过期租约 `{sa_rep.expired_claims_removed}` 条 · 过期 Worktree `{len(sa_rep.worktrees_removed)}` 个 · 临时分支 `{len(sa_rep.branches_deleted)}` 条 · 归档清理旧 Run `{len(sa_rep.runs_archived_and_pruned)}` 条",
+            f"- **废弃 Gemini 会话（>{max_age_hours:g}h 且非活跃）**：待删/已删绑定 `{len(gs_rep.deleted_bindings)}` 个 · 任务记录 `{gs_rep.deleted_tasks}` 条 · 状态事件 `{gs_rep.deleted_events}` 条 · 残留 `.sync.lock` `{len(gs_rep.deleted_lock_files)}` 个 · 过期子线程 MCP 令牌 `{gs_rep.pruned_delegated_mcp_tokens}` 条（已跳过活跃/受保护会话 `{gs_rep.skipped_active_bindings}` 个）",
+        ]
+        if apply_gc and gs_rep.archived_trace_files:
+            lines.append(f"- **删除前已归档 Agent Trace**：`{len(gs_rep.archived_trace_files)}` 份 → `{traces_dir / 'sessions'}`")
+        all_errs = [*sa_rep.errors, *gs_rep.errors]
+        if all_errs:
+            lines.append(f"- ⚠️ 部分项清理异常：{'; '.join(all_errs[:5])}")
+        return "\n".join(lines)
+
+    if cmd == "trace":
+        target_id = arg.strip()
+        if not target_id:
+            return "用法：`/superagent trace <run_id|gemini-binding-id>`（将 Agent Trace 导出归档并输出到当前 T3 线程永久保存）。"
+        traces_dir = sup / "traces"
+        trace, out_path = export_run_trace(db, target_id, traces_dir=traces_dir)
+        if trace is None:
+            trace, out_path = export_gemini_session_trace(sup / "tasks.sqlite3", target_id, traces_dir=traces_dir)
+        if trace is None:
+            return f"未找到 `{target_id}` 对应的 SuperAgent Run 或 Gemini Session 记录。"
+        return format_trace_markdown(trace, archive_path=out_path)
 
     return f"未知 `/superagent` 子命令：`{cmd}`。发送 `/superagent help` 查看用法。"
 
