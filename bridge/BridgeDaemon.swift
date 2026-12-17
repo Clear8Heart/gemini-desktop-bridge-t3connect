@@ -265,7 +265,7 @@ final class BridgeDaemon {
         lastActionIncomplete: Bool
     ) -> Bool {
         guard hasLastActive else { return false }
-        let baseElapsedMs = usesNativeLauncher ? 26_000 : 6_000
+        let baseElapsedMs = hostProfile.swiftBudgets.windowLeaseBaseMs
         if consecutiveHits < 3 && consecutiveElapsedMs < baseElapsedMs {
             return true
         }
@@ -354,7 +354,7 @@ final class BridgeDaemon {
         usesNativeLauncher: Bool,
         configuredCooldown: TimeInterval
     ) -> TimeInterval {
-        let floor: TimeInterval = usesNativeLauncher ? 300.0 : 180.0
+        let floor: TimeInterval = hostProfile.swiftBudgets.idleParkFloorS
         return max(floor, configuredCooldown)
     }
 
@@ -397,7 +397,7 @@ final class BridgeDaemon {
         let isStreaming = (selectedStatus == .running) || walStreamingFresh
         if isStreaming {
             if zeroAXMonitoringHealthy {
-                let settleGrace: TimeInterval = usesNativeLauncher ? 25.0 : 8.0
+                let settleGrace: TimeInterval = hostProfile.swiftBudgets.idleParkSettleGraceS
                 if secondsSinceLastActivity >= settleGrace && secondsSinceLastSubmit >= settleGrace {
                     return WindowParkDirective(
                         allowPark: true,
@@ -1884,7 +1884,7 @@ final class BridgeDaemon {
                         let status = result["status"] as? String ?? ""
                         let isWatchPushable = Self.isWatchPushableStatus(status)
                         let isCacheable = isWatchPushable || status == "result_unavailable"
-                        let isTerminal = ["completed", "ready"].contains(status)
+                        let isTerminal = ["completed", "ready", "task_failed"].contains(status)
                         if isTerminal && latestSidebar.entries[convID]?.status == .running {
                             latestSidebar = latestSidebar.clearingRunning(conversationID: convID)
                             sidebarVersion &+= 1

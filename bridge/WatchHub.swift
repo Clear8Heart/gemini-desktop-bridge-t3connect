@@ -92,12 +92,12 @@ extension BridgeDaemon {
         watchedSessions[chosen.convID] = chosen
         chatStoreDirtyConvs.remove(chosen.convID)
         req.action = "query"
-        req.deadline = now + (usesNativeLauncher ? 25.0 : 12.0)
+        req.deadline = now + hostProfile.swiftBudgets.daemonRequestDeadlineS
         return ClientRequest(fd: -1, request: req)
     }
 
     static func isWatchPushableStatus(_ status: String) -> Bool {
-        ["running", "attention_required", "completed", "ready"].contains(status)
+        ["running", "attention_required", "completed", "ready", "task_failed"].contains(status)
     }
 
     static func sameWatchTarget(_ lhs: Request?, _ rhs: Request) -> Bool {

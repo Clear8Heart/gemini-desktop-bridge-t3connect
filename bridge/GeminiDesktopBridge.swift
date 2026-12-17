@@ -123,7 +123,7 @@ final class Gemini {
         try openGemini(inBackground: false)
         _ = app.activate()
         _ = AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        _ = try waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: usesNativeLauncher ? 8 : 4) {
+        _ = try waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: hostProfile.swiftBudgets.frontmostWaitS) {
             self.app.isActive ? true : nil
         } as Bool
     }
@@ -206,7 +206,14 @@ final class Gemini {
         launch.executableURL = usesNativeLauncher ? nativeLauncher : URL(fileURLWithPath: "/usr/bin/open")
         launch.arguments = usesNativeLauncher ? (inBackground ? ["--background"] : []) : (inBackground ? ["-g"] : []) + ["-b", geminiID]
         try launch.run()
-        launch.waitUntilExit()
+        let exitDeadline = Date().timeIntervalSince1970 + 15.0
+        while launch.isRunning {
+            if Date().timeIntervalSince1970 >= exitDeadline {
+                launch.terminate()
+                throw BridgeError("launch_failed", "The launcher timed out while opening Gemini Desktop.")
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
         guard launch.terminationStatus == 0 else {
             throw BridgeError("launch_failed", "The launcher could not open Gemini Desktop.")
         }
@@ -238,9 +245,9 @@ final class Gemini {
             NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first
         }
         root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 8.0 : 1.3)
+        AXUIElementSetMessagingTimeout(root, Float(hostProfile.swiftBudgets.rootAXTimeoutS))
         cachedMainWindow = nil
-        _ = try waitFor("window_unavailable", "Gemini did not reopen its window.", seconds: usesNativeLauncher ? 60 : 25) {
+        _ = try waitFor("window_unavailable", "Gemini did not reopen its window.", seconds: hostProfile.swiftBudgets.windowUnavailableWaitS) {
             self.mainWindow()
         } as AXUIElement
     }

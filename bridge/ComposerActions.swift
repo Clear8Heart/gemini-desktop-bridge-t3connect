@@ -465,7 +465,8 @@ extension Gemini {
             while FileManager.default.fileExists(atPath: target.path) {
                 let copied = folder.appendingPathComponent(targetNames[0])
                 let stem = copied.deletingPathExtension().lastPathComponent
-                target = folder.appendingPathComponent("\(stem)-\(index).\(copied.pathExtension)")
+                let ext = copied.pathExtension
+                target = folder.appendingPathComponent(ext.isEmpty ? "\(stem)-\(index)" : "\(stem)-\(index).\(ext)")
                 index += 1
             }
             try FileManager.default.copyItem(at: url, to: target)
@@ -1113,10 +1114,14 @@ extension Gemini {
             }
             return readComposerDraftState(targetInput)
         }
-        switch try readDraftWithJitterRetry(&originalInput) {
+        let initialDraftState = try readDraftWithJitterRetry(&originalInput)
+        switch initialDraftState {
         case .blank:
             break
         case .draft:
+            if initialDraftState.isUserDraft {
+                throw BridgeError("draft_present", "Clear the existing draft in Gemini composer before sending a Bridge task.")
+            }
             try clearComposerDraft(originalInput)
         case .unreadable(let err):
             throw BridgeError("ax_control_unavailable", "Gemini did not expose the composer text (AX error \(err.rawValue)).")
@@ -1339,11 +1344,15 @@ extension Gemini {
             throw BridgeError("composer_changed", "Gemini no longer has the expected task composer and directory.")
         }
         var mutableInput = input
+        let prePasteDraftState = try readDraftWithJitterRetry(&mutableInput)
         let initialText: String
-        switch try readDraftWithJitterRetry(&mutableInput) {
+        switch prePasteDraftState {
         case .blank(let text):
             initialText = text
         case .draft:
+            if prePasteDraftState.isUserDraft {
+                throw BridgeError("draft_present", "Clear the existing draft in Gemini composer before sending a Bridge task.")
+            }
             try clearComposerDraft(mutableInput)
             initialText = ""
         case .unreadable(let err):
@@ -1630,7 +1639,7 @@ extension Gemini {
             return applied
         }
         if request.captureConversation == true && request.mode == "task" {
-            let captureWait = usesNativeLauncher ? 20.0 : 4.0
+            let captureWait = hostProfile.swiftBudgets.composerCaptureWaitS
             let captureDeadline = min(request.deadline, Date().timeIntervalSince1970 + captureWait)
             if let newID: String = try? waitFor("submission_unconfirmed", "", seconds: captureWait, {
                 guard let current = self.mainWindow(),
@@ -1651,7 +1660,7 @@ extension Gemini {
             }
         }
         do {
-            let observation: [String: Any] = try waitFor("submission_unconfirmed", "Gemini did not expose the submitted task yet. Query this task ID.", seconds: usesNativeLauncher ? 15.0 : 6.0) {
+            let observation: [String: Any] = try waitFor("submission_unconfirmed", "Gemini did not expose the submitted task yet. Query this task ID.", seconds: hostProfile.swiftBudgets.composerSubmissionUnconfirmedS) {
                 self.observation(marker: marker)
             }
             return observation.merging(applied) { current, _ in current }

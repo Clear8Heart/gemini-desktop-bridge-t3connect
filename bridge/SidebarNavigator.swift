@@ -414,7 +414,7 @@ extension Gemini {
 
     func dismissBridgeSearch(previous: [AXUIElement], ownedText: String, openedAt: TimeInterval) {
         let end = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 6.0 : 2.5)
-        let maxStepTimeout = usesNativeLauncher ? 2.5 : 0.7
+        let maxStepTimeout = hostProfile.swiftBudgets.sidebarMaxStepTimeoutS
         func read(_ element: AXUIElement, _ keys: [String]) -> [Any]? {
             let remaining = end - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { return nil }
@@ -512,7 +512,7 @@ extension Gemini {
         do {
             try yieldToSubmission()
             guard let previous = attr(root, "AXWindows") as? [AXUIElement], previous.contains(main) else { return nil }
-            let openedAt = ProcessInfo.processInfo.systemUptime
+            var openedAt = ProcessInfo.processInfo.systemUptime
             var ownedText = ""
             var attempted = false
             var closed = false
@@ -545,6 +545,7 @@ extension Gemini {
                 guard isFocused(field), label(field, "AXValue").isEmpty else { return nil }
                 ownedText = title
                 try paste(title)
+                openedAt = ProcessInfo.processInfo.systemUptime
                 target = try waitFor(code, detail, seconds: 4) {
                     label(field, "AXValue") == title ? matchingRow() : nil
                 }

@@ -59,9 +59,20 @@ struct DeleteTarget {
         if FileManager.default.fileExists(atPath: pins.path) {
             let files = try FileManager.default.contentsOfDirectory(at: pins, includingPropertiesForKeys: nil)
             for file in files where file.pathExtension == "json" {
-                guard let pin = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any],
-                      let expires = pin["expires_at"] as? Double,
-                      let conversation = pin["conversation_id"] as? String else { throw busy }
+                let pin: [String: Any]
+                if let parsed = (try? Data(contentsOf: file)).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) {
+                    pin = parsed
+                } else {
+                    Thread.sleep(forTimeInterval: 0.05)
+                    guard let parsed = (try? Data(contentsOf: file)).flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) else {
+                        throw BridgeError("conversation_busy", "A pending or unverified task protects this conversation (unreadable pin: \(file.lastPathComponent)).")
+                    }
+                    pin = parsed
+                }
+                guard let expires = pin["expires_at"] as? Double,
+                      let conversation = pin["conversation_id"] as? String else {
+                    throw BridgeError("conversation_busy", "A pending or unverified task protects this conversation (invalid pin: \(file.lastPathComponent)).")
+                }
                 if expires > Date().timeIntervalSince1970 && keys.contains(conversation) { throw busy }
             }
         }

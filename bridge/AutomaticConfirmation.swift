@@ -354,7 +354,7 @@ final class AutomaticConfirmation {
     private var lastIdleParkAt: TimeInterval = 0
     private let axBackoffLock = NSLock()
     private var axBackoff = AXUnresponsiveBackoff(
-        delays: usesNativeLauncher ? [1.5, 2.5, 4.0, 6.0, 8.0] : [0.5, 1.0, 2.0, 4.0, 6.0]
+        delays: hostProfile.swiftBudgets.confirmationRetryDelaysS
     )
 
     private var _axBackoffCount: UInt64 = 0
@@ -550,7 +550,7 @@ final class AutomaticConfirmation {
                 return now - (lastVisit[entry.id] ?? -.infinity) >= 0.5
             }
             let isTracked = tracked.contains(entry.id)
-            return maySwitchForConfirmation(tracked: isTracked, trackedOnly: usesNativeLauncher,
+            return maySwitchForConfirmation(tracked: isTracked, trackedOnly: hostProfile.swiftBudgets.confirmationTrackedOnly,
                                             misses: emptyVisitCount[entry.id] ?? 0,
                                             elapsed: now - (lastVisit[entry.id] ?? -.infinity),
                                             retry: rules.retrySeconds,
@@ -587,7 +587,13 @@ final class AutomaticConfirmation {
         for file in files where file.pathExtension == "json" {
             guard let data = try? Data(contentsOf: file),
                   let pin = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let expiration = pin["expires_at"] as? TimeInterval else { continue }
+                  let expiration = pin["expires_at"] as? TimeInterval else {
+                let mtime = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince1970 ?? now
+                if now - mtime > 3600 {
+                    try? FileManager.default.removeItem(at: file)
+                }
+                continue
+            }
             if expiration <= now {
                 try? FileManager.default.removeItem(at: file)
             }
@@ -786,11 +792,10 @@ final class AutomaticConfirmation {
 
     private func windowMatchesTarget(_ window: AXUIElement, outline: AXUIElement, session: String,
                                      expectedTitle: String) -> Bool {
-        if !expectedTitle.isEmpty, normalizedWindowTitle(label(window)) == expectedTitle {
-            return true
+        if let selected = selectedButton(in: outline) {
+            return selected.id == session && windowMatchesSelection(window, selected)
         }
-        if let selected = selectedButton(in: outline), selected.id == session,
-           windowMatchesSelection(window, selected) {
+        if !expectedTitle.isEmpty, normalizedWindowTitle(label(window)) == expectedTitle {
             return true
         }
         return false
@@ -1207,7 +1212,12 @@ final class AutomaticConfirmation {
                 if let appChildren = attr(appRoot, "AXChildren") as? [AXUIElement] {
                     for child in appChildren {
                         let role = label(child, "AXRole")
-                        if role == "AXMenu" || role == "AXPopover" || role == "AXWindow" {
+                        guard role == "AXMenu" || role == "AXPopover" else { continue }
+                        let ownedByWindow = asAXElement(attr(child, "AXWindow")).map { CFEqual($0, window) } == true
+                        let ownedByParent = asAXElement(attr(child, "AXParent")).map {
+                            CFEqual($0, dropdown) || CFEqual($0, window)
+                        } == true
+                        if ownedByWindow || ownedByParent {
                             roots.append(child)
                         }
                     }
@@ -1256,6 +1266,10 @@ final class AutomaticConfirmation {
                 }
             }
             if let chosen = best {
+                guard windowMatchesTarget(window, outline: outline, session: session, expectedTitle: expectedTitle),
+                      !interrupted() else {
+                    break
+                }
                 lastPress["\(session)|\(chosen.action)"] = ProcessInfo.processInfo.systemUptime
                 lastConfirmationSession = session
                 AXUIElementSetMessagingTimeout(chosen.element, usesNativeLauncher ? 4.0 : 2.5)
@@ -1615,10 +1629,10 @@ final class AutomaticConfirmation {
 
     private func confirmSwitch(session: String?, window: AXUIElement) -> Bool {
         guard let pending = pendingSwitch else { return false }
-        let matchedByTitle = !pending.expectedTitle.isEmpty &&
+        let matchedBySelection = session == pending.id
+        let matchedByTitle = session == nil && !pending.expectedTitle.isEmpty &&
             normalizedWindowTitle(label(window)) == pending.expectedTitle
-        let matchedBySelection = !matchedByTitle && session == pending.id
-        guard matchedByTitle || matchedBySelection else { return false }
+        guard matchedBySelection || matchedByTitle else { return false }
         let milliseconds = Int((ProcessInfo.processInfo.systemUptime - pending.started) * 1000)
         log("Allow selected \(pending.id) switch_ms=\(milliseconds)\(matchedByTitle ? " via=title" : "")")
         pendingSwitch = nil

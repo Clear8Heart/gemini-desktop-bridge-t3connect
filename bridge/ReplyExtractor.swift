@@ -162,7 +162,8 @@ extension Gemini {
             let checkedMarkdown = MarkdownReply.preferCompleteMarkdown(formatted.markdown, plain: referencePlain)
             return (markdown: checkedMarkdown, mediaURLs: formatted.mediaURLs)
         }
-        guard board.changeCount == change, expected.flatMap({ $0.isEmpty ? nil : $0 }) != nil || html != nil,
+        guard board.changeCount == change,
+              expected.flatMap({ $0.isEmpty ? nil : $0 }) != nil || html != nil || (expected == nil && !plain.isEmpty),
               !plain.isEmpty || !(html?.mediaURLs ?? []).isEmpty else { return nil }
         let fallbackMarkdown: String? = (html?.markdown == nil && !plain.isEmpty && plain != (text ?? ""))
             ? MarkdownReply.preferCompleteMarkdown(plain, plain: referencePlain)
@@ -496,62 +497,70 @@ extension Gemini {
             }
         }
         let fromTail = anchored || marker != nil || request.recoveryAfter != nil
-        let indices: [Int]
+        let scanBatches: [[Int]]
         if promptIndex != nil {
-            indices = []
+            scanBatches = []
         } else if fromTail {
             if request.recoverUniquePrompt != true && rows.count > 16 {
-                indices = Array(rows.indices.suffix(16).reversed())
+                scanBatches = [
+                    Array(rows.indices.suffix(16).reversed()),
+                    Array(rows.indices.dropLast(16).reversed()),
+                ]
             } else {
-                indices = Array(rows.indices.reversed())
+                scanBatches = [Array(rows.indices.reversed())]
             }
         } else if (priorMatches ?? 0) == 0 && request.recoverUniquePrompt != true && rows.count > 32 {
-            indices = Array(rows.indices.suffix(32))
+            scanBatches = [Array(rows.indices.suffix(32))]
         } else {
-            indices = Array(rows.indices)
+            scanBatches = [Array(rows.indices)]
         }
-        for index in indices {
-            try yieldToSubmission()
-            guard Date().timeIntervalSince1970 < deadline else { return waiting }
-            guard let heading = headingForRow(index) else { continue }
-            if let expected = request.recoveryAfter {
-                if heading.texts.contains(where: isNativeQuestionAnswerSummary) { continue }
-                guard heading.texts.contains(where: { !$0.isEmpty && replyFingerprint($0) == expected }) else { return nil }
-                promptIndex = index
+        for (batchIndex, indices) in scanBatches.enumerated() {
+            if batchIndex > 0 && (promptIndex != nil || sawAnchor || request.recoveryAfter != nil) {
                 break
             }
-            if let marker {
-                if heading.texts.contains(where: { $0.hasPrefix(marker) }) {
+            for index in indices {
+                try yieldToSubmission()
+                guard Date().timeIntervalSince1970 < deadline else { return waiting }
+                guard let heading = headingForRow(index) else { continue }
+                if let expected = request.recoveryAfter {
+                    if heading.texts.contains(where: isNativeQuestionAnswerSummary) { continue }
+                    guard heading.texts.contains(where: { !$0.isEmpty && replyFingerprint($0) == expected }) else { return nil }
                     promptIndex = index
                     break
                 }
-                continue
-            }
-            if anchored {
-                let matchesID = request.previousPromptID.map { heading.identifier == $0 } ?? false
-                let matchesText = request.previousPromptText.map { text in
-                    heading.texts.contains { matchesBoundPromptText($0, prompt: text) }
-                } ?? false
-                if matchesID || matchesText {
-                    sawAnchor = true
-                    break
+                if let marker {
+                    if heading.texts.contains(where: { $0.hasPrefix(marker) }) {
+                        promptIndex = index
+                        break
+                    }
+                    continue
                 }
-            }
-            if heading.texts.contains(where: isNativeQuestionAnswerSummary) { continue }
-            let matchesPrompt = heading.texts.contains { matchesBoundPromptText($0, prompt: promptText) }
-            if anchored {
-                if latestPromptIndex == nil { latestPromptIndex = index }
-                if matchesPrompt {
-                    promptIndex = index
-                    matches += 1
+                if anchored {
+                    let matchesID = request.previousPromptID.map { heading.identifier == $0 } ?? false
+                    let matchesText = request.previousPromptText.map { text in
+                        heading.texts.contains { matchesBoundPromptText($0, prompt: text) }
+                    } ?? false
+                    if matchesID || matchesText {
+                        sawAnchor = true
+                        break
+                    }
                 }
-                continue
+                if heading.texts.contains(where: isNativeQuestionAnswerSummary) { continue }
+                let matchesPrompt = heading.texts.contains { matchesBoundPromptText($0, prompt: promptText) }
+                if anchored {
+                    if latestPromptIndex == nil { latestPromptIndex = index }
+                    if matchesPrompt {
+                        promptIndex = index
+                        matches += 1
+                    }
+                    continue
+                }
+                guard unanchoredMatcher.observe(index: index, matchesPrompt: matchesPrompt) else {
+                    return nil
+                }
+                promptIndex = unanchoredMatcher.promptIndex
+                matches = unanchoredMatcher.matches
             }
-            guard unanchoredMatcher.observe(index: index, matchesPrompt: matchesPrompt) else {
-                return nil
-            }
-            promptIndex = unanchoredMatcher.promptIndex
-            matches = unanchoredMatcher.matches
         }
         try yieldToSubmission()
         guard Date().timeIntervalSince1970 < deadline else { return waiting }
@@ -1455,7 +1464,7 @@ extension Gemini {
             if let immediate = mainWindow() {
                 main = immediate
             } else {
-                main = try waitFor("window_unavailable", "Gemini's main window is not accessible.", seconds: usesNativeLauncher ? 10.0 : 2.5) {
+                main = try waitFor("window_unavailable", "Gemini's main window is not accessible.", seconds: hostProfile.swiftBudgets.replyWindowUnavailableWaitS) {
                     self.cachedMainWindow = nil
                     return self.mainWindow()
                 }
@@ -1467,7 +1476,7 @@ extension Gemini {
                 visible = selected
                 alreadySelected = true
             } else {
-                let rowLimit = usesNativeLauncher ? 24 : (request.allowUnlabelledLookup == false ? 16 : 24)
+                let rowLimit = usesNativeLauncher ? hostProfile.swiftBudgets.replyRowLimit : (request.allowUnlabelledLookup == false ? 16 : hostProfile.swiftBudgets.replyRowLimit)
                 visible = sidebarTask(conversationID, in: main, maxRows: rowLimit)
             }
             try yieldToSubmission()

@@ -190,7 +190,7 @@ extension BridgeDaemon {
     ) -> [String: Any] {
         let convID = canonicalKey(rawConvID)
         guard !convID.isEmpty else { return result }
-        let walWaitCap: TimeInterval = usesNativeLauncher ? 3.5 : 1.5
+        let walWaitCap: TimeInterval = hostProfile.swiftBudgets.walWaitCapS
         let maxWait = min(walWaitCap, max(0.0, deadline - Date().timeIntervalSince1970 - 1.0))
         guard maxWait > 0.05 else { return result }
         let waitEnd = Date().timeIntervalSince1970 + maxWait
@@ -484,9 +484,10 @@ extension BridgeDaemon {
                         condition.unlock()
                     }
                     if newest.path != currentPath {
+                        let isInitial = currentPath.isEmpty
                         currentPath = newest.path
                         var st = stat()
-                        currentOffset = (stat(currentPath, &st) == 0) ? st.st_size : 0
+                        currentOffset = (isInitial && stat(currentPath, &st) == 0) ? st.st_size : 0
                         diagLineRemainder.removeAll(keepingCapacity: true)
                     }
                 }
