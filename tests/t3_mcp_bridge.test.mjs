@@ -464,6 +464,20 @@ test('t3_mcp_bridge: parallel delegate_task stays pinned to top-level parent and
       assert.equal(r.ok, true)
       assert.equal(JSON.parse(r.output).token, 'token-parent')
     }
+
+    // 6. Nested arguments.callerThreadId fallback pins strictly and is stripped before upstream call
+    const nestedPinRes = await handleT3BridgeToolCall(
+      't3_tool_call',
+      {
+        name: 'delegate_task',
+        arguments: { task: 'pinned via nested arg', callerThreadId: 'mcp:a2e90755' },
+      },
+      { statePath },
+    )
+    assert.equal(nestedPinRes.isError, undefined)
+    const nestedPayload = JSON.parse(nestedPinRes.content[0].text)
+    assert.equal(nestedPayload.token, 'token-parent')
+    assert.equal('callerThreadId' in nestedPayload.args, false)
   } finally {
     await parentSrv.close()
     await childSrv.close()

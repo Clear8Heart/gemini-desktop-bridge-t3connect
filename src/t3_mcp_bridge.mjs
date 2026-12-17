@@ -802,6 +802,12 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
         rawCallerThread = args.callerThreadId.trim()
       }
       upstreamArgs = cleanArgs(args.arguments)
+      if (!rawCallerThread && typeof upstreamArgs.callerThreadId === 'string') {
+        rawCallerThread = upstreamArgs.callerThreadId.trim()
+      }
+      if ('callerThreadId' in upstreamArgs) {
+        delete upstreamArgs.callerThreadId
+      }
     } else if (!DIRECT_T3_TOOLS.has(toolName)) {
       return {
         isError: true,
