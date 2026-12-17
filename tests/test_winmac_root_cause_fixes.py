@@ -138,6 +138,47 @@ class TestAcpWatchReconcileGating(unittest.TestCase):
                 acp_watch.reconcile_sidebar_bindings({}, now + 260.0, acp_mod=fake_acp)
                 self.assertEqual(fake_acp.run_t3_cli.call_count, 1)
 
+    def test_silent_ghost_running_sidebar_never_dispatches_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tasks_db = tmp_path / "tasks.sqlite3"
+            sock = tmp_path / "bridge.sock"
+            sock.write_text("")
+            t3_dir = tmp_path / "t3"
+            t3_dir.mkdir()
+            (t3_dir / "statev2.sqlite").write_bytes(b"v1")
+            self._make_journal_db(tasks_db, "sidebar.conversation.c_ghost", "gemini-ghost001")
+
+            fake_acp = mock.MagicMock()
+            fake_acp.remote_mode.return_value = False
+            fake_acp._bridge_locks_busy.return_value = False
+            fake_acp.t3_userdata.return_value = t3_dir
+            fake_acp.t3_status.return_value = {"running": False, "t3_status": "completed"}
+            fake_acp.resolve_t3_thread_id.return_value = "thread-ghost"
+            now = 3000.0
+
+            def _open_db():
+                return sqlite3.connect(str(tasks_db))
+
+            # Sidebar AX label is stuck on "running", but ChatStore has been silent for 994s (> threshold)
+            sidebar_ghost = {
+                "status": "ready",
+                "version": 1,
+                "entries": [{
+                    "id": "sidebar.conversation.c_ghost",
+                    "status": "running",
+                    "chat_silent_seconds": 994.0,
+                }],
+            }
+            with mock.patch.object(acp_watch.server, "SUPPORT", tmp_path), \
+                 mock.patch.object(acp_watch.server, "daemon_socket_path", return_value=sock), \
+                 mock.patch.object(acp_watch.server, "read_journal", side_effect=_open_db), \
+                 mock.patch.object(acp_watch.server, "invoke_daemon", return_value=sidebar_ghost):
+                acp_watch.reconcile_sidebar_bindings({}, now, acp_mod=fake_acp)
+                acp_watch.reconcile_sidebar_bindings({}, now + 500.0, acp_mod=fake_acp)
+            self.assertEqual(fake_acp.run_t3_cli.call_count, 0)
+            self.assertEqual(fake_acp.t3_status.call_count, 0)
+
 
 class TestWatchdogFourGateOverride(unittest.TestCase):
     def _base_proc(self, rss_mb=2250.0, uptime_hours=20.0):

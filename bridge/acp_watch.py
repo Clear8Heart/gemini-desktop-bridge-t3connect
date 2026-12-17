@@ -476,9 +476,17 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
         if not binding:
             continue
         sb_status = str(entry.get("status") or "")
+        chat_silent = entry.get("chat_silent_seconds")
+        silent_stall_threshold = float(getattr(server, "SILENT_RUNNING_STALL_SECONDS", 300.0))
+        is_silent_ghost_running = (
+            sb_status in {"running", "generating"}
+            and isinstance(chat_silent, (int, float))
+            and float(chat_silent) >= silent_stall_threshold
+        )
+        effective_status = "stale_running" if is_silent_ghost_running else sb_status
         prev = prev_statuses.get(binding)
-        prev_statuses[binding] = sb_status
-        is_active = sb_status in active_statuses
+        prev_statuses[binding] = effective_status
+        is_active = effective_status in active_statuses
         was_active = prev in active_statuses
         if not is_active:
             dispatched_running.discard(binding)
