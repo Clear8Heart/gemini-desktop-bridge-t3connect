@@ -609,6 +609,7 @@ extension BridgeDaemon {
                             condition.lock()
                             lastDiagnosticLogAliveAt = uptimeNow
                             var wake = false
+                            var wakeConfirm = false
                             let lightweightCooldown: TimeInterval = usesNativeLauncher ? 1.0 : 0.5
                             let allowSignal = immediateAllowSignal || (lightweightAllowSignal && (uptimeNow - lastLightweightDiagAllowAt) >= lightweightCooldown)
                             if allowSignal {
@@ -619,6 +620,7 @@ extension BridgeDaemon {
                                     diagnosticAllowPending = true
                                     recentQueryResults.removeAll()
                                     wake = true
+                                    wakeConfirm = true
                                 }
                             }
                             if completionSignal && !diagnosticCompletionPending {
@@ -673,6 +675,9 @@ extension BridgeDaemon {
                                 condition.broadcast()
                             }
                             condition.unlock()
+                            if wakeConfirm {
+                                wakeConfirmationWorker()
+                            }
                         }
                     }
                 } else {

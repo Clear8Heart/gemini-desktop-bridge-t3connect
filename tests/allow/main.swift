@@ -805,3 +805,112 @@ do {
     let singleSummary = daemon.readSingleChatStoreSummary(at: tmpStorePath, rawConvID: "sidebar.conversation.c_test_lag")
     precondition(singleSummary?.updatedAt == 393.5)
 }
+
+// MARK: - WindowArbiter Async Decoupling Tests (Plan A)
+do {
+    // 1. Priority ordering: urgentControl < urgentConfirm < submit < completedRead < backgroundConfirm < normalUI
+    precondition(WindowLeasePriority.urgentControl < WindowLeasePriority.urgentConfirm)
+    precondition(WindowLeasePriority.urgentConfirm < WindowLeasePriority.submit)
+    precondition(WindowLeasePriority.submit < WindowLeasePriority.completedRead)
+    precondition(WindowLeasePriority.completedRead < WindowLeasePriority.backgroundConfirm)
+    precondition(WindowLeasePriority.backgroundConfirm < WindowLeasePriority.normalUI)
+
+    let arbiter = WindowArbiter()
+
+    // 2. Uncontended acquire & release + observability metrics
+    let lease0 = arbiter.acquire(kind: "query", priority: .normalUI, timeout: 1.0)
+    precondition(lease0 != nil, "Uncontended lease should succeed immediately")
+    let metricsWhileHeld = arbiter.observabilityMetrics()
+    precondition((metricsWhileHeld["arbiter_owner"] as? String) == "query")
+    precondition((metricsWhileHeld["arbiter_grants_total"] as? UInt64) == 1)
+
+    // 3. Contended handoff strictly follows priority: urgentControl > urgentConfirm > submit > normalUI
+    let orderLock = NSLock()
+    var grantOrder: [String] = []
+    let group = DispatchGroup()
+
+    let enqueueWaiter: (String, WindowLeasePriority, TimeInterval) -> Void = { kind, prio, delay in
+        group.enter()
+        Thread.detachNewThread {
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            if let l = arbiter.acquire(kind: kind, priority: prio, timeout: 3.0) {
+                orderLock.lock()
+                grantOrder.append(kind)
+                orderLock.unlock()
+                Thread.sleep(forTimeInterval: 0.02)
+                arbiter.release(l)
+            }
+            group.leave()
+        }
+    }
+
+    enqueueWaiter("query_wait", .normalUI, 0.0)
+    enqueueWaiter("submit_wait", .submit, 0.01)
+    enqueueWaiter("confirm_urgent", .urgentConfirm, 0.02)
+    enqueueWaiter("stop_wait", .urgentControl, 0.03)
+
+    // Wait until all 4 waiters are queued
+    let waitStart = ProcessInfo.processInfo.systemUptime
+    while ProcessInfo.processInfo.systemUptime - waitStart < 1.0 {
+        let count = (arbiter.observabilityMetrics()["arbiter_waiters"] as? Int) ?? 0
+        if count >= 4 { break }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+
+    // Check preemption semantics while all 4 waiters are queued:
+    // - backgroundConfirm is preempted by urgentControl/urgentConfirm/submit
+    // - urgentConfirm is preempted by urgentControl (stop_wait is queued!)
+    // - urgentControl is NOT preempted by anything
+    precondition(arbiter.shouldPreempt(holderPriority: .backgroundConfirm))
+    precondition(arbiter.shouldPreempt(holderPriority: .urgentConfirm))
+    precondition(!arbiter.shouldPreempt(holderPriority: .urgentControl))
+    precondition(arbiter.hasWaiter(atOrAbove: .urgentConfirm))
+
+    arbiter.release(lease0!)
+    precondition(group.wait(timeout: .now() + 5.0) == .success)
+    precondition(grantOrder == ["stop_wait", "confirm_urgent", "submit_wait", "query_wait"],
+                 "Expected strict priority order, got \(grantOrder)")
+
+    // 4. Urgent confirm is NOT preempted by submit or completedRead
+    let holdLease = arbiter.acquire(kind: "confirm_urgent", priority: .urgentConfirm, timeout: 1.0)!
+    let submitGroup = DispatchGroup()
+    submitGroup.enter()
+    Thread.detachNewThread {
+        if let l = arbiter.acquire(kind: "submit", priority: .submit, timeout: 2.0) {
+            arbiter.release(l)
+        }
+        submitGroup.leave()
+    }
+    Thread.sleep(forTimeInterval: 0.03)
+    precondition(!arbiter.shouldPreempt(holderPriority: .urgentConfirm),
+                 "submit must not preempt an in-flight urgent confirmation")
+    precondition(arbiter.shouldPreempt(holderPriority: .backgroundConfirm),
+                 "submit must preempt a background confirmation scan")
+    arbiter.release(holdLease)
+    precondition(submitGroup.wait(timeout: .now() + 2.0) == .success)
+
+    // 5. Timeout and cancellation while contended
+    let blocker = arbiter.acquire(kind: "submit", priority: .submit, timeout: 1.0)!
+    let timedOut = arbiter.acquire(kind: "confirm_bg", priority: .backgroundConfirm, timeout: 0.05)
+    precondition(timedOut == nil, "Contended acquire should return nil on timeout")
+    let cancelled = arbiter.acquire(kind: "query", priority: .normalUI, timeout: 1.0, cancelCheck: { true })
+    precondition(cancelled == nil, "Cancelled acquire should return nil immediately")
+    arbiter.release(blocker)
+
+    // 6. Shutdown wakes waiters and rejects new acquisitions
+    let shutdownArbiter = WindowArbiter()
+    let sLease = shutdownArbiter.acquire(kind: "query", priority: .normalUI, timeout: 1.0)!
+    let sGroup = DispatchGroup()
+    var wokenResult: WindowLease? = sLease
+    sGroup.enter()
+    Thread.detachNewThread {
+        wokenResult = shutdownArbiter.acquire(kind: "confirm_bg", priority: .backgroundConfirm, timeout: 3.0)
+        sGroup.leave()
+    }
+    Thread.sleep(forTimeInterval: 0.03)
+    shutdownArbiter.shutdown()
+    precondition(sGroup.wait(timeout: .now() + 2.0) == .success)
+    precondition(wokenResult == nil, "Shutdown must wake waiters with nil")
+    precondition(shutdownArbiter.acquire(kind: "stop", priority: .urgentControl, timeout: 0.1) == nil)
+    shutdownArbiter.release(sLease)
+}

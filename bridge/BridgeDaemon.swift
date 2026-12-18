@@ -211,6 +211,8 @@ final class BridgeDaemon {
     let readOnlyFolder: URL
     let allow: AutomaticConfirmation
     let condition = NSCondition()
+    let confirmCondition = NSCondition()
+    let windowArbiter = WindowArbiter()
     static func highPriorityRank(_ action: String) -> Int {
         switch action {
         case "stop": return 0
@@ -470,6 +472,7 @@ final class BridgeDaemon {
     var inFlightStop = false
     var draining = false
     private let axObserverGroup = DispatchGroup()
+    private let workerGroup = DispatchGroup()
     var inFlightUI = false
     var inFlightQuery: (convID: String, identity: QueryIdentity, job: ClientRequest)?
     var lastActiveConvID: String?
@@ -481,6 +484,8 @@ final class BridgeDaemon {
     var diagnosticAllowPending = false
     var lastLightweightDiagAllowAt: TimeInterval = 0
     var diagnosticCompletionPending = false
+    var confirmHintPending = false
+    var currentConfirmLeasePriority: WindowLeasePriority?
 
     var lastDiagnosticLogAliveAt: TimeInterval = 0
     var chatStoreDirtyConvs: Set<String> = []
@@ -541,7 +546,7 @@ final class BridgeDaemon {
             support: support,
             logURL: logURL,
             interruptedHook: {
-                daemonRef?.hasPendingAllowPreempt() ?? false
+                daemonRef?.shouldInterruptConfirmation() ?? false
             },
             onThoughtCaptured: { session, action, text in
                 daemonRef?.recordAllowThought(session: session, action: action, text: text)
@@ -578,15 +583,33 @@ final class BridgeDaemon {
         return Self.binaryIdentityChanged(initial: initial, current: Self.readBinaryIdentity(path: executablePath))
     }
 
+    func wakeConfirmationWorker() {
+        confirmCondition.lock()
+        confirmCondition.signal()
+        confirmCondition.unlock()
+    }
+
+    func notifyConfirmationHint() {
+        condition.lock()
+        confirmHintPending = true
+        condition.unlock()
+        wakeConfirmationWorker()
+    }
+
     func notifyAXEvent() {
         let now = ProcessInfo.processInfo.systemUptime
+        var shouldWakeConfirm = false
         condition.lock()
         if now - lastAXWakeAt >= 0.05 {
             lastAXWakeAt = now
             axEventPending = true
+            shouldWakeConfirm = true
             condition.broadcast()
         }
         condition.unlock()
+        if shouldWakeConfirm {
+            wakeConfirmationWorker()
+        }
     }
 
     func axObserverLoop() {
@@ -685,6 +708,15 @@ final class BridgeDaemon {
         return true
     }
 
+    func shouldInterruptConfirmation() -> Bool {
+        condition.lock()
+        let stop = draining || pendingStops > 0 || inFlightStop
+        let holderPriority = currentConfirmLeasePriority ?? .backgroundConfirm
+        condition.unlock()
+        if stop { return true }
+        return windowArbiter.shouldPreempt(holderPriority: holderPriority)
+    }
+
     func hasPendingAllowPreempt() -> Bool {
         condition.lock()
         defer { condition.unlock() }
@@ -720,6 +752,9 @@ final class BridgeDaemon {
         listenFD = -1
         condition.broadcast()
         condition.unlock()
+
+        windowArbiter.shutdown()
+        wakeConfirmationWorker()
 
         if !alreadyDraining {
             allow.log("BridgeDaemon draining")
@@ -833,7 +868,7 @@ final class BridgeDaemon {
         intr.resume()
         sigintSource = intr
 
-        allow.log("BridgeDaemon started pid=\(getpid())")
+        allow.log("BridgeDaemon started pid=\(getpid()) mode=async_arbiter")
         Thread.detachNewThread { [weak self] in
             self?.acceptLoop()
         }
@@ -845,8 +880,13 @@ final class BridgeDaemon {
         Thread.detachNewThread { [weak self] in
             self?.diagnosticLogLoop()
         }
+        workerGroup.enter()
+        Thread.detachNewThread {
+            defer { self.workerGroup.leave() }
+            self.confirmationWorkerLoop(priorityLock: priority)
+        }
 
-        uiWorkerLoop(priorityLock: priority)
+        schedulerWorkerLoop()
 
         let drainDeadline = Date(timeIntervalSinceNow: 15.0)
         condition.lock()
@@ -854,6 +894,8 @@ final class BridgeDaemon {
             condition.wait(until: drainDeadline)
         }
         condition.unlock()
+        // Wait for confirmationWorkerLoop to release priorityLock and exit before run() closes it.
+        _ = workerGroup.wait(timeout: .now() + 5.0)
         // Wait for axObserverLoop to remove notifications and exit before run() returns
         // so its unretained refcon pointer can never dangle during teardown.
         _ = axObserverGroup.wait(timeout: .now() + 3.0)
@@ -1363,9 +1405,13 @@ final class BridgeDaemon {
                 result["last_action_at"] = (lastActionAt * 10).rounded() / 10
             }
             condition.unlock()
+            result["confirmation_async"] = true
             result["ax_backoff_s"] = (allow.axBackoffRemaining * 10).rounded() / 10
             result["ax_consecutive_timeouts"] = allow.axConsecutiveTimeouts
             for (k, v) in allow.observabilityMetrics() {
+                result[k] = v
+            }
+            for (k, v) in windowArbiter.observabilityMetrics() {
                 result[k] = v
             }
             return sendJSON(result, to: fd)
@@ -1635,15 +1681,11 @@ final class BridgeDaemon {
         return sent && !job.isCancelled() && !isSubmit && !job.hasUnreadBytes
     }
 
-    func uiWorkerLoop(priorityLock: Int32) {
-        var previousState = ""
-        var ticks = 0
-        var lastAllowScanAt: TimeInterval = 0
+    /// Unified Control Plane loop: dispatches queued client actions and WatchHub polls
+    /// asynchronously, acquiring a short WindowLease from `windowArbiter` only around the
+    /// physical AX execution critical section. Completely decoupled from local Allow scanning.
+    func schedulerWorkerLoop() {
         var lastBinaryCheckAt: TimeInterval = 0
-        var confirmations = ConfirmationSchedule()
-        var hasPins = false
-        var lastJobWasCompletedRead = false
-        var lastJobWasHigh = false
         while true {
             condition.lock()
             if draining && highPriorityQueue.isEmpty && normalQueue.isEmpty {
@@ -1654,21 +1696,8 @@ final class BridgeDaemon {
             var isHigh = false
             var isSubmit = false
             var isCompletedRead = false
-            let allowNeedsWindow = allow.hasPendingSwitch || confirmations.reservesWindow
-            let urgentConfirmationPending = allowNeedsWindow || diagnosticAllowPending
-            let backoffRemaining = allow.axBackoffRemaining(urgent: urgentConfirmationPending)
-            let axTriggered = axEventPending && backoffRemaining <= 0
-            let diagAllow = diagnosticAllowPending && backoffRemaining <= 0
+            let backoffRemaining = allow.axBackoffRemaining(urgent: false)
             let diagComplete = diagnosticCompletionPending && backoffRemaining <= 0
-            let diagHealthy = lastDiagnosticLogAliveAt > 0 && (ProcessInfo.processInfo.systemUptime - lastDiagnosticLogAliveAt) < 60.0
-            let urgentAllow = (allowNeedsWindow || diagAllow) && backoffRemaining <= 0
-            let sinceAllow = ProcessInfo.processInfo.systemUptime - lastAllowScanAt
-            let normalInterval: TimeInterval = usesNativeLauncher
-                ? (hasPins ? (diagHealthy ? 0.50 : 0.30) : 1.2)
-                : (hasPins ? (diagHealthy ? 0.25 : 0.18) : 0.8)
-            let allowInterval: TimeInterval = (axTriggered || diagAllow) ? 0.05 : (urgentAllow ? (allow.hasPendingSwitch && usesNativeLauncher ? 0.20 : 0.08) : normalInterval)
-            let allowPreemptsNormal = !draining && backoffRemaining <= 0 && sinceAllow >= allowInterval
-            let holdNormalForAllow = allowNeedsWindow || diagAllow || backoffRemaining > 0
             let completedQueryIndex: Int?
             if !draining {
                 if let preferredConv = lastActiveConvID,
@@ -1683,7 +1712,6 @@ final class BridgeDaemon {
             } else {
                 completedQueryIndex = nil
             }
-            let yieldCompletedForFairAllow = lastJobWasCompletedRead && allowPreemptsNormal && sinceAllow >= 2.0
             let lastActionIncomplete = ["ui_deadline", "helper_busy", "conversation_not_found"].contains(lastActionStatus)
             let leaseActive = Self.isWindowLeaseActive(
                 hasLastActive: lastActiveConvID != nil,
@@ -1692,19 +1720,7 @@ final class BridgeDaemon {
                 consecutiveElapsedMs: consecutiveLocalityElapsedMs,
                 lastActionIncomplete: lastActionIncomplete
             )
-            let topHighRank = highPriorityQueue.first.map { Self.highPriorityRank($0.request.action) } ?? 3
-            let distinctHighSessions = Set(highPriorityQueue.compactMap { $0.request.conversationID.map(canonicalKey) }).count
-            let yieldHighForFairAllow = !draining && !highPriorityQueue.isEmpty && Self.shouldYieldHighPriorityForAllow(
-                topRank: topHighRank,
-                lastJobWasHigh: lastJobWasHigh,
-                sinceAllow: sinceAllow,
-                allowNeedsWindow: allowNeedsWindow,
-                diagAllow: diagAllow,
-                distinctHighSessions: distinctHighSessions,
-                hasPins: hasPins,
-                backoffRemaining: backoffRemaining
-            )
-            if !highPriorityQueue.isEmpty && !yieldHighForFairAllow {
+            if !highPriorityQueue.isEmpty {
                 let ranks = highPriorityQueue.map { Self.highPriorityRank($0.request.action) }
                 let convIDs = highPriorityQueue.map { $0.request.conversationID.map(canonicalKey) }
                 let pickIdx = Self.pickFairHighPriorityIndex(
@@ -1724,7 +1740,7 @@ final class BridgeDaemon {
                 isSubmit = nextJob?.request.action == "submit"
                 inFlightStop = nextJob?.request.action == "stop"
                 inFlightHighPriority = true
-            } else if let idx = completedQueryIndex, !allow.hasPendingSwitch, backoffRemaining <= 0, !yieldCompletedForFairAllow {
+            } else if let idx = completedQueryIndex, !allow.hasPendingSwitch, backoffRemaining <= 0 {
                 nextJob = normalQueue.remove(at: idx)
                 isCompletedRead = true
                 if nextJob?.request.conversationID.map(canonicalKey) == lastActiveConvID {
@@ -1733,7 +1749,7 @@ final class BridgeDaemon {
                     consecutiveLocalityHits = 0
                     consecutiveLocalityElapsedMs = 0
                 }
-            } else if !normalQueue.isEmpty && !draining && !holdNormalForAllow && !allowPreemptsNormal {
+            } else if !normalQueue.isEmpty && !draining && backoffRemaining <= 0 {
                 if let preferredConv = lastActiveConvID, leaseActive,
                    let localIdx = normalQueue.firstIndex(where: { $0.request.conversationID.map(canonicalKey) == preferredConv }) {
                     nextJob = normalQueue.remove(at: localIdx)
@@ -1748,7 +1764,7 @@ final class BridgeDaemon {
                     consecutiveLocalityHits = 0
                     consecutiveLocalityElapsedMs = 0
                 }
-            } else if !draining && !holdNormalForAllow && !allowPreemptsNormal,
+            } else if !draining && backoffRemaining <= 0,
                       let watchJob = nextDueWatchJobLocked(now: Date().timeIntervalSince1970, accelerated: diagComplete) {
                 diagnosticCompletionPending = false
                 nextJob = watchJob
@@ -1758,38 +1774,49 @@ final class BridgeDaemon {
                     consecutiveLocalityHits = 0
                     consecutiveLocalityElapsedMs = 0
                 }
-            } else if !allowPreemptsNormal && !draining {
-                let waitSecs = max(allowInterval - sinceAllow, backoffRemaining)
-                condition.wait(until: Date(timeIntervalSinceNow: max(0.03, waitSecs)))
+            }
+
+            guard let job = nextJob else {
+                let uptimeNow = ProcessInfo.processInfo.systemUptime
+                let shouldCheckBinary = !draining && !inFlightUI && highPriorityQueue.isEmpty && normalQueue.isEmpty && (uptimeNow - lastBinaryCheckAt >= 15.0)
+                if shouldCheckBinary {
+                    lastBinaryCheckAt = uptimeNow
+                    if isBinaryStale() {
+                        condition.unlock()
+                        allow.log("BridgeDaemon binary_updated_on_disk; initiating graceful restart")
+                        beginShutdown()
+                        continue
+                    }
+                }
+                if !draining {
+                    let waitSecs = backoffRemaining > 0 ? min(0.5, backoffRemaining) : 0.25
+                    condition.wait(until: Date(timeIntervalSinceNow: max(0.03, waitSecs)))
+                }
                 condition.unlock()
                 continue
             }
+
             var submitPointQueryTarget: (storePath: String, rawConvID: String, convID: String)?
-            if let job = nextJob {
-                inFlightUI = true
-                if isSubmit, let rawConvID = job.request.conversationID {
-                    let convID = canonicalKey(rawConvID)
-                    if let summary = chatStoreSummaries[convID] {
-                        submitBaselineTurns[convID] = (
-                            userTurns: summary.userTurns,
-                            assistantTurns: summary.assistantTurns,
-                            recordedAt: ProcessInfo.processInfo.systemUptime
-                        )
-                    } else {
-                        submitBaselineTurns.removeValue(forKey: convID)
-                        if let storePath = activeChatStorePath {
-                            submitPointQueryTarget = (storePath, rawConvID, convID)
-                        }
+            inFlightUI = true
+            if isSubmit, let rawConvID = job.request.conversationID {
+                let convID = canonicalKey(rawConvID)
+                if let summary = chatStoreSummaries[convID] {
+                    submitBaselineTurns[convID] = (
+                        userTurns: summary.userTurns,
+                        assistantTurns: summary.assistantTurns,
+                        recordedAt: ProcessInfo.processInfo.systemUptime
+                    )
+                } else {
+                    submitBaselineTurns.removeValue(forKey: convID)
+                    if let storePath = activeChatStorePath {
+                        submitPointQueryTarget = (storePath, rawConvID, convID)
                     }
                 }
-                if job.request.action == "query", let rawConvID = job.request.conversationID, let identity = QueryIdentity(job.request) {
-                    inFlightQuery = (convID: canonicalKey(rawConvID), identity: identity, job: job)
-                }
-                lastActivityTime = Date().timeIntervalSince1970
-            } else {
-                axEventPending = false
-                diagnosticAllowPending = false
             }
+            if job.request.action == "query", let rawConvID = job.request.conversationID, let identity = QueryIdentity(job.request) {
+                inFlightQuery = (convID: canonicalKey(rawConvID), identity: identity, job: job)
+            }
+            lastActivityTime = Date().timeIntervalSince1970
             condition.unlock()
 
             if let target = submitPointQueryTarget,
@@ -1805,177 +1832,257 @@ final class BridgeDaemon {
                 condition.unlock()
             }
 
-            if let job = nextJob {
-                lastJobWasCompletedRead = isCompletedRead
-                lastJobWasHigh = isHigh
-                let unbound = unboundMarker(job.request)
-                let allowDeadline: TimeInterval?
+            let leasePriority: WindowLeasePriority
+            switch job.request.action {
+            case "stop", "answer-input":
+                leasePriority = .urgentControl
+            case "submit":
+                leasePriority = .submit
+            default:
+                leasePriority = isCompletedRead ? .completedRead : .normalUI
+            }
+            let nowWall = Date().timeIntervalSince1970
+            let remainingReqSecs = max(0.2, job.request.deadline - nowWall)
+            let leaseWaitTimeout: TimeInterval = isHigh ? min(remainingReqSecs, 15.0) : min(remainingReqSecs, 8.0)
+
+            let unbound = unboundMarker(job.request)
+            let allowDeadline: TimeInterval?
+            if job.request.action == "query" {
+                let urgentConfirmWaiting = allow.hasPendingSwitch || windowArbiter.hasWaiter(atOrAbove: .urgentConfirm)
+                let allowBudget = Self.queryAllowDeadlineSeconds(
+                    usesNativeLauncher: usesNativeLauncher,
+                    isCompletedRead: isCompletedRead,
+                    verifyDelivery: job.request.verifyDelivery == true,
+                    allowNeedsWindow: urgentConfirmWaiting,
+                    hasPins: allow.hasActivePins(),
+                    isUnbound: unbound != nil
+                )
+                allowDeadline = ProcessInfo.processInfo.systemUptime + allowBudget
+            } else {
+                allowDeadline = nil
+            }
+
+            let jobStarted = ProcessInfo.processInfo.systemUptime
+            let result: [String: Any]
+            var signalConfirmHint = false
+            if let lease = windowArbiter.acquire(
+                kind: job.request.action,
+                priority: leasePriority,
+                timeout: leaseWaitTimeout,
+                cancelCheck: { job.isCancelled() }
+            ) {
+                let jobResult = runQueuedJob(job, lease: lease, allowDeadline: allowDeadline)
                 if job.request.action == "query" {
-                    let allowBudget = Self.queryAllowDeadlineSeconds(
-                        usesNativeLauncher: usesNativeLauncher,
-                        isCompletedRead: isCompletedRead,
-                        verifyDelivery: job.request.verifyDelivery == true,
-                        allowNeedsWindow: allowNeedsWindow,
-                        hasPins: hasPins,
-                        isUnbound: unbound != nil
-                    )
-                    allowDeadline = ProcessInfo.processInfo.systemUptime + allowBudget
+                    let st = jobResult["status"] as? String ?? ""
+                    let phase = jobResult["phase"] as? String ?? ""
+                    if ["attention_required", "sidebar_waiting", "failed", "submission_unknown", "idle_without_reply"].contains(st)
+                        || phase == "read_yielded" {
+                        signalConfirmHint = true
+                    }
+                }
+                if signalConfirmHint && !isDraining() {
+                    // Signal confirmationWorkerLoop before releasing the lease so it claims
+                    // `.urgentConfirm` on the immediate next handoff while the session is active.
+                    notifyConfirmationHint()
+                }
+                windowArbiter.release(lease)
+                result = jobResult
+            } else if job.isCancelled() {
+                result = ["status": "submission_cancelled", "detail": "Gemini request cancelled while waiting for window lease.", "may_have_submitted": false, "retry_safe": true]
+            } else if isDraining() {
+                result = ["status": "daemon_restarting", "detail": "Bridge daemon is restarting.", "may_have_submitted": false, "retry_safe": true]
+            } else {
+                result = ["status": "helper_busy", "detail": "Gemini window arbiter lease timed out.", "may_have_submitted": false, "retry_safe": true]
+            }
+            let jobElapsedMs = Int((ProcessInfo.processInfo.systemUptime - jobStarted) * 1000)
+
+            condition.lock()
+            inFlightQuery = nil
+            lastAction = job.request.action
+            lastActionStatus = result["status"] as? String ?? ""
+            lastActionMs = jobElapsedMs
+            lastActionAt = Date().timeIntervalSince1970
+            if job.request.action == "submit" {
+                lastSubmitAt = lastActionAt
+            }
+            if let rawConvID = job.request.conversationID ?? job.request.conversation_id {
+                let convKey = canonicalKey(rawConvID)
+                if convKey == lastActiveConvID {
+                    consecutiveLocalityElapsedMs += jobElapsedMs
                 } else {
-                    allowDeadline = nil
+                    lastActiveConvID = convKey
+                    consecutiveLocalityElapsedMs = jobElapsedMs
                 }
-                let jobStarted = ProcessInfo.processInfo.systemUptime
-                let result = runQueuedJob(job, allowDeadline: allowDeadline)
-                let jobElapsedMs = Int((ProcessInfo.processInfo.systemUptime - jobStarted) * 1000)
-                var piggybackedConfirm = false
-                var urgentAllowHint = false
-                if job.request.action == "query", let rawConvID = job.request.conversationID {
-                    let st = result["status"] as? String ?? ""
-                    let phase = result["phase"] as? String ?? ""
-                    let shouldPiggyback = ["attention_required", "sidebar_waiting", "running", "submission_unknown", "failed", "idle_without_reply", "conversation_not_found"].contains(st)
-                        || phase == "read_yielded"
-                    if shouldPiggyback && !isDraining() && allow.axBackoffRemaining <= 0 {
-                        piggybackedConfirm = allow.piggybackCheckActiveWindow(expectedConvID: rawConvID)
-                        if piggybackedConfirm {
-                            lastAllowScanAt = ProcessInfo.processInfo.systemUptime
-                        } else if st == "attention_required" || st == "sidebar_waiting" {
-                            urgentAllowHint = true
-                        }
+            }
+            if isCompletedRead, let rawConvID = job.request.conversationID,
+               let convID = canonicalConversationID(rawConvID) {
+                let st = result["status"] as? String ?? ""
+                if ["helper_busy", "result_unavailable", "window_unavailable", "conversation_not_found"].contains(st) {
+                    completedReadCooldown[convID] = ProcessInfo.processInfo.systemUptime + 4.0
+                } else if ["running", "attention_required"].contains(st) {
+                    completedReadCooldown[convID] = ProcessInfo.processInfo.systemUptime + 8.0
+                } else {
+                    completedReadCooldown.removeValue(forKey: convID)
+                }
+            }
+            if isSubmit { pendingSubmits = max(0, pendingSubmits - 1) }
+            if job.request.action == "stop" { pendingStops = max(0, pendingStops - 1) }
+            if job.request.action == "stop" { inFlightStop = false }
+            if isHigh { inFlightHighPriority = false }
+            inFlightUI = false
+            lastActivityTime = Date().timeIntervalSince1970
+            if let marker = unbound, ["conversation_not_found", "window_unavailable", "submission_pending", "ui_deadline"]
+                .contains(result["status"] as? String ?? "") {
+                recordUnboundMiss(marker: marker, now: ProcessInfo.processInfo.systemUptime)
+            } else if unbound != nil || isHigh {
+                lastUnboundMiss = nil
+            }
+            if let rawConvID = job.request.conversationID {
+                let convID = canonicalKey(rawConvID)
+                if job.request.action == "query" {
+                    let now = Date().timeIntervalSince1970
+                    let status = result["status"] as? String ?? ""
+                    let isWatchPushable = Self.isWatchPushableStatus(status)
+                    let isCacheable = isWatchPushable || status == "result_unavailable"
+                    let isTerminal = ["completed", "ready", "task_failed"].contains(status)
+                    if isTerminal && latestSidebar.entries[convID]?.status == .running {
+                        latestSidebar = latestSidebar.clearingRunning(conversationID: convID)
+                        sidebarVersion &+= 1
                     }
-                }
-                condition.lock()
-                inFlightQuery = nil
-                if urgentAllowHint {
-                    axEventPending = true
-                }
-                lastAction = job.request.action
-                lastActionStatus = result["status"] as? String ?? ""
-                lastActionMs = jobElapsedMs
-                lastActionAt = Date().timeIntervalSince1970
-                if job.request.action == "submit" {
-                    lastSubmitAt = lastActionAt
-                }
-                if piggybackedConfirm {
-                    allowActionVersion = allow.actionCount
-                }
-                if let rawConvID = job.request.conversationID ?? job.request.conversation_id {
-                    let convKey = canonicalKey(rawConvID)
-                    if convKey == lastActiveConvID {
-                        consecutiveLocalityElapsedMs += jobElapsedMs
-                    } else {
-                        lastActiveConvID = convKey
-                        consecutiveLocalityElapsedMs = jobElapsedMs
-                    }
-                }
-                if isCompletedRead, let rawConvID = job.request.conversationID,
-                   let convID = canonicalConversationID(rawConvID) {
-                    let st = result["status"] as? String ?? ""
-                    if ["helper_busy", "result_unavailable", "window_unavailable", "conversation_not_found"].contains(st) {
-                        completedReadCooldown[convID] = ProcessInfo.processInfo.systemUptime + 4.0
-                    } else if ["running", "attention_required"].contains(st) {
-                        completedReadCooldown[convID] = ProcessInfo.processInfo.systemUptime + 8.0
-                    } else {
-                        completedReadCooldown.removeValue(forKey: convID)
-                    }
-                }
-                if isSubmit { pendingSubmits = max(0, pendingSubmits - 1) }
-                if job.request.action == "stop" { pendingStops = max(0, pendingStops - 1) }
-                if job.request.action == "stop" { inFlightStop = false }
-                if isHigh { inFlightHighPriority = false }
-                inFlightUI = false
-                lastActivityTime = Date().timeIntervalSince1970
-                if let marker = unbound, ["conversation_not_found", "window_unavailable", "submission_pending", "ui_deadline"]
-                    .contains(result["status"] as? String ?? "") {
-                    recordUnboundMiss(marker: marker, now: ProcessInfo.processInfo.systemUptime)
-                } else if unbound != nil || isHigh {
-                    lastUnboundMiss = nil
-                }
-                if let rawConvID = job.request.conversationID {
-                    let convID = canonicalKey(rawConvID)
-                    if job.request.action == "query" {
-                        let now = Date().timeIntervalSince1970
-                        let status = result["status"] as? String ?? ""
-                        let isWatchPushable = Self.isWatchPushableStatus(status)
-                        let isCacheable = isWatchPushable || status == "result_unavailable"
-                        let isTerminal = ["completed", "ready", "task_failed"].contains(status)
-                        if isTerminal && latestSidebar.entries[convID]?.status == .running {
-                            latestSidebar = latestSidebar.clearingRunning(conversationID: convID)
-                            sidebarVersion &+= 1
-                        }
-                        if var watched = watchedSessions[convID] {
-                            watched.lastPolledAt = now
-                            let targetMatches = watched.sampleRequest == nil || Self.sameWatchTarget(watched.sampleRequest, job.request)
-                            if isWatchPushable && targetMatches {
-                                watched.lastPayload = result
-                                watchSnapshotSeq &+= 1
-                                watched.snapshotVersion = watchSnapshotSeq
-                            }
-                            watchedSessions[convID] = watched
-                        }
-                        if !piggybackedConfirm, let identity = QueryIdentity(job.request), isCacheable {
-                            recentQueryResults = recentQueryResults.filter { now - $0.value.finishedAt < 15.0 }
-                            recentQueryResults[convID] = QueryCooldownEntry(
-                                identity: identity,
-                                finishedAt: now,
-                                sidebarFingerprint: sidebarFingerprint(for: convID),
-                                allowActionVersion: allowActionVersion,
-                                terminal: isTerminal,
-                                payload: result
-                            )
-                        } else {
-                            recentQueryResults.removeValue(forKey: convID)
-                            lastScrollRevealAt.removeValue(forKey: convID)
-                        }
-                    } else if job.request.action == "snapshot" {
-                        let status = result["status"] as? String ?? ""
-                        let isCached = result["sidebar_cached"] as? Bool == true
-                        if status == "ready" && !isCached && latestSidebar.entries[convID]?.status == .running {
-                            latestSidebar = latestSidebar.clearingRunning(conversationID: convID)
-                            sidebarVersion &+= 1
-                        }
-                    } else if ["submit", "answer-input", "stop"].contains(job.request.action) {
-                        recentQueryResults.removeValue(forKey: convID)
-                        if var watched = watchedSessions[convID] {
-                            watched.lastPayload = nil
+                    if var watched = watchedSessions[convID] {
+                        watched.lastPolledAt = now
+                        let targetMatches = watched.sampleRequest == nil || Self.sameWatchTarget(watched.sampleRequest, job.request)
+                        if isWatchPushable && targetMatches {
+                            watched.lastPayload = result
                             watchSnapshotSeq &+= 1
                             watched.snapshotVersion = watchSnapshotSeq
-                            watchedSessions[convID] = watched
                         }
-                        if isSubmit {
-                            let st = result["status"] as? String ?? ""
-                            if !["running", "completed", "submission_unknown"].contains(st) {
-                                submitBaselineTurns.removeValue(forKey: convID)
-                            }
-                        }
-                        if job.request.action != "answer-input" {
-                            lastScrollRevealAt.removeValue(forKey: convID)
-                        }
-                        latestSidebar = latestSidebar.invalidating(conversationID: convID)
+                        watchedSessions[convID] = watched
                     }
+                    if let identity = QueryIdentity(job.request), isCacheable {
+                        recentQueryResults = recentQueryResults.filter { now - $0.value.finishedAt < 15.0 }
+                        recentQueryResults[convID] = QueryCooldownEntry(
+                            identity: identity,
+                            finishedAt: now,
+                            sidebarFingerprint: sidebarFingerprint(for: convID),
+                            allowActionVersion: allowActionVersion,
+                            terminal: isTerminal,
+                            payload: result
+                        )
+                    } else {
+                        recentQueryResults.removeValue(forKey: convID)
+                        lastScrollRevealAt.removeValue(forKey: convID)
+                    }
+                } else if job.request.action == "snapshot" {
+                    let status = result["status"] as? String ?? ""
+                    let isCached = result["sidebar_cached"] as? Bool == true
+                    if status == "ready" && !isCached && latestSidebar.entries[convID]?.status == .running {
+                        latestSidebar = latestSidebar.clearingRunning(conversationID: convID)
+                        sidebarVersion &+= 1
+                    }
+                } else if ["submit", "answer-input", "stop"].contains(job.request.action) {
+                    recentQueryResults.removeValue(forKey: convID)
+                    if var watched = watchedSessions[convID] {
+                        watched.lastPayload = nil
+                        watchSnapshotSeq &+= 1
+                        watched.snapshotVersion = watchSnapshotSeq
+                        watchedSessions[convID] = watched
+                    }
+                    if isSubmit {
+                        let st = result["status"] as? String ?? ""
+                        if !["running", "completed", "submission_unknown"].contains(st) {
+                            submitBaselineTurns.removeValue(forKey: convID)
+                        }
+                    }
+                    if job.request.action != "answer-input" {
+                        lastScrollRevealAt.removeValue(forKey: convID)
+                    }
+                    latestSidebar = latestSidebar.invalidating(conversationID: convID)
                 }
-                condition.broadcast()
-                condition.unlock()
-                job.finish(with: result)
-                continue
+            }
+            condition.broadcast()
+            condition.unlock()
+            job.finish(with: result)
+        }
+    }
+
+    /// Autonomous Local Confirmation Agent loop: runs on its own dedicated thread, driven
+    /// solely by local AXObserver / DiagnosticObserver / scheduler hint signals and an adaptive
+    /// background cadence. Acquires short leases from `windowArbiter` and broadcasts sidebar
+    /// and `allowActionVersion` updates back to `WatchHub` without blocking upstream scheduling.
+    func confirmationWorkerLoop(priorityLock: Int32) {
+        var previousState = ""
+        var ticks = 0
+        var confirmations = ConfirmationSchedule()
+        var hasPins = false
+
+        while true {
+            if isDraining() {
+                allow.resetState(priority: priorityLock)
+                break
             }
 
             let trusted = cachedAXIsProcessTrusted()
-            lastJobWasCompletedRead = false
-            lastJobWasHigh = false
             let kbAccess = cachedCGPreflightPostEventAccess()
             let state = !trusted ? "accessibility_required" : (allow.paused ? "paused" : "running")
             if state != previousState {
                 try? respond([
                     "status": state, "pid": getpid(), "daemon": true,
                     "socket": socketURL.path, "keyboard_events": kbAccess,
+                    "confirmation_async": true,
                 ], to: support.appendingPathComponent("allow-state.json"))
                 allow.log("Allow \(state)")
                 previousState = state
             }
-            if state == "running" {
-                let previousActions = allow.actionCount
+
+            if state != "running" {
+                allow.resetState(priority: priorityLock)
+                confirmations.scanned(actionable: false, madeProgress: false)
+                confirmCondition.lock()
+                if !isDraining() {
+                    confirmCondition.wait(until: Date(timeIntervalSinceNow: 2.0))
+                }
+                confirmCondition.unlock()
+                continue
+            }
+
+            condition.lock()
+            let axTriggered = axEventPending
+            let diagAllow = diagnosticAllowPending
+            let hintPending = confirmHintPending
+            let allowNeedsWindow = allow.hasPendingSwitch || confirmations.reservesWindow
+            let urgent = allowNeedsWindow || diagAllow || hintPending || axTriggered
+            let backoffRemaining = allow.axBackoffRemaining(urgent: urgent)
+            if backoffRemaining <= 0 {
+                axEventPending = false
+                diagnosticAllowPending = false
+                confirmHintPending = false
+            }
+            condition.unlock()
+
+            if backoffRemaining > 0 {
+                confirmCondition.lock()
+                if !isDraining() {
+                    confirmCondition.wait(until: Date(timeIntervalSinceNow: max(0.05, min(2.0, backoffRemaining))))
+                }
+                confirmCondition.unlock()
+                continue
+            }
+
+            let leasePriority: WindowLeasePriority = urgent ? .urgentConfirm : .backgroundConfirm
+            let leaseKind = urgent ? "confirm_urgent" : "confirm_bg"
+            let leaseTimeout: TimeInterval = urgent ? 3.0 : 0.35
+
+            if let lease = windowArbiter.acquire(
+                kind: leaseKind,
+                priority: leasePriority,
+                timeout: leaseTimeout,
+                cancelCheck: { [weak self] in self?.isDraining() ?? true }
+            ) {
+                condition.lock()
+                currentConfirmLeasePriority = leasePriority
                 let wallNow = Date().timeIntervalSince1970
                 let uptimeNow = ProcessInfo.processInfo.systemUptime
-                condition.lock()
                 let selectedConv = latestSidebar.selectedID.map(canonicalKey) ?? lastActiveConvID
                 let selectedStatus = selectedConv.flatMap { latestSidebar.entries[$0]?.status }
                 let walStreamingFresh: Bool = {
@@ -2006,12 +2113,20 @@ final class BridgeDaemon {
                     verifyingDelivery: verifyingDelivery
                 )
                 condition.unlock()
+
+                let previousActions = allow.actionCount
                 let snap = autoreleasepool { allow.scanCycle(priority: priorityLock, parkDirective: parkDirective) }
-                lastAllowScanAt = ProcessInfo.processInfo.systemUptime
+
+                condition.lock()
+                currentConfirmLeasePriority = nil
+                condition.unlock()
+                windowArbiter.release(lease)
+
                 let allowActions = allow.actionCount
                 let madeProgress = allowActions != previousActions
                 ticks += 1
                 if ticks % allow.rules.heartbeatTicks == 0 { allow.log("Allow heartbeat") }
+
                 condition.lock()
                 var notifyClients = false
                 if allowActions != allowActionVersion {
@@ -2045,29 +2160,27 @@ final class BridgeDaemon {
                     condition.broadcast()
                 }
                 condition.unlock()
+
                 if !snap.isTransientSkip || madeProgress {
-                    confirmations.scanned(actionable: allow.hasActionableAttention(in: snap.isTransientSkip ? mergedEntries : snap.entries),
-                                          madeProgress: madeProgress)
+                    confirmations.scanned(
+                        actionable: allow.hasActionableAttention(in: snap.isTransientSkip ? mergedEntries : snap.entries),
+                        madeProgress: madeProgress
+                    )
                 }
-            } else {
-                allow.resetState(priority: priorityLock)
-                confirmations.scanned(actionable: false, madeProgress: false)
-                lastAllowScanAt = ProcessInfo.processInfo.systemUptime
             }
 
             let now = Date().timeIntervalSince1970
             hasPins = allow.hasActivePins()
             let pendingSwitch = allow.hasPendingSwitch
             condition.lock()
-            let urgentConfirmationPost = pendingSwitch || confirmations.reservesWindow || diagnosticAllowPending
+            let hasImmediateSignal = axEventPending || diagnosticAllowPending || confirmHintPending
+            let urgentConfirmationPost = pendingSwitch || confirmations.reservesWindow || diagnosticAllowPending || confirmHintPending
             let postBackoff = allow.axBackoffRemaining(urgent: urgentConfirmationPost)
             let recentActivity = (now - lastActivityTime < 10)
             let activeRecent = recentActivity || hasPins
             let diagHealthyPost = lastDiagnosticLogAliveAt > 0 && (ProcessInfo.processInfo.systemUptime - lastDiagnosticLogAliveAt) < 60.0
             var sleepSecs: TimeInterval
-            if state != "running" {
-                sleepSecs = 2.0
-            } else if pendingSwitch {
+            if pendingSwitch {
                 sleepSecs = usesNativeLauncher ? 0.20 : 0.08
             } else if confirmations.reservesWindow {
                 sleepSecs = 0.08
@@ -2086,24 +2199,20 @@ final class BridgeDaemon {
             if postBackoff > 0 {
                 sleepSecs = max(sleepSecs, postBackoff)
             }
-            let shouldCheckBinary = !draining && !inFlightUI && highPriorityQueue.isEmpty && normalQueue.isEmpty && (uptimePost - lastBinaryCheckAt >= 15.0)
-            if shouldCheckBinary {
-                lastBinaryCheckAt = uptimePost
-                if isBinaryStale() {
-                    condition.unlock()
-                    allow.log("BridgeDaemon binary_updated_on_disk; initiating graceful restart")
-                    beginShutdown()
-                    continue
-                }
-            }
-            if !draining && ((!axEventPending && !diagnosticAllowPending && !diagnosticCompletionPending) || postBackoff > 0) && highPriorityQueue.isEmpty && normalQueue.isEmpty {
-                condition.wait(until: Date(timeIntervalSinceNow: sleepSecs))
-            }
+            let stop = draining
             condition.unlock()
+
+            if !stop && (!hasImmediateSignal || postBackoff > 0) {
+                confirmCondition.lock()
+                if !isDraining() {
+                    confirmCondition.wait(until: Date(timeIntervalSinceNow: max(0.03, sleepSecs)))
+                }
+                confirmCondition.unlock()
+            }
         }
     }
 
-    func runQueuedJob(_ job: ClientRequest, allowDeadline: TimeInterval?) -> [String: Any] {
+    func runQueuedJob(_ job: ClientRequest, lease: WindowLease, allowDeadline: TimeInterval?) -> [String: Any] {
         let readOnlyAction = ["query", "snapshot", "select", "models", "quota", "discover"].contains(job.request.action)
         let folder: URL
         if readOnlyAction {
@@ -2235,9 +2344,19 @@ final class BridgeDaemon {
             callFolder: folder,
             supportURL: support,
             yieldCheck: { [weak self] in
-                if isHigh { return self?.hasPendingStops() == true }
-                if self?.hasPendingHighPriority() == true { return true }
+                guard let self else { return true }
+                if isHigh {
+                    return self.hasPendingStops() || (lease.priority > .urgentControl && self.windowArbiter.hasWaiter(atOrAbove: .urgentControl))
+                }
+                if self.hasPendingHighPriority() { return true }
                 let now = ProcessInfo.processInfo.systemUptime
+                if self.windowArbiter.hasWaiter(atOrAbove: .urgentConfirm) {
+                    let urgentBudget: TimeInterval = usesNativeLauncher ? 4.0 : 1.0
+                    if now >= actionStarted + urgentBudget {
+                        yieldedForConfirmation = true
+                        return true
+                    }
+                }
                 if let allowDeadline, job.request.action == "query", now >= allowDeadline {
                     yieldedForConfirmation = true
                     return true

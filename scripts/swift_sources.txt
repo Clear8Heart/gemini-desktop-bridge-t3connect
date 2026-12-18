@@ -6,6 +6,7 @@ bridge/ReplyExtractor.swift
 bridge/ConfirmationRules.swift
 bridge/AutomaticConfirmation.swift
 bridge/ConversationDeletion.swift
+bridge/WindowArbiter.swift
 bridge/BridgeDaemon.swift
 bridge/DiagnosticObserver.swift
 bridge/WatchHub.swift

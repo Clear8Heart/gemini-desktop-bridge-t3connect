@@ -333,7 +333,19 @@ final class AutomaticConfirmation {
     private let interruptedHook: (() -> Bool)?
     private let onThoughtCaptured: ((String, String, String) -> Void)?
     var rules = ConfirmationRules()
-    private(set) var actionCount: UInt64 = 0
+    private var _actionCount: UInt64 = 0
+    var actionCount: UInt64 {
+        get {
+            axBackoffLock.lock()
+            defer { axBackoffLock.unlock() }
+            return _actionCount
+        }
+        set {
+            axBackoffLock.lock()
+            _actionCount = newValue
+            axBackoffLock.unlock()
+        }
+    }
     private var lastDiskInterruptCheck: TimeInterval = 0
     private var cachedDiskInterrupt = false
     private var lastPinsCheck: TimeInterval = 0
@@ -347,7 +359,15 @@ final class AutomaticConfirmation {
     private var emptyVisitCount: [String: Int] = [:]
     private var lastConfirmationSession: String?
     private var lastPinPrune: TimeInterval = 0
-    private var pendingSwitch: (window: AXUIElement, id: String, expectedTitle: String, started: TimeInterval, deadline: TimeInterval)?
+    private var _hasPendingSwitchAtomic = false
+    private var pendingSwitch: (window: AXUIElement, id: String, expectedTitle: String, started: TimeInterval, deadline: TimeInterval)? {
+        didSet {
+            let active = pendingSwitch != nil
+            axBackoffLock.lock()
+            _hasPendingSwitchAtomic = active
+            axBackoffLock.unlock()
+        }
+    }
     private var priorityLockHeldSince: TimeInterval?
     private var maxPriorityHoldSeconds: TimeInterval { usesNativeLauncher ? 12.0 : 8.0 }
 
@@ -543,7 +563,11 @@ final class AutomaticConfirmation {
         releasePriorityLock(priority)
     }
 
-    var hasPendingSwitch: Bool { pendingSwitch != nil }
+    var hasPendingSwitch: Bool {
+        axBackoffLock.lock()
+        defer { axBackoffLock.unlock() }
+        return _hasPendingSwitchAtomic
+    }
 
     func hasActionableAttention(in entries: [String: SidebarEntry]) -> Bool {
         if hasPendingSwitch { return true }
