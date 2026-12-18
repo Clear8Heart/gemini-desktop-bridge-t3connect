@@ -84,12 +84,27 @@ extension Gemini {
     }
 
     func checkForSheet(in window: AXUIElement) throws {
-        let controls = pickerControls(in: window)
         try yieldToSubmission()
-        guard !controls.isEmpty, Date().timeIntervalSince1970 < request.deadline else {
+        guard Date().timeIntervalSince1970 < request.deadline else {
             throw BridgeError("window_unavailable", "Gemini did not expose its window controls.")
         }
-        if controls.contains(where: { $0.1 == "AXSheet" || $0.1 == "AXDialog" }) {
+        let fields = batchAttrs(window, ["AXSheets", "AXChildren"])
+        let sheets = (fields?[0] as? [AXUIElement]) ?? (attr(window, "AXSheets") as? [AXUIElement]) ?? []
+        let children = (fields?[1] as? [AXUIElement]) ?? (attr(window, "AXChildren") as? [AXUIElement]) ?? []
+        guard !children.isEmpty || !sheets.isEmpty else {
+            throw BridgeError("window_unavailable", "Gemini did not expose its window controls.")
+        }
+        var hasSheetOrDialog = !sheets.isEmpty
+        if !hasSheetOrDialog {
+            for child in children {
+                let role = label(child, "AXRole")
+                if role == "AXSheet" || role == "AXDialog" {
+                    hasSheetOrDialog = true
+                    break
+                }
+            }
+        }
+        if hasSheetOrDialog {
             if dismissNonDestructiveDialog(in: window) {
                 return
             }
@@ -98,18 +113,22 @@ extension Gemini {
     }
 
     func focusMainWindow() throws -> AXUIElement {
-        if let focused = window() { try checkForSheet(in: focused) }
+        let initialFocused = window()
+        if let focused = initialFocused { try checkForSheet(in: focused) }
         var candidate = mainWindow()
+        var windowMutated = false
         if request.action == "submit" {
             if candidate == nil {
                 guard openPanel() == nil else {
                     throw BridgeError("gemini_dialog", "Gemini has an open file picker. Finish or cancel it in Gemini.")
                 }
                 try openGemini(inBackground: false)
+                windowMutated = true
             } else if let minimized = candidate, (attr(minimized, "AXMinimized") as? Bool) == true {
                 try activateGemini()
                 _ = AXUIElementSetAttributeValue(minimized, "AXMinimized" as CFString, kCFBooleanFalse)
                 candidate = nil
+                windowMutated = true
             }
         }
         let main = try candidate ?? waitFor(
@@ -119,10 +138,15 @@ extension Gemini {
             guard let main = self.mainWindow(), (attr(main, "AXMinimized") as? Bool) != true else { return nil }
             return main
         }
-        let focused = try window() ?? waitFor(
-            "window_unavailable", "Gemini's main window lost focus before submission.",
-            seconds: request.action == "submit" ? 6 : 1
-        ) { self.window() }
+        let focused: AXUIElement
+        if !windowMutated, let initialFocused {
+            focused = initialFocused
+        } else {
+            focused = try window() ?? waitFor(
+                "window_unavailable", "Gemini's main window lost focus before submission.",
+                seconds: request.action == "submit" ? 6 : 1
+            ) { self.window() }
+        }
         if CFEqual(focused, main) { return main }
         if isSettingsWindow(focused) {
             try checkForSheet(in: main)
@@ -400,8 +424,12 @@ extension Gemini {
         return nil
     }
 
-    func searchView() -> AXUIElement? {
-        for window in (attr(root, "AXWindows") as? [AXUIElement] ?? []) {
+    func searchView(excluding main: AXUIElement? = nil) -> AXUIElement? {
+        guard let windows = attr(root, "AXWindows") as? [AXUIElement], !windows.isEmpty else {
+            return nil
+        }
+        for window in windows {
+            if let main, CFEqual(window, main) { continue }
             if !label(window, "AXTitle").isEmpty { continue }
             if let sv = firstNode(in: window, skipSidebar: true, maxDepth: 8, deadline: request.deadline, {
                 label($0, "AXIdentifier") == "gemini_search_view"
@@ -687,29 +715,30 @@ extension Gemini {
         return matched
     }
 
-    func dismissOpenSearchIfNeeded() {
-        guard let search = searchView() else { return }
+    func dismissOpenSearchIfNeeded(excluding main: AXUIElement? = nil) {
+        guard let search = searchView(excluding: main) else { return }
         if let closeBtn = firstNode(in: search, skipSidebar: false, maxDepth: 8, deadline: min(request.deadline, Date().timeIntervalSince1970 + 1.0), {
             label($0, "AXIdentifier") == "gemini_search_close_button" && label($0, "AXRole") == "AXButton"
         }) {
             _ = AXUIElementPerformAction(closeBtn, "AXPress" as CFString)
             sleepBriefly()
         }
-        if searchView() != nil, cachedCGPreflightPostEventAccess() {
+        if searchView(excluding: main) != nil, cachedCGPreflightPostEventAccess() {
             try? activateGemini()
             try? key(53)
             sleepBriefly()
         }
     }
 
-    func selectConversation(_ id: String, in window: AXUIElement? = nil, knownTarget: AXUIElement? = nil) throws {
+    func selectConversation(_ id: String, in window: AXUIElement? = nil, knownTarget: AXUIElement? = nil,
+                            skipInitialSelectionCheck: Bool = false) throws {
         let main = try window ?? focusMainWindow()
-        if isSelected(id, in: main) { return }
+        if !skipInitialSelectionCheck && isSelected(id, in: main) { return }
         let code = "conversation_not_selected"
         func switchToTarget(in window: AXUIElement, seconds: TimeInterval) throws {
             try yieldToSubmission()
             // Step 1: Close any stale search bar so sidebar inspection and search are unblocked.
-            dismissOpenSearchIfNeeded()
+            dismissOpenSearchIfNeeded(excluding: window)
             // Step 2: Fast check of currently visible sidebar rows without scrolling or full outline walk.
             var target = knownTarget.flatMap { CFEqual(window, main) && label($0, "AXIdentifier") == id ? $0 : nil }
                 ?? sidebarTask(id, in: window, maxRows: 24)
