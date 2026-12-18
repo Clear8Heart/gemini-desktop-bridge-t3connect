@@ -671,33 +671,50 @@ extension Gemini {
 
     private static let pickerLeafRoles: Set<String> = [
         "AXScrollBar", "AXImage", "AXSplitter", "AXStaticText",
-        "AXHeading", "AXLink", "AXWebArea", "AXMenuBar"
+        "AXHeading", "AXLink", "AXWebArea", "AXMenuBar",
+        "AXCheckBox", "AXRadioButton", "AXProgressIndicator"
+    ]
+
+    private static let pickerSkipRoles: Set<String> = [
+        "AXOutline", "AXRow", "AXTable", "AXList", "AXColumn"
     ]
 
     func pickerControls(in rootElement: AXUIElement, deadline: TimeInterval? = nil) -> [(AXUIElement, String)] {
         let limit = deadline ?? request.deadline
         var result: [(AXUIElement, String)] = []
-        var stack: [(AXUIElement, Int)] = [(rootElement, 0)]
         let leafRoles = Self.pickerLeafRoles
-        while let (element, depth) = stack.popLast() {
-            guard depth < 12, !shouldYield(), Date().timeIntervalSince1970 < limit else { break }
+        let skipRoles = Self.pickerSkipRoles
+        func visit(_ element: AXUIElement, depth: Int, preferRoleOnly: Bool = false) -> String {
+            guard depth < 12, !shouldYield(), Date().timeIntervalSince1970 < limit else { return "" }
             let role: String
             let children: [AXUIElement]
-            if let values = batchAttrs(element, ["AXRole", "AXChildren"]) {
-                role = values[0] as? String ?? ""
-                children = values[1] as? [AXUIElement] ?? []
-            } else {
+            if preferRoleOnly {
                 role = label(element, "AXRole")
+                guard !skipRoles.contains(role) else { return role }
+                result.append((element, role))
+                guard depth + 1 < 12, !leafRoles.contains(role) else { return role }
                 children = attr(element, "AXChildren") as? [AXUIElement] ?? []
-            }
-            guard !["AXOutline", "AXRow", "AXTable"].contains(role) else { continue }
-            result.append((element, role))
-            if depth + 1 < 12 && !leafRoles.contains(role) {
-                for child in children.reversed() {
-                    stack.append((child, depth + 1))
+            } else {
+                if let values = batchAttrs(element, ["AXRole", "AXChildren"]) {
+                    role = values[0] as? String ?? ""
+                    children = values[1] as? [AXUIElement] ?? []
+                } else {
+                    role = label(element, "AXRole")
+                    children = attr(element, "AXChildren") as? [AXUIElement] ?? []
                 }
+                guard !skipRoles.contains(role) else { return role }
+                result.append((element, role))
+                guard depth + 1 < 12, !leafRoles.contains(role) else { return role }
             }
+            var sawRowChild = false
+            for child in children {
+                guard !shouldYield(), Date().timeIntervalSince1970 < limit else { return role }
+                let childRole = visit(child, depth: depth + 1, preferRoleOnly: sawRowChild)
+                if childRole == "AXRow" { sawRowChild = true }
+            }
+            return role
         }
+        _ = visit(rootElement, depth: 0)
         return result
     }
 
@@ -710,7 +727,7 @@ extension Gemini {
     }
 
     var popovers: [AXUIElement] {
-        pickerElements.filter { label($0, "AXRole") == "AXPopover" }
+        mainWindow().map { pickerControls(in: $0).compactMap { $0.1 == "AXPopover" ? $0.0 : nil } } ?? []
     }
 
     func openPopover(_ control: () throws -> AXUIElement, code: String, detail: String) throws -> AXUIElement {

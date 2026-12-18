@@ -20,11 +20,18 @@ extension Gemini {
                 guard depth < 8 else { return }
                 for child in attr(container, "AXChildren") as? [AXUIElement] ?? [] {
                     if CFEqual(child, copy) { continue }
-                    let childRole = label(child, "AXRole")
+                    let childRole: String
+                    let cid: String
+                    if let vals = batchAttrs(child, ["AXRole", "AXIdentifier"]) {
+                        childRole = vals[0] as? String ?? ""
+                        cid = vals[1] as? String ?? ""
+                    } else {
+                        childRole = label(child, "AXRole")
+                        cid = childRole == "AXButton" ? label(child, "AXIdentifier") : ""
+                    }
                     if childRole == "AXTextArea" || childRole == "AXImage" || childRole == "AXTable" || childRole == "AXList" {
                         out.append(child)
                     } else if childRole == "AXButton" {
-                        let cid = label(child, "AXIdentifier")
                         if cid.hasPrefix("copy-button-copy-button") ||
                             (cid.hasPrefix("code-widget-") && cid.contains("-code-widget-")) {
                             out.append(child)
@@ -431,7 +438,7 @@ extension Gemini {
 
     func completedReply(_ copy: AXUIElement, readable reply: ReadableReply?,
                                 conversationID: String?, in main: AXUIElement, done: Bool,
-                                promptVerified: Bool = true) -> [String: Any]? {
+                                promptVerified: Bool = true, windowTitle: String? = nil) -> [String: Any]? {
         let canPressCopy = isResponseCopyButton(copy)
         let shouldCopy = reply == nil || reply!.needsCopy
         let copied: (text: String, markdown: String?, mediaURLs: [String])?
@@ -445,10 +452,11 @@ extension Gemini {
         let text = MarkdownReply.cleanAX(rawText).trimmingCharacters(in: .whitespacesAndNewlines)
         let mediaURLs = promptVerified ? (copied?.mediaURLs ?? []) + (reply?.mediaURLs ?? []) : []
         guard !text.isEmpty || !mediaURLs.isEmpty else { return nil }
+        let resolvedTitle = windowTitle ?? label(main)
         if isGeminiFailurePlaceholder(text) {
-            return turnFailure(in: [], replyText: text, title: label(main))
+            return turnFailure(in: [], replyText: text, title: resolvedTitle)
         }
-        var completed: [String: Any] = ["status": "completed", "reply": text, "window_title": label(main)]
+        var completed: [String: Any] = ["status": "completed", "reply": text, "window_title": resolvedTitle]
         if let markdown = MarkdownReply.preferCompleteMarkdown(copied?.markdown ?? reply?.markdown, plain: text),
            markdown != text {
             completed["reply_markdown"] = markdown
@@ -801,14 +809,14 @@ extension Gemini {
             let meta = rowMeta[rowIndex]
             if let footer = meta.footer {
                 if let result = completedReply(footer, readable: meta.reply,
-                                               conversationID: request.nativeConversationID, in: main, done: done) {
+                                               conversationID: request.nativeConversationID, in: main, done: done, windowTitle: title) {
                     return result
                 }
                 if meta.reply == nil,
                    let fallbackContent = rows.indices.contains(meta.sourceRowIndex) ? nodes(rows[meta.sourceRowIndex], deadline: deadline, interrupted: shouldYield) : nil,
                    let fallbackReply = readableReply(fallbackContent, copy: footer),
                    let result = completedReply(footer, readable: fallbackReply,
-                                               conversationID: request.nativeConversationID, in: main, done: done) {
+                                               conversationID: request.nativeConversationID, in: main, done: done, windowTitle: title) {
                     return result
                 }
             }
