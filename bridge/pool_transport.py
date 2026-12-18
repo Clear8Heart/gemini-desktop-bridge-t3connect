@@ -264,6 +264,11 @@ def select_idle_node(
             one_active_rank = 1 if (one_active_busy or lease_count > 0) else 0
             send_busy = bool(p.get("send_window_busy")) or int(p.get("high_priority_depth") or 0) > 0
             send_rank = 1 if send_busy else 0
+            mem_free_pct = p.get("mem_free_pct")
+            mem_pressure_high = bool(p.get("mem_pressure_high")) or (
+                mem_free_pct is not None and int(mem_free_pct) < 20
+            )
+            mem_rank = 1 if mem_pressure_high else 0
             runtime_kind = p.get("runtime_kind")
             runtime_rank = 0 if runtime_kind == "native" else 1
             ui_rank = 1 if p.get("ui_busy") else 0
@@ -280,7 +285,10 @@ def select_idle_node(
             lru = last_assigned.get(nid, 0.0)
             local_rank = 0 if (prefer_local and p.get("is_local")) else 1
             latency = float(p.get("latency_ms") or 0.0)
+            maclator_cap_rank = 1 if (runtime_kind == "maclator" and (active_bindings + lease_count) >= 1) else 0
             return (
+                mem_rank,
+                maclator_cap_rank,
                 one_active_rank,
                 send_rank,
                 runtime_rank,

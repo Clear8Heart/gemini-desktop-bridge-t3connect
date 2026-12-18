@@ -196,6 +196,7 @@ class ACPPoolRouter:
         self.pending_server_requests: dict = {}  # forwarded_server_req_id -> (node_id, orig_msg_id)
         self._active_guarded_tasks: int = 0
         self._session_locks: dict[str, threading.Lock] = {}
+        self._alloc_lock = threading.Lock()
         self._probe_failures: dict[str, int] = {}
         self._degraded_until: dict[str, float] = {}
         self._route_notice_state: dict[str, tuple] = {}
@@ -496,14 +497,16 @@ class ACPPoolRouter:
                 f"falling back new session -> '{fb_id}'"
             )
             return fb_id, str(reason), probes
-        chosen = select_idle_node(
-            probes,
-            self.state,
-            prefer_local=self.config.prefer_local,
-            exclude_nodes=degraded,
-            nodes=self.config.nodes,
-        )
-        node_id = chosen["node_id"]
+        with self._alloc_lock:
+            chosen = select_idle_node(
+                probes,
+                self.state,
+                prefer_local=self.config.prefer_local,
+                exclude_nodes=degraded,
+                nodes=self.config.nodes,
+            )
+            node_id = chosen["node_id"]
+            self.state.acquire_lease(node_id, session_key=f"alloc:{uuid.uuid4().hex[:12]}", ttl=15.0)
         _pool_log(
             f"allocated new session to node '{node_id}' "
             f"(runtime={chosen.get('runtime_kind')}, one_active={chosen.get('one_active_busy')}, "

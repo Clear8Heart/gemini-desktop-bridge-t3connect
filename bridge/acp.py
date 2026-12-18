@@ -878,6 +878,7 @@ def node_status(*, with_bindings=False, find_session=None):
                     except ValueError:
                         pass
 
+    mem_free_pct, mem_pressure_high = _probe_memory_pressure(now)
     ready = bool(daemon_alive and not block_reason)
     idle = bool(
         ready
@@ -920,6 +921,8 @@ def node_status(*, with_bindings=False, find_session=None):
         "daemon_queued": daemon_queued,
         "load_score": load_score,
         "bindings_count": bindings_count,
+        "mem_free_pct": mem_free_pct,
+        "mem_pressure_high": mem_pressure_high,
     }
     if with_bindings:
         bindings_summary.sort(key=lambda entry: entry.get("updated_at", 0.0), reverse=True)
@@ -1301,6 +1304,44 @@ SILENT_RUNNING_STALL_SECONDS = server.SILENT_RUNNING_STALL_SECONDS
 acp_sync.bind_acp_module(sys.modules[__name__])
 
 server.register_status_provider(lambda binding_id: t3_status(binding_id))
+
+_MEM_PROBE_CACHE = (0.0, None, False)
+
+
+def _probe_memory_pressure(now):
+    """Fast macOS memory free percentage check (cached 5s) for pool scheduling."""
+    global _MEM_PROBE_CACHE
+    cached_at, cached_pct, cached_high = _MEM_PROBE_CACHE
+    if now - cached_at < 5.0 and cached_pct is not None:
+        return cached_pct, cached_high
+    try:
+        mem_bytes = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=1.5).strip())
+        vm_out = subprocess.check_output(["vm_stat"], timeout=1.5, text=True)
+        page_size = 4096
+        m_ps = re.search(r"page size of (\d+) bytes", vm_out)
+        if m_ps:
+            page_size = int(m_ps.group(1))
+        counts = {}
+        for line in vm_out.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                v = v.strip().rstrip(".")
+                if v.isdigit():
+                    counts[k.strip()] = int(v)
+        total_pages = max(1, mem_bytes // page_size)
+        used_pages = (
+            counts.get("Pages active", 0)
+            + counts.get("Pages wired down", 0)
+            + counts.get("Pages occupied by compressor", 0)
+        )
+        free_pct = max(0, min(100, int(round((1.0 - used_pages / total_pages) * 100))))
+        min_free = int(os.environ.get("GEMINI_BRIDGE_MEM_PRESSURE_MIN_FREE_PCT", "20") or 20)
+        high = free_pct < min_free
+        _MEM_PROBE_CACHE = (now, free_pct, high)
+        return free_pct, high
+    except Exception:
+        return cached_pct, cached_high
+
 
 def _auto_handoff_config():
     """Return auto-handoff config dict (turns, bytes, idle & quiet-window gates)."""
