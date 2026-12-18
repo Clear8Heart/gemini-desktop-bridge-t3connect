@@ -297,6 +297,11 @@ class Phase3And4SelfHealingTests(unittest.TestCase):
         self.assertTrue(acp_pool.is_silent_failover_error("watchdog_restarting"))
         self.assertFalse(acp_pool.is_silent_failover_error("Gemini may have received the message."))
         self.assertFalse(acp_pool.is_silent_failover_error("submission_unconfirmed"))
+        self.assertTrue(acp_pool.is_silent_failover_error("Clear the existing draft in Gemini composer before sending a Bridge task."))
+        self.assertTrue(acp_pool.is_silent_failover_error("draft_present"))
+        self.assertTrue(acp_pool.is_silent_failover_error(acp_errors.localize_error_zh("Clear the existing draft in Gemini composer before sending a Bridge task.")))
+        self.assertTrue(acp._is_non_retryable_user_draft({"code": "draft_present", "detail": "Clear the existing draft in Gemini composer before sending a Bridge task."}))
+        self.assertFalse(acp._is_non_retryable_user_draft({"code": "draft_present", "detail": "Could not clear the existing draft in Gemini composer."}))
 
     def test_phase4_doctor_self_healing_summary_and_classification(self):
         acp_errors.record_diagnostic(

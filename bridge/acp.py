@@ -1279,6 +1279,14 @@ def detached_task(db, session, *, completed_only=False):
 
 
 RETRYABLE_NOT_SUBMITTED_CODES = acp_errors.RETRYABLE_NOT_SUBMITTED_CODES
+
+
+def _is_non_retryable_user_draft(result: dict) -> bool:
+    """User drafts are intentionally never auto-cleared by Swift; fail fast so pool can failover."""
+    if not isinstance(result, dict) or result.get("code") != "draft_present":
+        return False
+    detail = str(result.get("detail") or "").lower()
+    return "clear the existing draft" in detail and "could not clear" not in detail
 MAX_SUBMIT_TRANSIENT_RETRIES = acp_errors.MAX_SUBMIT_TRANSIENT_RETRIES
 _ERROR_ZH_EXACT = acp_errors._ERROR_ZH_EXACT
 _ERROR_ZH_SUBSTRINGS = acp_errors._ERROR_ZH_SUBSTRINGS
@@ -3329,6 +3337,7 @@ class Agent(acp_sync.SyncMixin):
                         result.get("status") == "not_submitted"
                         and not result.get("may_have_submitted")
                         and result.get("code") in RETRYABLE_NOT_SUBMITTED_CODES
+                        and not _is_non_retryable_user_draft(result)
                         and transient_retries < MAX_SUBMIT_TRANSIENT_RETRIES
                         and not cancelled.is_set()
                     ):

@@ -218,6 +218,8 @@ _ERROR_ZH_EXACT = {
     "Gemini's draft changed before pasting.": "粘贴前输入框草稿内容发生变化，为避免覆盖已暂停发送。",
     "Gemini is still running in the target conversation.": "目标会话仍在生成回复，请等待当前轮次完成后再发送。",
     "Finish or clear the unsent draft in Gemini first.": "目标会话输入框中存在未发送的草稿，请先发送或清空。",
+    "Clear the existing draft in Gemini composer before sending a Bridge task.": "Gemini 输入框中存在未发送的草稿，为避免覆盖已暂停发送；请先清空草稿后再试。",
+    "Could not clear the existing draft in Gemini composer.": "无法自动清空 Gemini 输入框中的残留草稿，请先手动清空后再试。",
     "This task already has a prompt in progress.": "当前会话已有正在进行中的请求，请等待完成或取消后再发。",
     "Gemini did not submit the prompt.": "未能确认消息已提交到 Gemini。",
     "Gemini turn stopped in Gemini Desktop.": "该轮回复已在 Gemini Desktop 中停止。",

@@ -37,6 +37,11 @@ SILENT_FAILOVER_ERROR_MARKERS = (
     "worker for node",
     "is not running",
     "gemini desktop 暂时未能响应",
+    "draft_present",
+    "clear the existing draft in gemini composer",
+    "could not clear the existing draft in gemini composer",
+    "存在未发送的草稿",
+    "残留草稿",
 )
 
 _FAILOVER_FORBIDDEN_MARKERS = (
