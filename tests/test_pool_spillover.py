@@ -616,6 +616,105 @@ class PoolSpilloverTests(unittest.TestCase):
         self.assertEqual(st["active_binding_count"], 1)
         self.assertEqual(st["active_bindings"], ["gemini-cccccccccccccccccccccccc"])
 
+    def test_cross_account_env_switch_opens_fresh_session_and_clears_old_binding(self) -> None:
+        sid = "gemini-acp-session-cross-env-1"
+        old_bid = "gemini-abe37b17bde9e40263d047dd"
+        tid = "thread:project:test-cross-env"
+        self.store.record_sticky(
+            [f"session:{sid}", f"binding:{old_bid}", f"thread:{tid}"],
+            "lamac",
+            binding_id=old_bid,
+            conversation_id="conv-lamac-1",
+            robin_conversation_id="robin-lamac-1",
+            title="Daily Archive",
+            preferred_node="lamac",
+        )
+        probes = {
+            "win-mac": _probe_dict("win-mac"),
+            "lamac": _probe_dict("lamac"),
+            "deemac": _probe_dict("deemac"),
+        }
+        deemac_worker = FakeWorker("deemac", ["deemac-cross-1"])
+        router = acp_pool.ACPPoolRouter(
+            self.cfg,
+            state_store=self.store,
+            probe_fn=lambda node, **kw: probes[node.id],
+        )
+        router.workers["deemac"] = deemac_worker
+        router._get_worker = lambda nid: deemac_worker
+        router.session_nodes[sid] = "lamac"
+        router.session_bindings[sid] = old_bid
+        router.session_failover_aliases[sid] = old_bid
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": tid}, clear=False):
+            res = router._set_session_environment(sid, "deemac")
+
+        self.assertTrue(res["switched"])
+        self.assertTrue(res["ready"])
+        self.assertTrue(res.get("cross_account"))
+        self.assertEqual(res["node_id"], "deemac")
+        self.assertNotIn(sid, router.session_bindings)
+        fresh_sid = router.session_failover_aliases.get(sid)
+        self.assertEqual(fresh_sid, "deemac-cross-1")
+        self.assertNotEqual(fresh_sid, old_bid)
+        self.assertTrue(any(m == "session/new" for m, _ in deemac_worker.calls))
+        self.assertTrue(
+            any(
+                m == "session/set_model" and p.get("modelId") == self.cfg.node_by_id("deemac").default_model
+                for m, p in deemac_worker.calls
+            )
+        )
+        sticky_after = self.store.lookup_sticky([f"session:{sid}", f"thread:{tid}"])
+        self.assertEqual(sticky_after["node_id"], "deemac")
+        self.assertEqual(sticky_after["preferred_node"], "deemac")
+        self.assertIsNone(sticky_after["binding_id"])
+        self.assertIsNone(sticky_after["conversation_id"])
+
+        # Subsequent resolve_session_node must stay on deemac without resurrecting old lamac binding_id.
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": tid}, clear=False):
+            resolved = router.resolve_session_node(sid, emit_notices=False)
+        self.assertEqual(resolved, "deemac")
+        self.assertNotIn(sid, router.session_bindings)
+        self.assertEqual(router.session_failover_aliases.get(sid), fresh_sid)
+
+    def test_cross_account_preferred_recovery_resets_binding_instead_of_reusing(self) -> None:
+        sid = "gemini-acp-session-cross-rec-1"
+        old_bid = "gemini-111122223333444455556666"
+        tid = "thread:project:test-cross-rec"
+        self.store.record_sticky(
+            [f"session:{sid}", f"thread:{tid}"],
+            "lamac",
+            binding_id=old_bid,
+            preferred_node="deemac",
+        )
+        probes = {
+            "win-mac": _probe_dict("win-mac"),
+            "lamac": _probe_dict("lamac"),
+            "deemac": _probe_dict("deemac"),
+        }
+        deemac_worker = FakeWorker("deemac", ["deemac-cross-rec-1"])
+        router = acp_pool.ACPPoolRouter(
+            self.cfg,
+            state_store=self.store,
+            probe_fn=lambda node, **kw: probes[node.id],
+        )
+        router.workers["deemac"] = deemac_worker
+        router._get_worker = lambda nid: deemac_worker
+        router.session_nodes[sid] = "lamac"
+        router.session_bindings[sid] = old_bid
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": tid}, clear=False):
+            resolved = router.resolve_session_node(sid, emit_notices=False)
+
+        self.assertEqual(resolved, "deemac")
+        self.assertNotIn(sid, router.session_bindings)
+        fresh_sid = router.session_failover_aliases.get(sid)
+        self.assertEqual(fresh_sid, "deemac-cross-rec-1")
+        self.assertNotEqual(fresh_sid, old_bid)
+        sticky_after = self.store.lookup_sticky([f"session:{sid}", f"thread:{tid}"])
+        self.assertEqual(sticky_after["node_id"], "deemac")
+        self.assertIsNone(sticky_after["binding_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

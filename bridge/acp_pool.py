@@ -643,6 +643,37 @@ class ACPPoolRouter:
 
             if target_ready:
                 switched = bool(current_node and current_node != target)
+                cross_account = bool(switched and self.config.is_cross_account(current_node, target))
+                if cross_account:
+                    record_keys, fresh_sid = self._reset_session_for_cross_account_switch(
+                        session_id,
+                        target,
+                        thread_id=thread_id,
+                        preferred_node=target,
+                    )
+                    self._mirror_sticky_async(
+                        target,
+                        record_keys,
+                        binding_id=None,
+                        conversation_id=None,
+                        title=None,
+                        preferred_node=target,
+                    )
+                    _pool_log(
+                        f"env_switch session={session_id} {current_node or '-'} -> {target} "
+                        f"(switched=True cross_account=True fresh_sid={fresh_sid or '-' })"
+                    )
+                    return {
+                        "preferred_node": target,
+                        "node_id": target,
+                        "switched": True,
+                        "ready": True,
+                        "cross_account": True,
+                        "message": (
+                            f"已将当前会话切换至跨账号工作环境 **{self._node_display(target)}**"
+                            "（因 Google 账号不同，无法直接复用原账号绑定；已在目标环境新开独立会话，下轮发送时自动携带 T3 历史上下文继续）。"
+                        ),
+                    }
                 eff_bid = known_bid
                 if switched:
                     failover_bid = self._failover_binding(session_id, current_node, target, probes, sticky)
@@ -1608,6 +1639,48 @@ class ACPPoolRouter:
                 run_fn=self.run_fn,
             )
 
+    def _reset_session_for_cross_account_switch(
+        self,
+        session_id: str,
+        target_node_id: str,
+        *,
+        thread_id: str | None = None,
+        preferred_node: str | None = None,
+    ) -> tuple[list[str], str | None]:
+        """Reset old binding/aliases and open a fresh session on target_node_id when switching across Google accounts."""
+        target_node = self.config.node_by_id(target_node_id)
+        fresh_sid: str | None = None
+        if target_node is not None:
+            with contextlib.suppress(PoolError, OSError, ValueError):
+                target_worker = self._get_worker(target_node_id)
+                init_params = dict(self.session_init_params.get(session_id) or {})
+                new_resp = target_worker.call_sync("session/new", init_params, timeout=20.0)
+                if isinstance(new_resp.get("result"), dict):
+                    cand = new_resp["result"].get("sessionId")
+                    if isinstance(cand, str) and cand:
+                        fresh_sid = cand
+                        self._apply_node_default_model(target_node, target_worker, fresh_sid)
+        record_keys = _sticky_keys_for(session_id, thread_id=thread_id)
+        self.state.clear_sticky_binding(record_keys)
+        self.state.record_sticky(
+            record_keys,
+            target_node_id,
+            binding_id=None,
+            conversation_id=None,
+            robin_conversation_id=None,
+            title=None,
+            preferred_node=preferred_node,
+        )
+        with self.lock:
+            self.session_nodes[session_id] = target_node_id
+            self.session_bindings.pop(session_id, None)
+            self.session_synced_workers.pop(session_id, None)
+            if fresh_sid and fresh_sid != session_id:
+                self.session_failover_aliases[session_id] = fresh_sid
+            else:
+                self.session_failover_aliases.pop(session_id, None)
+        return record_keys, fresh_sid
+
     def _failover_binding(
         self,
         session_id: str,
@@ -1820,33 +1893,58 @@ class ACPPoolRouter:
                 with self.lock:
                     self._route_notice_state[session_id] = ("preferred", preferred_node)
                 if prev_owner and prev_owner != preferred_node:
-                    _pool_log(f"preferred node {preferred_node} recovered; switching {session_id} {prev_owner} -> {preferred_node}")
-                    failover_bid = self._failover_binding(session_id, prev_owner, preferred_node, probes, sticky)
-                    eff_bid = failover_bid or (sticky or {}).get("binding_id") or known_binding_id
-                    self.state.record_sticky(
-                        _sticky_keys_for(
+                    if self.config.is_cross_account(prev_owner, preferred_node):
+                        _pool_log(
+                            f"preferred node {preferred_node} recovered (cross-account); "
+                            f"resetting {session_id} {prev_owner} -> {preferred_node}"
+                        )
+                        record_keys, _ = self._reset_session_for_cross_account_switch(
                             session_id,
+                            preferred_node,
+                            thread_id=thread_id,
+                            preferred_node=preferred_node,
+                        )
+                        self._mirror_sticky_async(
+                            preferred_node,
+                            record_keys,
+                            binding_id=None,
+                            conversation_id=None,
+                            title=None,
+                            preferred_node=preferred_node,
+                        )
+                        if emit_notices:
+                            self._emit_thought(
+                                session_id,
+                                f"✅ 首选跨账号工作环境 {self._node_display(preferred_node)} 已恢复就绪，已在目标环境新开会话承接本轮。",
+                            )
+                    else:
+                        _pool_log(f"preferred node {preferred_node} recovered; switching {session_id} {prev_owner} -> {preferred_node}")
+                        failover_bid = self._failover_binding(session_id, prev_owner, preferred_node, probes, sticky)
+                        eff_bid = failover_bid or (sticky or {}).get("binding_id") or known_binding_id
+                        self.state.record_sticky(
+                            _sticky_keys_for(
+                                session_id,
+                                binding_id=eff_bid,
+                                conversation_id=(sticky or {}).get("conversation_id"),
+                                robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                                thread_id=thread_id,
+                            ),
+                            preferred_node,
                             binding_id=eff_bid,
                             conversation_id=(sticky or {}).get("conversation_id"),
                             robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
-                            thread_id=thread_id,
-                        ),
-                        preferred_node,
-                        binding_id=eff_bid,
-                        conversation_id=(sticky or {}).get("conversation_id"),
-                        robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
-                        title=(sticky or {}).get("title"),
-                        preferred_node=preferred_node,
-                    )
-                    with self.lock:
-                        self.session_nodes[session_id] = preferred_node
-                        if eff_bid and eff_bid != session_id:
-                            self.session_failover_aliases[session_id] = eff_bid
-                            self.session_bindings[session_id] = eff_bid
-                    self._emit_thought(
-                        session_id,
-                        f"✅ 首选工作环境 {self._node_display(preferred_node)} 已恢复就绪，本轮已自动切回执行。",
-                    )
+                            title=(sticky or {}).get("title"),
+                            preferred_node=preferred_node,
+                        )
+                        with self.lock:
+                            self.session_nodes[session_id] = preferred_node
+                            if eff_bid and eff_bid != session_id:
+                                self.session_failover_aliases[session_id] = eff_bid
+                                self.session_bindings[session_id] = eff_bid
+                        self._emit_thought(
+                            session_id,
+                            f"✅ 首选工作环境 {self._node_display(preferred_node)} 已恢复就绪，本轮已自动切回执行。",
+                        )
                 else:
                     self.state.touch_sticky(keys)
                     with self.lock:
