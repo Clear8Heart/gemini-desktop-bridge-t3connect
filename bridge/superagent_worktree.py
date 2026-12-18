@@ -126,6 +126,7 @@ def _run_git(
         ["git", *args],
         cwd=str(repo_path),
         text=True,
+        errors="replace",
         capture_output=True,
         timeout=timeout_sec,
         check=False,
@@ -155,12 +156,12 @@ class PathClaimStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _init_db(self) -> None:
         with contextlib.closing(self._connect()) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS worktree_leases (
@@ -212,6 +213,7 @@ class PathClaimStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM path_claims WHERE expires_at <= ?", (ts,))
+            conn.execute("DELETE FROM worktree_leases WHERE expires_at <= ?", (ts,))
             rows = conn.execute(
                 "SELECT task_id, pattern FROM path_claims WHERE repo_path = ? AND task_id != ?",
                 (norm_repo, task_id),
@@ -248,15 +250,18 @@ class PathClaimStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             cur1 = conn.execute(
-                "UPDATE path_claims SET expires_at = ? WHERE task_id = ?",
-                (expires, task_id),
+                "UPDATE path_claims SET expires_at = ? WHERE task_id = ? AND expires_at > ?",
+                (expires, task_id, ts),
             )
-            cur2 = conn.execute(
+            if cur1.rowcount <= 0:
+                conn.execute("COMMIT")
+                return False
+            conn.execute(
                 "UPDATE worktree_leases SET heartbeat_at = ?, expires_at = ? WHERE task_id = ?",
                 (ts, expires, task_id),
             )
             conn.execute("COMMIT")
-            return (cur1.rowcount + cur2.rowcount) > 0
+            return True
         finally:
             conn.close()
 
@@ -542,10 +547,17 @@ class MergeQueue:
         lock_fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
 
         results: list[MergeItemResult] = []
+        original_branch = ""
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            current_branch = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
-            if current_branch != target_branch:
+            # B2-1: Refuse to merge or reset --hard on a dirty main checkout
+            dirty = _run_git(repo_root, ["status", "--porcelain"]).stdout.strip()
+            if dirty:
+                raise WorktreeError(
+                    f"Refusing to run MergeQueue on dirty repository {repo_root}: commit or stash changes first."
+                )
+            original_branch = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+            if original_branch != target_branch:
                 _run_git(repo_root, ["checkout", target_branch])
 
             for lease in leases:

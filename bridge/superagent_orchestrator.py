@@ -308,7 +308,51 @@ class T3McpDispatcher:
         if session_id:
             headers["Mcp-Session-Id"] = session_id
 
-        # 2. Call delegate_task using T3 Code's exact live MCP schema
+        def _rpc_post(body_obj: dict[str, Any], req_timeout: int) -> dict[str, Any]:
+            raw_body = json.dumps(body_obj).encode("utf-8")
+            req_obj = urllib.request.Request(endpoint, data=raw_body, headers=headers, method="POST")
+            with urllib.request.urlopen(req_obj, timeout=req_timeout) as r:
+                raw_resp = r.read().decode("utf-8", errors="replace")
+            parsed: dict[str, Any] | None = None
+            s = raw_resp.strip()
+            if s.startswith("{"):
+                parsed = json.loads(s)
+            else:
+                for ln in s.splitlines():
+                    if ln.startswith("data:"):
+                        chunk = ln[5:].strip()
+                        if chunk and chunk != "[DONE]":
+                            try:
+                                msg = json.loads(chunk)
+                                if isinstance(msg, dict) and ("result" in msg or "error" in msg):
+                                    parsed = msg
+                            except ValueError:
+                                continue
+            if not parsed:
+                raise OrchestrationError(f"Malformed T3 MCP response for {spec.task_id}: {s[:200]}")
+            if "error" in parsed:
+                raise OrchestrationError(f"T3 MCP error for {spec.task_id}: {parsed['error']}")
+            res = parsed.get("result") or {}
+            if res.get("isError"):
+                err_texts = [
+                    str(c.get("text") or "")
+                    for c in (res.get("content") or [])
+                    if isinstance(c, dict) and c.get("type") == "text"
+                ]
+                raise OrchestrationError(
+                    f"T3 MCP tool error for {spec.task_id}: {' '.join(err_texts).strip() or 'isError=true'}"
+                )
+            return res
+
+        def _extract_text(res: dict[str, Any]) -> str:
+            content = res.get("content") or []
+            return "\n".join(
+                str(c.get("text") or "")
+                for c in content
+                if isinstance(c, dict) and c.get("type") == "text"
+            )
+
+        # 2. Call delegate_task using T3 Code's exact live MCP schema (B3-1/B3-2: async + poll for >45s budgets)
         role_map = {
             "planner": "design",
             "coder": "implementation",
@@ -316,14 +360,17 @@ class T3McpDispatcher:
             "auditor": "review",
             "qa": "test",
         }
+        total_budget = max(10, int(spec.timeout_sec or self.timeout_sec or 600))
+        use_async = total_budget > 45
         tool_args: dict[str, Any] = {
             "task": prompt,
             "title": f"[{spec.task_id}] {spec.title}",
             "role": role_map.get(spec.role, "general"),
             "isolation": "worktree" if spec.mode == "write_isolated" and not spec.worktree_path else "shared",
-            "mode": "wait",
-            "timeoutMs": min(45_000, max(5_000, int(spec.timeout_sec) * 1000)),
+            "mode": "async" if use_async else "wait",
         }
+        if not use_async:
+            tool_args["timeoutMs"] = min(45_000, max(5_000, total_budget * 1000))
         target: dict[str, Any] = {}
         if spec.model:
             target["model"] = spec.model
@@ -337,41 +384,77 @@ class T3McpDispatcher:
         if target:
             tool_args["target"] = target
 
-        call_body = json.dumps(
+        rpc_id = 2
+        res = _rpc_post(
             {
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": rpc_id,
                 "method": "tools/call",
                 "params": {"name": "delegate_task", "arguments": tool_args},
-            }
-        ).encode("utf-8")
-        call_req = urllib.request.Request(endpoint, data=call_body, headers=headers, method="POST")
-        with urllib.request.urlopen(call_req, timeout=max(60, int(spec.timeout_sec) + 30)) as resp:
-            raw_text = resp.read().decode("utf-8", errors="replace")
+            },
+            req_timeout=max(60, min(total_budget, 60) + 30),
+        )
+        text = _extract_text(res)
 
-        # Parse JSON or SSE response
-        payload: dict[str, Any] | None = None
-        stripped = raw_text.strip()
-        if stripped.startswith("{"):
-            payload = json.loads(stripped)
-        else:
-            for line in stripped.splitlines():
-                if line.startswith("data:"):
-                    chunk = line[5:].strip()
-                    if chunk and chunk != "[DONE]":
+        # Unwrap delegate_task JSON envelope; if still running, poll task_status until deadline
+        try:
+            env_obj = json.loads(text) if text.strip().startswith("{") else None
+        except ValueError:
+            env_obj = None
+
+        if isinstance(env_obj, dict) and "taskId" in env_obj:
+            delegated_id = str(env_obj.get("taskId") or "").strip()
+            deadline = time.monotonic() + total_budget
+            while True:
+                status_val = str(env_obj.get("status") or "").lower()
+                work_state = str(env_obj.get("workState") or "").lower()
+                summary = env_obj.get("summary") or env_obj.get("latestTerminalSummary")
+                if work_state == "result_available" or status_val in {"completed", "failed", "cancelled", "canceled"}:
+                    if status_val in {"failed", "cancelled", "canceled"} and not summary:
+                        raise OrchestrationError(
+                            f"Delegated task {delegated_id} ended with status={status_val}"
+                        )
+                    return str(summary or text)
+                if not delegated_id or time.monotonic() >= deadline:
+                    if delegated_id:
                         try:
-                            msg = json.loads(chunk)
-                            if isinstance(msg, dict) and ("result" in msg or "error" in msg):
-                                payload = msg
-                        except ValueError:
-                            continue
-        if not payload:
-            raise OrchestrationError(f"Malformed T3 MCP response for {spec.task_id}: {stripped[:200]}")
-        if "error" in payload:
-            raise OrchestrationError(f"T3 MCP error for {spec.task_id}: {payload['error']}")
-        content = (payload.get("result") or {}).get("content") or []
-        texts = [str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text"]
-        return "\n".join(texts)
+                            rpc_id += 1
+                            _rpc_post(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "method": "tools/call",
+                                    "params": {"name": "task_cancel", "arguments": {"taskId": delegated_id}},
+                                },
+                                req_timeout=15,
+                            )
+                        except Exception:
+                            pass
+                    raise OrchestrationError(
+                        f"Delegated task {spec.task_id} ({delegated_id}) timed out after {total_budget}s"
+                    )
+                time.sleep(min(5.0, max(1.0, deadline - time.monotonic())))
+                rpc_id += 1
+                poll_res = _rpc_post(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "tools/call",
+                        "params": {"name": "task_status", "arguments": {"taskId": delegated_id}},
+                    },
+                    req_timeout=30,
+                )
+                poll_text = _extract_text(poll_res)
+                try:
+                    next_obj = json.loads(poll_text) if poll_text.strip().startswith("{") else None
+                except ValueError:
+                    next_obj = None
+                if isinstance(next_obj, dict):
+                    env_obj = next_obj
+                else:
+                    return poll_text
+
+        return text
 
 
 def _git_head(repo_path: str | Path) -> str:
@@ -470,28 +553,31 @@ class SuperAgentOrchestrator:
 
         try:
             while pending:
-                # 1. Cascade-block any pending task whose dependency failed/blocked
-                newly_blocked: list[str] = []
-                for tid in sorted(pending):
-                    deps = by_id[tid].depends_on
-                    failed_deps = [d for d in deps if d in records and records[d].status != "completed"]
-                    if failed_deps:
-                        spec = self._enrich_route(by_id[tid].spec)
-                        rec = TaskRunRecord(
-                            task_id=tid,
-                            status="blocked",
-                            attempts=attempts_used[tid],
-                            provider=spec.provider,
-                            model=spec.model,
-                            mode=spec.mode,
-                            duration_sec=0.0,
-                            error=f"Blocked by upstream dependency failure: {', '.join(failed_deps)}",
-                        )
-                        records[tid] = rec
-                        self.ledger.record_task(rid, rec)
-                        newly_blocked.append(tid)
-                for tid in newly_blocked:
-                    pending.remove(tid)
+                # 1. B3-4: Fixed-point cascade-block so multi-hop chains don't false-trigger Deadlock
+                while True:
+                    newly_blocked: list[str] = []
+                    for tid in sorted(pending):
+                        deps = by_id[tid].depends_on
+                        failed_deps = [d for d in deps if d in records and records[d].status != "completed"]
+                        if failed_deps:
+                            spec = self._enrich_route(by_id[tid].spec)
+                            rec = TaskRunRecord(
+                                task_id=tid,
+                                status="blocked",
+                                attempts=attempts_used[tid],
+                                provider=spec.provider,
+                                model=spec.model,
+                                mode=spec.mode,
+                                duration_sec=0.0,
+                                error=f"Blocked by upstream dependency failure: {', '.join(failed_deps)}",
+                            )
+                            records[tid] = rec
+                            self.ledger.record_task(rid, rec)
+                            newly_blocked.append(tid)
+                    if not newly_blocked:
+                        break
+                    for tid in newly_blocked:
+                        pending.remove(tid)
                 if not pending:
                     break
 
@@ -816,8 +902,18 @@ class SuperAgentOrchestrator:
                 tasks=records,
                 checker=checker_rec,
             )
+        except BaseException:
+            # B3-6: Mark run failed so SQLite never leaks permanent status='running'
+            try:
+                self.ledger.finish_run(rid, "failed", waves, _git_head(effective_repo))
+            except Exception:
+                pass
+            raise
         finally:
             # Ensure no leaked worktrees or path claims on unexpected exceptions
             for tid in list(active_leases.keys()):
-                self.pool.release(tid, delete_branch=True)
+                try:
+                    self.pool.release(tid, delete_branch=True)
+                except Exception:
+                    pass
                 active_leases.pop(tid, None)

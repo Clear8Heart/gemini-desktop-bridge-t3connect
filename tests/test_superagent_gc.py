@@ -58,7 +58,7 @@ def _init_tasks_db(support: Path, now: float) -> Path:
         """
         CREATE TABLE task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL);
         CREATE TABLE conversation (id TEXT PRIMARY KEY, item TEXT NOT NULL);
-        CREATE TABLE watch (id TEXT PRIMARY KEY, item TEXT NOT NULL);
+        CREATE TABLE watch (binding_id TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'poll', created_at REAL NOT NULL DEFAULT 0);
         CREATE TABLE task_events (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL,

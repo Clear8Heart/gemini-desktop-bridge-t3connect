@@ -16,11 +16,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
+import threading
 import time
 from typing import Any, Collection, Mapping, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from superagent_orchestrator import OrchestrationLedger
 from superagent_worktree import PathClaimStore
@@ -28,6 +36,58 @@ from superagent_worktree import PathClaimStore
 
 DEFAULT_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Gemini Desktop Bridge"
 DEFAULT_TRACES_DIR = DEFAULT_SUPPORT_DIR / "traces"
+
+_SAFE_TRACE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_trace_path(target_dir: Path, raw_id: str) -> Path:
+    """Build a sanitized, traversal-proof JSON path inside target_dir."""
+    cleaned = _SAFE_TRACE_ID_RE.sub("_", str(raw_id or "").strip()).strip(".") or "unknown"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out = (target_dir / f"{cleaned}.json").resolve()
+    root = target_dir.resolve()
+    try:
+        out.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Trace path escapes archive directory: {raw_id!r}") from exc
+    return out
+
+
+def _atomic_write_json_0600(path: Path, payload: Any, *, indent: int | None = None) -> None:
+    """Atomically write JSON with 0o600 permissions so traces and tokens never leak."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=indent)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _watched_binding_ids(conn: sqlite3.Connection) -> set[str]:
+    """Read watched binding IDs from watch table (supporting binding_id and legacy id)."""
+    result: set[str] = set()
+    try:
+        cols = [str(row[1]) for row in conn.execute("PRAGMA table_info(watch)").fetchall()]
+    except sqlite3.OperationalError:
+        return result
+    col = "binding_id" if "binding_id" in cols else ("id" if "id" in cols else None)
+    if not col:
+        return result
+    try:
+        for (wid,) in conn.execute(f"SELECT {col} FROM watch").fetchall():
+            if wid:
+                result.add(str(wid).strip())
+    except sqlite3.OperationalError:
+        pass
+    return result
 
 
 @dataclass(frozen=True)
@@ -143,9 +203,8 @@ def export_run_trace(
         )
 
     runs_dir = traces_dir / "runs"
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    out_path = runs_dir / f"{run_id}.json"
-    out_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path = _safe_trace_path(runs_dir, run_id)
+    _atomic_write_json_0600(out_path, trace, indent=2)
     return trace, out_path
 
 
@@ -232,9 +291,8 @@ def export_gemini_session_trace(
         "events": events,
     }
     sess_dir = traces_dir / "sessions"
-    sess_dir.mkdir(parents=True, exist_ok=True)
-    out_path = sess_dir / f"{binding_id}.json"
-    out_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
+    out_path = _safe_trace_path(sess_dir, binding_id)
+    _atomic_write_json_0600(out_path, trace, indent=2)
     return trace, out_path
 
 
@@ -309,22 +367,32 @@ def gc_superagent(
             repo = Path(str(lease["repo_path"]))
             wt = Path(str(lease["worktree_path"]))
             branch = str(lease["branch"] or "")
-            worktrees_removed.append(str(wt))
-            if branch.startswith("superagent/"):
-                branches_deleted.append(branch)
+            wt_ok = True
+            br_ok = True
             if not dry_run:
                 if repo.exists():
                     if wt.exists():
                         rc, msg = _run_git_quiet(repo, ["worktree", "remove", "--force", str(wt)])
                         if rc != 0:
+                            wt_ok = False
                             errors.append(f"worktree remove {wt}: {msg}")
                     _run_git_quiet(repo, ["worktree", "prune"])
                     if branch.startswith("superagent/"):
                         rc, msg = _run_git_quiet(repo, ["branch", "-D", branch])
                         if rc != 0 and "not found" not in msg.lower():
+                            br_ok = False
                             errors.append(f"branch delete {branch}: {msg}")
-                conn.execute("DELETE FROM worktree_leases WHERE task_id = ?", (lease["task_id"],))
-                conn.execute("DELETE FROM path_claims WHERE task_id = ?", (lease["task_id"],))
+                # B4-11: Only drop worktree_leases row if worktree & branch actually cleaned (or repo gone)
+                if wt_ok and br_ok:
+                    worktrees_removed.append(str(wt))
+                    if branch.startswith("superagent/"):
+                        branches_deleted.append(branch)
+                    conn.execute("DELETE FROM worktree_leases WHERE task_id = ?", (lease["task_id"],))
+                    conn.execute("DELETE FROM path_claims WHERE task_id = ?", (lease["task_id"],))
+            else:
+                worktrees_removed.append(str(wt))
+                if branch.startswith("superagent/"):
+                    branches_deleted.append(branch)
 
         if not dry_run and expired_claims_cnt:
             conn.execute("DELETE FROM path_claims WHERE expires_at <= ?", (ts,))
@@ -408,13 +476,8 @@ def gc_gemini_sessions(
                             active_bindings.add(val)
                 except ValueError:
                     continue
-            # Watched conversations protect their binding
-            try:
-                for (wid,) in conn.execute("SELECT id FROM watch").fetchall():
-                    if wid:
-                        active_bindings.add(str(wid).strip())
-            except sqlite3.OperationalError:
-                pass
+            # B4-1: Watched conversations protect their binding (schema uses binding_id; fallback id)
+            active_bindings.update(_watched_binding_ids(conn))
 
             conv_rows = conn.execute("SELECT id, item FROM conversation").fetchall()
             candidate_bindings: list[str] = []
@@ -458,32 +521,85 @@ def gc_gemini_sessions(
                     if item.get("binding_id") in candidate_set or item.get("session_id") in candidate_set:
                         task_ids_to_delete.append(tid)
 
-            deleted_bindings.extend(candidate_bindings)
-            deleted_tasks = len(task_ids_to_delete)
-            if task_ids_to_delete:
-                placeholders = ",".join("?" for _ in task_ids_to_delete)
-                deleted_events = int(
-                    conn.execute(
-                        f"SELECT COUNT(*) FROM task_events WHERE task_id IN ({placeholders})",
-                        task_ids_to_delete,
-                    ).fetchone()[0]
-                )
-
-            if not dry_run and candidate_bindings:
-                # 1. Archive Agent Trace BEFORE deleting any binding
+            if dry_run:
+                deleted_bindings.extend(candidate_bindings)
+                deleted_tasks = len(task_ids_to_delete)
+                if task_ids_to_delete:
+                    placeholders = ",".join("?" for _ in task_ids_to_delete)
+                    deleted_events = int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM task_events WHERE task_id IN ({placeholders})",
+                            task_ids_to_delete,
+                        ).fetchone()[0]
+                    )
+            elif candidate_bindings:
+                # 1. Archive Agent Trace BEFORE acquiring write lock / deleting
                 for bid in candidate_bindings:
                     _, trace_path = export_gemini_session_trace(tasks_db, bid, traces_dir=archive_root)
                     if trace_path:
                         archived_files.append(str(trace_path))
 
-                # 2. Delete bindings, inactive tasks, and their events
-                b_ph = ",".join("?" for _ in candidate_bindings)
-                conn.execute(f"DELETE FROM conversation WHERE id IN ({b_ph})", candidate_bindings)
-                if task_ids_to_delete:
-                    t_ph = ",".join("?" for _ in task_ids_to_delete)
-                    conn.execute(f"DELETE FROM task_events WHERE task_id IN ({t_ph})", task_ids_to_delete)
-                    conn.execute(f"DELETE FROM task WHERE id IN ({t_ph}) AND active = 0", task_ids_to_delete)
-                conn.commit()
+                # 2. B4-3: Acquire server.lock + BEGIN IMMEDIATE and re-verify active/watch before DELETE
+                server_lock_path = support_dir / "server.lock"
+                lock_fd = os.open(str(server_lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        fresh_active: set[str] = set(protected)
+                        for (raw_item,) in conn.execute("SELECT item FROM task WHERE active = 1").fetchall():
+                            try:
+                                item = json.loads(raw_item)
+                                for key in ("binding_id", "session_id"):
+                                    val = str(item.get(key) or "").strip()
+                                    if val:
+                                        fresh_active.add(val)
+                            except ValueError:
+                                continue
+                        fresh_active.update(_watched_binding_ids(conn))
+                        active_bindings.update(fresh_active)
+
+                        final_bindings = [b for b in candidate_bindings if b not in fresh_active]
+                        final_set = set(final_bindings)
+                        final_tasks: list[str] = []
+                        if final_set:
+                            for tid, raw_item, active in conn.execute("SELECT id, item, active FROM task").fetchall():
+                                if active:
+                                    continue
+                                try:
+                                    item = json.loads(raw_item)
+                                except ValueError:
+                                    continue
+                                if item.get("binding_id") in final_set or item.get("session_id") in final_set:
+                                    final_tasks.append(tid)
+
+                        deleted_bindings.extend(final_bindings)
+                        deleted_tasks = len(final_tasks)
+                        if final_bindings:
+                            b_ph = ",".join("?" for _ in final_bindings)
+                            conn.execute(f"DELETE FROM conversation WHERE id IN ({b_ph})", final_bindings)
+                        if final_tasks:
+                            t_ph = ",".join("?" for _ in final_tasks)
+                            deleted_events = int(
+                                conn.execute(
+                                    f"SELECT COUNT(*) FROM task_events WHERE task_id IN ({t_ph})",
+                                    final_tasks,
+                                ).fetchone()[0]
+                            )
+                            conn.execute(f"DELETE FROM task_events WHERE task_id IN ({t_ph})", final_tasks)
+                            conn.execute(f"DELETE FROM task WHERE id IN ({t_ph}) AND active = 0", final_tasks)
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        raise
+                finally:
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    os.close(lock_fd)
         finally:
             conn.close()
 
@@ -506,25 +622,45 @@ def gc_gemini_sessions(
                     except OSError as exc:
                         errors.append(f"unlink {lock_file.name}: {exc}")
 
-    # Prune expired delegated-child tokens from t3-acp-mcp.json (never touching top-level parent)
+    # B4-2: Prune expired delegated-child tokens from t3-acp-mcp.json under .t3-acp-mcp.lock with 0o600 atomic write
     if t3_mcp_json.exists():
         try:
-            mcp_data = json.loads(t3_mcp_json.read_text(encoding="utf-8"))
-            sessions = mcp_data.get("sessions")
-            if isinstance(sessions, list):
-                kept = []
-                for s in sessions:
-                    tid = str(s.get("thread_id") or "").strip()
-                    s_ts = float(s.get("updated_at") or 0)
-                    if tid.startswith("thread:delegated-task:") and s_ts and s_ts <= cutoff:
-                        pruned_mcp += 1
-                    else:
-                        kept.append(s)
-                if not dry_run and pruned_mcp > 0:
-                    mcp_data["sessions"] = kept
-                    tmp = t3_mcp_json.with_name(".t3-acp-mcp.gc.tmp")
-                    tmp.write_text(json.dumps(mcp_data), encoding="utf-8")
-                    tmp.replace(t3_mcp_json)
+            if dry_run:
+                mcp_data = json.loads(t3_mcp_json.read_text(encoding="utf-8"))
+                sessions = mcp_data.get("sessions")
+                if isinstance(sessions, list):
+                    for s in sessions:
+                        tid = str(s.get("thread_id") or "").strip()
+                        s_ts = float(s.get("updated_at") or 0)
+                        if tid.startswith("thread:delegated-task:") and s_ts and s_ts <= cutoff:
+                            pruned_mcp += 1
+            else:
+                mcp_lock = t3_mcp_json.with_name(".t3-acp-mcp.lock")
+                lock_fd = os.open(str(mcp_lock), os.O_WRONLY | os.O_CREAT, 0o600)
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    mcp_data = json.loads(t3_mcp_json.read_text(encoding="utf-8"))
+                    sessions = mcp_data.get("sessions")
+                    if isinstance(sessions, list):
+                        kept = []
+                        for s in sessions:
+                            tid = str(s.get("thread_id") or "").strip()
+                            s_ts = float(s.get("updated_at") or 0)
+                            if tid.startswith("thread:delegated-task:") and s_ts and s_ts <= cutoff:
+                                pruned_mcp += 1
+                            else:
+                                kept.append(s)
+                        if pruned_mcp > 0:
+                            mcp_data["sessions"] = kept
+                            _atomic_write_json_0600(t3_mcp_json, mcp_data)
+                finally:
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    os.close(lock_fd)
         except (OSError, ValueError) as exc:
             errors.append(f"t3-acp-mcp.json prune: {exc}")
 

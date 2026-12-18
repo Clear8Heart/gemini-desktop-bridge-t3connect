@@ -27,16 +27,69 @@ class ContractError(ValueError):
 
 
 def normalize_rel_path(path: str) -> str:
-    """Normalize a repository-relative POSIX path or glob pattern."""
+    """Normalize a repository-relative POSIX path or glob pattern, rejecting traversal and absolute paths."""
     cleaned = str(path or "").strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    cleaned = re.sub(r"/+", "/", cleaned).rstrip("/")
-    return cleaned
+    if not cleaned:
+        return ""
+    if cleaned.startswith("/"):
+        return ""
+    parts: list[str] = []
+    for seg in re.sub(r"/+", "/", cleaned).split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            return ""
+        parts.append(seg)
+    return "/".join(parts)
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a POSIX path glob where '*' does not cross '/' and '**/' matches zero or more directories."""
+    i = 0
+    n = len(pattern)
+    out = ["^"]
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            out.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in ("!", "^"):
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(ch))
+                i += 1
+            else:
+                inner = pattern[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                out.append("[" + inner + "]")
+                i = j + 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out), re.IGNORECASE)
 
 
 def path_matches_pattern(rel_path: str, pattern: str) -> bool:
-    """Return True if ``rel_path`` falls inside directory/file/glob ``pattern``."""
+    """Return True if ``rel_path`` falls inside directory/file/glob ``pattern`` (case-insensitive for macOS safety)."""
     target = normalize_rel_path(rel_path)
     pat = normalize_rel_path(pattern)
     if not target or not pat:
@@ -45,15 +98,33 @@ def path_matches_pattern(rel_path: str, pattern: str) -> bool:
         return True
     has_glob = any(ch in pat for ch in "*?[")
     if has_glob:
-        if fnmatch.fnmatch(target, pat):
+        if _glob_to_regex(pat).match(target):
             return True
-        # Handle trailing /** matching nested descendants as well as direct children
         if pat.endswith("/**"):
             prefix = pat[:-3].rstrip("/")
-            if not prefix or target == prefix or target.startswith(prefix + "/"):
+            if not prefix:
+                return True
+            t_cf, p_cf = target.casefold(), prefix.casefold()
+            if t_cf == p_cf or t_cf.startswith(p_cf + "/"):
                 return True
         return False
-    return target == pat or target.startswith(pat + "/")
+    t_cf, p_cf = target.casefold(), pat.casefold()
+    return t_cf == p_cf or t_cf.startswith(p_cf + "/")
+
+
+def _pattern_base_dir(pat: str) -> str:
+    """Return the guaranteed directory prefix before any glob wildcard."""
+    m = re.search(r"[*?\[\]]", pat)
+    if not m:
+        return pat.casefold()
+    prefix = pat[: m.start()]
+    if not prefix:
+        return ""
+    if prefix.endswith("/"):
+        return prefix.rstrip("/").casefold()
+    if "/" in prefix:
+        return prefix.rsplit("/", 1)[0].casefold()
+    return ""
 
 
 def patterns_overlap(pattern_a: str, pattern_b: str) -> bool:
@@ -62,13 +133,12 @@ def patterns_overlap(pattern_a: str, pattern_b: str) -> bool:
     b = normalize_rel_path(pattern_b)
     if not a or not b:
         return False
-    if a == b or a in {"*", "**", "."} or b in {"*", "**", "."}:
+    if a.casefold() == b.casefold() or a in {"*", "**", "."} or b in {"*", "**", "."}:
         return True
     if path_matches_pattern(a, b) or path_matches_pattern(b, a):
         return True
-    # Strip trailing glob wildcards to compare base directories conservatively
-    base_a = re.split(r"[*?\[\]]", a, maxsplit=1)[0].rstrip("/")
-    base_b = re.split(r"[*?\[\]]", b, maxsplit=1)[0].rstrip("/")
+    base_a = _pattern_base_dir(a)
+    base_b = _pattern_base_dir(b)
     if not base_a or not base_b:
         return True
     return (

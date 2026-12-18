@@ -509,9 +509,13 @@ def save_t3_acp_mcp_context(
             if fcntl is not None:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX)
             existing_sessions = []
+            prev_node_path = ""
+            prev_entrypoint = ""
             try:
                 prev = json.loads(state_path.read_text(encoding="utf-8"))
                 if isinstance(prev, dict):
+                    prev_node_path = str(prev.get("node_path") or "")
+                    prev_entrypoint = str(prev.get("entrypoint") or "")
                     raw_sessions = prev.get("sessions")
                     if isinstance(raw_sessions, list):
                         existing_sessions.extend(s for s in raw_sessions if isinstance(s, dict))
@@ -552,26 +556,40 @@ def save_t3_acp_mcp_context(
                         "updated_at": ts or now,
                     }
 
-            merged = sorted(
+            # B1-1: Stratify retention so delegated child subagents never evict top-level parent sessions.
+            all_sorted = sorted(
                 deduped.values(),
                 key=lambda item: float(item.get("updated_at") or 0),
                 reverse=True,
-            )[:T3_MCP_MAX_SESSIONS]
+            )
+            top_level = [
+                item for item in all_sorted
+                if not str(item.get("thread_id") or "").strip().startswith("thread:delegated-task:")
+            ]
+            delegated_children = [
+                item for item in all_sorted
+                if str(item.get("thread_id") or "").strip().startswith("thread:delegated-task:")
+            ]
+            kept_top = top_level[:T3_MCP_MAX_SESSIONS]
+            remaining_slots = max(0, T3_MCP_MAX_SESSIONS - len(kept_top))
+            merged = sorted(
+                [*kept_top, *delegated_children[:remaining_slots]],
+                key=lambda item: float(item.get("updated_at") or 0),
+                reverse=True,
+            )
 
             primary = entry
             if resolved_thread.startswith("thread:delegated-task:"):
-                for candidate in merged:
-                    cand_tid = str(candidate.get("thread_id") or "").strip()
-                    if not cand_tid.startswith("thread:delegated-task:"):
-                        primary = candidate
-                        break
+                for candidate in kept_top:
+                    primary = candidate
+                    break
 
             payload = {
                 "endpoint": primary["endpoint"],
                 "authorization": primary["authorization"],
                 "cli_path": os.environ.get("T3CODE_CLI_PATH") or str(t3_cli),
-                "node_path": os.environ.get("T3_ACP_MCP_NODE") or "",
-                "entrypoint": os.environ.get("T3_ACP_MCP_ENTRYPOINT") or "",
+                "node_path": os.environ.get("T3_ACP_MCP_NODE") or prev_node_path,
+                "entrypoint": os.environ.get("T3_ACP_MCP_ENTRYPOINT") or prev_entrypoint,
                 "pid": primary.get("pid", os.getpid()),
                 "thread_id": primary.get("thread_id", ""),
                 "environment_id": primary.get("environment_id", ""),
@@ -580,7 +598,8 @@ def save_t3_acp_mcp_context(
                 "sessions": merged,
             }
 
-            tmp = state_path.with_name(f".t3-acp-mcp.{os.getpid()}.tmp")
+            import threading as _threading
+            tmp = state_path.with_name(f".t3-acp-mcp.{os.getpid()}.{_threading.get_ident()}.tmp")
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:

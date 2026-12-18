@@ -1007,6 +1007,11 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
             return {"status": "busy", "code": BOUND_TASK_PENDING, "active_task_id": row[0],
                     "detail": f"Gemini is still tracking {row[0]}. Query that task first."}, None
     else:
+        stale_unbound_sec = max(
+            30.0,
+            float(os.environ.get("GEMINI_BRIDGE_UNBOUND_STALE_SECONDS", "300") or 300),
+        )
+        stale_cutoff = time.time() - stale_unbound_sec
         with db:
             db.execute("UPDATE task SET active=0 WHERE active=1 AND json_extract(item, '$.status')='timed_out'")
             db.execute(
@@ -1014,6 +1019,15 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
                 "WHERE active=1 AND json_extract(item, '$.status')='submission_unknown' "
                 "AND json_extract(item, '$.conversation_id') IS NULL "
                 "AND COALESCE(json_extract(item, '$.stop_requested'), 0)=1"
+            )
+            db.execute(
+                "UPDATE task SET active=0, item=json_set(item, '$.status', 'timed_out', '$.code', 'stale_submission_unknown_released') "
+                "WHERE active=1 AND json_extract(item, '$.status')='submission_unknown' "
+                "AND json_extract(item, '$.conversation_id') IS NULL "
+                "AND json_extract(item, '$.binding_id') IS NULL "
+                "AND COALESCE(json_extract(item, '$.submitted_at'), 0) > 0 "
+                "AND CAST(json_extract(item, '$.submitted_at') AS REAL) <= ?",
+                (stale_cutoff,),
             )
         active = db.execute(
             "SELECT id, json_extract(item, '$.acp_session') FROM task WHERE active=1"

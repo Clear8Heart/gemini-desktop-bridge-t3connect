@@ -589,7 +589,24 @@ class ACPPoolRouter:
             )
             degraded = self._update_circuit_breaker(probes)
             target_probe = probes.get(target) or {}
-            target_ready = bool(target_probe.get("ready")) and target not in degraded
+            target_blocked_unbound = bool(target_probe.get("one_active_busy"))
+            is_delegated_child = bool(thread_id and thread_id.startswith("thread:delegated-task:"))
+            # Never hot-switch onto a node blocked by an unbound active task (NATIVE_BINDING_PENDING),
+            # and keep delegated subagents on their already-balanced healthy node if target is busy.
+            target_busy_for_child = (
+                is_delegated_child
+                and bool(current_node and current_node != target)
+                and (
+                    bool(target_probe.get("send_window_busy"))
+                    or int(target_probe.get("active_binding_count") or 0) > 0
+                )
+            )
+            target_ready = (
+                bool(target_probe.get("ready"))
+                and target not in degraded
+                and not target_blocked_unbound
+                and not target_busy_for_child
+            )
             with self.lock:
                 self.session_preferred_nodes[session_id] = target
 

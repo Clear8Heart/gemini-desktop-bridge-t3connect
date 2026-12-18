@@ -2191,6 +2191,14 @@ class Agent(acp_sync.SyncMixin):
             )
             if superagent_ctrl:
                 sa_cmd, sa_arg = superagent_ctrl
+                if sa_cmd == "gc" and "--apply" in sa_arg.split() and external_sender:
+                    self.text(
+                        session,
+                        "assistant",
+                        "拒绝执行：`/superagent gc --apply` 仅允许用户在主线程直接触发，不允许由外部线程或工具代发（可使用 `/superagent gc` 只读预览）。",
+                    )
+                    self.result(request_id, {"stopReason": "end_turn"})
+                    return
                 protected = tuple(x for x in (binding, pending) if x)
                 reply = acp_skills.superagent_slash.handle_superagent_control(
                     sa_cmd,
