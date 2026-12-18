@@ -90,5 +90,36 @@ class HandoffCommandTests(unittest.TestCase):
         self.assertEqual(rewritten_empty["params"]["prompt"][0]["text"], "/handoff")
 
 
+
+    def test_auto_handoff_limits_env_and_defaults(self):
+        with mock.patch.dict("os.environ", {"GEMINI_AUTO_HANDOFF_MAX_TURNS": "18", "GEMINI_AUTO_HANDOFF_MAX_BYTES": "250000"}):
+            self.assertEqual(acp._auto_handoff_limits(), (18, 250000))
+        with mock.patch.dict("os.environ", {"GEMINI_AUTO_HANDOFF_MAX_TURNS": "0", "GEMINI_AUTO_HANDOFF_MAX_BYTES": "0"}):
+            self.assertEqual(acp._auto_handoff_limits(), (0, 0))
+
+    def test_check_long_conversation_auto_handoff_triggers_and_skips(self):
+        import contextlib
+        agent = object.__new__(acp.Agent)
+        fake_stored = {"conversation_id": "sidebar.conversation.c_big", "messages": []}
+
+        @contextlib.contextmanager
+        def fake_read_journal():
+            yield object()
+
+        with mock.patch.object(acp.server, "read_journal", fake_read_journal),              mock.patch.object(acp.server, "binding", return_value=fake_stored),              mock.patch.object(acp, "_auto_handoff_limits", return_value=(24, 320_000)):
+            # Below limits -> None
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"turns": [{"bytes": 1000}] * 10}):
+                self.assertIsNone(agent._check_long_conversation_auto_handoff("conv-1"))
+            # Exceeds turn limit -> triggers
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"turns": [{"bytes": 1000}] * 24}):
+                hit = agent._check_long_conversation_auto_handoff("conv-1")
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit["turns"], 24)
+            # Exceeds byte limit -> triggers even with fewer turns
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"turns": [{"bytes": 40_000}] * 9}):
+                hit = agent._check_long_conversation_auto_handoff("conv-1")
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit["bytes"], 360_000)
+
 if __name__ == "__main__":
     unittest.main()

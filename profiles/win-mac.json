@@ -20,7 +20,7 @@
     "window_lease_base_ms": 26000,
     "window_lease_unfinished_ms": 35000,
     "allow_preempt_budget_s": 22.0,
-    "idle_park_floor_s": 900.0,
+    "idle_park_floor_s": 300.0,
     "idle_park_settle_grace_s": 25.0,
     "confirmation_tracked_only": true,
     "confirmation_retry_delays_s": [
@@ -47,5 +47,9 @@
     "rss_warn_mb": 2000.0,
     "rss_overload_mb": 2400.0,
     "dynamic_mcp_tool_baseline": true
+  },
+  "auto_handoff": {
+    "max_turns": 24,
+    "max_bytes": 320000
   }
 }

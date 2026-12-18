@@ -1294,6 +1294,45 @@ acp_sync.bind_acp_module(sys.modules[__name__])
 
 server.register_status_provider(lambda binding_id: t3_status(binding_id))
 
+def _auto_handoff_limits():
+    """Return (max_turns, max_bytes) for auto-rotating bloated Gemini conversations."""
+    is_maclator = os.access(Path.home() / "bin" / "launch-gemini-native", os.X_OK)
+    max_turns = 24 if is_maclator else 60
+    max_bytes = 320_000 if is_maclator else 1_024_000
+    if is_maclator:
+        for prof_dir in (
+            Path(__file__).resolve().parent / "profiles",
+            server.SUPPORT / "profiles",
+            Path(__file__).resolve().parents[1] / "profiles",
+        ):
+            prof_path = prof_dir / "win-mac.json"
+            if prof_path.is_file():
+                try:
+                    raw = json.loads(prof_path.read_text(encoding="utf-8"))
+                    cfg = raw.get("auto_handoff") if isinstance(raw, dict) else None
+                    if isinstance(cfg, dict):
+                        if cfg.get("max_turns") is not None:
+                            max_turns = int(cfg["max_turns"])
+                        if cfg.get("max_bytes") is not None:
+                            max_bytes = int(cfg["max_bytes"])
+                except (OSError, ValueError, TypeError):
+                    pass
+                break
+    env_turns = (os.environ.get("GEMINI_AUTO_HANDOFF_MAX_TURNS") or "").strip()
+    if env_turns:
+        try:
+            max_turns = int(env_turns)
+        except ValueError:
+            pass
+    env_bytes = (os.environ.get("GEMINI_AUTO_HANDOFF_MAX_BYTES") or "").strip()
+    if env_bytes:
+        try:
+            max_bytes = int(env_bytes)
+        except ValueError:
+            pass
+    return max(0, max_turns), max(0, max_bytes)
+
+
 class Agent(acp_sync.SyncMixin):
     STEER_AFTER_CANCEL_WINDOW = 15.0
 
@@ -2858,6 +2897,54 @@ class Agent(acp_sync.SyncMixin):
             + "\n\nCurrent request:\n"
         )
 
+    def _check_long_conversation_auto_handoff(self, binding):
+        """Return metrics dict when the bound Gemini conversation exceeds rotation limits."""
+        if not binding:
+            return None
+        max_turns, max_bytes = _auto_handoff_limits()
+        if max_turns <= 0 and max_bytes <= 0:
+            return None
+        conv_id = None
+        cached_msgs = []
+        try:
+            with server.read_journal() as db:
+                if db is not None:
+                    stored = server.binding(db, binding)
+                    conv_id = stored.get("conversation_id")
+                    cached_msgs = stored.get("messages") or []
+        except (ValueError, OSError, sqlite3.Error):
+            return None
+        turns_count = 0
+        total_bytes = 0
+        if conv_id:
+            try:
+                import chatstore as _chatstore
+                cs = _chatstore.read_chatstore_turns(conv_id)
+                if cs and cs.get("turns"):
+                    turns = cs["turns"]
+                    turns_count = len(turns)
+                    total_bytes = sum(int(t.get("bytes") or 0) for t in turns if isinstance(t, dict))
+            except Exception:  # noqa: BLE001 - best-effort ChatStore read
+                pass
+        if turns_count == 0 and cached_msgs:
+            turns_count = len(cached_msgs)
+            total_bytes = sum(
+                len(str(m.get("text") or "").encode("utf-8", "ignore"))
+                for m in cached_msgs
+                if isinstance(m, dict)
+            )
+        hit_turns = max_turns > 0 and turns_count >= max_turns
+        hit_bytes = max_bytes > 0 and total_bytes >= max_bytes
+        if not (hit_turns or hit_bytes):
+            return None
+        return {
+            "conversation_id": conv_id or "",
+            "turns": turns_count,
+            "bytes": total_bytes,
+            "max_turns": max_turns,
+            "max_bytes": max_bytes,
+        }
+
     def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False, handoff_mode=False):
         staging = None
         submitted = False
@@ -2874,6 +2961,22 @@ class Agent(acp_sync.SyncMixin):
             with self.state_lock:
                 self.active_task_ids[session] = task_id
             staging = server.SUPPORT / "acp-attachments" / task_id
+            auto_handoff_info = None
+            if binding and not handoff_mode and not steer_mode:
+                auto_handoff_info = self._check_long_conversation_auto_handoff(binding)
+                if auto_handoff_info:
+                    handoff_mode = True
+                    acp_errors.record_diagnostic(
+                        task_id=task_id,
+                        phase="submit",
+                        code="long_conversation_auto_handoff",
+                        recovery_action="auto_handoff_new_conversation",
+                        detail=(
+                            f"conv={auto_handoff_info['conversation_id']} "
+                            f"turns={auto_handoff_info['turns']}/{auto_handoff_info['max_turns']} "
+                            f"bytes={auto_handoff_info['bytes']}/{auto_handoff_info['max_bytes']}"
+                        ),
+                    )
             effective_steer = bool(steer_mode and binding and not handoff_mode)
             if handoff_mode:
                 items, history = handoff_history(context, context_session)
@@ -3001,14 +3104,23 @@ class Agent(acp_sync.SyncMixin):
             if handoff_mode:
                 if binding:
                     orig_rehome_binding = binding
-                    rehome_acp_session = f"handoff-{orig_rehome_binding}-{uuid.uuid4().hex[:8]}"
+                    prefix_tag = "autorotate" if auto_handoff_info else "handoff"
+                    rehome_acp_session = f"{prefix_tag}-{orig_rehome_binding}-{uuid.uuid4().hex[:8]}"
                     args.pop("binding_id", None)
                     binding = None
+                if auto_handoff_info:
+                    kb = max(1, auto_handoff_info["bytes"] // 1024)
+                    notice_text = (
+                        f"当前 Gemini 会话较长（{auto_handoff_info['turns']} 轮 / {kb} KB），"
+                        "已自动丢弃旧会话并新开轻量会话挂载原 T3 Thread，已注入上下文与 t3_thread_read 指引继续…"
+                    )
+                else:
+                    notice_text = "正在一键转交到全新的本地 Gemini 会话，已复用原上下文并挂载 T3 Thread handoff 与 t3_thread_read MCP 指引…"
                 self.update(session, {
                     "sessionUpdate": "agent_thought_chunk",
                     "content": {
                         "type": "text",
-                        "text": "正在一键转交到全新的本地 Gemini 会话，已复用原上下文并挂载 T3 Thread handoff 与 t3_thread_read MCP 指引…",
+                        "text": notice_text,
                     },
                 })
             while True:
