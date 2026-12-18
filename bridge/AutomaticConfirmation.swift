@@ -332,6 +332,7 @@ final class AutomaticConfirmation {
     private let rotatingLog: RotatingLog?
     private let interruptedHook: (() -> Bool)?
     private let onThoughtCaptured: ((String, String, String) -> Void)?
+    private let onPressMeasured: ((String, Int) -> Void)?
     var rules = ConfirmationRules()
     private var _actionCount: UInt64 = 0
     var actionCount: UInt64 {
@@ -472,11 +473,13 @@ final class AutomaticConfirmation {
     }
 
     init(support: URL, logURL: URL? = nil, interruptedHook: (() -> Bool)? = nil,
-         onThoughtCaptured: ((String, String, String) -> Void)? = nil) {
+         onThoughtCaptured: ((String, String, String) -> Void)? = nil,
+         onPressMeasured: ((String, Int) -> Void)? = nil) {
         self.support = support
         self.rotatingLog = logURL.map { RotatingLog(url: $0) }
         self.interruptedHook = interruptedHook
         self.onThoughtCaptured = onThoughtCaptured
+        self.onPressMeasured = onPressMeasured
         let config = (try? String(contentsOf: home.appendingPathComponent(".gemini-allow.conf"), encoding: .utf8)) ?? ""
         rules = ConfirmationRules(configuration: config)
     }
@@ -873,14 +876,18 @@ final class AutomaticConfirmation {
               !interrupted() else { return false }
         lastPress[key] = now
         lastConfirmationSession = session
-        AXUIElementSetMessagingTimeout(element, usesNativeLauncher ? 4.0 : 2.5)
+        // Tight confirmation AXPress timeout: dismissing SwiftUI approval cards frequently returns
+        // .cannotComplete (-25204) after the click already fired; do not stall 2.5-4s or poison axBackoff.
+        AXUIElementSetMessagingTimeout(element, usesNativeLauncher ? 1.5 : 1.0)
         let outcome = AXUIElementPerformAction(element, "AXPress" as CFString)
         lastVisit[session] = ProcessInfo.processInfo.systemUptime
         recordPressOutcome(outcome, isAllowConfirm: true)
-        if outcome == .success { emptyVisitCount.removeValue(forKey: session) }
-        if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_confirm=-25204") }
+        if outcome == .success || outcome == .cannotComplete {
+            emptyVisitCount.removeValue(forKey: session)
+        }
         actionCount &+= 1
         let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
+        onPressMeasured?(action, pressMilliseconds)
         log("Allow \(action) \(session) AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
         if outcome == .success {
             let rowsSnapshot = latestScannedRows

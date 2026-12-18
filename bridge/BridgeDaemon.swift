@@ -213,6 +213,7 @@ final class BridgeDaemon {
     let condition = NSCondition()
     let confirmCondition = NSCondition()
     let windowArbiter = WindowArbiter()
+    let latencyTracker = ActionLatencyTracker()
     static func highPriorityRank(_ action: String) -> Int {
         switch action {
         case "stop": return 0
@@ -550,6 +551,9 @@ final class BridgeDaemon {
             },
             onThoughtCaptured: { session, action, text in
                 daemonRef?.recordAllowThought(session: session, action: action, text: text)
+            },
+            onPressMeasured: { action, ms in
+                daemonRef?.latencyTracker.record("confirm:\(action)", ms: ms)
             }
         )
         daemonRef = self
@@ -1413,6 +1417,10 @@ final class BridgeDaemon {
             }
             for (k, v) in windowArbiter.observabilityMetrics() {
                 result[k] = v
+            }
+            let latencySnap = latencyTracker.snapshot()
+            if !latencySnap.isEmpty {
+                result["latency_ms"] = latencySnap
             }
             return sendJSON(result, to: fd)
         }
@@ -2385,6 +2393,16 @@ final class BridgeDaemon {
             finalResult = result
         }
         let elapsedMs = Int((ProcessInfo.processInfo.systemUptime - actionStarted) * 1000)
+        latencyTracker.record(effectiveRequest.action, ms: elapsedMs)
+        let recordedStatus = finalResult["status"] as? String ?? ""
+        let recordedPhase = finalResult["phase"] as? String ?? ""
+        if effectiveRequest.action == "query" {
+            if recordedStatus == "completed" {
+                latencyTracker.record("query:completed", ms: elapsedMs)
+            } else if recordedPhase == "read_yielded" {
+                latencyTracker.record("query:read_yielded", ms: elapsedMs)
+            }
+        }
         if elapsedMs >= 1500 {
             let finalStatus = finalResult["status"] as? String ?? "unknown"
             let phase = finalResult["phase"] as? String ?? ""

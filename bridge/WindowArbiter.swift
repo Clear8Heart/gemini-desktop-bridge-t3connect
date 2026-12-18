@@ -231,3 +231,51 @@ final class WindowArbiter {
         return best
     }
 }
+
+/// Lightweight in-memory ring-buffer latency tracker recording ALL completed actions
+/// (including <1500ms fast reads and confirmation clicks) for real-time observability.
+final class ActionLatencyTracker {
+    private let lock = NSLock()
+    private let capacity: Int
+    private var buckets: [String: [Int]] = [:]
+    private var totals: [String: UInt64] = [:]
+
+    init(capacity: Int = 128) {
+        self.capacity = max(16, capacity)
+    }
+
+    func record(_ key: String, ms: Int) {
+        let clamped = max(0, ms)
+        lock.lock()
+        var arr = buckets[key] ?? []
+        if arr.count >= capacity {
+            arr.removeFirst(arr.count - capacity + 1)
+        }
+        arr.append(clamped)
+        buckets[key] = arr
+        totals[key, default: 0] &+= 1
+        lock.unlock()
+    }
+
+    func snapshot() -> [String: [String: Any]] {
+        lock.lock()
+        let copy = buckets
+        let countCopy = totals
+        lock.unlock()
+        var out: [String: [String: Any]] = [:]
+        for (key, vals) in copy where !vals.isEmpty {
+            let sorted = vals.sorted()
+            let n = sorted.count
+            let p50 = sorted[min(n - 1, max(0, Int(round(0.50 * Double(n - 1)))))]
+            let p90 = sorted[min(n - 1, max(0, Int(round(0.90 * Double(n - 1)))))]
+            out[key] = [
+                "n": countCopy[key] ?? UInt64(n),
+                "window_n": n,
+                "p50_ms": p50,
+                "p90_ms": p90,
+                "max_ms": sorted[n - 1],
+            ]
+        }
+        return out
+    }
+}

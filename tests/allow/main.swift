@@ -914,3 +914,19 @@ do {
     precondition(shutdownArbiter.acquire(kind: "stop", priority: .urgentControl, timeout: 0.1) == nil)
     shutdownArbiter.release(sLease)
 }
+
+// MARK: - ActionLatencyTracker Tests
+do {
+    let tracker = ActionLatencyTracker(capacity: 32)
+    for v in [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000] {
+        tracker.record("query", ms: v)
+    }
+    tracker.record("confirm:允许", ms: 42)
+    let snap = tracker.snapshot()
+    let q = snap["query"]!
+    precondition((q["n"] as? UInt64) == 10)
+    precondition((q["p50_ms"] as? Int) == 500 || (q["p50_ms"] as? Int) == 600)
+    precondition((q["p90_ms"] as? Int) == 900)
+    precondition((q["max_ms"] as? Int) == 1000)
+    precondition((snap["confirm:允许"]?["p50_ms"] as? Int) == 42)
+}

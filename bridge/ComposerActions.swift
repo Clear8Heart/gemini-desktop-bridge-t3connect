@@ -1619,8 +1619,13 @@ extension Gemini {
             let canPaste = cachedCGPreflightPostEventAccess()
             var cachedSend = button(beforeControls.map(\.0), ["send_button"])
             func enabledSubmit() -> AXUIElement? {
-                if let fast = cachedSend, (attr(fast, "AXEnabled") as? Bool) == true {
-                    return fast
+                if let fast = cachedSend {
+                    var rawEnabled: CFTypeRef?
+                    let err = AXUIElementCopyAttributeValue(fast, "AXEnabled" as CFString, &rawEnabled)
+                    if err == .success {
+                        return (rawEnabled as? Bool) == true ? fast : nil
+                    }
+                    cachedSend = nil
                 }
                 guard let control = button(self.pickerElements(in: main), ["send_button"]) else { return nil }
                 cachedSend = control
