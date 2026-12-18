@@ -364,28 +364,52 @@ func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool
 func nodesWithRoles(_ item: AXUIElement, skipSidebar: Bool = true, skipRows: Bool = false,
                     deadline: TimeInterval? = nil, interrupted: () -> Bool = { false }) -> [(AXUIElement, String)] {
     var result: [(AXUIElement, String)] = []
-    let leafRoles: Set<String> = ["AXScrollBar", "AXImage", "AXSplitter"]
-    func visit(_ element: AXUIElement, depth: Int) {
-        guard depth < 28, !interrupted(), deadline.map({ Date().timeIntervalSince1970 < $0 }) ?? true else { return }
+    let leafRoles: Set<String> = [
+        "AXScrollBar", "AXImage", "AXSplitter",
+        "AXStaticText", "AXTextArea", "AXTextField",
+        "AXCheckBox", "AXRadioButton", "AXProgressIndicator",
+    ]
+    func visit(_ element: AXUIElement, depth: Int, preferRoleOnly: Bool = false) -> String {
+        guard depth < 28, !interrupted(), deadline.map({ Date().timeIntervalSince1970 < $0 }) ?? true else { return "" }
         let role: String
         let children: [AXUIElement]
-        if let values = batchAttrs(element, ["AXRole", "AXChildren"]) {
-            role = values[0] as? String ?? ""
-            children = values[1] as? [AXUIElement] ?? []
-        } else {
+        if preferRoleOnly {
             role = label(element, "AXRole")
+            guard !skipSidebar || role != "AXOutline" else { return role }
+            result.append((element, role))
+            guard !leafRoles.contains(role), depth == 0 || role != "AXMenuBar" else { return role }
+            guard !skipRows || role != "AXRow" else { return role }
             children = attr(element, "AXChildren") as? [AXUIElement] ?? []
+        } else {
+            if let values = batchAttrs(element, ["AXRole", "AXChildren"]) {
+                role = values[0] as? String ?? ""
+                children = values[1] as? [AXUIElement] ?? []
+            } else {
+                role = label(element, "AXRole")
+                children = attr(element, "AXChildren") as? [AXUIElement] ?? []
+            }
+            guard !skipSidebar || role != "AXOutline" else { return role }
+            result.append((element, role))
+            guard !leafRoles.contains(role), depth == 0 || role != "AXMenuBar" else { return role }
+            guard !skipRows || role != "AXRow" else { return role }
         }
-        guard !skipSidebar || role != "AXOutline" else { return }
-        result.append((element, role))
-        guard !leafRoles.contains(role), depth == 0 || role != "AXMenuBar" else { return }
-        guard !skipRows || role != "AXRow" else { return }
+        if skipRows && (role == "AXTable" || role == "AXList"),
+           let axRows = attr(element, "AXRows") as? [AXUIElement], !axRows.isEmpty {
+            result.reserveCapacity(result.count + axRows.count)
+            for row in axRows {
+                result.append((row, "AXRow"))
+            }
+            return role
+        }
+        var sawRowChild = false
         for child in children {
-            if interrupted() { return }
-            visit(child, depth: depth + 1)
+            if interrupted() { return role }
+            let childRole = visit(child, depth: depth + 1, preferRoleOnly: skipRows && sawRowChild)
+            if childRole == "AXRow" { sawRowChild = true }
         }
+        return role
     }
-    visit(item, depth: 0)
+    _ = visit(item, depth: 0)
     return result
 }
 

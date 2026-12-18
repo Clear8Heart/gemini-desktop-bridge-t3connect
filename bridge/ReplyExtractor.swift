@@ -231,26 +231,86 @@ extension Gemini {
         return ["priorMatches": matches]
     }
 
-    func turnFailure(in content: [AXUIElement], replyText: String?, title: String) -> [String: Any]? {
+    func turnFailure(in content: [AXUIElement], contentPairs: [(AXUIElement, String)]? = nil,
+                     replyText: String?, title: String) -> [String: Any]? {
         let placeholder = replyText.flatMap { isGeminiFailurePlaceholder($0) ? $0 : nil }
         guard replyText == nil || placeholder != nil else { return nil }
         let rules = ConfirmationRules()
-        let card = content.first { label($0, "AXIdentifier") == ConfirmationRules.failedTurnID }
-        func hasRetry(in items: [AXUIElement], inFailedTurn: Bool) -> Bool {
-            items.contains { item in
-                guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline,
-                      label(item, "AXRole") == "AXButton" else { return false }
-                let id = label(item, "AXIdentifier")
-                return rules.isNativeRetry(identifier: id, title: inFailedTurn ? label(item) : "",
-                                           description: inFailedTurn ? label(item, "AXDescription") : "",
-                                           inFailedTurn: inFailedTurn, enabled: attr(item, "AXEnabled") as? Bool)
+        let skipCardRoles: Set<String> = [
+            "AXStaticText", "AXImage", "AXScrollBar", "AXLink", "AXHeading",
+            "AXTextArea", "AXTextField", "AXCheckBox", "AXRadioButton",
+            "AXProgressIndicator", "AXSplitter",
+        ]
+        var failedCards: [AXUIElement] = []
+        var buttons: [AXUIElement] = []
+        if let pairs = contentPairs {
+            for (item, role) in pairs {
+                guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline else { break }
+                if role == "AXButton" { buttons.append(item) }
+                if !skipCardRoles.contains(role), label(item, "AXIdentifier") == ConfirmationRules.failedTurnID {
+                    failedCards.append(item)
+                }
+            }
+        } else {
+            for item in content {
+                guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline else { break }
+                if let vals = batchAttrs(item, ["AXRole", "AXIdentifier"]) {
+                    let role = vals[0] as? String ?? ""
+                    let id = vals[1] as? String ?? ""
+                    if role == "AXButton" { buttons.append(item) }
+                    if id == ConfirmationRules.failedTurnID { failedCards.append(item) }
+                } else {
+                    if label(item, "AXRole") == "AXButton" { buttons.append(item) }
+                    if label(item, "AXIdentifier") == ConfirmationRules.failedTurnID { failedCards.append(item) }
+                }
             }
         }
-        let canRetry = hasRetry(in: content, inFailedTurn: false) ||
-            hasRetry(in: content.filter { label($0, "AXIdentifier") == ConfirmationRules.failedTurnID },
-                     inFailedTurn: true) ||
-            (card.map { hasRetry(in: nodes($0, deadline: request.deadline, interrupted: shouldYield),
-                                 inFailedTurn: true) } ?? false)
+        let card = failedCards.first
+        func hasRetry(in items: [AXUIElement], inFailedTurn: Bool, assumeButton: Bool = false) -> Bool {
+            items.contains { item in
+                guard !shouldYield(), Date().timeIntervalSince1970 < request.deadline else { return false }
+                if !assumeButton, label(item, "AXRole") != "AXButton" { return false }
+                if inFailedTurn {
+                    if let vals = batchAttrs(item, ["AXIdentifier", "AXTitle", "AXDescription", "AXEnabled"]) {
+                        return rules.isNativeRetry(
+                            identifier: vals[0] as? String ?? "",
+                            title: vals[1] as? String ?? "",
+                            description: vals[2] as? String ?? "",
+                            inFailedTurn: true,
+                            enabled: vals[3] as? Bool
+                        )
+                    }
+                    return rules.isNativeRetry(
+                        identifier: label(item, "AXIdentifier"),
+                        title: label(item),
+                        description: label(item, "AXDescription"),
+                        inFailedTurn: true,
+                        enabled: attr(item, "AXEnabled") as? Bool
+                    )
+                }
+                if let vals = batchAttrs(item, ["AXIdentifier", "AXEnabled"]) {
+                    return rules.isNativeRetry(
+                        identifier: vals[0] as? String ?? "",
+                        title: "",
+                        description: "",
+                        inFailedTurn: false,
+                        enabled: vals[1] as? Bool
+                    )
+                }
+                return rules.isNativeRetry(
+                    identifier: label(item, "AXIdentifier"),
+                    title: "",
+                    description: "",
+                    inFailedTurn: false,
+                    enabled: attr(item, "AXEnabled") as? Bool
+                )
+            }
+        }
+        let canRetry = hasRetry(in: buttons, inFailedTurn: false, assumeButton: true) ||
+            (!failedCards.isEmpty && hasRetry(in: failedCards, inFailedTurn: true)) ||
+            (card.map { hasRetry(in: nodesWithRoles($0, deadline: request.deadline, interrupted: shouldYield)
+                                    .compactMap { $0.1 == "AXButton" ? $0.0 : nil },
+                                 inFailedTurn: true, assumeButton: true) } ?? false)
         guard card != nil || canRetry || placeholder != nil else { return nil }
         var result: [String: Any] = [
             "status": canRetry ? "attention_required" : "task_failed",
@@ -269,7 +329,7 @@ extension Gemini {
         }
     }
 
-    func isRowWaitingForInput(in content: [AXUIElement]) -> Bool {
+    func isRowWaitingForInput(in content: [AXUIElement], contentPairs: [(AXUIElement, String)]? = nil) -> Bool {
         let rules = ConfirmationRules()
         let confirmIDs: Set<String> = [
             "tab_stop_允许", "tab_stop_取消", "tab_stop_继续", "tab_stop_提交",
@@ -278,6 +338,36 @@ extension Gemini {
             "tab_stop_Allow once", "tab_stop_Allow Once",
             "tab_stop_Cancel", "tab_stop_Deny", "tab_stop_Continue", "tab_stop_Submit",
         ]
+        if let pairs = contentPairs {
+            for (element, role) in pairs {
+                if role == "AXStaticText" {
+                    let texts = labels(element).filter { !$0.isEmpty }
+                    if texts.contains(where: isGeminiWaitingForInputStatus) { return true }
+                } else if role == "AXButton" {
+                    let id: String
+                    let title: String
+                    let desc: String
+                    let enabled: Bool?
+                    if let values = batchAttrs(element, ["AXIdentifier", "AXTitle", "AXDescription", "AXEnabled"]) {
+                        id = values[0] as? String ?? ""
+                        title = values[1] as? String ?? ""
+                        desc = values[2] as? String ?? ""
+                        enabled = values[3] as? Bool
+                    } else {
+                        id = label(element, "AXIdentifier")
+                        title = label(element, "AXTitle")
+                        desc = label(element, "AXDescription")
+                        enabled = attr(element, "AXEnabled") as? Bool
+                    }
+                    guard enabled != false else { continue }
+                    if confirmIDs.contains(id) { return true }
+                    if rules.action(title: title, description: desc, identifier: id, enabled: enabled) != nil {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
         for element in content {
             let role: String
             let id: String
@@ -315,8 +405,14 @@ extension Gemini {
         return false
     }
 
-    func isRowThinking(in content: [AXUIElement]) -> Bool {
-        content.contains { element in
+    func isRowThinking(in content: [AXUIElement], contentPairs: [(AXUIElement, String)]? = nil) -> Bool {
+        if let pairs = contentPairs {
+            return pairs.contains { (element, role) in
+                guard role == "AXHeading" || role == "AXStaticText" else { return false }
+                return labels(element).contains(where: isGeminiThinkingStatus)
+            }
+        }
+        return content.contains { element in
             let role = label(element, "AXRole")
             guard role == "AXHeading" || role == "AXStaticText" else { return false }
             return labels(element).contains(where: isGeminiThinkingStatus)
@@ -428,10 +524,11 @@ extension Gemini {
     }
 
     func boundObservation(promptText: String, priorMatches: Int?, canRevealReply: Bool = true,
-                                  marker: String? = nil, sidebarStatus: SidebarTaskStatus = .unlabelled) throws -> [String: Any]? {
+                                  marker: String? = nil, sidebarStatus: SidebarTaskStatus = .unlabelled,
+                                  assumeSelected: Bool = false) throws -> [String: Any]? {
         guard let main = mainWindow() else { return nil }
         let deadline = request.deadline - 1.5
-        if let id = request.nativeConversationID, !isSelected(id, in: main, until: deadline, allowTitleFallback: true) { return nil }
+        if !assumeSelected, let id = request.nativeConversationID, !isSelected(id, in: main, until: deadline, allowTitleFallback: true) { return nil }
         let waiting = ["status": "result_unavailable", "detail": "Gemini did not finish exposing this turn before the read deadline."]
         var rows: [AXUIElement] = []
         var controls: [AXUIElement] = []
@@ -613,8 +710,8 @@ extension Gemini {
             }
             return ["status": "running", "window_title": title]
         }
-        let promptContent = nodes(rows[promptIndex], deadline: deadline, interrupted: shouldYield)
-        let promptError = turnFailure(in: promptContent, replyText: nil, title: title)
+        let promptPairs = nodesWithRoles(rows[promptIndex], deadline: deadline, interrupted: shouldYield)
+        let promptError = turnFailure(in: promptPairs.map { $0.0 }, contentPairs: promptPairs, replyText: nil, title: title)
         try yieldToSubmission()
         guard Date().timeIntervalSince1970 < deadline else { return waiting }
         if let promptError, promptError["phase"] as? String == "native_retry" { return try recoverableFailure(promptError) }
@@ -648,8 +745,8 @@ extension Gemini {
             let rowButtons = contentPairs.compactMap { ($0.1 == "AXButton" || $0.1.isEmpty) ? $0.0 : nil }
             try yieldToSubmission()
             let copy = rowButtons.last { isResponseCopyButton($0) }
-            if copy == nil && isRowWaitingForInput(in: content) {
-                let failure = turnFailure(in: content, replyText: nil, title: title)
+            if copy == nil && isRowWaitingForInput(in: content, contentPairs: contentPairs) {
+                let failure = turnFailure(in: content, contentPairs: contentPairs, replyText: nil, title: title)
                 try yieldToSubmission()
                 guard Date().timeIntervalSince1970 < deadline else { return waiting }
                 signals.append(TurnRowSignal(
@@ -666,10 +763,10 @@ extension Gemini {
                 copy != nil && label(copy!, "AXIdentifier") == "copy-button" &&
                 content.count > 40
             let reply = canFastCopy ? nil : replyFooter.flatMap { readableReply(content, copy: $0) }
-            let failure = turnFailure(in: content, replyText: reply?.text, title: title)
+            let failure = turnFailure(in: content, contentPairs: contentPairs, replyText: reply?.text, title: title)
             try yieldToSubmission()
             guard Date().timeIntervalSince1970 < deadline else { return waiting }
-            let thinking = copy == nil && stopped == nil && failure == nil ? isRowThinking(in: content) : false
+            let thinking = copy == nil && stopped == nil && failure == nil ? isRowThinking(in: content, contentPairs: contentPairs) : false
             let artifact = copy != nil && reply == nil ? (button(rowButtons, ["复制你的本地文件预览图"]) != nil) : false
             signals.append(TurnRowSignal(
                 hasFailure: failure != nil, isWaitingForInput: false, isThinking: thinking,
@@ -1552,7 +1649,7 @@ extension Gemini {
             }
             queryStage = "bound_obs"
             if let recoveryMarker = request.recoveryMarker {
-                if var result = try boundObservation(promptText: "", priorMatches: nil, marker: recoveryMarker, sidebarStatus: status),
+                if var result = try boundObservation(promptText: "", priorMatches: nil, marker: recoveryMarker, sidebarStatus: status, assumeSelected: true),
                    isSelected(conversationID, in: main, allowTitleFallback: true) {
                     if ["running", "attention_required", "completed", "task_failed"].contains(result["status"] as? String ?? "") {
                         result["turn_observed"] = true
@@ -1565,9 +1662,9 @@ extension Gemini {
             if let prompt = request.message,
                request.priorMatches != nil || request.previousPromptID != nil || request.previousPromptText != nil ||
                 request.previousReplyHash != nil {
-                result = try boundObservation(promptText: normalizedPrompt(prompt), priorMatches: request.priorMatches, sidebarStatus: status)
+                result = try boundObservation(promptText: normalizedPrompt(prompt), priorMatches: request.priorMatches, sidebarStatus: status, assumeSelected: true)
             } else if request.mode == "task" {
-                result = try boundObservation(promptText: "", priorMatches: nil, marker: marker, sidebarStatus: status) ?? observation(marker: marker)
+                result = try boundObservation(promptText: "", priorMatches: nil, marker: marker, sidebarStatus: status, assumeSelected: true) ?? observation(marker: marker)
             } else {
                 result = observation(marker: marker)
             }
