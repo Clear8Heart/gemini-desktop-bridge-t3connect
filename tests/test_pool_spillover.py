@@ -490,6 +490,132 @@ class PoolSpilloverTests(unittest.TestCase):
         self.assertEqual(len(spawned_cmds), 1)
         self.assertEqual(spawned_cmds[0][-1], str(fallback_script))
 
+    def test_delegated_child_env_switch_to_busy_target_keeps_balanced_node_and_clears_pref(self) -> None:
+        child_tid = "thread:delegated-task:command:mcp:test:delegate-task:1"
+        self.store.record_sticky(
+            ["session:child-s1", f"thread:{child_tid}"],
+            "deemac",
+            preferred_node=None,
+        )
+        probes = {
+            "win-mac": _probe_dict("win-mac", is_local=True, active_binding_count=1),
+            "lamac": _probe_dict("lamac", active_binding_count=1),
+            "deemac": _probe_dict("deemac", active_binding_count=0),
+        }
+        router = acp_pool.ACPPoolRouter(
+            self.cfg,
+            state_store=self.store,
+            probe_fn=lambda node, **kw: probes[node.id],
+        )
+        router.session_nodes["child-s1"] = "deemac"
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": child_tid}, clear=False):
+            info = router._set_session_environment("child-s1", "win-mac")
+            self.assertFalse(info["switched"])
+            self.assertIsNone(info["preferred_node"])
+            self.assertEqual(info["node_id"], "deemac")
+            self.assertIsNone(router.session_preferred_nodes.get("child-s1"))
+            sticky = self.store.lookup_sticky(["session:child-s1"])
+            self.assertEqual(sticky["node_id"], "deemac")
+            self.assertIsNone(sticky.get("preferred_node"))
+            resolved = router.resolve_session_node("child-s1", for_new=False)
+            self.assertEqual(resolved, "deemac")
+
+    def test_delegated_child_resolve_does_not_pull_back_to_busy_preferred_node(self) -> None:
+        child_tid = "thread:delegated-task:command:mcp:test:delegate-task:2"
+        self.store.record_sticky(
+            ["session:child-s2", f"thread:{child_tid}"],
+            "deemac",
+            preferred_node="win-mac",
+        )
+        probes = {
+            "win-mac": _probe_dict("win-mac", is_local=True, active_binding_count=1),
+            "lamac": _probe_dict("lamac", active_binding_count=0),
+            "deemac": _probe_dict("deemac", active_binding_count=0),
+        }
+        router = acp_pool.ACPPoolRouter(
+            self.cfg,
+            state_store=self.store,
+            probe_fn=lambda node, **kw: probes[node.id],
+        )
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": child_tid}, clear=False):
+            resolved = router.resolve_session_node("child-s2", for_new=False)
+        self.assertEqual(resolved, "deemac")
+
+    def test_node_status_ignores_stale_stopped_and_orphaned_running_tasks(self) -> None:
+        import acp  # noqa: E402
+        import contextlib  # noqa: E402
+
+        now = time.time()
+        db_path = self.tmp_path / "tasks.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE task (id TEXT PRIMARY KEY, item TEXT NOT NULL, active INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE conversation (id TEXT PRIMARY KEY, item TEXT NOT NULL)")
+        conn.execute(
+            "INSERT INTO task VALUES (?, ?, 0)",
+            (
+                "acp-stale-stopped",
+                json.dumps({
+                    "task_id": "acp-stale-stopped",
+                    "status": "running",
+                    "binding_id": "gemini-aaaaaaaaaaaaaaaaaaaaaaaa",
+                    "stop_requested": True,
+                    "last_liveness_at": now - 40000,
+                    "expires_at": now + 40000,
+                }),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO task VALUES (?, ?, 0)",
+            (
+                "acp-stale-orphan",
+                json.dumps({
+                    "task_id": "acp-stale-orphan",
+                    "status": "running",
+                    "binding_id": "gemini-bbbbbbbbbbbbbbbbbbbbbbbb",
+                    "acp_owner_pid": 999999,
+                    "last_liveness_at": now - 7200,
+                    "expires_at": now + 40000,
+                }),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO task VALUES (?, ?, 0)",
+            (
+                "acp-live-real",
+                json.dumps({
+                    "task_id": "acp-live-real",
+                    "status": "running",
+                    "binding_id": "gemini-cccccccccccccccccccccccc",
+                    "acp_owner_pid": os.getpid(),
+                    "last_liveness_at": now - 5,
+                    "expires_at": now + 86000,
+                }),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        @contextlib.contextmanager
+        def fake_read_journal():
+            c = sqlite3.connect(str(db_path))
+            try:
+                yield c
+            finally:
+                c.close()
+
+        with (
+            mock.patch.object(acp.server, "daemon_ping", return_value={"ok": True, "queued": 0}),
+            mock.patch.object(acp.server, "read_journal", side_effect=fake_read_journal),
+            mock.patch.object(acp.bridge_gate, "read_watchdog_restarting", return_value=None),
+            mock.patch.object(acp.bridge_gate, "is_screen_locked", return_value=False),
+            mock.patch.object(acp.server, "_read_gemini_mcp_gate_state", return_value=None),
+            mock.patch.object(acp, "_probe_lock_busy", return_value=False),
+        ):
+            st = acp.node_status()
+        self.assertEqual(st["active_tasks"], 1)
+        self.assertEqual(st["active_binding_count"], 1)
+        self.assertEqual(st["active_bindings"], ["gemini-cccccccccccccccccccccccc"])
+
 
 if __name__ == "__main__":
     unittest.main()

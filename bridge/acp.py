@@ -730,8 +730,22 @@ def node_status(*, with_bindings=False, find_session=None):
                     expires_at = float(item.get("expires_at") or 0.0)
                     if status in {"completed", "failed", "task_failed", "not_submitted", "cancelled", "timed_out", "released"}:
                         continue
-                    if not active_flag and expires_at and expires_at <= now:
-                        continue
+                    if not active_flag:
+                        if expires_at and expires_at <= now:
+                            continue
+                        owner_alive = _pid_alive(item.get("acp_owner_pid"))
+                        last_seen = float(
+                            item.get("last_liveness_at")
+                            or item.get("updated_at")
+                            or item.get("submitted_at")
+                            or item.get("created_at")
+                            or 0.0
+                        )
+                        if not owner_alive:
+                            if item.get("stop_requested") and (last_seen <= 0.0 or (now - last_seen) > 60.0):
+                                continue
+                            if last_seen > 0.0 and (now - last_seen) > 1800.0:
+                                continue
                     active_tasks += 1
                     if active_flag:
                         one_active_busy = True

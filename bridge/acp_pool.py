@@ -591,21 +591,52 @@ class ACPPoolRouter:
             target_probe = probes.get(target) or {}
             target_blocked_unbound = bool(target_probe.get("one_active_busy"))
             is_delegated_child = bool(thread_id and thread_id.startswith("thread:delegated-task:"))
+            current_probe = probes.get(current_node) or {} if current_node else {}
+            current_healthy = bool(current_node and current_probe.get("ready") and current_node not in degraded)
             # Never hot-switch onto a node blocked by an unbound active task (NATIVE_BINDING_PENDING),
             # and keep delegated subagents on their already-balanced healthy node if target is busy.
             target_busy_for_child = (
                 is_delegated_child
                 and bool(current_node and current_node != target)
+                and current_healthy
                 and (
-                    bool(target_probe.get("send_window_busy"))
+                    target_blocked_unbound
+                    or bool(target_probe.get("send_window_busy"))
                     or int(target_probe.get("active_binding_count") or 0) > 0
+                    or int(target_probe.get("active_tasks") or 0) > 0
                 )
             )
+            if target_busy_for_child:
+                with self.lock:
+                    self.session_preferred_nodes[session_id] = None
+                self.state.record_sticky(
+                    keys,
+                    current_node,
+                    binding_id=known_bid,
+                    conversation_id=(sticky or {}).get("conversation_id"),
+                    robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                    title=(sticky or {}).get("title"),
+                    preferred_node=None,
+                )
+                _pool_log(
+                    f"env_switch_skipped_child_balanced session={session_id} "
+                    f"keep={current_node} busy_target={target}"
+                )
+                return {
+                    "preferred_node": None,
+                    "node_id": current_node,
+                    "switched": False,
+                    "ready": False,
+                    "reason": "target_busy_for_delegated_child",
+                    "message": (
+                        f"子代理当前已均衡分配在 **{self._node_display(current_node)}**，"
+                        f"目标节点 **{self._node_display(target)}** 正忙，保持自动调度以避免回拉拥堵。"
+                    ),
+                }
             target_ready = (
                 bool(target_probe.get("ready"))
                 and target not in degraded
                 and not target_blocked_unbound
-                and not target_busy_for_child
             )
             with self.lock:
                 self.session_preferred_nodes[session_id] = target
@@ -1763,6 +1794,28 @@ class ACPPoolRouter:
         if not for_new and preferred_node and self.config.node_by_id(preferred_node) is not None:
             pref_probe = probes.get(preferred_node) or {}
             prev_owner = (sticky or {}).get("node_id") or self.session_nodes.get(session_id)
+            is_delegated_child = bool(thread_id and thread_id.startswith("thread:delegated-task:"))
+            prev_probe = probes.get(prev_owner) or {} if prev_owner else {}
+            pref_busy_for_child = (
+                is_delegated_child
+                and bool(prev_owner and prev_owner != preferred_node)
+                and bool(prev_probe.get("ready") and prev_owner not in degraded)
+                and (
+                    bool(pref_probe.get("one_active_busy"))
+                    or bool(pref_probe.get("send_window_busy"))
+                    or int(pref_probe.get("active_binding_count") or 0) > 0
+                    or int(pref_probe.get("active_tasks") or 0) > 0
+                )
+            )
+            if pref_busy_for_child:
+                self.state.touch_sticky(keys)
+                with self.lock:
+                    self.session_nodes[session_id] = prev_owner
+                _pool_log(
+                    f"route {session_id} -> {prev_owner} "
+                    f"(reason=child_keep_balanced busy_preferred={preferred_node})"
+                )
+                return prev_owner
             if pref_probe.get("ready") and preferred_node not in degraded:
                 with self.lock:
                     self._route_notice_state[session_id] = ("preferred", preferred_node)
