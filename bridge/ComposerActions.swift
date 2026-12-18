@@ -670,7 +670,8 @@ extension Gemini {
     }
 
     private static let pickerLeafRoles: Set<String> = [
-        "AXScrollBar", "AXImage", "AXSplitter", "AXStaticText"
+        "AXScrollBar", "AXImage", "AXSplitter", "AXStaticText",
+        "AXHeading", "AXLink", "AXWebArea", "AXMenuBar"
     ]
 
     func pickerControls(in rootElement: AXUIElement, deadline: TimeInterval? = nil) -> [(AXUIElement, String)] {
@@ -1337,11 +1338,21 @@ extension Gemini {
             }
         }
         recordSubmissionStage("options")
-        let items = pickerElements
-        try checkForSheet(items)
-        let attached = continuing || (request.directory.map { currentFolderIsNamed(displayNames(for: $0), items) } ?? true)
-        guard let input = composer(items), attached, conversationMatches(), button(items, ["stop_button"]) == nil else {
-            throw BridgeError("composer_changed", "Gemini no longer has the expected task composer and directory.")
+        let input: AXUIElement
+        if continuing && applied.isEmpty && stagedAttachments.isEmpty {
+            try checkForSheet(in: main)
+            guard (attr(originalInput, "AXEnabled") as? Bool) != false, conversationMatches() else {
+                throw BridgeError("composer_changed", "Gemini no longer has the expected task composer and directory.")
+            }
+            input = originalInput
+        } else {
+            let items = pickerElements
+            try checkForSheet(items)
+            let attached = continuing || (request.directory.map { currentFolderIsNamed(displayNames(for: $0), items) } ?? true)
+            guard let resolvedInput = composer(items), attached, conversationMatches(), button(items, ["stop_button"]) == nil else {
+                throw BridgeError("composer_changed", "Gemini no longer has the expected task composer and directory.")
+            }
+            input = resolvedInput
         }
         var mutableInput = input
         let prePasteDraftState = try readDraftWithJitterRetry(&mutableInput)
@@ -1605,21 +1616,37 @@ extension Gemini {
             try verifyRecoveryTail(in: self.items(skipRows: true), prompt: matchText, until: countDeadline)
         }
         if request.recoveryAfter != nil { try verifyNativeRecovery() }
-        let finalControls = pickerElements(in: main)
-        try checkForSheet(finalControls)
-        switch readComposerDraftState(input) {
-        case .draft(let current) where current == prompt:
-            break
-        case .unreadable(let err):
-            throw BridgeError("ax_control_unavailable", "Gemini's composer value was unreadable before submission (AXError \(err.rawValue)).")
-        default:
-            throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
-        }
-        guard composer(finalControls).map({ CFEqual($0, input) }) == true,
-              button(finalControls, ["send_button"]).map({ CFEqual($0, send) }) == true,
-              button(finalControls, ["stop_button"]) == nil,
-              conversationMatches() else {
-            throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
+        if stagedAttachments.isEmpty && request.recoverStalledTurn != true {
+            try checkForSheet(in: main)
+            switch readComposerDraftState(input) {
+            case .draft(let current) where current == prompt:
+                break
+            case .unreadable(let err):
+                throw BridgeError("ax_control_unavailable", "Gemini's composer value was unreadable before submission (AXError \(err.rawValue)).")
+            default:
+                throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
+            }
+            guard (attr(send, "AXEnabled") as? Bool) == true,
+                  conversationMatches() else {
+                throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
+            }
+        } else {
+            let finalControls = pickerElements(in: main)
+            try checkForSheet(finalControls)
+            switch readComposerDraftState(input) {
+            case .draft(let current) where current == prompt:
+                break
+            case .unreadable(let err):
+                throw BridgeError("ax_control_unavailable", "Gemini's composer value was unreadable before submission (AXError \(err.rawValue)).")
+            default:
+                throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
+            }
+            guard composer(finalControls).map({ CFEqual($0, input) }) == true,
+                  button(finalControls, ["send_button"]).map({ CFEqual($0, send) }) == true,
+                  button(finalControls, ["stop_button"]) == nil,
+                  conversationMatches() else {
+                throw BridgeError("composer_changed", "Gemini's composer changed before submission.")
+            }
         }
         recordSubmissionStage("composer")
         let priorSelectedID = (!bound && request.captureConversation == true)
