@@ -28,22 +28,33 @@ def _watch_state_db_path() -> Path:
     return server.SUPPORT / "watch-state.sqlite3"
 
 
+_WATCH_STATE_DB_INITIALIZED: set[str] = set()
+_WATCH_STATE_DB_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def _watch_state_db():
     path = _watch_state_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(path.resolve())
+    existed = path.exists()
+    needs_init = (not existed) or (key not in _WATCH_STATE_DB_INITIALIZED)
     with contextlib.closing(sqlite3.connect(str(path), timeout=5.0)) as db:
-        db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA busy_timeout=5000")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS watch_leases ("
-            "  binding_id TEXT PRIMARY KEY,"
-            "  owner TEXT NOT NULL,"
-            "  expires_at REAL NOT NULL,"
-            "  cooldown_until REAL NOT NULL DEFAULT 0.0,"
-            "  updated_at REAL NOT NULL"
-            ")"
-        )
+        if needs_init:
+            with _WATCH_STATE_DB_LOCK:
+                if (not existed) or (key not in _WATCH_STATE_DB_INITIALIZED):
+                    db.execute("PRAGMA journal_mode=WAL")
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS watch_leases ("
+                        "  binding_id TEXT PRIMARY KEY,"
+                        "  owner TEXT NOT NULL,"
+                        "  expires_at REAL NOT NULL,"
+                        "  cooldown_until REAL NOT NULL DEFAULT 0.0,"
+                        "  updated_at REAL NOT NULL"
+                        ")"
+                    )
+                    _WATCH_STATE_DB_INITIALIZED.add(key)
         yield db
         db.commit()
 
@@ -513,15 +524,16 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
         )
         effective_status = "stale_running" if is_silent_ghost_running else sb_status
         prev = prev_statuses.get(binding)
-        prev_statuses[binding] = effective_status
         is_active = effective_status in active_statuses
         was_active = prev in active_statuses
         if not is_active:
             dispatched_running.discard(binding)
         # Gate: skip t3_status SQLite lookups for completely idle or already-dispatched bindings.
         if not is_active and not was_active:
+            prev_statuses[binding] = effective_status
             continue
         if is_active and binding in dispatched_running:
+            prev_statuses[binding] = effective_status
             continue
         if now < max(cooldowns.get(binding, 0.0), watch_cooldown_until(binding)):
             continue
@@ -530,6 +542,7 @@ def reconcile_sidebar_bindings(sidebar_state, now, *, acp_mod):
         owner = f"reconcile_sidebar:{os.getpid()}"
         if not acquire_watch_lease(binding, owner, now=now):
             continue
+        prev_statuses[binding] = effective_status
         cool_s = 0.0
         try:
             try:

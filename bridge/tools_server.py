@@ -98,9 +98,28 @@ ALLOWED_TOOLS = {tool["name"] for tool in TOOLS}
 MAX_HTTP_BODY = 2 * 1024 * 1024
 
 
-def resolve_path(raw):
-    p = Path(os.path.expanduser(raw or "~"))
-    return p if p.is_absolute() else (Path.home() / p)
+def _default_allowed_roots():
+    env_roots = os.environ.get("GEMINI_TOOLS_ALLOWED_ROOTS", "").strip()
+    if env_roots:
+        return tuple(Path(os.path.expanduser(r)).resolve() for r in env_roots.split(os.pathsep) if r.strip())
+    return (Path.home().resolve(),)
+
+
+def resolve_path(raw, *, allowed_roots=None):
+    raw_str = str(raw or "~")
+    if "\0" in raw_str:
+        raise ValueError("Path contains null byte")
+    p = Path(os.path.expanduser(raw_str))
+    candidate = p if p.is_absolute() else (Path.home() / p)
+    resolved = candidate.resolve(strict=False)
+    roots = (
+        tuple(Path(os.path.expanduser(str(r))).resolve() for r in allowed_roots)
+        if allowed_roots is not None
+        else _default_allowed_roots()
+    )
+    if not any(resolved.is_relative_to(root) for root in roots):
+        raise ValueError(f"Path outside allowed roots: {raw_str}")
+    return resolved
 
 
 def execute_local_tool(name, args):
@@ -167,9 +186,28 @@ req = json.loads(sys.stdin.read())
 name = req["name"]
 args = req.get("arguments") or {}
 
-def resolve_path(raw):
-    p = Path(os.path.expanduser(raw or "~"))
-    return p if p.is_absolute() else (Path.home() / p)
+def _default_allowed_roots():
+    env_roots = os.environ.get("GEMINI_TOOLS_ALLOWED_ROOTS", "").strip()
+    if env_roots:
+        return tuple(Path(os.path.expanduser(r)).resolve() for r in env_roots.split(os.pathsep) if r.strip())
+    return (Path.home().resolve(),)
+
+
+def resolve_path(raw, *, allowed_roots=None):
+    raw_str = str(raw or "~")
+    if "\0" in raw_str:
+        raise ValueError("Path contains null byte")
+    p = Path(os.path.expanduser(raw_str))
+    candidate = p if p.is_absolute() else (Path.home() / p)
+    resolved = candidate.resolve(strict=False)
+    roots = (
+        tuple(Path(os.path.expanduser(str(r))).resolve() for r in allowed_roots)
+        if allowed_roots is not None
+        else _default_allowed_roots()
+    )
+    if not any(resolved.is_relative_to(root) for root in roots):
+        raise ValueError(f"Path outside allowed roots: {raw_str}")
+    return resolved
 
 if name == "run_command":
     cmd = str(args["command"])

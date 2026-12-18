@@ -105,23 +105,48 @@ def _should_probe_silent_running_stall(
 def _mark_silent_running_stall(task_id, silent_seconds, *, detail=None, partial_sample=None):
     """Persist a terminal task_failed record and stop Gemini's stuck composer when sidebar stays silently stuck in running."""
     minutes = max(1, int(round(float(silent_seconds) / 60.0)))
-    msg = detail or (
-        f"Gemini 侧栏虽仍显示运行中，但会话已连续约 {minutes} 分钟无任何流式写入或工具活动"
-        "（常见于原生 subagent 丢唤醒或服务端静默断流）。Bridge 已自动尝试停止该轮次并释放会话锁，可直接重试或发送新消息。"
-    )
+    conv_id = None
+    mode = "task"
+    is_terminal = False
+    try:
+        with server.read_journal() as db:
+            if db is not None:
+                item = server.read_task(db, task_id)
+                if item:
+                    is_terminal = item.get("status") in server.TERMINAL
+                    if not is_terminal:
+                        conv_id = item.get("conversation_id")
+                        mode = item.get("mode") or "task"
+    except (OSError, RuntimeError, sqlite3.Error):
+        pass
+    stopped = False
+    if conv_id and server.daemon_socket_path().exists():
+        try:
+            stop_res = server.invoke("stop", 15, conversationID=conv_id, mode=mode)
+            stopped = isinstance(stop_res, dict) and stop_res.get("status") in {"stopped", "not_running"}
+        except Exception:
+            stopped = False
+    if detail:
+        msg = detail
+    elif stopped:
+        msg = (
+            f"Gemini 侧栏虽仍显示运行中，但会话已连续约 {minutes} 分钟无任何流式写入或工具活动"
+            "（常见于原生 subagent 丢唤醒或服务端静默断流）。Bridge 已确认停止该轮次并释放会话锁，可直接重试或发送新消息。"
+        )
+    else:
+        msg = (
+            f"Gemini 侧栏虽仍显示运行中，但会话已连续约 {minutes} 分钟无任何流式写入或工具活动"
+            "（常见于原生 subagent 丢唤醒或服务端静默断流）。Bridge 尝试自动停止该轮次未获确认，请先在 Gemini 客户端确认状态后再重试或发送新消息。"
+        )
     snippet = str(partial_sample or "").strip()
     if snippet and "停滞前最后可读进展" not in msg:
         if len(snippet) > 600:
             snippet = "…" + snippet[-600:].lstrip()
         msg = f"{msg}\n\n停滞前最后可读进展：\n{snippet}"
-    conv_id = None
-    mode = "task"
     try:
         with server.journal(wait_seconds=6) as db:
             item = server.read_task(db, task_id)
             if item and item.get("status") not in server.TERMINAL:
-                conv_id = item.get("conversation_id")
-                mode = item.get("mode") or "task"
                 item.update(
                     status="task_failed",
                     code="gemini_silent_running_stall",
@@ -131,11 +156,6 @@ def _mark_silent_running_stall(task_id, silent_seconds, *, detail=None, partial_
                 server.save(db, item)
     except (OSError, RuntimeError, sqlite3.Error):
         pass
-    if conv_id and server.daemon_socket_path().exists():
-        try:
-            server.invoke("stop", 15, conversationID=conv_id, mode=mode)
-        except Exception:
-            pass
     return {
         "task_id": task_id,
         "status": "task_failed",

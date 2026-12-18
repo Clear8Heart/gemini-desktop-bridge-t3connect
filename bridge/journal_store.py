@@ -109,6 +109,11 @@ def read_journal(support_dir: Path):
         conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", timeout=5.0, uri=True)
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA query_only=ON")
+    except Exception:
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+        raise
     with contextlib.closing(conn) as db:
         yield db
 

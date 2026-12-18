@@ -540,9 +540,11 @@ class PoolWorker:
         self.router = router
         self.popen = popen
         self.lock = threading.RLock()
+        self._write_lock = threading.Lock()
         self.proc = None
         self.alive = False
         self.initialized = False
+        self._initializing = False
         self._init_done = threading.Event()
         self._init_id: str | None = None
         self._init_error: str | None = None
@@ -550,10 +552,26 @@ class PoolWorker:
         self._pending_internal: dict[str, tuple[threading.Event, list]] = {}
 
     def ensure_started(self, init_request: dict | None) -> None:
+        is_initiator = False
+        wait_for_init = False
+        init_payload: dict | None = None
+        init_stdin = None
         with self.lock:
             if self.proc is not None and self.proc.poll() is None:
-                proc = self.proc
-                need_init = not self.initialized and init_request is not None
+                if self.initialized or init_request is None:
+                    return
+                if self._initializing:
+                    wait_for_init = True
+                else:
+                    is_initiator = True
+                    wait_for_init = True
+                    self._initializing = True
+                    self._init_done.clear()
+                    self._init_error = None
+                    internal_id = "pool-init-" + uuid.uuid4().hex
+                    self._init_id = internal_id
+                    init_payload = {**init_request, "id": internal_id}
+                    init_stdin = self._get_writable_stdin_locked()
             else:
                 cmd = _acp_worker_command(self.node)
                 env = os.environ.copy()
@@ -568,44 +586,94 @@ class PoolWorker:
                 self.proc = proc
                 self.alive = True
                 self.initialized = False
+                self._initializing = init_request is not None
                 self._init_done.clear()
                 self._init_error = None
+                self._init_id = None
                 threading.Thread(target=self._stdout_loop, args=(proc,), daemon=True).start()
                 threading.Thread(target=self._stderr_loop, args=(proc,), daemon=True).start()
-                need_init = init_request is not None
-
-            if need_init:
-                internal_id = "pool-init-" + uuid.uuid4().hex
-                self._init_id = internal_id
-                payload = {**init_request, "id": internal_id}
-                self._write_locked(payload)
-        if need_init:
+                if init_request is not None:
+                    is_initiator = True
+                    wait_for_init = True
+                    internal_id = "pool-init-" + uuid.uuid4().hex
+                    self._init_id = internal_id
+                    init_payload = {**init_request, "id": internal_id}
+                    init_stdin = self._get_writable_stdin_locked()
+        if is_initiator and init_payload is not None:
+            try:
+                self._write_stdin(init_stdin, init_payload)
+            except Exception as err:
+                with self.lock:
+                    self._initializing = False
+                    self._init_id = None
+                    self._init_error = str(err)
+                    self._init_done.set()
+                self.terminate()
+                raise
+        if wait_for_init:
             if not self._init_done.wait(timeout=15.0):
-                self.terminate()
+                if is_initiator:
+                    with self.lock:
+                        self._initializing = False
+                        self._init_id = None
+                        self._init_error = "timeout"
+                        self._init_done.set()
+                    self.terminate()
                 raise PoolError(f"Timed out initializing Gemini Bridge node '{self.node.id}'.")
-            if self._init_error:
-                self.terminate()
-                raise PoolError(f"Node '{self.node.id}' initialize failed: {self._init_error}")
+            with self.lock:
+                init_error = self._init_error
+                initialized = self.initialized
+            if init_error:
+                if is_initiator:
+                    self.terminate()
+                raise PoolError(f"Node '{self.node.id}' initialize failed: {init_error}")
+            if not initialized:
+                raise PoolError(f"Node '{self.node.id}' failed to complete initialize.")
 
-    def _write_locked(self, payload: dict) -> None:
+    def _get_writable_stdin_locked(self):
         if self.proc is None or self.proc.stdin is None or self.proc.poll() is not None:
             raise PoolError(f"Worker for node '{self.node.id}' is not running.")
+        return self.proc.stdin
+
+    def _write_stdin(self, stdin, payload: dict) -> None:
         encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        remote_acp.write_line(self.proc.stdin, encoded)
+        with self._write_lock:
+            remote_acp.write_line(stdin, encoded)
+
+    def _write_locked(self, payload: dict) -> None:
+        stdin = self._get_writable_stdin_locked()
+        encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._write_lock:
+            remote_acp.write_line(stdin, encoded)
 
     def send(self, payload: dict, *, track_client_id: bool = True) -> None:
+        tracked_id = None
         with self.lock:
+            stdin = self._get_writable_stdin_locked()
             if track_client_id and "id" in payload and "method" in payload:
-                self._pending_client_ids.add(payload["id"])
-            self._write_locked(payload)
+                tracked_id = payload["id"]
+                self._pending_client_ids.add(tracked_id)
+        try:
+            self._write_stdin(stdin, payload)
+        except Exception:
+            if tracked_id is not None:
+                with self.lock:
+                    self._pending_client_ids.discard(tracked_id)
+            raise
 
     def call_sync(self, method: str, params: dict, *, timeout: float = 30.0) -> dict:
         internal_id = "pool-call-" + uuid.uuid4().hex
         event = threading.Event()
         box: list = []
         with self.lock:
+            stdin = self._get_writable_stdin_locked()
             self._pending_internal[internal_id] = (event, box)
-            self._write_locked({"jsonrpc": "2.0", "id": internal_id, "method": method, "params": params})
+        try:
+            self._write_stdin(stdin, {"jsonrpc": "2.0", "id": internal_id, "method": method, "params": params})
+        except Exception:
+            with self.lock:
+                self._pending_internal.pop(internal_id, None)
+            raise
         if not event.wait(timeout=timeout):
             with self.lock:
                 self._pending_internal.pop(internal_id, None)
@@ -626,6 +694,7 @@ class PoolWorker:
                 with self.lock:
                     if is_response and msg_id == self._init_id:
                         self._init_id = None
+                        self._initializing = False
                         if "error" in msg:
                             self._init_error = str((msg.get("error") or {}).get("message") or msg["error"])
                         else:
@@ -643,6 +712,7 @@ class PoolWorker:
         finally:
             with self.lock:
                 self.alive = False
+                self._initializing = False
                 if not self._init_done.is_set():
                     self._init_error = f"node '{self.node.id}' exited before initialize completed"
                     self._init_done.set()
@@ -667,8 +737,19 @@ class PoolWorker:
             proc = self.proc
             self.proc = None
             self.alive = False
-        if proc is not None and proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2)
+            self._initializing = False
+        if proc is not None:
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                        proc.wait(timeout=1)
+            for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()

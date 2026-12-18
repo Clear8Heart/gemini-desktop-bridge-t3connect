@@ -504,7 +504,8 @@ class PoolStateStore:
                         "title=COALESCE(NULLIF(excluded.title, ''), sticky_routes.title), "
                         f"{pref_clause}"
                         "updated_at=MAX(sticky_routes.updated_at, excluded.updated_at), "
-                        "last_used_at=excluded.last_used_at",
+                        "last_used_at=excluded.last_used_at "
+                        "WHERE excluded.updated_at >= sticky_routes.updated_at",
                         (key, node_id, binding_id, conversation_id, robin_conversation_id, title or "", pref_val, ts, now),
                     )
                 db.execute(

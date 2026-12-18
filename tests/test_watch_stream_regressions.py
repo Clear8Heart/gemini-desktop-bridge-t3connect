@@ -136,11 +136,12 @@ class WatchStreamRegressionTests(unittest.TestCase):
         self.assertIsNotNone(ev)
         self.assertEqual(ev["version"], 5)
 
-        # Unterminated buffer past MAX_WATCH_BUFFER_BYTES must close stream cleanly.
+        # Unterminated buffer past MAX_WATCH_BUFFER_BYTES must emit buffer_overflow and close stream cleanly.
         stream2, peer2 = self._make_pair_stream()
         with mock.patch.object(server, "MAX_WATCH_BUFFER_BYTES", 1024):
             peer2.sendall(b"a" * 2048)
-            self.assertIsNone(stream2.next_event(timeout=0.2))
+            self.assertEqual(stream2.next_event(timeout=0.2), {"event": "buffer_overflow"})
+            self.assertIsNone(stream2.next_event(timeout=0.05))
             self.assertTrue(stream2.closed)
             self.assertEqual(len(stream2._buf), 0)
 

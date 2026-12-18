@@ -395,7 +395,11 @@ def gc_superagent(
                     branches_deleted.append(branch)
 
         if not dry_run and expired_claims_cnt:
-            conn.execute("DELETE FROM path_claims WHERE expires_at <= ?", (ts,))
+            conn.execute(
+                "DELETE FROM path_claims WHERE expires_at <= ? "
+                "AND task_id NOT IN (SELECT task_id FROM worktree_leases)",
+                (ts,),
+            )
 
         # Identify old terminal runs beyond keep_runs & max_run_age_days
         all_runs = conn.execute(
@@ -561,6 +565,43 @@ def gc_gemini_sessions(
                         active_bindings.update(fresh_active)
 
                         final_bindings = [b for b in candidate_bindings if b not in fresh_active]
+                        # Re-check conversation.item.updated_at inside BEGIN IMMEDIATE
+                        # to avoid deleting sessions that just resumed.
+                        if final_bindings:
+                            c_ph = ",".join("?" for _ in final_bindings)
+                            fresh_conv_rows = conn.execute(
+                                f"SELECT id, item FROM conversation WHERE id IN ({c_ph})",
+                                final_bindings,
+                            ).fetchall()
+                            still_stale: set[str] = set()
+                            for bid, raw_item in fresh_conv_rows:
+                                try:
+                                    item = json.loads(raw_item)
+                                except ValueError:
+                                    active_bindings.add(bid)
+                                    skipped_active += 1
+                                    continue
+                                if not isinstance(item, dict):
+                                    active_bindings.add(bid)
+                                    skipped_active += 1
+                                    continue
+                                raw_updated_at = item.get("updated_at")
+                                if raw_updated_at is None:
+                                    active_bindings.add(bid)
+                                    skipped_active += 1
+                                    continue
+                                try:
+                                    updated_at = float(raw_updated_at)
+                                except (TypeError, ValueError):
+                                    active_bindings.add(bid)
+                                    skipped_active += 1
+                                    continue
+                                if updated_at <= 0 or updated_at > cutoff:
+                                    active_bindings.add(bid)
+                                    skipped_active += 1
+                                    continue
+                                still_stale.add(bid)
+                            final_bindings = [b for b in final_bindings if b in still_stale]
                         final_set = set(final_bindings)
                         final_tasks: list[str] = []
                         if final_set:
@@ -734,7 +775,7 @@ def _cli_main(argv: Sequence[str] | None = None) -> int:
         "gemini_sessions": session_report.to_dict(),
     }
     if not args.skip_superagent:
-        sa_db = support_dir / "superagent.sqlite3"
+        sa_db = support_dir / "superagent.db"
         sa_report = gc_superagent(
             sa_db,
             dry_run=dry_run,

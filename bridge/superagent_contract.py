@@ -220,6 +220,35 @@ DEFAULT_ROLE_ROUTES: dict[str, RouteProfile] = {
 }
 
 
+DEEMAC_WORKER_MODEL = "gemini-5fd0a487730c84de"  # Gemini 4 Neon
+
+
+def is_deemac_node(node: str = "") -> bool:
+    """Return True when explicitly targeting deemac or executing on deemac host."""
+    cand = str(node or "").strip().lower()
+    if cand:
+        return cand == "deemac"
+    import os as _os
+    import socket as _socket
+    for key in ("SUPERAGENT_NODE", "GEMINI_ACP_NODE", "ACP_POOL_NODE"):
+        val = _os.environ.get(key, "").strip().lower()
+        if val:
+            return val == "deemac"
+    try:
+        host = _socket.gethostname().strip().lower()
+    except OSError:
+        host = ""
+    if "deemac" in host or "deedemacbook" in host:
+        return True
+    try:
+        from pathlib import Path as _Path
+        if _Path.home().name.lower() == "dee":
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _provider_family(provider: str) -> str:
     p = str(provider or "").strip().lower()
     if "codex" in p or "openai" in p:
@@ -240,11 +269,13 @@ def resolve_route(
     override_provider: str = "",
     override_model: str = "",
     override_mode: str = "",
+    node: str = "",
 ) -> RouteProfile:
     """Resolve heterogeneous model routing for ``role``.
 
     Supports ``loop.env`` overrides (``REVIEW_MODEL``, ``CODER_MODEL``, etc.) and
     enforces read-only permissions for ``reviewer`` / ``auditor`` / ``planner``.
+    When targeting or running on ``deemac``, Gemini worker roles default to Neon.
     """
     norm_role = str(role or "").strip().lower()
     if norm_role not in DEFAULT_ROLE_ROUTES:
@@ -255,6 +286,13 @@ def resolve_route(
 
     provider = override_provider.strip() or base.provider
     model = override_model.strip() or base.model
+    if (
+        not override_model.strip()
+        and provider == "gemini-desktop-bridge"
+        and norm_role in {"planner", "coder", "qa"}
+        and is_deemac_node(node)
+    ):
+        model = DEEMAC_WORKER_MODEL
     mode = override_mode.strip() or base.mode
     permission_mode = base.permission_mode
 
@@ -268,15 +306,18 @@ def resolve_route(
                 provider = "gemini-desktop-bridge"
             else:
                 provider = "magpie-codex"
-        # Ensure independent Checker uses a different provider family than Maker when possible
-        maker_fam = _provider_family(maker_provider)
-        if maker_fam and _provider_family(provider) == maker_fam and not env_review:
+        # Ensure independent Checker uses a different provider family than Maker (anti-self-review)
+        maker_fam = _provider_family(maker_provider) or _provider_family(maker_model)
+        if maker_fam and _provider_family(provider) == maker_fam:
             if maker_fam == "codex":
                 provider, model = "claude", "claude-opus-4-6"
             else:
                 provider, model = "magpie-codex", "vps/codex/gpt-6.3-astra"
-        if maker_model and model == maker_model and _provider_family(provider) == maker_fam and not env_review:
-            provider, model = "claude", "claude-opus-4-6"
+        if maker_model and model == maker_model and _provider_family(provider) == maker_fam:
+            if maker_fam == "claude":
+                provider, model = "magpie-codex", "vps/codex/gpt-6.3-astra"
+            else:
+                provider, model = "claude", "claude-opus-4-6"
 
     if norm_role == "coder" and not override_model:
         env_coder = str(env.get("CODER_MODEL") or "").strip()
@@ -591,7 +632,30 @@ _SKIP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("js/ts xit/xtest", re.compile(r"\b(?:xit|xtest|xdescribe)\s*\(")),
 )
 
-_TEST_DEF_RE = re.compile(r"^\s*(?:async\s+)?(?:def\s+test_\w+|(?:test|it)\s*\()")
+_TEST_DEF_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:"
+    r"def\s+test_\w+"
+    r"|(?:test|it)\s*\("
+    r"|func\s+[Tt]est\w*\s*\("
+    r"|(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+test_\w*\s*\("
+    r")"
+)
+
+_DIFF_GIT_QUOTED_RE = re.compile(r'^diff --git ("a/(?:\\.|[^"\\])*"|a/\S+)\s+("b/(?:\\.|[^"\\])*"|b/\S+)$')
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Unquote a git diff path (handling surrounding quotes and octal UTF-8 escapes) and strip a/ or b/."""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        try:
+            s = inner.encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8", errors="replace")
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            s = inner
+    if s.startswith("a/") or s.startswith("b/"):
+        s = s[2:]
+    return normalize_rel_path(s)
 
 
 def is_test_file(rel_path: str) -> bool:
@@ -602,7 +666,7 @@ def is_test_file(rel_path: str) -> bool:
     parts = PurePosixPath(norm).parts
     if _TEST_FILE_RE.search(norm):
         return True
-    return any(p in {"tests", "__tests__"} for p in parts[:-1]) and norm.endswith(
+    return any(p.casefold() in {"tests", "__tests__"} for p in parts[:-1]) and norm.endswith(
         (".py", ".js", ".mjs", ".ts", ".tsx", ".go", ".rs", ".swift")
     )
 
@@ -616,10 +680,19 @@ def check_anti_cheat_diff(diff_text: str) -> list[str]:
 
     for line in str(diff_text or "").splitlines():
         if line.startswith("diff --git "):
-            m = re.match(r"diff --git a/(.+?) b/(.+)$", line)
-            if m:
-                old_file = normalize_rel_path(m.group(1))
-                new_file = normalize_rel_path(m.group(2))
+            mq = _DIFF_GIT_QUOTED_RE.match(line)
+            if mq:
+                old_file = _unquote_git_path(mq.group(1))
+                new_file = _unquote_git_path(mq.group(2))
+            else:
+                m = re.match(r"diff --git a/(.+?) b/(.+)$", line)
+                if m:
+                    old_file = _unquote_git_path("a/" + m.group(1))
+                    new_file = _unquote_git_path("b/" + m.group(2))
+                else:
+                    old_file = ""
+                    new_file = ""
+            if old_file or new_file:
                 if is_test_file(old_file) and not is_test_file(new_file):
                     violations.append(
                         f"renamed test file to non-test path: {old_file} -> {new_file}"

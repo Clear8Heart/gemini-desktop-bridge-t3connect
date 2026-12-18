@@ -152,11 +152,12 @@ class SuperAgentSlashTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             discover = self._make_fake_discover(Path(tmp))
 
-            # 1. Without --model or --checker: defaults to Gemini 4 Hydrogen, no checker gate
+            # 1. Without --model or --checker on win-mac/lamac: defaults to Gemini 4 Hydrogen, no checker gate
             out_default = superagent_slash.compose_slash_message(
                 "/superagent 批量扫描仓库文档",
                 discover_fn=discover,
                 caller_thread_id="thread-def",
+                node="win-mac",
             )
             self.assertIn('"providerInstanceId": "gemini-desktop-bridge"', out_default)
             self.assertIn('"model": "gemini-8b0ee5cabd04d5ba"', out_default)
@@ -164,11 +165,45 @@ class SuperAgentSlashTests(unittest.TestCase):
             self.assertNotIn("Independent Checker Gate: ENABLED", out_default)
             self.assertNotIn("gpt-6.3-astra", out_default)
 
+            # 1b. On or targeting deemac: defaults to Gemini 4 Neon
+            out_deemac = superagent_slash.compose_slash_message(
+                "/superagent 批量扫描仓库文档",
+                discover_fn=discover,
+                caller_thread_id="thread-dee",
+                node="deemac",
+            )
+            self.assertIn('"model": "gemini-5fd0a487730c84de"', out_deemac)
+            self.assertIn("Gemini 4 Neon", out_deemac)
+
+            out_ho_deemac = superagent_slash.compose_slash_message(
+                "/superagent +handoff deemac 审查核心模块",
+                discover_fn=discover,
+                caller_thread_id="thread-ho-dee",
+                node="win-mac",
+            )
+            self.assertIn('"model": "gemini-5fd0a487730c84de"', out_ho_deemac)
+            self.assertIn("Gemini 4 Neon", out_ho_deemac)
+
+            out_ho_prefix = superagent_slash.compose_slash_message(
+                "/handoff deemac /superagent 审查核心模块",
+                discover_fn=discover,
+                caller_thread_id="thread-ho-pre",
+                node="win-mac",
+            )
+            self.assertIn('"model": "gemini-5fd0a487730c84de"', out_ho_prefix)
+            self.assertIn("Gemini 4 Neon", out_ho_prefix)
+
+            from superagent_contract import resolve_route
+            self.assertEqual(resolve_route("coder", node="deemac").model, "gemini-5fd0a487730c84de")
+            self.assertEqual(resolve_route("planner", node="deemac").model, "gemini-5fd0a487730c84de")
+            self.assertEqual(resolve_route("coder", node="win-mac").model, "gemini-8b0ee5cabd04d5ba")
+
             # 2. With --checker: enables GPT-6.3 Astra High independent reviewer
             out_chk = superagent_slash.compose_slash_message(
                 "/superagent --checker 修复并发竞态",
                 discover_fn=discover,
                 caller_thread_id="thread-chk",
+                node="win-mac",
             )
             self.assertIn('"model": "gemini-8b0ee5cabd04d5ba"', out_chk)
             self.assertIn("Independent Checker Gate: ENABLED", out_chk)

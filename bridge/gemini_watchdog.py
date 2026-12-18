@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -232,9 +234,35 @@ def restarting_marker_path(support_dir=None):
     return (Path(support_dir) if support_dir else server.SUPPORT) / "watchdog-restarting.json"
 
 
+def _atomic_write_text(target, text):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
 def write_restarting_marker(reason, *, phase="restarting", expected_seconds=25.0, support_dir=None):
     target = restarting_marker_path(support_dir)
-    target.parent.mkdir(parents=True, exist_ok=True)
     now = time.time()
     payload = {
         "started_at": now,
@@ -242,9 +270,7 @@ def write_restarting_marker(reason, *, phase="restarting", expected_seconds=25.0
         "reason": str(reason or "unknown"),
         "phase": str(phase),
     }
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    _atomic_write_text(target, json.dumps(payload, ensure_ascii=False) + "\n")
     return target
 
 
@@ -255,25 +281,46 @@ def clear_restarting_marker(support_dir=None):
         pass
 
 
-def read_and_consume_nudge(support_dir=None, *, now=None, max_age_s=120.0):
-    target = (Path(support_dir) if support_dir else server.SUPPORT) / "watchdog-nudge.json"
+def _nudge_path(support_dir=None):
+    return (Path(support_dir) if support_dir else server.SUPPORT) / "watchdog-nudge.json"
+
+
+def consume_nudge(support_dir=None):
+    try:
+        _nudge_path(support_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def peek_nudge(support_dir=None, *, now=None, max_age_s=120.0):
+    target = _nudge_path(support_dir)
     if not target.is_file():
         return None
     now_ts = time.time() if now is None else float(now)
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        data = None
-    try:
-        target.unlink(missing_ok=True)
-    except OSError:
-        pass
-    if not isinstance(data, dict):
+        consume_nudge(support_dir)
         return None
-    ts = float(data.get("ts") or 0.0)
+    if not isinstance(data, dict):
+        consume_nudge(support_dir)
+        return None
+    try:
+        ts = float(data.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        consume_nudge(support_dir)
+        return None
     if ts > 0 and (now_ts - ts) <= max_age_s:
         return data
+    consume_nudge(support_dir)
     return None
+
+
+def read_and_consume_nudge(support_dir=None, *, now=None, max_age_s=120.0):
+    data = peek_nudge(support_dir, now=now, max_age_s=max_age_s)
+    if data is not None:
+        consume_nudge(support_dir)
+    return data
 
 
 def load_state(path=None):
@@ -317,10 +364,7 @@ def load_state(path=None):
 
 def save_state(state, path=None):
     target = Path(path) if path else state_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    _atomic_write_text(target, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def log_line(message, log_file=None):
@@ -788,10 +832,7 @@ def _load_vacuum_stamps(path=None):
 
 def _save_vacuum_stamps(stamps, path=None):
     target = Path(path) if path else vacuum_state_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(json.dumps(stamps, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, target)
+    _atomic_write_text(target, json.dumps(stamps, indent=2, sort_keys=True) + "\n")
 
 
 def _parse_version_tuple(raw):
@@ -1160,9 +1201,23 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH, *, reason="
     if is_maclator:
         boot = subprocess.run(
             ["/bin/launchctl", "bootstrap", domain, str(native_plist)],
-            check=False, capture_output=True, timeout=15,
+            check=False, capture_output=True, text=True, timeout=15,
         )
         if boot.returncode != 0:
+            err = (getattr(boot, "stderr", "") or "").strip()
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace").strip()
+            log_line(f"BOOTSTRAP_FAILED rc={boot.returncode} stderr={err!r}; retrying once")
+            time.sleep(0.5)
+            boot = subprocess.run(
+                ["/bin/launchctl", "bootstrap", domain, str(native_plist)],
+                check=False, capture_output=True, text=True, timeout=15,
+            )
+        if boot.returncode != 0:
+            err = (getattr(boot, "stderr", "") or "").strip()
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace").strip()
+            log_line(f"BOOTSTRAP_RETRY_FAILED rc={boot.returncode} stderr={err!r}; falling back to kickstart")
             subprocess.run(
                 ["/bin/launchctl", "kickstart", "-k", service],
                 check=False, capture_output=True, timeout=15,
@@ -1240,6 +1295,7 @@ def is_bridge_daemon_binary_stale(daemon_ping, binary_path=None):
         out = subprocess.run(
             ["/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
             check=True, capture_output=True, text=True, timeout=3,
+            env={**os.environ, "LC_ALL": "C"},
         ).stdout.strip()
         if not out:
             return False
@@ -1274,6 +1330,28 @@ def restart_bridge_daemon(daemon_pid=None):
 def run_once(*, dry_run=False, verbose=False):
     if STOP_FILE.exists():
         return {"action": "noop", "reason": "paused_by_stop_file"}
+    lock_fh = None
+    if not dry_run:
+        lock_path = server.SUPPORT / "watchdog.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fh.close()
+            return {"action": "noop", "reason": "already_running"}
+    try:
+        return _run_once_impl(dry_run=dry_run, verbose=verbose)
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()
+
+
+def _run_once_impl(*, dry_run=False, verbose=False):
     proc = doctor.check_gemini_process()
     daemon_ping = server.invoke_daemon("ping", 2) or {}
     daemon_health = (server.invoke_daemon("health", 5) or {}) if proc.get("running") else {}
@@ -1294,7 +1372,7 @@ def run_once(*, dry_run=False, verbose=False):
     new_cycles, new_emfile, new_offset = scan_maclator_log_signals(prev_state.get("attr_graph_log_offset", 0))
     total_cycles = int(prev_state.get("attr_graph_cycles", 0)) + new_cycles
     prev_state["attr_graph_log_offset"] = new_offset
-    nudge = None if dry_run else read_and_consume_nudge(now=now)
+    nudge = None if dry_run else peek_nudge(now=now)
     decision = evaluate_watchdog(
         proc, daemon_ping, active_count, frontmost, idle_s, prev_state, now,
         policy=policy, attr_graph_cycles=total_cycles,
@@ -1371,6 +1449,8 @@ def run_once(*, dry_run=False, verbose=False):
                 time.sleep(0.5)
             log_line(f"DAEMON_RESTARTED reason={decision['reason']}")
         elif decision["action"] == "restart":
+            if nudge is not None and decision.get("reason") == "emergency_nudge":
+                consume_nudge()
             log_line(
                 f"RESTART pid={proc.get('pid')} launcher={proc.get('launcher', 'native')} "
                 f"reason={decision['reason']} {decision.get('detail', '')}"

@@ -348,6 +348,13 @@ final class AutomaticConfirmation {
     private var lastConfirmationSession: String?
     private var lastPinPrune: TimeInterval = 0
     private var pendingSwitch: (window: AXUIElement, id: String, expectedTitle: String, started: TimeInterval, deadline: TimeInterval)?
+    private var priorityLockHeldSince: TimeInterval?
+    private var maxPriorityHoldSeconds: TimeInterval { usesNativeLauncher ? 12.0 : 8.0 }
+
+    private func releasePriorityLock(_ priority: Int32) {
+        priorityLockHeldSince = nil
+        flock(priority, LOCK_UN)
+    }
     private var lastDisplayPinCheck: TimeInterval = 0
     private var lastActiveYieldCheck: TimeInterval = 0
     private var userYieldUntil: TimeInterval = 0
@@ -531,7 +538,7 @@ final class AutomaticConfirmation {
         lastPinsCheck = 0
         cachedHasPins = false
         recordAXHealthy()
-        flock(priority, LOCK_UN)
+        releasePriorityLock(priority)
     }
 
     var hasPendingSwitch: Bool { pendingSwitch != nil }
@@ -1179,8 +1186,10 @@ final class AutomaticConfirmation {
         session: String,
         window: AXUIElement,
         outline: AXUIElement,
-        expectedTitle: String
+        expectedTitle: String,
+        hasSensitiveExclusion: Bool = false
     ) -> Bool {
+        guard !hasSensitiveExclusion else { return false }
         let now = ProcessInfo.processInfo.systemUptime
         if lastSplitDropdownAttempt.count > 64 {
             lastSplitDropdownAttempt = lastSplitDropdownAttempt.filter { now - $0.value < 300 }
@@ -1247,6 +1256,9 @@ final class AutomaticConfirmation {
                     let title = fields[2] as? String ?? ""
                     let desc = fields[3] as? String ?? ""
                     let enabled = fields[4] as? Bool
+                    if rules.hasSensitiveCardExclusion(texts: [title, desc]) {
+                        continue
+                    }
                     if let act = rules.action(title: title, description: desc, identifier: id, enabled: enabled) {
                         let prio = ConfirmationRules.actionPriority(act)
                         if prio >= 3 && (best == nil || prio > best!.priority) {
@@ -1337,16 +1349,19 @@ final class AutomaticConfirmation {
                         continue
                     }
                     let priority = ConfirmationRules.actionPriority(action)
+                    let cardScan = scanCardForPreferredConfirmation(
+                        anchor: item, session: scan.session, skipRoles: skipRoles, now: now
+                    )
+                    if cardScan.hasSensitiveExclusion {
+                        continue
+                    }
                     if priority >= 4 || action == "继续" || action == "重试" {
                         return performConfirmationPress(element: item, action: action, session: scan.session,
                                                         window: window, outline: outline,
                                                         expectedTitle: expectedTitle, checkSheet: checkSheet)
                     }
-                    // For "允许在此对话中使用" (priority 3) or "允许" (priority 2), first check the enclosing card
-                    // for a higher-priority option ("始终允许"=4 > "允许在此对话中使用"=3 > "允许"=2).
-                    let cardScan = scanCardForPreferredConfirmation(
-                        anchor: item, session: scan.session, skipRoles: skipRoles, now: now
-                    )
+                    // For "允许在此对话中使用" (priority 3) or "允许" (priority 2), prefer a higher-priority option
+                    // discovered in the enclosing card ("始终允许"=4 > "允许在此对话中使用"=3 > "允许"=2).
                     if let preferred = cardScan.best, preferred.priority >= 4 {
                         return performConfirmationPress(element: preferred.element, action: preferred.action,
                                                         session: scan.session, window: window, outline: outline,
@@ -1369,6 +1384,9 @@ final class AutomaticConfirmation {
                     let cardScan = scanCardForPreferredConfirmation(
                         anchor: item, session: scan.session, skipRoles: skipRoles, now: now
                     )
+                    if cardScan.hasSensitiveExclusion {
+                        continue
+                    }
                     if let preferred = cardScan.best {
                         if preferred.priority >= 4 {
                             return performConfirmationPress(element: preferred.element, action: preferred.action,
@@ -1381,7 +1399,8 @@ final class AutomaticConfirmation {
                     } else if let dropdown = cardScan.splitDropdown,
                               pressPreferredFromSplitDropdown(dropdown: dropdown, session: scan.session,
                                                               window: window, outline: outline,
-                                                              expectedTitle: expectedTitle) {
+                                                              expectedTitle: expectedTitle,
+                                                              hasSensitiveExclusion: cardScan.hasSensitiveExclusion) {
                         return true
                     } else if now - (lastSkipAllowOnceLog[scan.session] ?? -.infinity) >= 30.0 {
                         lastSkipAllowOnceLog[scan.session] = now
@@ -1397,6 +1416,9 @@ final class AutomaticConfirmation {
                         let cardScan = scanCardForPreferredConfirmation(
                             anchor: item, session: scan.session, skipRoles: skipRoles, now: now
                         )
+                        if cardScan.hasSensitiveExclusion {
+                            continue
+                        }
                         if let preferred = cardScan.best, preferred.priority >= 4 {
                             return performConfirmationPress(element: preferred.element, action: preferred.action,
                                                             session: scan.session, window: window, outline: outline,
@@ -1675,36 +1697,53 @@ final class AutomaticConfirmation {
 
     @discardableResult
     func scanCycle(priority: Int32, suppressIdlePark: Bool = false, parkDirective: WindowParkDirective? = nil) -> SidebarSnapshot {
-        if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
+        let entryUptime = ProcessInfo.processInfo.systemUptime
+        if let pending = pendingSwitch, entryUptime >= pending.deadline {
             pendingSwitch = nil
         }
+        if let heldSince = priorityLockHeldSince, entryUptime - heldSince >= maxPriorityHoldSeconds {
+            log("Allow force_release_priority_lock held_s=\(String(format: "%.2f", entryUptime - heldSince))")
+            pendingSwitch = nil
+            releasePriorityLock(priority)
+        }
+        var holdsPriority = false
         lastDiskInterruptCheck = 0
         pruneExpiredPinsIfNeeded()
         guard !interrupted() else {
-            flock(priority, LOCK_UN)
+            if priorityLockHeldSince != nil { releasePriorityLock(priority) }
             return .transientSkip
         }
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
-            flock(priority, LOCK_UN)
+            if priorityLockHeldSince != nil { releasePriorityLock(priority) }
             return .empty
         }
         let lock = open(support.appendingPathComponent("helper.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW,
                         S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
         guard lock >= 0 else {
-            flock(priority, LOCK_UN)
+            if priorityLockHeldSince != nil { releasePriorityLock(priority) }
             return .transientSkip
         }
         defer { close(lock) }
         guard flock(priority, LOCK_EX | LOCK_NB) == 0 else { return .transientSkip }
-        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
-            flock(priority, LOCK_UN)
-            return .transientSkip
+        holdsPriority = true
+        if priorityLockHeldSince == nil {
+            priorityLockHeldSince = ProcessInfo.processInfo.systemUptime
         }
         defer {
-            if let pending = pendingSwitch, ProcessInfo.processInfo.systemUptime >= pending.deadline {
+            let exitUptime = ProcessInfo.processInfo.systemUptime
+            if let pending = pendingSwitch, exitUptime >= pending.deadline {
                 pendingSwitch = nil
             }
-            if pendingSwitch == nil || interrupted() { flock(priority, LOCK_UN) }
+            if let heldSince = priorityLockHeldSince, exitUptime - heldSince >= maxPriorityHoldSeconds {
+                log("Allow force_release_priority_lock held_s=\(String(format: "%.2f", exitUptime - heldSince))")
+                pendingSwitch = nil
+            }
+            if holdsPriority && (pendingSwitch == nil || interrupted()) {
+                releasePriorityLock(priority)
+            }
+        }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            return .transientSkip
         }
         guard !interrupted() else { return .transientSkip }
         let scanStarted = ProcessInfo.processInfo.systemUptime

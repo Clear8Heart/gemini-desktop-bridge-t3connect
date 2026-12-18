@@ -469,6 +469,7 @@ final class BridgeDaemon {
     var inFlightHighPriority = false
     var inFlightStop = false
     var draining = false
+    private let axObserverGroup = DispatchGroup()
     var inFlightUI = false
     var inFlightQuery: (convID: String, identity: QueryIdentity, job: ClientRequest)?
     var lastActiveConvID: String?
@@ -836,8 +837,10 @@ final class BridgeDaemon {
         Thread.detachNewThread { [weak self] in
             self?.acceptLoop()
         }
-        Thread.detachNewThread { [weak self] in
-            self?.axObserverLoop()
+        axObserverGroup.enter()
+        Thread.detachNewThread {
+            defer { self.axObserverGroup.leave() }
+            self.axObserverLoop()
         }
         Thread.detachNewThread { [weak self] in
             self?.diagnosticLogLoop()
@@ -851,6 +854,9 @@ final class BridgeDaemon {
             condition.wait(until: drainDeadline)
         }
         condition.unlock()
+        // Wait for axObserverLoop to remove notifications and exit before run() returns
+        // so its unretained refcon pointer can never dangle during teardown.
+        _ = axObserverGroup.wait(timeout: .now() + 3.0)
         allow.log("BridgeDaemon stopped")
     }
 

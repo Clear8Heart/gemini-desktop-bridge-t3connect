@@ -45,6 +45,7 @@ class DaemonWatchStream:
         self.conv_id = str(conv_id)
         self.closed = True
         self._eof = False
+        self._overflowed = False
         self._sock = None
         self._buf = bytearray()
         if socket_path_fn is None:
@@ -120,6 +121,7 @@ class DaemonWatchStream:
             got_any = True
             total += len(chunk)
             if len(self._buf) > max_buf:
+                self._overflowed = True
                 self.close()
                 return False
         return got_any
@@ -139,6 +141,7 @@ class DaemonWatchStream:
             if isinstance(ev, dict):
                 events.append(ev)
         if len(self._buf) > self._max_buffer_bytes():
+            self._overflowed = True
             self.close()
         return events
 
@@ -147,16 +150,24 @@ class DaemonWatchStream:
         events = []
         max_buf = self._max_buffer_bytes()
         max_burst = self._max_burst_events()
+        overflowed = False
         while not self.closed and len(events) < max_burst:
             got_more = self._drain_available()
             batch = self._pop_all_events()
             if batch:
                 events.extend(batch)
+            if getattr(self, "_overflowed", False):
+                overflowed = True
+                break
             if not got_more or self._eof or self.closed:
                 break
             if not batch and len(self._buf) >= max_buf:
+                overflowed = True
                 self.close()
                 break
+        if overflowed:
+            self._overflowed = False
+            events.append({"event": "buffer_overflow"})
         return events
 
     def drain(self):
@@ -189,7 +200,7 @@ class DaemonWatchStream:
                 for ev in events:
                     latest_event = ev
                     ev_type = ev.get("event")
-                    if ev_type == "daemon_restarting" or ev.get("status") == "invalid_request":
+                    if ev_type in {"daemon_restarting", "buffer_overflow"} or ev.get("status") == "invalid_request":
                         should_close = True
                         control_event = ev
                     elif ev_type == "timeout":
@@ -345,7 +356,7 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, socket_path
                 if not chunk:
                     break
                 buf.extend(chunk)
-                if b"\n" in chunk:
+                if b"\n" in buf:
                     break
             else:
                 if changes_turn and not cancel_sent:
@@ -358,6 +369,13 @@ def invoke_daemon(action, budget, *, cancelled=None, long_poll_ms=0, socket_path
                     "may_have_submitted": False,
                 }
             if buf:
+                if b"\n" not in buf:
+                    if not changes_turn and attempt == 0:
+                        time.sleep(0.05)
+                        continue
+                    if changes_turn:
+                        return uncertain_outcome()
+                    return None
                 raw_line, newline, rest = buf.partition(b"\n")
                 result = json.loads(raw_line.decode("utf-8"))
                 if not isinstance(result, dict) or not isinstance(result.get("status"), str):

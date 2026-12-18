@@ -4099,6 +4099,8 @@ class Agent(acp_sync.SyncMixin):
                     self.selections.pop(session, None)
                     self.working_directories.pop(session, None)
                     self.t3_mcp_overrides.pop(session, None)
+                    self.pending_steers.pop(session, None)
+                    self._recent_cancelled.pop(session, None)
             self.result(request_id, {})
         else:
             self.error(request_id, f"Unsupported ACP method: {method}", -32601)
@@ -4321,6 +4323,7 @@ def run():
             and agent.is_idle()
             and _hot_reload_syntax_ok(watch_paths)
         ):
+            state_path = None
             try:
                 state_path = _save_hot_state(agent, line, bytes(reader.buf))
                 os.environ[HOT_STATE_ENV] = state_path
@@ -4329,6 +4332,9 @@ def run():
             except OSError as err:
                 print(f"[acp hot-reload] failed: {err}", file=sys.stderr)
                 os.environ.pop(HOT_STATE_ENV, None)
+                if state_path:
+                    with contextlib.suppress(OSError):
+                        Path(state_path).unlink(missing_ok=True)
         _dispatch_json_line(agent, line)
     return 0
 

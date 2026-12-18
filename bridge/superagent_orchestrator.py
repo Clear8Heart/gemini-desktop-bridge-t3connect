@@ -416,10 +416,12 @@ class T3McpDispatcher:
                 work_state = str(env_obj.get("workState") or "").lower()
                 summary = env_obj.get("summary") or env_obj.get("latestTerminalSummary")
                 if work_state == "result_available" or status_val in {"completed", "failed", "cancelled", "canceled"}:
-                    if status_val in {"failed", "cancelled", "canceled"} and not summary:
-                        raise OrchestrationError(
-                            f"Delegated task {delegated_id} ended with status={status_val}"
-                        )
+                    if status_val in {"failed", "cancelled", "canceled"}:
+                        detail = str(summary or env_obj.get("error") or "").strip()
+                        msg = f"Delegated task {delegated_id} ended with status={status_val}"
+                        if detail:
+                            msg = f"{msg}: {detail}"
+                        raise OrchestrationError(msg)
                     return str(summary or text)
                 if not delegated_id or time.monotonic() >= deadline:
                     if delegated_id:
@@ -607,7 +609,20 @@ class SuperAgentOrchestrator:
                         existing = active_leases.get(tid)
                         if existing is not None:
                             lease = existing
-                            self.pool.heartbeat(tid)
+                            if not self.pool.heartbeat(tid):
+                                try:
+                                    self.pool.store.claim(
+                                        lease.repo_path,
+                                        tid,
+                                        lease.file_scope,
+                                    )
+                                    refreshed = replace(lease, expires_at=time.time() + 1800)
+                                    self.pool.store.save_lease(refreshed)
+                                    active_leases[tid] = refreshed
+                                    lease = refreshed
+                                except ScopeConflictError:
+                                    deferred_for_scope.append(tid)
+                                    continue
                         else:
                             try:
                                 lease = self.pool.allocate(
@@ -744,35 +759,43 @@ class SuperAgentOrchestrator:
                     else:
                         merge_candidates.append(active_leases[tid])
 
-                # 5. Run serial MergeQueue for completed write_isolated tasks in this wave
+                # 5. Run serial MergeQueue grouped by lease.repo_path for completed write_isolated tasks
                 if merge_candidates:
-                    all_immutables = tuple(
-                        dict.fromkeys(
-                            [
-                                *immutable_paths,
-                                *(p for l in merge_candidates for p in spec_by_id[l.task_id].immutable_paths),
-                            ]
+                    leases_by_repo: dict[str, list[WorktreeLease]] = {}
+                    for lease in merge_candidates:
+                        leases_by_repo.setdefault(lease.repo_path, []).append(lease)
+
+                    all_merge_items: list[MergeItemResult] = []
+                    for repo_key, repo_leases in leases_by_repo.items():
+                        all_immutables = tuple(
+                            dict.fromkeys(
+                                [
+                                    *immutable_paths,
+                                    *(p for l in repo_leases for p in spec_by_id[l.task_id].immutable_paths),
+                                ]
+                            )
                         )
-                    )
-                    all_deny = tuple(
-                        dict.fromkeys(
-                            [
-                                *deny_edit_paths,
-                                *(p for l in merge_candidates for p in spec_by_id[l.task_id].deny_edit_paths),
-                            ]
+                        all_deny = tuple(
+                            dict.fromkeys(
+                                [
+                                    *deny_edit_paths,
+                                    *(p for l in repo_leases for p in spec_by_id[l.task_id].deny_edit_paths),
+                                ]
+                            )
                         )
-                    )
-                    qres = MergeQueue.enqueue_and_merge(
-                        effective_repo,
-                        target_branch,
-                        merge_candidates,
-                        immutable_paths=all_immutables,
-                        deny_edit_paths=all_deny,
-                        validate_cmd=validate_cmd,
-                        validate_fn=validate_fn,
-                        max_memory_mb=self.max_memory_mb,
-                    )
-                    for item in qres.items:
+                        qres = MergeQueue.enqueue_and_merge(
+                            repo_key,
+                            target_branch,
+                            repo_leases,
+                            immutable_paths=all_immutables,
+                            deny_edit_paths=all_deny,
+                            validate_cmd=validate_cmd,
+                            validate_fn=validate_fn,
+                            max_memory_mb=self.max_memory_mb,
+                        )
+                        all_merge_items.extend(qres.items)
+
+                    for item in all_merge_items:
                         tid = item.task_id
                         node = by_id[tid]
                         spec = spec_by_id[tid]
@@ -824,27 +847,37 @@ class SuperAgentOrchestrator:
 
             if require_checker and all_tasks_ok:
                 effective_maker = (maker_provider or "").strip()
+                effective_maker_model = ""
                 if not effective_maker:
                     for r in records.values():
                         if by_id[r.task_id].spec.role == "coder" and r.provider:
                             effective_maker = r.provider
+                            effective_maker_model = r.model
                             break
                     if not effective_maker:
                         for r in records.values():
                             if r.mode == "write_isolated" and r.provider:
                                 effective_maker = r.provider
+                                effective_maker_model = r.model
                                 break
                     if not effective_maker:
                         for r in records.values():
                             if r.provider:
                                 effective_maker = r.provider
+                                effective_maker_model = r.model
                                 break
                     if not effective_maker:
                         effective_maker = "gemini"
+                else:
+                    for r in records.values():
+                        if r.provider == effective_maker and r.model:
+                            effective_maker_model = r.model
+                            break
                 checker_route = resolve_route(
                     "reviewer",
                     loop_env=self.loop_env,
                     maker_provider=effective_maker,
+                    maker_model=effective_maker_model,
                 )
                 diff_stat = _git_diff_stat(effective_repo, base_head)
                 summary_lines = [

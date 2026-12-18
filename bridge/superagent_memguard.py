@@ -95,10 +95,13 @@ def build_low_memory_env(
     return env
 
 
-def pgid_rss_kb(pgid: int) -> int:
-    """Return aggregate resident set size (KB) across all processes in process group ``pgid``."""
+MAX_CONSECUTIVE_SAMPLE_FAILURES = 5
+
+
+def _pgid_rss_kb_checked(pgid: int) -> tuple[int, bool]:
+    """Return ``(rss_kb, ok)`` for process group ``pgid`` using ``ps``."""
     if pgid <= 0:
-        return 0
+        return 0, True
     try:
         proc = subprocess.run(
             ["ps", "-o", "pgid=,rss=", "-ax"],
@@ -108,9 +111,9 @@ def pgid_rss_kb(pgid: int) -> int:
             check=False,
         )
     except Exception:
-        return 0
+        return 0, False
     if proc.returncode != 0:
-        return 0
+        return 0, False
     total_kb = 0
     for line in proc.stdout.splitlines():
         parts = line.split()
@@ -123,7 +126,13 @@ def pgid_rss_kb(pgid: int) -> int:
             continue
         if row_pgid == pgid and row_rss > 0:
             total_kb += row_rss
-    return total_kb
+    return total_kb, True
+
+
+def pgid_rss_kb(pgid: int) -> int:
+    """Return aggregate resident set size (KB) across all processes in process group ``pgid``."""
+    kb, _ = _pgid_rss_kb_checked(pgid)
+    return kb
 
 
 def _terminate_process_group(pgid: int, *, grace_sec: float = 0.5) -> None:
@@ -237,36 +246,89 @@ def run_with_memory_limit(
     peak_kb = 0
     oom_killed = False
     timed_out = False
+    sample_failed = False
+    consecutive_sample_failures = 0
+    forwarded_signal: int | None = None
     t0 = time.monotonic()
     sleep_step = max(0.05, min(float(poll_interval_sec), 1.0))
 
-    while True:
-        rc = proc.poll()
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    prev_sigint = None
+
+    def _on_signal(signum, _frame) -> None:
+        nonlocal forwarded_signal
+        forwarded_signal = signum
+        _terminate_process_group(pgid)
+
+    if is_main_thread:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+
+    try:
+        while True:
+            rc = proc.poll()
+            if rss_reader is None:
+                cur_kb, sample_ok = _pgid_rss_kb_checked(pgid)
+            else:
+                try:
+                    cur_kb = int(rss_reader(pgid) or 0)
+                    sample_ok = True
+                except Exception:
+                    cur_kb = 0
+                    sample_ok = False
+
+            if sample_ok:
+                consecutive_sample_failures = 0
+            else:
+                consecutive_sample_failures += 1
+
+            if cur_kb > peak_kb:
+                peak_kb = cur_kb
+            if rc is not None:
+                break
+            if consecutive_sample_failures >= MAX_CONSECUTIVE_SAMPLE_FAILURES:
+                sample_failed = True
+                _terminate_process_group(pgid)
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                break
+            if cur_kb > limit_kb:
+                oom_killed = True
+                _terminate_process_group(pgid)
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                break
+            if timeout_sec is not None and (time.monotonic() - t0) >= float(timeout_sec):
+                timed_out = True
+                _terminate_process_group(pgid)
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+                break
+            time.sleep(sleep_step)
+    except BaseException:
+        _terminate_process_group(pgid)
         try:
-            cur_kb = int(reader_fn(pgid) or 0)
+            proc.wait(timeout=3.0)
         except Exception:
-            cur_kb = 0
-        if cur_kb > peak_kb:
-            peak_kb = cur_kb
-        if rc is not None:
-            break
-        if cur_kb > limit_kb:
-            oom_killed = True
-            _terminate_process_group(pgid)
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                pass
-            break
-        if timeout_sec is not None and (time.monotonic() - t0) >= float(timeout_sec):
-            timed_out = True
-            _terminate_process_group(pgid)
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                pass
-            break
-        time.sleep(sleep_step)
+            pass
+        raise
+    finally:
+        # Clean up any surviving grandchild processes in the same process group.
+        _terminate_process_group(pgid)
+        if is_main_thread:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigint is not None:
+                signal.signal(signal.SIGINT, prev_sigint)
 
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
@@ -279,7 +341,14 @@ def run_with_memory_limit(
         stderr += "\n[SUPERAGENT_MEMGUARD] stderr truncated at 2 MB cap."
 
     peak_mb = round(peak_kb / 1024.0, 1)
-    if oom_killed:
+    if sample_failed:
+        note = (
+            f"[SUPERAGENT_MEMGUARD] Warning: {consecutive_sample_failures} consecutive RSS sampling "
+            f"failures (ps unavailable); terminating process group (fail-closed)."
+        )
+        stderr = f"{stderr.rstrip()}\n{note}".strip()
+        returncode = OOM_EXIT_CODE
+    elif oom_killed:
         note = (
             f"[SUPERAGENT_OOM_GUARD] Process group exceeded hard RSS limit {limit_mb} MB "
             f"(peak {peak_mb:.1f} MB); terminated."
@@ -290,6 +359,8 @@ def run_with_memory_limit(
         note = f"[SUPERAGENT_MEMGUARD] Process group timed out after {timeout_sec}s; terminated."
         stderr = f"{stderr.rstrip()}\n{note}".strip()
         returncode = TIMEOUT_EXIT_CODE
+    elif forwarded_signal is not None:
+        returncode = 128 + int(forwarded_signal)
     else:
         returncode = int(proc.returncode if proc.returncode is not None else 0)
 

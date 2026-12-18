@@ -359,6 +359,7 @@ def normalize_task_anchor(item):
 @contextlib.contextmanager
 def submission_priority(cancelled=None, *, wait_seconds=360):
     SUPPORT.mkdir(parents=True, exist_ok=True)
+    stop_requested_path = SUPPORT / "stop-requested.lock"
     with ((SUPPORT / "stop-priority.lock").open("a") as stop_gate,
           (SUPPORT / "send-priority.lock").open("a") as pending,
           (SUPPORT / "send-window.lock").open("a") as admission):
@@ -366,6 +367,14 @@ def submission_priority(cancelled=None, *, wait_seconds=360):
         while True:
             if cancelled is not None and cancelled.is_set():
                 raise BridgeBusy("The queued Gemini submission was cancelled.")
+            if lock_is_held(stop_requested_path):
+                if time.monotonic() >= deadline:
+                    raise BridgeBusy("The queued Gemini submission could not acquire the window.")
+                if cancelled is None:
+                    time.sleep(0.08)
+                else:
+                    cancelled.wait(0.08)
+                continue
             try:
                 fcntl.flock(stop_gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 fcntl.flock(pending, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -392,18 +401,23 @@ def submission_priority(cancelled=None, *, wait_seconds=360):
 @contextlib.contextmanager
 def stop_priority(*, wait_seconds=20):
     SUPPORT.mkdir(parents=True, exist_ok=True)
-    with ((SUPPORT / "stop-priority.lock").open("a") as stop_gate,
+    with ((SUPPORT / "stop-requested.lock").open("a") as stop_requested,
+          (SUPPORT / "stop-priority.lock").open("a") as stop_gate,
           (SUPPORT / "send-window.lock").open("a") as admission):
         deadline = time.monotonic() + wait_seconds
-        while True:
-            try:
-                fcntl.flock(stop_gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError as error:
-                if time.monotonic() >= deadline:
-                    raise BridgeBusy("The Gemini stop request could not acquire priority.") from error
-                time.sleep(0.04)
         try:
+            fcntl.flock(stop_requested, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        try:
+            while True:
+                try:
+                    fcntl.flock(stop_gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as error:
+                    if time.monotonic() >= deadline:
+                        raise BridgeBusy("The Gemini stop request could not acquire priority.") from error
+                    time.sleep(0.04)
             while True:
                 try:
                     fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -418,6 +432,28 @@ def stop_priority(*, wait_seconds=20):
                 fcntl.flock(stop_gate, fcntl.LOCK_UN)
             except OSError:
                 pass
+            try:
+                fcntl.flock(stop_requested, fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def _pid_alive(pid):
+    try:
+        num = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if num <= 0:
+        return False
+    try:
+        os.kill(num, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def lock_is_held(path):
@@ -997,15 +1033,55 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
     shared_folder = requested_folder if requested_folder != "current" else None
     bound_id = binding_id or (parent.get("binding_id") if parent else None)
     if bound_id:
-        row = db.execute(
-            "SELECT id FROM task WHERE json_extract(item, '$.binding_id')=? AND "
+        now = time.time()
+        stale_bound_sec = max(
+            30.0,
+            float(os.environ.get("GEMINI_BRIDGE_BOUND_STALE_SECONDS", "600") or 600),
+        )
+        rows = db.execute(
+            "SELECT id, item FROM task WHERE json_extract(item, '$.binding_id')=? AND "
             "json_extract(item, '$.status') NOT IN ('completed', 'task_failed', 'not_submitted', 'released', 'timed_out') "
-            "ORDER BY rowid DESC LIMIT 1",
+            "ORDER BY rowid DESC",
             (bound_id,),
-        ).fetchone()
-        if row:
-            return {"status": "busy", "code": BOUND_TASK_PENDING, "active_task_id": row[0],
-                    "detail": f"Gemini is still tracking {row[0]}. Query that task first."}, None
+        ).fetchall()
+        live_row = None
+        reclaimed = []
+        for row_id, raw_item in rows:
+            try:
+                rec = json.loads(raw_item)
+            except (TypeError, ValueError):
+                if live_row is None:
+                    live_row = row_id
+                break
+            raw_expires = rec.get("expires_at")
+            try:
+                expires_at = float(raw_expires) if raw_expires is not None else None
+            except (TypeError, ValueError):
+                expires_at = None
+            raw_live = rec.get("last_liveness_at") or rec.get("submitted_at") or 0.0
+            try:
+                last_live = float(raw_live)
+            except (TypeError, ValueError):
+                last_live = 0.0
+            owner_pid = rec.get("acp_owner_pid")
+            owner_alive = owner_pid is not None and _pid_alive(owner_pid)
+            expired = expires_at is not None and expires_at <= now
+            liveness_stale = last_live > 0 and (now - last_live) >= stale_bound_sec
+            if (expired and not owner_alive) or liveness_stale:
+                rec["status"] = "timed_out"
+                rec["code"] = "stale_bound_task_released"
+                rec["detail"] = "Previous bound task exceeded liveness/expiry threshold and was automatically reclaimed."
+                rec.pop("phase", None)
+                reclaimed.append((row_id, json.dumps(rec, ensure_ascii=False)))
+            elif live_row is None:
+                live_row = row_id
+        if reclaimed:
+            with db:
+                for row_id, serialized in reclaimed:
+                    db.execute("UPDATE task SET active=0, item=? WHERE id=?", (serialized, row_id))
+        if live_row:
+            return {"status": "busy", "code": BOUND_TASK_PENDING, "active_task_id": live_row,
+                    "detail": f"Gemini is still tracking {live_row}. Query that task first."}, None
     else:
         stale_unbound_sec = max(
             30.0,

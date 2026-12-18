@@ -22,19 +22,32 @@ extension BridgeDaemon {
         return usesNativeLauncher ? 18.0 : 8.0
     }
 
+    private func shouldGateStreamingWatchEntryLocked(
+        _ entry: WatchEntry,
+        isLocal: Bool,
+        accelerated: Bool,
+        uptimeNow: TimeInterval
+    ) -> Bool {
+        // Zero-AX incomplete-turn gating: if a non-active conversation is actively streaming
+        // bytes into ChatInfo2.store WAL and completion hasn't fired, avoid switching the window.
+        guard !isLocal && !accelerated,
+              let growthAt = chatStoreLastBytesGrowthAt[entry.convID],
+              uptimeNow - growthAt < 2.0 else {
+            return false
+        }
+        let sbStatus = latestSidebar.entries[entry.convID]?.status
+        return sbStatus == nil || sbStatus == .running || sbStatus == .unlabelled
+    }
+
     func hasOtherDueWatchJobLocked(now: TimeInterval, excluding selectedConvID: String?, lookahead: TimeInterval = 3.0) -> Bool {
         let uptimeNow = ProcessInfo.processInfo.systemUptime
         for entry in watchedSessions.values {
             guard entry.expiresAt > now, entry.sampleRequest != nil else { continue }
             if let sel = selectedConvID, entry.convID == sel { continue }
+            let isLocal = (entry.convID == lastActiveConvID)
             let isDirty = chatStoreDirtyConvs.contains(entry.convID)
-            if !isDirty,
-               let growthAt = chatStoreLastBytesGrowthAt[entry.convID],
-               uptimeNow - growthAt < 2.0 {
-                let sbStatus = latestSidebar.entries[entry.convID]?.status
-                if sbStatus == nil || sbStatus == .running || sbStatus == .unlabelled {
-                    continue
-                }
+            if shouldGateStreamingWatchEntryLocked(entry, isLocal: isLocal, accelerated: false, uptimeNow: uptimeNow) {
+                continue
             }
             let baseInterval = watchPollInterval(priority: entry.priority)
             let interval = isDirty ? min(baseInterval, 0.5) : baseInterval
@@ -54,15 +67,8 @@ extension BridgeDaemon {
             guard entry.sampleRequest != nil else { continue }
             let isLocal = (entry.convID == lastActiveConvID)
             let isDirty = chatStoreDirtyConvs.contains(entry.convID) ? 1 : 0
-            // Zero-AX incomplete-turn gating: if a non-active conversation is actively streaming
-            // bytes into ChatInfo2.store WAL and completion hasn't fired, avoid switching the window.
-            if !isLocal && !accelerated,
-               let growthAt = chatStoreLastBytesGrowthAt[entry.convID],
-               uptimeNow - growthAt < 2.0 {
-                let sbStatus = latestSidebar.entries[entry.convID]?.status
-                if sbStatus == nil || sbStatus == .running || sbStatus == .unlabelled {
-                    continue
-                }
+            if shouldGateStreamingWatchEntryLocked(entry, isLocal: isLocal, accelerated: accelerated, uptimeNow: uptimeNow) {
+                continue
             }
             let baseInterval = watchPollInterval(priority: entry.priority)
             let interval: TimeInterval

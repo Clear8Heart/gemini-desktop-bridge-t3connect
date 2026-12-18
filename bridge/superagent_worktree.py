@@ -328,6 +328,20 @@ class PathClaimStore:
             ).fetchone()
             return str(row["task_id"]) if row else None
 
+    def mark_stale(self, task_id: str, *, now: float | None = None) -> None:
+        """Mark a lease stale so GC retries cleanup while keeping path_claims locked."""
+        ts = time.time() if now is None else float(now)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE worktree_leases SET status = 'stale', expires_at = MIN(expires_at, ?) WHERE task_id = ?",
+                (ts, task_id),
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
     def release(self, task_id: str) -> None:
         conn = self._connect()
         try:
@@ -396,7 +410,19 @@ class WorktreePool:
                     raise WorktreeError(
                         f"Refusing to remove active worktree {wt_path} (held by {holder})"
                     )
-                shutil.rmtree(wt_path)
+                rm_proc = _run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)], check=False)
+                _run_git(repo_root, ["worktree", "prune"], check=False)
+                if wt_path.exists():
+                    if rm_proc.returncode != 0:
+                        shutil.rmtree(wt_path)
+                    _run_git(repo_root, ["worktree", "prune"], check=False)
+            else:
+                _run_git(repo_root, ["worktree", "prune"], check=False)
+            br_check = _run_git(repo_root, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False)
+            if br_check.returncode == 0:
+                raise WorktreeError(
+                    f"Branch {branch!r} already exists for task {task_id!r}; clean up stale branch before allocating"
+                )
             _run_git(repo_root, ["worktree", "add", "-b", branch, str(wt_path), base_commit])
         except Exception:
             self.store.release(task_id)
@@ -472,21 +498,40 @@ class WorktreePool:
 
     def release(self, task_id: str, *, delete_branch: bool = False) -> None:
         lease = self.store.get_lease(task_id)
-        try:
-            if lease:
-                repo = Path(lease.repo_path)
-                wt = Path(lease.worktree_path)
-                if wt.exists():
-                    _run_git(repo, ["worktree", "remove", "--force", str(wt)], check=False)
-                _run_git(repo, ["worktree", "prune"], check=False)
-                if delete_branch and lease.branch:
-                    _run_git(repo, ["branch", "-D", lease.branch], check=False)
-        finally:
+        if not lease:
             self.store.release(task_id)
+            return
+
+        wt_ok = True
+        br_ok = True
+        repo = Path(lease.repo_path)
+        wt = Path(lease.worktree_path)
+        if repo.exists():
+            if wt.exists():
+                rm_proc = _run_git(repo, ["worktree", "remove", "--force", str(wt)], check=False)
+                if rm_proc.returncode != 0:
+                    wt_ok = False
+            _run_git(repo, ["worktree", "prune"], check=False)
+            if delete_branch and lease.branch:
+                br_proc = _run_git(repo, ["branch", "-D", lease.branch], check=False)
+                msg = (br_proc.stderr or br_proc.stdout).strip()
+                if br_proc.returncode != 0 and "not found" not in msg.lower():
+                    br_ok = False
+
+        if wt_ok and br_ok:
+            self.store.release(task_id)
+        else:
+            self.store.mark_stale(task_id)
 
 
 _CONFLICT_FILE_RE = re.compile(r"^CONFLICT \([^)]+\):\s+Merge conflict in (.+)$")
 _CONFLICT_MODIFY_DELETE_RE = re.compile(r"^CONFLICT \([^)]+\):\s+(.+?)\s+deleted in ")
+_CONFLICT_RENAME_RENAME_QUOTED_RE = re.compile(r'^CONFLICT \(rename/rename\):\s+Rename\s+"([^"]+)"')
+_CONFLICT_RENAME_RENAME_RE = re.compile(r"^CONFLICT \(rename/rename\):\s+(.+?)\s+renamed to ")
+_CONFLICT_FILE_DIR_RE = re.compile(
+    r"^CONFLICT \((?:file/directory|directory/file)\):\s+"
+    r"(?:There is a directory with name |Directory in the way of )(.+?)(?:\s+in\s+|\s*$)"
+)
 
 
 def probe_merge_tree(
@@ -515,9 +560,15 @@ def probe_merge_tree(
 
     conflicts: list[str] = []
     for ln in lines[1:]:
-        m = _CONFLICT_FILE_RE.match(ln) or _CONFLICT_MODIFY_DELETE_RE.match(ln)
+        m = (
+            _CONFLICT_FILE_RE.match(ln)
+            or _CONFLICT_MODIFY_DELETE_RE.match(ln)
+            or _CONFLICT_RENAME_RENAME_QUOTED_RE.match(ln)
+            or _CONFLICT_RENAME_RENAME_RE.match(ln)
+            or _CONFLICT_FILE_DIR_RE.match(ln)
+        )
         if m:
-            f = normalize_rel_path(m.group(1))
+            f = normalize_rel_path(m.group(1).strip().strip('"'))
             if f and f not in conflicts:
                 conflicts.append(f)
     return MergeProbeResult(
@@ -672,6 +723,14 @@ class MergeQueue:
                 items=tuple(results),
             )
         finally:
+            if original_branch and original_branch != "HEAD":
+                try:
+                    cur_branch = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False).stdout.strip()
+                    still_dirty = _run_git(repo_root, ["status", "--porcelain"], check=False).stdout.strip()
+                    if cur_branch != original_branch and not still_dirty:
+                        _run_git(repo_root, ["checkout", original_branch], check=False)
+                except Exception:
+                    pass
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             finally:

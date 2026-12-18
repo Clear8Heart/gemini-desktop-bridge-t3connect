@@ -34,6 +34,7 @@ import sqlite3
 from typing import Any, Callable, Mapping
 
 import acp_goal
+from superagent_contract import DEEMAC_WORKER_MODEL, is_deemac_node
 from superagent_gc import (
     DEFAULT_SUPPORT_DIR,
     export_gemini_session_trace,
@@ -55,6 +56,7 @@ from superagent_worktree import PathClaimStore
 DEFAULT_WORKER_PROVIDER = "gemini-desktop-bridge"
 DEFAULT_WORKER_MODEL = "gemini-8b0ee5cabd04d5ba"  # Gemini 4 Hydrogen
 DEFAULT_WORKER_LABEL = "Gemini 4 Hydrogen"
+DEEMAC_WORKER_LABEL = "Gemini 4 Neon"
 
 DEFAULT_CHECKER_PROVIDER = "magpie-codex"
 DEFAULT_CHECKER_MODEL = "vps/codex/gpt-6.3-astra"  # GPT-6.3 Astra
@@ -62,10 +64,15 @@ DEFAULT_CHECKER_REASONING_EFFORT = "high"
 DEFAULT_CHECKER_LABEL = "GPT-6.3 Astra (high)"
 
 
-def _default_worker_target() -> tuple[str, str]:
+def _default_worker_target(*, node: str = "") -> tuple[str, str, str]:
     provider = os.environ.get("SUPERAGENT_DEFAULT_PROVIDER", "").strip() or DEFAULT_WORKER_PROVIDER
-    model = os.environ.get("SUPERAGENT_DEFAULT_MODEL", "").strip() or DEFAULT_WORKER_MODEL
-    return provider, model
+    env_model = os.environ.get("SUPERAGENT_DEFAULT_MODEL", "").strip()
+    if env_model:
+        label = DEEMAC_WORKER_LABEL if env_model == DEEMAC_WORKER_MODEL else DEFAULT_WORKER_LABEL
+        return provider, env_model, label
+    if is_deemac_node(node):
+        return provider, DEEMAC_WORKER_MODEL, DEEMAC_WORKER_LABEL
+    return provider, DEFAULT_WORKER_MODEL, DEFAULT_WORKER_LABEL
 
 
 def _default_checker_target() -> tuple[str, str, str]:
@@ -80,7 +87,7 @@ def _default_checker_target() -> tuple[str, str, str]:
 
 SUPERAGENT_COMMAND = {
     "name": "superagent",
-    "description": "多 Agent 并发编排（默认 Hydrogen，可选 --checker 启用 Astra High 复核；支持 +goal / +handoff / +<skill> / -> 流水线）",
+    "description": "多 Agent 并发编排（默认 Hydrogen，deemac 默认 Neon，可选 --checker 启用 Astra High 复核；支持 +goal / +handoff / +<skill> / -> 流水线）",
     "input": {
         "hint": "[+goal --verify \"...\"] [+skill | /skill -> /skill] [--mode ...] [--model M] [--checker] <目标> | gc [--apply] [--hours 24] | trace <id> | status <run_id> | list | claims"
     },
@@ -132,12 +139,12 @@ def handle_superagent_control(
     db = Path(db_path)
     sup = Path(support_dir)
     if cmd == "help":
-        w_prov, w_model = _default_worker_target()
+        w_prov, w_model, w_label = _default_worker_target()
         c_prov, c_model, c_effort = _default_checker_target()
         return (
             "### `/superagent` 用法与复合语法\n\n"
             "- **并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--max-memory-mb 1024] [--model M] [--checker] <任务目标>`\n"
-            f"- **默认模型策略**：Worker 默认 `{DEFAULT_WORKER_LABEL}`（`{w_prov}` / `{w_model}`，可用 `--model M` 覆盖）；加 `--checker` 时可选启用独立复核审查，默认 `{DEFAULT_CHECKER_LABEL}`（`{c_prov}` / `{c_model}` · `reasoningEffort={c_effort}`）\n"
+            f"- **默认模型策略**：当前节点 Worker 默认 `{w_label}`（`{w_prov}` / `{w_model}`；`deemac` 默认 `{DEEMAC_WORKER_LABEL}` / `{DEEMAC_WORKER_MODEL}`，其他节点默认 `{DEFAULT_WORKER_LABEL}` / `{DEFAULT_WORKER_MODEL}`，均可用 `--model M` 覆盖）；加 `--checker` 时可选启用独立复核审查，默认 `{DEFAULT_CHECKER_LABEL}`（`{c_prov}` / `{c_model}` · `reasoningEffort={c_effort}`）\n"
             "- **复合 Skill**：`/superagent +find-bugs +apple-design <目标>`（也支持 `/find-bugs +apple-design <目标>` 多 Skill 串联）\n"
             "- **复合 `/goal`（跨轮硬验收）**：`/superagent +goal --verify \"<cmd>\" +find-bugs <目标>` 或 `/goal --verify \"<cmd>\" /superagent <目标>`\n"
             "- **复合 `/handoff`（干净会话转交）**：`/superagent +handoff [deemac|win-mac|lamac] +find-bugs <目标>` 或 `/handoff [node] /superagent <目标>`\n"
@@ -298,6 +305,27 @@ def _extract_leading_skill_chain(
     return found, remaining
 
 
+_VERIFY_ESCAPED_RE = re.compile(
+    r"""^\s*--verify(?:=|\s+)(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)'|(\S+))\s*([\s\S]*)$"""
+)
+
+
+def _extract_verify_flag(text: str) -> tuple[str, str]:
+    """Extract optional leading `--verify` flag, supporting escaped quotes inside quoted values."""
+    if not isinstance(text, str):
+        return ("", "")
+    m = _VERIFY_ESCAPED_RE.match(text)
+    if not m:
+        return acp_goal.extract_verify_flag(text)
+    if m.group(1) is not None:
+        cmd = m.group(1).replace(r'\"', '"').replace(r"\\", "\\")
+    elif m.group(2) is not None:
+        cmd = m.group(2).replace(r"\'", "'").replace(r"\\", "\\")
+    else:
+        cmd = m.group(3) or ""
+    return (cmd.strip(), (m.group(4) or "").strip())
+
+
 def _format_verify_flag(cmd: str | None) -> str:
     """Format a `--verify` flag so it survives re-parsing by `acp_goal._VERIFY_FLAG_RE`."""
     c = (cmd or "").strip()
@@ -307,7 +335,8 @@ def _format_verify_flag(cmd: str | None) -> str:
         return f'--verify "{c}" '
     if "'" not in c:
         return f"--verify '{c}' "
-    return f"--verify {shlex.quote(c)} "
+    escaped = c.replace("\\", "\\\\").replace('"', '\\"')
+    return f'--verify "{escaped}" '
 
 
 def _parse_superagent_directive(
@@ -338,7 +367,7 @@ def _parse_superagent_directive(
         return True
 
     # First extract `--verify "..."` if present anywhere before objective so shlex preserves quotes
-    vcmd, cleaned = acp_goal.extract_verify_flag(body.strip())
+    vcmd, cleaned = _extract_verify_flag(body.strip())
     if vcmd:
         verify_cmd = vcmd
         compose_goal = True
@@ -347,7 +376,7 @@ def _parse_superagent_directive(
     rem = cleaned.lstrip()
     while rem:
         if rem.startswith("--verify"):
-            vc, next_rem = acp_goal.extract_verify_flag(rem)
+            vc, next_rem = _extract_verify_flag(rem)
             if vc:
                 verify_cmd = vc
                 compose_goal = True
@@ -409,9 +438,14 @@ def _parse_superagent_directive(
             and _is_pipeline_stage(raw_parts[0])
             and _is_pipeline_stage(raw_parts[1])
         ):
+            stage_count = 0
+            while stage_count < len(raw_parts) and _is_pipeline_stage(raw_parts[stage_count]):
+                stage_count += 1
+            stage_parts = raw_parts[:stage_count]
+            trailing_parts = raw_parts[stage_count:]
             objective_tail = ""
-            for idx, part in enumerate(raw_parts):
-                is_last = idx == len(raw_parts) - 1
+            for idx, part in enumerate(stage_parts):
+                is_last_stage = idx == len(stage_parts) - 1
                 part_skills, rest = _extract_leading_skill_chain(part, skill_map)
                 stage_checker = False
                 if rest.startswith("--checker"):
@@ -420,15 +454,21 @@ def _parse_superagent_directive(
                     rest = rest[len("--checker"):].strip()
                 for sname, _ in part_skills:
                     _add_skill(sname)
-                if is_last:
-                    objective_tail = rest
-                    if part_skills or stage_checker:
-                        stages.append({
-                            "index": len(stages) + 1,
-                            "skills": [s[0] for s in part_skills],
-                            "checker": stage_checker,
-                            "note": "" if is_last else rest,
-                        })
+                if is_last_stage:
+                    if trailing_parts:
+                        objective_tail = (
+                            " -> ".join([rest, *trailing_parts])
+                            if rest
+                            else " -> ".join(trailing_parts)
+                        )
+                    else:
+                        objective_tail = rest
+                    stages.append({
+                        "index": len(stages) + 1,
+                        "skills": [s[0] for s in part_skills],
+                        "checker": stage_checker,
+                        "note": "",
+                    })
                 else:
                     stages.append({
                         "index": len(stages) + 1,
@@ -479,6 +519,7 @@ def _render_superagent_envelope(
     parsed: Mapping[str, Any],
     *,
     caller_thread_id: str = "",
+    node: str = "",
 ) -> str:
     """Build the composed SuperAgent orchestration prompt block."""
     mode = parsed["mode"]
@@ -502,7 +543,8 @@ def _render_superagent_envelope(
             f'`NODE_OPTIONS="--max-old-space-size={heap_mb}" GOMEMLIMIT="{heap_mb}MiB" python3 "{MEMGUARD_INSTALL_PATH}" --limit-mb {max_memory_mb} -- <cmd>`.'
         ),
     ]
-    default_w_prov, default_w_model = _default_worker_target()
+    eff_node = str(parsed.get("handoff_node") or node or "").strip()
+    default_w_prov, default_w_model, default_w_label = _default_worker_target(node=eff_node)
     chk_prov, chk_model, chk_effort = _default_checker_target()
     if model:
         lines.append(
@@ -515,7 +557,7 @@ def _render_superagent_envelope(
         )
         lines.append(
             f"- Default Worker Target: `target={default_w_target_json}` "
-            f"({DEFAULT_WORKER_LABEL}; pass in `target` for child workers unless overridden by `--model`)."
+            f"({default_w_label}; pass in `target` for child workers unless overridden by `--model`)."
         )
     if checker:
         chk_target_json = json.dumps(
@@ -573,6 +615,7 @@ def compose_slash_message(
     *,
     discover_fn: Callable[[], tuple[list[dict[str, Any]], dict[str, Path]]],
     caller_thread_id: str = "",
+    node: str = "",
 ) -> str:
     """Compose `/superagent`, `/goal`, `/handoff`, and `/<skill>` / `+<skill>` into a unified ACP prompt.
 
@@ -596,7 +639,7 @@ def compose_slash_message(
     if m_sa:
         body = (m_sa.group(1) or "").strip()
         parsed = _parse_superagent_directive(body, skill_map)
-        rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id)
+        rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id, node=node)
         if parsed["compose_handoff"]:
             prefix = f"/handoff {parsed['handoff_node']} " if parsed["handoff_node"] else "/handoff "
             if parsed["compose_goal"]:
@@ -612,15 +655,19 @@ def compose_slash_message(
     goal_parsed = acp_goal.parse_goal_command(stripped)
     if goal_parsed and goal_parsed[0] == "set":
         gpayload = goal_parsed[1]
-        vcmd, obj = acp_goal.extract_verify_flag(gpayload)
+        vcmd, obj = _extract_verify_flag(gpayload)
         vflag = _format_verify_flag(vcmd)
         if re.match(r"^/superagent(?:\s+|$)", obj, re.IGNORECASE):
             inner_body = re.sub(r"^/superagent\s*", "", obj, count=1, flags=re.IGNORECASE)
             parsed = _parse_superagent_directive(inner_body, skill_map)
             if vcmd and not parsed["verify_cmd"]:
                 parsed["verify_cmd"] = vcmd
-            rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id)
-            return f"/goal {vflag}{rendered}"
+            eff_vflag = _format_verify_flag(vcmd or parsed["verify_cmd"])
+            rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id, node=node)
+            if parsed["compose_handoff"]:
+                ho_prefix = f"/handoff {parsed['handoff_node']} " if parsed["handoff_node"] else "/handoff "
+                return f"{ho_prefix}/goal {eff_vflag}{rendered}"
+            return f"/goal {eff_vflag}{rendered}"
         skills, rest = _extract_leading_skill_chain(obj, skill_map)
         if skills:
             expanded = _render_multi_skill_header(skills, rest)
@@ -631,16 +678,23 @@ def compose_slash_message(
     m_ho = re.match(r"^/handoff(?:\s+(.*))?$", stripped, re.IGNORECASE | re.DOTALL)
     if m_ho:
         rest = (m_ho.group(1) or "").strip()
-        node = ""
+        handoff_node = ""
         nm = re.match(r"^(deemac|lamac|win-mac)(?:\s+(.*))?$", rest, re.IGNORECASE | re.DOTALL)
         if nm:
-            node = nm.group(1).lower()
+            handoff_node = nm.group(1).lower()
             rest = (nm.group(2) or "").strip()
-        prefix = f"/handoff {node} " if node else "/handoff "
+        prefix = f"/handoff {handoff_node} " if handoff_node else "/handoff "
         if re.match(r"^/superagent(?:\s+|$)", rest, re.IGNORECASE):
             inner_body = re.sub(r"^/superagent\s*", "", rest, count=1, flags=re.IGNORECASE)
             parsed = _parse_superagent_directive(inner_body, skill_map)
-            rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id)
+            rendered = _render_superagent_envelope(
+                parsed,
+                caller_thread_id=caller_thread_id,
+                node=handoff_node or node,
+            )
+            if parsed["compose_goal"]:
+                vflag = _format_verify_flag(parsed["verify_cmd"])
+                return f"{prefix}/goal {vflag}{rendered}"
             return f"{prefix}{rendered}"
         skills, tail = _extract_leading_skill_chain(rest, skill_map)
         if skills:

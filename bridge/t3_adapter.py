@@ -711,6 +711,7 @@ class T3LocalAdapter(HostClientAdapter):
         database = self._userdata_fn() / "statev2.sqlite"
         thread = self._resolve_thread_fn(session)
         status = "missing"
+        is_running = False
         if database.is_file():
             try:
                 with contextlib.closing(
@@ -721,7 +722,20 @@ class T3LocalAdapter(HostClientAdapter):
                         (thread,),
                     ).fetchone()
                     if row is not None:
-                        status = "deleted" if row[1] else ("active" if row[0] else "idle")
+                        if row[1]:
+                            status = "deleted"
+                        else:
+                            run_row = db.execute(
+                                "SELECT status FROM orchestration_v2_projection_runs "
+                                "WHERE thread_id=? AND status IN ('starting', 'running', 'waiting') "
+                                "ORDER BY ordinal DESC LIMIT 1",
+                                (thread,),
+                            ).fetchone()
+                            if run_row is not None and isinstance(run_row[0], str):
+                                status = run_row[0]
+                                is_running = True
+                            else:
+                                status = "idle"
             except sqlite3.Error:
                 status = "unreadable"
         auto_sync = bool(self._watch_pid_fn(session)) if self._watch_pid_fn else False
@@ -729,7 +743,7 @@ class T3LocalAdapter(HostClientAdapter):
             "binding_id": session,
             "thread_id": thread,
             "t3_status": status,
-            "running": status == "active",
+            "running": is_running,
             "auto_sync": auto_sync,
         }
 

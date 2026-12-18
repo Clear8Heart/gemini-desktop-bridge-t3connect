@@ -481,6 +481,7 @@ class RemoteTunnel:
         self.popen = popen
         self.transport = transport or sys.modules[__name__]
         self.lock = threading.RLock()
+        self._write_lock = threading.Lock()
         self.state_changed = threading.Condition(self.lock)
         self.child = None
         self.stdin_eof = False
@@ -688,9 +689,12 @@ class RemoteTunnel:
                 try:
                     request = json.loads(raw_line)
                 except (UnicodeDecodeError, ValueError):
-                    with self.lock, contextlib.suppress(OSError, ValueError):
-                        if not self.disconnected and not self.replay:
-                            write_line(self.child.stdin, raw_line)
+                    with self.lock:
+                        child = self.child if (not self.disconnected and not self.replay) else None
+                        child_stdin = child.stdin if child is not None else None
+                    if child_stdin is not None:
+                        with self._write_lock, contextlib.suppress(OSError, ValueError):
+                            write_line(child_stdin, raw_line)
                     continue
                 try:
                     with self.lock:
@@ -713,11 +717,25 @@ class RemoteTunnel:
                                 continue
                         request = self._prepare_request(request)
                         encoded = (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8")
-                        try:
-                            write_line(self.child.stdin, encoded)
-                        except (OSError, ValueError):
-                            self.disconnected = True
-                            self.child.terminate()
+                        child = self.child
+                        child_stdin = child.stdin if child is not None else None
+                    if child_stdin is None:
+                        with self.lock:
+                            if self.child is child:
+                                self.disconnected = True
+                        if isinstance(request, dict) and "id" in request and "method" in request:
+                            send_json_error(request["id"], "The Gemini tunnel is reconnecting. Retry shortly.")
+                        continue
+                    try:
+                        with self._write_lock:
+                            write_line(child_stdin, encoded)
+                    except (OSError, ValueError):
+                        with self.lock:
+                            if self.child is child:
+                                self.disconnected = True
+                        if child is not None:
+                            with contextlib.suppress(OSError):
+                                child.terminate()
                 except (OSError, RemoteACPError, RuntimeError, ValueError) as error:
                     if isinstance(request, dict) and "id" in request:
                         send_json_error(request["id"], str(error))
@@ -734,10 +752,14 @@ class RemoteTunnel:
     def _stdout_loop(self, child):
         destination = getattr(sys.stdout, "buffer", sys.stdout)
         for line in child.stdout:
+            with self.lock:
+                if child is not self.child:
+                    return
             try:
                 forward = self._track_response(line)
             except (OSError, ValueError):
-                child.terminate()
+                with contextlib.suppress(OSError):
+                    child.terminate()
                 return
             if forward:
                 with STDOUT_LOCK:
@@ -818,11 +840,21 @@ class RemoteTunnel:
                 if not self.stdin_eof:
                     self._fail_prompt("SSH disconnected. Use /sync to check the original Gemini turn.")
                 self.state_changed.notify_all()
-            if active is not None and active.poll() is None:
-                with contextlib.suppress(OSError):
-                    active.terminate()
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    active.wait(timeout=2)
+            if active is not None:
+                if active.poll() is None:
+                    with contextlib.suppress(OSError):
+                        active.terminate()
+                    try:
+                        active.wait(timeout=2)
+                    except (subprocess.TimeoutExpired, OSError):
+                        with contextlib.suppress(OSError):
+                            active.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                            active.wait(timeout=1)
+                for stream in (getattr(active, "stdin", None), getattr(active, "stdout", None), getattr(active, "stderr", None)):
+                    if stream is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            stream.close()
 
 
 def forward_stdin(child):

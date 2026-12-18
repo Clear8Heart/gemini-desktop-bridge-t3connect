@@ -737,11 +737,15 @@ extension BridgeDaemon {
                         }
                         if !changed.isEmpty {
                             for convID in changed {
-                                chatStoreDirtyConvs.insert(convID)
+                                if watchedSessions[convID] != nil {
+                                    chatStoreDirtyConvs.insert(convID)
+                                }
                                 recentQueryResults.removeValue(forKey: convID)
                             }
                             if chatStoreDirtyConvs.count > 64 {
-                                chatStoreDirtyConvs = Set(changed)
+                                let watchedDirty = chatStoreDirtyConvs.filter { watchedSessions[$0] != nil }
+                                let changedWatched = changed.filter { watchedSessions[$0] != nil }
+                                chatStoreDirtyConvs = watchedDirty.union(changedWatched)
                             }
                             liveProgressSeq &+= 1
                             condition.broadcast()

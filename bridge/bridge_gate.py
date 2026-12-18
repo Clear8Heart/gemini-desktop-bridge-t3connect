@@ -136,10 +136,17 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
         and latest_st.st_size >= cached.get("offset", 0)
     )
 
+    log_gap = False
     if same_file:
         parsed = dict(cached["state"])
         prev_offset = cached["offset"]
         if latest_st.st_size > prev_offset:
+            if (latest_st.st_size - prev_offset) > DIAG_TAIL_BYTES:
+                log_gap = True
+                parsed["last_reg_start"] = 0.0
+                parsed["last_reg_tools"] = None
+                parsed["last_reg_ok"] = 0.0
+                parsed["last_err"] = 0.0
             try:
                 with latest.open("rb") as fh:
                     read_start = max(prev_offset, latest_st.st_size - DIAG_TAIL_BYTES)
@@ -156,6 +163,13 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
                     "path": str(latest),
                     "inode": latest_st.st_ino,
                     "offset": new_offset,
+                    "state": dict(parsed),
+                }
+            elif log_gap:
+                _LOG_CURSOR_CACHE[cache_key] = {
+                    "path": str(latest),
+                    "inode": latest_st.st_ino,
+                    "offset": latest_st.st_size,
                     "state": dict(parsed),
                 }
     else:
@@ -211,6 +225,7 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
         "last_reg_ok": parsed["last_reg_ok"],
         "last_err": parsed["last_err"],
         "last_relaunch_at": last_relaunch_at,
+        **({"log_gap": True} if log_gap else {}),
     }
 
 

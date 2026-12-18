@@ -657,98 +657,121 @@ class SyncMixin:
                 resolved_t3_thread = None
 
         def _evaluate_once(cur_live_messages, cur_is_gap):
-            with acp_mod.server.journal(wait_seconds=4) as db:
-                stored = acp_mod.server.binding(db, session)
-                previous = stored.get("sync_cursor", [])
-                messages = stored["messages"]
+            with acp_mod.server.read_journal() as rdb:
+                if rdb is None:
+                    return ("legacy", ([], False), 0, 0)
+                raw_stored = acp_mod.server.binding(rdb, session)
+                stored = dict(raw_stored)
+                if isinstance(raw_stored.get("synced_uuids"), dict):
+                    stored["synced_uuids"] = dict(raw_stored["synced_uuids"])
+                previous = list(stored.get("sync_cursor", []))
+                messages = list(stored["messages"])
+                had_recovered_tail = bool(stored.pop("sync_tail_recovered", False))
                 delta = acp_mod.unsynced_messages(
-                    db,
+                    rdb,
                     session,
                     previous,
                     messages,
-                    recovered_tail=stored.pop("sync_tail_recovered", False),
+                    recovered_tail=had_recovered_tail,
                 )
-                used_gap_tail = False
-                if not delta and cur_is_gap and cur_live_messages:
-                    delta = SyncMixin._unmatched_visible_tail(
+            used_gap_tail = False
+            if not delta and cur_is_gap and cur_live_messages:
+                delta = SyncMixin._unmatched_visible_tail(
+                    messages, cur_live_messages, stored.get("sync_gap_delivered")
+                )
+                used_gap_tail = bool(delta)
+
+            # Read ChatStore and reconcile against T3 statev2.sqlite outside the tasks.sqlite3 write lock.
+            cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
+            if cs and cs.get("turns"):
+                turns = cs["turns"]
+                dirty = False
+                if "synced_uuids" not in stored:
+                    stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
+                    dirty = True
+                pruned = []
+                if t3_adapter_mod is not None and t3_userdata_val is not None and resolved_t3_thread:
+                    pruned = t3_adapter_mod.reconcile_synced_uuids_with_t3(
+                        session,
+                        stored,
+                        userdata=t3_userdata_val,
+                        thread_id=resolved_t3_thread,
+                    )
+                    if pruned:
+                        dirty = True
+                missing_turns = chatstore.compute_unsynced_turns(stored, turns)
+                if not missing_turns:
+                    with acp_mod.server.journal(wait_seconds=4) as db:
+                        cur_stored = acp_mod.server.binding(db, session)
+                        if had_recovered_tail:
+                            cur_stored.pop("sync_tail_recovered", None)
+                        if dirty and "synced_uuids" in stored:
+                            cur_stored["synced_uuids"] = stored["synced_uuids"]
+                        cur_stored["sync_cursor"] = messages
+                        acp_mod.server.save_conversation(db, cur_stored)
+                    return ("done", empty_message, 0, 0)
+                if dirty:
+                    with acp_mod.server.journal(wait_seconds=4) as db:
+                        cur_stored = acp_mod.server.binding(db, session)
+                        if had_recovered_tail:
+                            cur_stored.pop("sync_tail_recovered", None)
+                        cur_stored["synced_uuids"] = stored["synced_uuids"]
+                        acp_mod.server.save_conversation(db, cur_stored)
+                candidates = delta if delta else (
+                    SyncMixin._unmatched_visible_tail(
                         messages, cur_live_messages, stored.get("sync_gap_delivered")
                     )
-                    used_gap_tail = bool(delta)
-
-                cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
-                if cs and cs.get("turns"):
-                    turns = cs["turns"]
-                    dirty = False
-                    if "synced_uuids" not in stored:
-                        stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
-                        dirty = True
-                    pruned = []
-                    if t3_adapter_mod is not None and t3_userdata_val is not None and resolved_t3_thread:
-                        pruned = t3_adapter_mod.reconcile_synced_uuids_with_t3(
-                            session,
-                            stored,
-                            userdata=t3_userdata_val,
-                            thread_id=resolved_t3_thread,
+                    if cur_live_messages
+                    else []
+                )
+                if not candidates and pruned and messages:
+                    candidates = list(messages)
+                matched_turns, matched_msgs = chatstore.match_tail_messages_for_turns(
+                    missing_turns,
+                    candidates,
+                    is_internal_fn=acp_mod._is_internal_tool_message,
+                )
+                if not matched_msgs:
+                    synced_map = stored.get("synced_uuids") or {}
+                    max_synced_idx = max(
+                        (
+                            int(v.get("index", -1))
+                            for v in synced_map.values()
+                            if isinstance(v, dict)
+                        ),
+                        default=-1,
+                    )
+                    tail_confirmed_unchanged = (
+                        not cur_is_gap
+                        and bool(cur_live_messages)
+                        and bool(messages)
+                        and acp_mod.server.message_identity(cur_live_messages[-1])
+                        == acp_mod.server.message_identity(messages[-1])
+                    )
+                    all_stale_metadata_or_holes = all(
+                        (
+                            (tail_confirmed_unchanged and t.get("uuid") in synced_map)
+                            or (max_synced_idx >= 0 and int(t.get("index", 0)) < max_synced_idx)
                         )
-                        if pruned:
-                            dirty = True
-                    missing_turns = chatstore.compute_unsynced_turns(stored, turns)
-                    if not missing_turns:
-                        stored["sync_cursor"] = messages
-                        acp_mod.server.save_conversation(db, stored)
+                        for t in missing_turns
+                    )
+                    if all_stale_metadata_or_holes:
+                        chatstore.record_synced_turns(stored, missing_turns)
+                        with acp_mod.server.journal(wait_seconds=4) as db:
+                            cur_stored = acp_mod.server.binding(db, session)
+                            if had_recovered_tail:
+                                cur_stored.pop("sync_tail_recovered", None)
+                            cur_stored["synced_uuids"] = stored["synced_uuids"]
+                            cur_stored["sync_cursor"] = messages
+                            acp_mod.server.save_conversation(db, cur_stored)
                         return ("done", empty_message, 0, 0)
-                    if dirty:
-                        acp_mod.server.save_conversation(db, stored)
-                    candidates = delta if delta else (
-                        SyncMixin._unmatched_visible_tail(
-                            messages, cur_live_messages, stored.get("sync_gap_delivered")
-                        )
-                        if cur_live_messages
-                        else []
-                    )
-                    if not candidates and pruned and messages:
-                        candidates = list(messages)
-                    matched_turns, matched_msgs = chatstore.match_tail_messages_for_turns(
-                        missing_turns,
-                        candidates,
-                        is_internal_fn=acp_mod._is_internal_tool_message,
-                    )
-                    if not matched_msgs:
-                        synced_map = stored.get("synced_uuids") or {}
-                        max_synced_idx = max(
-                            (
-                                int(v.get("index", -1))
-                                for v in synced_map.values()
-                                if isinstance(v, dict)
-                            ),
-                            default=-1,
-                        )
-                        tail_confirmed_unchanged = (
-                            not cur_is_gap
-                            and bool(cur_live_messages)
-                            and bool(messages)
-                            and acp_mod.server.message_identity(cur_live_messages[-1])
-                            == acp_mod.server.message_identity(messages[-1])
-                        )
-                        all_stale_metadata_or_holes = all(
-                            (
-                                (tail_confirmed_unchanged and t.get("uuid") in synced_map)
-                                or (max_synced_idx >= 0 and int(t.get("index", 0)) < max_synced_idx)
-                            )
-                            for t in missing_turns
-                        )
-                        if all_stale_metadata_or_holes:
-                            chatstore.record_synced_turns(stored, missing_turns)
-                            stored["sync_cursor"] = messages
-                            acp_mod.server.save_conversation(db, stored)
-                            return ("done", empty_message, 0, 0)
-                    return (
-                        "chatstore",
-                        (missing_turns, matched_turns, matched_msgs, used_gap_tail),
-                        len(missing_turns),
-                        len(matched_turns),
-                    )
-                return ("legacy", (delta, used_gap_tail), len(delta), len(delta))
+                return (
+                    "chatstore",
+                    (missing_turns, matched_turns, matched_msgs, used_gap_tail),
+                    len(missing_turns),
+                    len(matched_turns),
+                )
+            return ("legacy", (delta, used_gap_tail), len(delta), len(delta))
 
         mode, payload, missing_count, matched_count = _evaluate_once(live_messages, is_history_gap)
         if mode == "done":
@@ -1620,6 +1643,10 @@ class SyncMixin:
         unavailable_streak = 0
         last_real_activity_at = time.monotonic()
         last_chat_sig = None
+        last_thought_seq = 0
+        last_thought_text = ""
+        snap_tool_running = False
+        snap_waiting_for_user = False
         saw_activity_since_attach = False
         silent_stall_probed = False
         while time.monotonic() < deadline:
@@ -1656,12 +1683,32 @@ class SyncMixin:
                     if snap_progress_ver > progress_version:
                         progress_version = snap_progress_ver
                     snap_progress = snap.get("progress")
-                    if live_progress is not None and isinstance(snap_progress, dict):
-                        live_progress.consume(snap_progress)
-                        if snap_progress.get("thought_text"):
+                    if isinstance(snap_progress, dict):
+                        if live_progress is not None:
+                            live_progress.consume(snap_progress)
+                        thought_text = str(snap_progress.get("thought_text") or "").strip()
+                        try:
+                            thought_seq = int(snap_progress.get("thought_seq") or 0)
+                        except (TypeError, ValueError):
+                            thought_seq = 0
+                        if thought_text and (thought_seq > last_thought_seq or thought_text != last_thought_text):
+                            last_thought_seq = max(last_thought_seq, thought_seq)
+                            last_thought_text = thought_text
                             last_real_activity_at = time.monotonic()
                             saw_activity_since_attach = True
                             silent_stall_probed = False
+                        if "tool_running" in snap_progress:
+                            snap_tool_running = bool(snap_progress.get("tool_running"))
+                        elif snap_progress.get("tool") and snap_progress.get("tool_phase") in {"start", "started", "running", "in_progress"}:
+                            snap_tool_running = True
+                        elif snap_progress.get("tool_phase") in {"end", "ended", "done", "completed", "error", "failed"}:
+                            snap_tool_running = False
+                        if "waiting_for_user" in snap_progress:
+                            snap_waiting_for_user = bool(snap_progress.get("waiting_for_user"))
+                        elif str(snap_progress.get("stage") or "").lower() in {"waiting_for_user", "approval", "elicitation"}:
+                            snap_waiting_for_user = True
+                        elif str(snap_progress.get("stage") or "").lower() in {"thinking", "responding", "tool", "running"}:
+                            snap_waiting_for_user = False
                     chat_sig = _acp()._extract_chat_activity_sig(snap)
                     if chat_sig is not None:
                         if last_chat_sig is not None and chat_sig != last_chat_sig:
@@ -1717,7 +1764,11 @@ class SyncMixin:
                 sidebar_confirms_running
                 and snap_silent_seconds is not None
                 and _acp()._should_probe_silent_running_stall(
-                    time.monotonic(), last_real_activity_at, snap_silent_seconds
+                    time.monotonic(),
+                    last_real_activity_at,
+                    snap_silent_seconds,
+                    tool_running=snap_tool_running,
+                    waiting_for_user=snap_waiting_for_user,
                 )
             ):
                 if silent_stall_probed:
@@ -2715,6 +2766,23 @@ class SyncMixin:
                     stored = _acp().server.binding(db, session) if db.execute("SELECT 1 FROM conversation WHERE id=?", (session,)).fetchone() else None
                     if stored is not None:
                         stored["sync_cursor"] = stored["messages"]
+                        cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
+                        if cs and cs.get("turns"):
+                            turns = cs["turns"]
+                            if "synced_uuids" not in stored:
+                                stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
+                            else:
+                                missing_turns = chatstore.compute_unsynced_turns(stored, turns)
+                                if missing_turns:
+                                    tail_turns = missing_turns[-1:]
+                                    if (
+                                        len(missing_turns) >= 2
+                                        and missing_turns[-1].get("role") == "assistant"
+                                        and missing_turns[-2].get("role") == "user"
+                                        and int(missing_turns[-1].get("index", 0)) - int(missing_turns[-2].get("index", 0)) == 1
+                                    ):
+                                        tail_turns = missing_turns[-2:]
+                                    chatstore.record_synced_turns(stored, tail_turns)
                         _acp().server.save_conversation(db, stored)
                 return delivered
             if item["status"] == "not_submitted":
