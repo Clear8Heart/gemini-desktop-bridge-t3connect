@@ -15,6 +15,12 @@ from pathlib import PurePosixPath
 import re
 from typing import Any, Mapping, Sequence
 
+from superagent_memguard import (
+    DEFAULT_SUBAGENT_MEMORY_MB,
+    normalize_memory_limit_mb,
+    render_low_memory_prompt_section,
+)
+
 
 VALID_MODES = frozenset({"read_only", "write_isolated"})
 VALID_ROLES = frozenset({"planner", "coder", "reviewer", "auditor", "qa"})
@@ -321,6 +327,7 @@ class TaskSpec:
     acceptance_criteria: tuple[str, ...] = ()
     validate_cmds: tuple[str, ...] = ()
     timeout_sec: int = 600
+    max_memory_mb: int = DEFAULT_SUBAGENT_MEMORY_MB
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
@@ -338,6 +345,10 @@ class TaskSpec:
             raise ContractError(f"Invalid role {self.role!r}; expected one of {sorted(VALID_ROLES)}")
         if self.timeout_sec <= 0:
             raise ContractError("TaskSpec.timeout_sec must be > 0")
+        try:
+            normalize_memory_limit_mb(self.max_memory_mb)
+        except ValueError as exc:
+            raise ContractError(str(exc)) from exc
         if self.mode == "write_isolated":
             if not self.file_scope:
                 raise ContractError("write_isolated TaskSpec requires non-empty file_scope")
@@ -374,11 +385,13 @@ class TaskSpec:
             "acceptance_criteria": list(self.acceptance_criteria),
             "validate_cmds": list(self.validate_cmds),
             "timeout_sec": self.timeout_sec,
+            "max_memory_mb": self.max_memory_mb,
             "metadata": dict(self.metadata),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TaskSpec":
+        raw_mem = data.get("max_memory_mb")
         spec = cls(
             task_id=str(data.get("task_id") or "").strip(),
             title=str(data.get("title") or "").strip(),
@@ -404,6 +417,7 @@ class TaskSpec:
             acceptance_criteria=tuple(str(c).strip() for c in (data.get("acceptance_criteria") or ()) if str(c).strip()),
             validate_cmds=tuple(str(c).strip() for c in (data.get("validate_cmds") or ()) if str(c).strip()),
             timeout_sec=int(data.get("timeout_sec") or 600),
+            max_memory_mb=DEFAULT_SUBAGENT_MEMORY_MB if raw_mem in (None, "") else int(raw_mem),
             metadata=dict(data.get("metadata") or {}),
         )
         spec.validate()
@@ -415,7 +429,7 @@ class TaskSpec:
         lines = [
             f"# Task [{self.task_id}]: {self.title}",
             "",
-            f"- Mode: `{self.mode}` | Role: `{self.role}` | Parent Thread: `{self.caller_thread_id}`",
+            f"- Mode: `{self.mode}` | Role: `{self.role}` | Parent Thread: `{self.caller_thread_id}` | Memory Limit: `<= {self.max_memory_mb} MB` (hard cap)",
         ]
         if self.worktree_path:
             lines.append(f"- Isolated Worktree: `{self.worktree_path}` (branch `{self.branch}`)")
@@ -440,6 +454,7 @@ class TaskSpec:
             for cmd in self.validate_cmds:
                 lines.append(f"- `{cmd}`")
 
+        lines.extend(["", render_low_memory_prompt_section(self.max_memory_mb)])
         lines.extend(
             [
                 "",

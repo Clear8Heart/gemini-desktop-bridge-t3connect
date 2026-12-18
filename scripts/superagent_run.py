@@ -24,6 +24,7 @@ if str(BRIDGE_DIR) not in sys.path:
     sys.path.insert(0, str(BRIDGE_DIR))
 
 from superagent_contract import ContractError, TaskSpec  # noqa: E402
+from superagent_memguard import DEFAULT_SUBAGENT_MEMORY_MB, normalize_memory_limit_mb  # noqa: E402
 from superagent_gc import (  # noqa: E402
     DEFAULT_SUPPORT_DIR,
     export_gemini_session_trace,
@@ -62,6 +63,7 @@ def load_plan_file(plan_path: str | Path) -> tuple[dict[str, Any], list[TaskNode
     default_repo = str(raw.get("repo_path") or "").strip()
     default_immutables = list(raw.get("immutable_paths") or [])
     default_deny = list(raw.get("deny_edit_paths") or [])
+    default_max_memory_mb = normalize_memory_limit_mb(raw.get("max_memory_mb"), default=DEFAULT_SUBAGENT_MEMORY_MB)
 
     raw_tasks = raw.get("tasks")
     if not isinstance(raw_tasks, list) or not raw_tasks:
@@ -76,6 +78,8 @@ def load_plan_file(plan_path: str | Path) -> tuple[dict[str, Any], list[TaskNode
             spec_dict["caller_thread_id"] = default_caller
         if not spec_dict.get("repo_path") and default_repo:
             spec_dict["repo_path"] = default_repo
+        if spec_dict.get("max_memory_mb") in (None, ""):
+            spec_dict["max_memory_mb"] = default_max_memory_mb
         if default_immutables:
             spec_dict["immutable_paths"] = list(
                 dict.fromkeys([*default_immutables, *(spec_dict.get("immutable_paths") or [])])
@@ -96,6 +100,7 @@ def load_plan_file(plan_path: str | Path) -> tuple[dict[str, Any], list[TaskNode
         "repo_path": default_repo or next((n.spec.repo_path for n in nodes if n.spec.repo_path), ""),
         "target_branch": str(raw.get("target_branch") or "main").strip(),
         "max_concurrency": int(raw.get("max_concurrency") or 4),
+        "max_memory_mb": default_max_memory_mb,
         "immutable_paths": tuple(default_immutables),
         "deny_edit_paths": tuple(default_deny),
         "validate_cmd": raw.get("validate_cmd"),
@@ -217,6 +222,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dispatcher,
                 db_path=db_path,
                 max_concurrency=meta["max_concurrency"],
+                max_memory_mb=meta["max_memory_mb"],
                 loop_env=meta["loop_env"],
                 worktree_root=args.worktree_root or None,
             )

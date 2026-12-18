@@ -28,6 +28,10 @@ from superagent_contract import (
     path_matches_pattern,
     patterns_overlap,
 )
+from superagent_memguard import (
+    DEFAULT_SUBAGENT_MEMORY_MB,
+    run_with_memory_limit,
+)
 
 
 class ScopeConflictError(RuntimeError):
@@ -538,6 +542,7 @@ class MergeQueue:
         validate_cmd: str | Sequence[str] | None = None,
         validate_fn: Callable[[Path], tuple[bool, str]] | None = None,
         timeout_sec: int = 120,
+        max_memory_mb: int = DEFAULT_SUBAGENT_MEMORY_MB,
     ) -> MergeQueueResult:
         repo_root = Path(_run_git(repo_path, ["rev-parse", "--show-toplevel"]).stdout.strip()).resolve()
         git_dir = Path(_run_git(repo_root, ["rev-parse", "--git-dir"]).stdout.strip())
@@ -623,14 +628,12 @@ class MergeQueue:
                         gate_ok, gate_reason = validate_fn(repo_root)
                     elif validate_cmd:
                         shell = isinstance(validate_cmd, str)
-                        vproc = subprocess.run(
+                        vproc = run_with_memory_limit(
                             validate_cmd,
-                            cwd=str(repo_root),
+                            max_memory_mb=max_memory_mb,
+                            cwd=repo_root,
                             shell=shell,
-                            text=True,
-                            capture_output=True,
-                            timeout=timeout_sec,
-                            check=False,
+                            timeout_sec=timeout_sec,
                         )
                         if vproc.returncode != 0:
                             gate_ok = False

@@ -29,6 +29,11 @@ from superagent_contract import (
     parse_result_envelope,
     resolve_route,
 )
+from superagent_memguard import (
+    DEFAULT_SUBAGENT_MEMORY_MB,
+    ensure_low_memory_prompt,
+    normalize_memory_limit_mb,
+)
 from superagent_worktree import (
     MergeItemResult,
     MergeQueue,
@@ -362,8 +367,9 @@ class T3McpDispatcher:
         }
         total_budget = max(10, int(spec.timeout_sec or self.timeout_sec or 600))
         use_async = total_budget > 45
+        guarded_prompt = ensure_low_memory_prompt(prompt, max_memory_mb=spec.max_memory_mb)
         tool_args: dict[str, Any] = {
-            "task": prompt,
+            "task": guarded_prompt,
             "title": f"[{spec.task_id}] {spec.title}",
             "role": role_map.get(spec.role, "general"),
             "isolation": "worktree" if spec.mode == "write_isolated" and not spec.worktree_path else "shared",
@@ -494,12 +500,14 @@ class SuperAgentOrchestrator:
         *,
         db_path: str | Path,
         max_concurrency: int = 4,
+        max_memory_mb: int = DEFAULT_SUBAGENT_MEMORY_MB,
         loop_env: Mapping[str, str] | None = None,
         worktree_root: str | Path | None = None,
     ) -> None:
         self.dispatcher = dispatcher
         self.db_path = Path(db_path)
         self.max_concurrency = max(1, int(max_concurrency))
+        self.max_memory_mb = normalize_memory_limit_mb(max_memory_mb)
         self.loop_env = dict(loop_env or {})
         self.worktree_root = Path(worktree_root) if worktree_root else None
         self.pool = WorktreePool(self.db_path)
@@ -762,6 +770,7 @@ class SuperAgentOrchestrator:
                         deny_edit_paths=all_deny,
                         validate_cmd=validate_cmd,
                         validate_fn=validate_fn,
+                        max_memory_mb=self.max_memory_mb,
                     )
                     for item in qres.items:
                         tid = item.task_id
@@ -859,6 +868,7 @@ class SuperAgentOrchestrator:
                     model=checker_route.model,
                     reasoning_effort=checker_route.reasoning_effort,
                     permission_mode=checker_route.permission_mode,
+                    max_memory_mb=self.max_memory_mb,
                 )
                 t0 = time.monotonic()
                 try:

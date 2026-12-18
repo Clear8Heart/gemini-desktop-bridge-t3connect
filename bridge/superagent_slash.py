@@ -42,6 +42,12 @@ from superagent_gc import (
     gc_gemini_sessions,
     gc_superagent,
 )
+from superagent_memguard import (
+    DEFAULT_SUBAGENT_MEMORY_MB,
+    MEMGUARD_INSTALL_PATH,
+    compute_heap_cap_mb,
+    normalize_memory_limit_mb,
+)
 from superagent_orchestrator import OrchestrationLedger
 from superagent_worktree import PathClaimStore
 
@@ -130,7 +136,7 @@ def handle_superagent_control(
         c_prov, c_model, c_effort = _default_checker_target()
         return (
             "### `/superagent` 用法与复合语法\n\n"
-            "- **并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--model M] [--checker] <任务目标>`\n"
+            "- **并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--max-memory-mb 1024] [--model M] [--checker] <任务目标>`\n"
             f"- **默认模型策略**：Worker 默认 `{DEFAULT_WORKER_LABEL}`（`{w_prov}` / `{w_model}`，可用 `--model M` 覆盖）；加 `--checker` 时可选启用独立复核审查，默认 `{DEFAULT_CHECKER_LABEL}`（`{c_prov}` / `{c_model}` · `reasoningEffort={c_effort}`）\n"
             "- **复合 Skill**：`/superagent +find-bugs +apple-design <目标>`（也支持 `/find-bugs +apple-design <目标>` 多 Skill 串联）\n"
             "- **复合 `/goal`（跨轮硬验收）**：`/superagent +goal --verify \"<cmd>\" +find-bugs <目标>` 或 `/goal --verify \"<cmd>\" /superagent <目标>`\n"
@@ -311,6 +317,7 @@ def _parse_superagent_directive(
     """Parse flags, skills, +goal/+handoff modifiers, and `->` pipeline stages after `/superagent`."""
     mode = "auto"
     concurrency = 4
+    max_memory_mb = DEFAULT_SUBAGENT_MEMORY_MB
     require_checker = False
     model = ""
     compose_goal = False
@@ -375,6 +382,14 @@ def _parse_superagent_directive(
             concurrency = max(1, min(int(m_conc.group(1)), 8))
             rem = rem[m_conc.end():].lstrip()
             continue
+        m_mem = re.match(r"^--max-memory-mb(?:=|\s+)(\d+)(?:\s+|$)", rem)
+        if m_mem:
+            try:
+                max_memory_mb = normalize_memory_limit_mb(int(m_mem.group(1)))
+            except ValueError:
+                max_memory_mb = DEFAULT_SUBAGENT_MEMORY_MB
+            rem = rem[m_mem.end():].lstrip()
+            continue
         m_model = re.match(r"^--model(?:=|\s+)(\S+)(?:\s+|$)", rem)
         if m_model:
             model = m_model.group(1)
@@ -424,6 +439,7 @@ def _parse_superagent_directive(
             return {
                 "mode": mode,
                 "concurrency": concurrency,
+                "max_memory_mb": max_memory_mb,
                 "require_checker": require_checker,
                 "model": model,
                 "compose_goal": compose_goal,
@@ -446,6 +462,7 @@ def _parse_superagent_directive(
     return {
         "mode": mode,
         "concurrency": concurrency,
+        "max_memory_mb": max_memory_mb,
         "require_checker": require_checker,
         "model": model,
         "compose_goal": compose_goal,
@@ -466,6 +483,8 @@ def _render_superagent_envelope(
     """Build the composed SuperAgent orchestration prompt block."""
     mode = parsed["mode"]
     conc = parsed["concurrency"]
+    max_memory_mb = int(parsed.get("max_memory_mb") or DEFAULT_SUBAGENT_MEMORY_MB)
+    heap_mb = compute_heap_cap_mb(max_memory_mb)
     checker = parsed["require_checker"]
     model = parsed["model"]
     skills: list[tuple[str, Path]] = list(parsed["skills"])
@@ -475,8 +494,13 @@ def _render_superagent_envelope(
     lines = [
         "[SuperAgent Orchestration Mode]",
         f"- Parent Caller Thread (PIN THIS): `{caller_thread_id or 'current-top-level-thread'}`",
-        f"- Dispatch Tool: Prefer `t3_delegate_batch` (maxConcurrency={conc}, pinned `callerThreadId`) for parallel fan-out so all child subagents attach flatly to the parent thread.",
+        f"- Dispatch Tool: Prefer `t3_delegate_batch` (maxConcurrency={conc}, maxMemoryMb={max_memory_mb}, pinned `callerThreadId`) for parallel fan-out so all child subagents attach flatly to the parent thread.",
         f"- Isolation Mode: `{mode}` (`read_only` -> shared checkout; `write_isolated` -> disjoint `file_scope` + `WorktreePool` / `isolation:'worktree'` + serial `MergeQueue` with `git merge-tree` conflict radar & anti-cheat diff guard).",
+        (
+            f"- Per-Subagent Memory Guard (HARD LIMIT <= {max_memory_mb} MB): Every child subagent prompt MUST enforce minimal RAM usage "
+            f"(scoped `rg`/`sed -n` reads, single-worker tests/builds, no idle daemons) and wrap heavy commands with "
+            f'`NODE_OPTIONS="--max-old-space-size={heap_mb}" GOMEMLIMIT="{heap_mb}MiB" python3 "{MEMGUARD_INSTALL_PATH}" --limit-mb {max_memory_mb} -- <cmd>`.'
+        ),
     ]
     default_w_prov, default_w_model = _default_worker_target()
     chk_prov, chk_model, chk_effort = _default_checker_target()
