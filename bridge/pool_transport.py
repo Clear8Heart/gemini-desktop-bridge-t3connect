@@ -92,62 +92,93 @@ def _acp_worker_command(node: NodeConfig) -> list[str]:
     return remote_acp.ssh_arguments(opts)
 
 
+def _format_transport_error(error: BaseException, *, node: NodeConfig | None = None) -> str:
+    """Format subprocess/SSH transport exceptions concisely without leaking raw SSH command arrays."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        kind = "local_probe_timeout" if (node is not None and node.is_local) else "ssh_probe_timeout"
+        t_val = error.timeout
+        if isinstance(t_val, (int, float)):
+            return f"{kind} ({t_val:g}s)"
+        return kind
+    if isinstance(error, subprocess.CalledProcessError):
+        detail = (str(error.stderr or "") or str(error.output or "")).strip()
+        return (detail or f"exit={error.returncode}")[:240]
+    text = str(error).strip()
+    if text.startswith("Command '") and "timed out after" in text:
+        tail = text.split("timed out after", 1)[1].strip()
+        kind = "local_probe_timeout" if (node is not None and node.is_local) else "ssh_probe_timeout"
+        return f"{kind} ({tail})"[:240]
+    return text[:240]
+
+
 def probe_node(
     node: NodeConfig,
     *,
     with_bindings: bool = False,
     find_session: str | None = None,
     timeout: float = DEFAULT_PROBE_TIMEOUT,
+    retries: int = 1,
     run_fn=subprocess.run,
 ) -> dict:
-    """Query a node's fast non-intrusive --node-status JSON."""
+    """Query a node's fast non-intrusive --node-status JSON (with 1 retry on transient remote SSH timeout)."""
     cli = ["--node-status"]
     if with_bindings:
         cli.append("--with-bindings")
     if find_session:
         cli.extend(["--find-session", find_session])
-    cmd = _acp_cli_command(node, cli, connect_timeout=max(2, int(timeout)))
+    max_attempts = (1 + max(0, int(retries))) if not node.is_local else 1
     started = time.monotonic()
-    try:
-        done = run_fn(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        latency_ms = round((time.monotonic() - started) * 1000.0, 1)
-        if done.returncode != 0:
-            err = (done.stderr or done.stdout or f"exit={done.returncode}").strip()
-            return {
-                "node_id": node.id,
-                "is_local": node.is_local,
-                "reachable": False,
-                "ready": False,
-                "idle": False,
-                "load_score": None,
-                "latency_ms": latency_ms,
-                "error": err[:240],
-            }
-        data = json.loads(done.stdout.strip().splitlines()[-1])
-        data.update(
-            node_id=node.id,
-            is_local=node.is_local,
-            reachable=True,
-            latency_ms=latency_ms,
-        )
-        return data
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return {
-            "node_id": node.id,
-            "is_local": node.is_local,
-            "reachable": False,
-            "ready": False,
-            "idle": False,
-            "load_score": None,
-            "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
-            "error": str(error)[:240],
-        }
+    last_error: BaseException | None = None
+    for attempt in range(max_attempts):
+        attempt_timeout = float(timeout) if attempt == 0 else max(float(timeout) * 1.5, DEFAULT_PROBE_TIMEOUT)
+        conn_timeout = min(max(3, int(attempt_timeout)), 6)
+        cmd = _acp_cli_command(node, cli, connect_timeout=conn_timeout)
+        try:
+            done = run_fn(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=attempt_timeout,
+            )
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            if done.returncode != 0:
+                err = (done.stderr or done.stdout or f"exit={done.returncode}").strip()
+                return {
+                    "node_id": node.id,
+                    "is_local": node.is_local,
+                    "reachable": False,
+                    "ready": False,
+                    "idle": False,
+                    "load_score": None,
+                    "latency_ms": latency_ms,
+                    "error": err[:240],
+                }
+            data = json.loads(done.stdout.strip().splitlines()[-1])
+            data.update(
+                node_id=node.id,
+                is_local=node.is_local,
+                reachable=True,
+                latency_ms=latency_ms,
+            )
+            return data
+        except subprocess.TimeoutExpired as error:
+            last_error = error
+            if attempt + 1 < max_attempts:
+                continue
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            last_error = error
+            break
+    return {
+        "node_id": node.id,
+        "is_local": node.is_local,
+        "reachable": False,
+        "ready": False,
+        "idle": False,
+        "load_score": None,
+        "latency_ms": round((time.monotonic() - started) * 1000.0, 1),
+        "error": _format_transport_error(last_error, node=node) if last_error is not None else "probe_failed",
+    }
 
 
 def probe_all_nodes(
@@ -184,7 +215,7 @@ def probe_all_nodes(
                     "ready": False,
                     "idle": False,
                     "load_score": None,
-                    "error": str(error)[:240],
+                    "error": _format_transport_error(error),
                 }
     return results
 
@@ -419,7 +450,7 @@ def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
                 if (item_resolved, item_ts) > (cur_resolved, cur_ts):
                     merged[bid] = item
         except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
-            node_errors[node.id] = str(error)[:200]
+            node_errors[node.id] = _format_transport_error(error, node=node)[:200]
 
     all_bindings = list(merged.values())
     results: dict[str, dict] = {}

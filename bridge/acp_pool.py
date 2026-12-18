@@ -1639,6 +1639,50 @@ class ACPPoolRouter:
                 run_fn=self.run_fn,
             )
 
+    @staticmethod
+    def _is_transient_probe_timeout(probe: dict | None) -> bool:
+        if not isinstance(probe, dict):
+            return False
+        if probe.get("reachable") or probe.get("block_reason"):
+            return False
+        err = str(probe.get("error") or "").lower()
+        return "timeout" in err or "timed out" in err
+
+    def _recover_transient_probe_timeout(
+        self,
+        node_id: str,
+        probe: dict | None,
+        *,
+        find_session: str | None,
+        degraded: set[str],
+    ) -> tuple[dict, bool]:
+        """Handle transient SSH probe timeout for a sticky/preferred owner before failing over.
+
+        Returns ``(effective_probe, live_worker_fallback)``.
+        """
+        cur_probe = probe if isinstance(probe, dict) else {}
+        if node_id in degraded or not self._is_transient_probe_timeout(cur_probe):
+            return cur_probe, False
+        with self.lock:
+            live_worker = self.workers.get(node_id)
+            worker_alive = bool(live_worker is not None and live_worker.alive)
+        if worker_alive:
+            return cur_probe, True
+        node = self.config.node_by_id(node_id)
+        if node is None:
+            return cur_probe, False
+        retry_timeout = max(float(self.config.probe_timeout) * 1.5, DEFAULT_PROBE_TIMEOUT)
+        retried = self.probe_fn(
+            node,
+            with_bindings=False,
+            find_session=find_session,
+            timeout=retry_timeout,
+            run_fn=self.run_fn,
+        )
+        if isinstance(retried, dict):
+            return retried, False
+        return cur_probe, False
+
     def _reset_session_for_cross_account_switch(
         self,
         session_id: str,
@@ -1889,7 +1933,19 @@ class ACPPoolRouter:
                     f"(reason=child_keep_balanced busy_preferred={preferred_node})"
                 )
                 return prev_owner
-            if pref_probe.get("ready") and preferred_node not in degraded:
+            pref_probe, pref_live_fallback = self._recover_transient_probe_timeout(
+                preferred_node,
+                pref_probe,
+                find_session=known_binding_id or session_id,
+                degraded=degraded,
+            )
+            probes[preferred_node] = pref_probe
+            if (pref_probe.get("ready") or pref_live_fallback) and preferred_node not in degraded:
+                if pref_live_fallback:
+                    _pool_log(
+                        f"route {session_id} -> {preferred_node} "
+                        f"(reason=live_worker_probe_timeout_fallback error={pref_probe.get('error') or '-' })"
+                    )
                 with self.lock:
                     self._route_notice_state[session_id] = ("preferred", preferred_node)
                 if prev_owner and prev_owner != preferred_node:
@@ -1972,6 +2028,26 @@ class ACPPoolRouter:
                 f"preferred node {preferred_node} unavailable ({reason}); "
                 f"soft-fallback {session_id} -> {new_owner}"
             )
+            if prev_owner and prev_owner != new_owner and self.config.is_cross_account(prev_owner, new_owner):
+                self._reset_session_for_cross_account_switch(
+                    session_id,
+                    new_owner,
+                    thread_id=thread_id,
+                    preferred_node=preferred_node,
+                )
+                should_emit_notice = False
+                with self.lock:
+                    notice_state = ("degraded", preferred_node, new_owner)
+                    if emit_notices and self._route_notice_state.get(session_id) != notice_state:
+                        self._route_notice_state[session_id] = notice_state
+                        should_emit_notice = True
+                if should_emit_notice:
+                    self._emit_thought(
+                        session_id,
+                        f"⚠️ 首选工作环境 {self._node_display(preferred_node)} 当前不可用（{reason}），"
+                        f"已自动在跨账号环境 {self._node_display(new_owner)} 新开会话降级执行；恢复后下一轮将自动切回。",
+                    )
+                return new_owner
             failover_bid = None
             if prev_owner and prev_owner != new_owner:
                 failover_bid = self._failover_binding(session_id, prev_owner, new_owner, probes, sticky)
@@ -2012,8 +2088,15 @@ class ACPPoolRouter:
         if sticky is not None and self.config.node_by_id(sticky["node_id"]) is not None:
             owner_id = sticky["node_id"]
             owner_probe = probes.get(owner_id) or {}
-            # Device stickiness: if the sticky node is ready (even if currently busy!), stay on it.
-            if owner_probe.get("ready") and owner_id not in degraded:
+            owner_probe, owner_live_fallback = self._recover_transient_probe_timeout(
+                owner_id,
+                owner_probe,
+                find_session=known_binding_id or session_id,
+                degraded=degraded,
+            )
+            probes[owner_id] = owner_probe
+            # Device stickiness: if the sticky node is ready (or its persistent SSH worker is alive during a transient probe timeout), stay on it.
+            if (owner_probe.get("ready") or owner_live_fallback) and owner_id not in degraded:
                 ephemeral_stale, stale_reason = self._is_ephemeral_sticky_stale(
                     owner_id,
                     sticky,

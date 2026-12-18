@@ -247,6 +247,105 @@ class TestBugloopPoolWatchdog(unittest.TestCase):
         self.assertEqual(obs["status"], "task_failed")
         self.assertEqual(obs["code"], "conversation_not_found")
 
+    def test_probe_node_retries_transient_ssh_timeout_and_formats_error_cleanly(self):
+        import subprocess
+        node = pool_state.NodeConfig(
+            id="deemac",
+            hosts=["deemac"],
+            remote_acp="~/acp.py",
+            remote_python="python3",
+            is_local=False,
+        )
+        # 1. Transient first timeout -> retries once and succeeds
+        attempts = []
+
+        def fake_run_retry(cmd, **kw):
+            attempts.append(kw.get("timeout"))
+            if len(attempts) == 1:
+                raise subprocess.TimeoutExpired(cmd, 4.0)
+            return mock.Mock(returncode=0, stdout='{"ready": true, "idle": true}\n', stderr="")
+
+        res = pool_transport.probe_node(node, timeout=4.0, run_fn=fake_run_retry)
+        self.assertTrue(res["reachable"])
+        self.assertTrue(res["ready"])
+        self.assertEqual(len(attempts), 2)
+        self.assertGreaterEqual(attempts[1], 8.0)
+
+        # 2. Persistent timeout -> formatted concisely as ssh_probe_timeout without raw Command array leak
+        def fake_run_always_timeout(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 4.0))
+
+        res_fail = pool_transport.probe_node(node, timeout=4.0, run_fn=fake_run_always_timeout)
+        self.assertFalse(res_fail["reachable"])
+        self.assertIn("ssh_probe_timeout", res_fail["error"])
+        self.assertNotIn("ControlMaster=no", res_fail["error"])
+
+    def test_sticky_deemac_transient_probe_timeout_uses_live_worker_or_reprobe(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "pool.sqlite3"
+            store = pool_state.PoolStateStore(db_path)
+            cfg = pool_state.PoolConfig(
+                account="winmac-lamac",
+                self_node="win-mac",
+                allow_failover=True,
+                probe_timeout=4.0,
+                nodes=[
+                    pool_state.NodeConfig(id="win-mac", hosts=["local"], is_local=True, account="winmac-lamac"),
+                    pool_state.NodeConfig(id="lamac", hosts=["lamac"], is_local=False, account="winmac-lamac"),
+                    pool_state.NodeConfig(id="deemac", hosts=["deemac"], is_local=False, account="deemac", spillover_only=True),
+                ],
+            )
+            sid = "gemini-acp-session-deemac-timeout-1"
+            store.record_sticky([f"session:{sid}"], "deemac", binding_id="gemini-aaaaaaaaaaaaaaaaaaaaaaaa")
+
+            # Case 1: Live persistent worker on deemac survives transient SSH probe timeout
+            probes_timeout = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "idle": True},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "idle": True},
+                "deemac": {"node_id": "deemac", "reachable": False, "ready": False, "error": "ssh_probe_timeout (4s)"},
+            }
+            router = acp_pool.ACPPoolRouter(
+                cfg,
+                state_store=store,
+                probe_fn=lambda n, **kw: dict(probes_timeout[n.id]),
+            )
+            fake_worker = mock.Mock(alive=True)
+            router.workers["deemac"] = fake_worker
+            chosen = router.resolve_session_node(sid, emit_notices=False)
+            self.assertEqual(chosen, "deemac")
+
+            # Case 2: No live worker yet -> targeted re-probe recovers deemac instead of failing
+            router2_calls = {"deemac": 0}
+
+            def flaky_probe(n, **kw):
+                if n.id == "deemac":
+                    router2_calls["deemac"] += 1
+                    if router2_calls["deemac"] == 1:
+                        return {"node_id": "deemac", "reachable": False, "ready": False, "error": "ssh_probe_timeout (4s)"}
+                    return {"node_id": "deemac", "reachable": True, "ready": True, "idle": True}
+                return {"node_id": n.id, "reachable": True, "ready": True, "idle": True}
+
+            router2 = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=flaky_probe)
+            chosen2 = router2.resolve_session_node(sid, emit_notices=False)
+            self.assertEqual(chosen2, "deemac")
+            self.assertEqual(router2_calls["deemac"], 2)
+
+            # Case 3: Explicit block_reason='screen_locked' must NOT be bypassed by live worker
+            probes_locked = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "idle": True},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "idle": True},
+                "deemac": {"node_id": "deemac", "reachable": True, "ready": False, "block_reason": "screen_locked"},
+            }
+            router3 = acp_pool.ACPPoolRouter(
+                cfg,
+                state_store=store,
+                probe_fn=lambda n, **kw: dict(probes_locked[n.id]),
+            )
+            router3.workers["deemac"] = mock.Mock(alive=True)
+            with self.assertRaises(pool_state.PoolError) as ctx:
+                router3.resolve_session_node(sid, emit_notices=False)
+            self.assertIn("screen_locked", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
