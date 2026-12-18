@@ -1156,7 +1156,7 @@ extension Gemini {
         }
         let matchText = normalizedPrompt(message)
         let countDeadline = request.deadline - 2
-        func recentMessageRowsFast(in window: AXUIElement, until deadline: TimeInterval) -> [AXUIElement] {
+        func recentMessageRowsFast(in window: AXUIElement, until deadline: TimeInterval, maxRows: Int = 24) -> [AXUIElement] {
             var level = [(window, false)]
             for _ in 0..<10 {
                 var next: [(AXUIElement, Bool)] = []
@@ -1168,12 +1168,16 @@ extension Gemini {
                           let children = fields[1] as? [AXUIElement], !children.isEmpty else { continue }
                     guard ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXTable", "AXList", "AXUnknown"].contains(role) else { continue }
                     if inScroll, ["AXGroup", "AXTable", "AXList"].contains(role) {
+                        if role == "AXTable" || role == "AXList",
+                           let axRows = attr(item, "AXRows") as? [AXUIElement], !axRows.isEmpty {
+                            return Array(axRows.suffix(maxRows))
+                        }
                         var rows: [AXUIElement] = []
                         for child in children.reversed() {
                             guard Date().timeIntervalSince1970 < deadline else { break }
                             if label(child, "AXRole") == "AXRow" {
                                 rows.append(child)
-                                if rows.count >= 24 { break }
+                                if rows.count >= maxRows { break }
                             }
                         }
                         if !rows.isEmpty {
@@ -1208,12 +1212,16 @@ extension Gemini {
         }
         if !usedFastBaseline && bound && request.recoverStalledTurn != true && request.recoveryAfter == nil && (request.files ?? []).isEmpty {
             let fastDeadline = min(countDeadline, Date().timeIntervalSince1970 + 6.0)
-            let recentRows = recentMessageRowsFast(in: main, until: fastDeadline)
-            if !recentRows.isEmpty,
-               let fastAnchor = try? submissionAnchor(prompt: matchText, in: recentRows, until: fastDeadline, assumeRows: true),
-               fastAnchor["previousPromptID"] != nil || fastAnchor["previousPromptText"] != nil {
-                baseline = fastAnchor
-                usedFastBaseline = true
+            for rowCap in [8, 24] {
+                let recentRows = recentMessageRowsFast(in: main, until: fastDeadline, maxRows: rowCap)
+                if !recentRows.isEmpty,
+                   let fastAnchor = try? submissionAnchor(prompt: matchText, in: recentRows, until: fastDeadline, assumeRows: true),
+                   fastAnchor["previousPromptID"] != nil || fastAnchor["previousPromptText"] != nil {
+                    baseline = fastAnchor
+                    usedFastBaseline = true
+                    break
+                }
+                if recentRows.count < rowCap { break }
             }
         }
         let baselineDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 12.0 : 8.0))
@@ -1229,7 +1237,7 @@ extension Gemini {
         if request.recoveryAfter != nil { try verifyNativeRecovery() }
         if bound, !(request.files ?? []).isEmpty {
             let replyDeadline = min(countDeadline, Date().timeIntervalSince1970 + (usesNativeLauncher ? 8.0 : 5.0))
-            let recentRows = recentMessageRowsFast(in: main, until: replyDeadline)
+            let recentRows = recentMessageRowsFast(in: main, until: replyDeadline, maxRows: 16)
             let scanRows = recentRows.isEmpty
                 ? Array(history.reversed().filter { label($0, "AXRole") == "AXRow" }.prefix(16))
                 : recentRows

@@ -272,26 +272,30 @@ extension Gemini {
         }
     }
 
-    func sidebarConversation(in row: AXUIElement, until: TimeInterval? = nil) -> AXUIElement? {
+    func sidebarConversationWithID(in row: AXUIElement, until: TimeInterval? = nil) -> (element: AXUIElement, id: String)? {
         guard !shouldYield(), Date().timeIntervalSince1970 < (until ?? request.deadline) else { return nil }
         let id: String
         let role: String
         let children: [AXUIElement]
         if let vals = batchAttrs(row, ["AXIdentifier", "AXRole", "AXChildren"]) {
             id = vals[0] as? String ?? ""
-            if id.hasPrefix("sidebar.conversation.") { return row }
+            if id.hasPrefix("sidebar.conversation.") { return (row, id) }
             role = vals[1] as? String ?? ""
             children = vals[2] as? [AXUIElement] ?? []
         } else {
             id = label(row, "AXIdentifier")
-            if id.hasPrefix("sidebar.conversation.") { return row }
+            if id.hasPrefix("sidebar.conversation.") { return (row, id) }
             role = label(row, "AXRole")
             children = attr(row, "AXChildren") as? [AXUIElement] ?? []
         }
         guard ["AXRow", "AXCell", "AXGroup", "AXUnknown"].contains(role) else { return nil }
         return firstResolved(children) {
-            self.sidebarConversation(in: $0, until: until)
+            self.sidebarConversationWithID(in: $0, until: until)
         }
+    }
+
+    func sidebarConversation(in row: AXUIElement, until: TimeInterval? = nil) -> AXUIElement? {
+        sidebarConversationWithID(in: row, until: until)?.element
     }
 
     func conversationButtons(_ window: AXUIElement) -> [AXUIElement] {
@@ -308,9 +312,9 @@ extension Gemini {
         guard let outline = sidebarOutline(window, until: deadline) else { return nil }
         func find(_ rows: [AXUIElement]) -> AXUIElement? {
             firstResolved(rows) { row in
-                guard let task = self.sidebarConversation(in: row, until: deadline),
-                      label(task, "AXIdentifier") == id else { return nil }
-                return task
+                guard let hit = self.sidebarConversationWithID(in: row, until: deadline),
+                      hit.id == id else { return nil }
+                return hit.element
             }
         }
         let visible = attr(outline, "AXVisibleRows") as? [AXUIElement] ?? []
@@ -319,8 +323,8 @@ extension Gemini {
             var seenConversations = 0
             for row in source {
                 guard !shouldYield(), Date().timeIntervalSince1970 < deadline else { return nil }
-                guard let task = self.sidebarConversation(in: row, until: deadline) else { continue }
-                if label(task, "AXIdentifier") == id { return task }
+                guard let hit = self.sidebarConversationWithID(in: row, until: deadline) else { continue }
+                if hit.id == id { return hit.element }
                 seenConversations += 1
                 if seenConversations >= limit { break }
             }
@@ -374,7 +378,14 @@ extension Gemini {
     func isSelected(_ id: String, in window: AXUIElement, target: AXUIElement? = nil,
                             until: TimeInterval? = nil, allowTitleFallback: Bool = false) -> Bool {
         guard !shouldYield(), Date().timeIntervalSince1970 < (until ?? request.deadline) else { return false }
-        if let target, label(target, "AXIdentifier") != id { return false }
+        if let target {
+            if !usesNativeLauncher, let vals = batchAttrs(target, ["AXIdentifier", "AXSelected"]) {
+                guard (vals[0] as? String ?? "") == id else { return false }
+                if (vals[1] as? Bool) == true { return true }
+            } else if label(target, "AXIdentifier") != id {
+                return false
+            }
+        }
         if let selected = selectedConversation(window, until: until) {
             return label(selected, "AXIdentifier") == id
         }
@@ -803,29 +814,53 @@ extension Gemini {
 
     func checkSwitchControls(in main: AXUIElement) throws {
         try yieldToSubmission()
+        let fields = batchAttrs(main, ["AXSheets", "AXChildren"])
+        let sheets = (fields?[0] as? [AXUIElement]) ?? (attr(main, "AXSheets") as? [AXUIElement]) ?? []
+        let children = (fields?[1] as? [AXUIElement]) ?? (attr(main, "AXChildren") as? [AXUIElement]) ?? []
+        if !sheets.isEmpty {
+            throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
+        }
+        let blockingRoles: Set<String> = ["AXSheet", "AXDialog", "AXPopover", "AXMenu"]
         if !app.isActive {
-            if let sheets = attr(main, "AXSheets") as? [AXUIElement], !sheets.isEmpty {
-                throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
-            }
-            if let children = attr(main, "AXChildren") as? [AXUIElement] {
-                for child in children {
-                    let role = label(child, "AXRole")
-                    if ["AXSheet", "AXDialog", "AXPopover", "AXMenu"].contains(role) {
-                        throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
-                    }
+            for child in children {
+                if blockingRoles.contains(label(child, "AXRole")) {
+                    throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
                 }
             }
             return
         }
-        let controls = nodesWithRoles(main, skipRows: true, deadline: request.deadline, interrupted: shouldYield)
-        try yieldToSubmission()
-        guard !controls.isEmpty else { throw BridgeError("window_unavailable", "Gemini's controls are unavailable.") }
-        if controls.contains(where: { ["AXSheet", "AXDialog", "AXPopover", "AXMenu"].contains($0.1) }) {
-            throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
+        guard !children.isEmpty else {
+            throw BridgeError("window_unavailable", "Gemini's controls are unavailable.")
         }
-        try yieldToSubmission()
-        guard Date().timeIntervalSince1970 < request.deadline else {
-            throw BridgeError("ui_deadline", "Gemini's draft check timed out.")
+        let skipRoles: Set<String> = [
+            "AXOutline", "AXRow", "AXColumn", "AXTable", "AXList", "AXScrollArea",
+            "AXWebArea", "AXMenuBar", "AXScrollBar", "AXStaticText", "AXImage",
+            "AXTextArea", "AXTextField", "AXHeading", "AXLink", "AXCheckBox",
+            "AXRadioButton", "AXProgressIndicator", "AXSplitter",
+        ]
+        var stack: [(AXUIElement, Int)] = children.map { ($0, 1) }
+        while let (item, depth) = stack.popLast() {
+            try yieldToSubmission()
+            guard Date().timeIntervalSince1970 < request.deadline else {
+                throw BridgeError("ui_deadline", "Gemini's draft check timed out.")
+            }
+            let role: String
+            let grandChildren: [AXUIElement]
+            if depth < 4, let vals = batchAttrs(item, ["AXRole", "AXChildren"]) {
+                role = vals[0] as? String ?? ""
+                grandChildren = vals[1] as? [AXUIElement] ?? []
+            } else {
+                role = label(item, "AXRole")
+                grandChildren = []
+            }
+            if blockingRoles.contains(role) {
+                throw BridgeError("gemini_dialog", "Review Gemini's open dialog before switching tasks.")
+            }
+            if depth < 4 && !skipRoles.contains(role) && !grandChildren.isEmpty {
+                for child in grandChildren {
+                    stack.append((child, depth + 1))
+                }
+            }
         }
     }
 
@@ -833,7 +868,7 @@ extension Gemini {
         try yieldToSubmission()
         if isSelected(id, in: main) { return }
         try checkSwitchControls(in: main)
-        try selectConversation(id, in: main, knownTarget: knownTarget)
+        try selectConversation(id, in: main, knownTarget: knownTarget, skipInitialSelectionCheck: true)
     }
 
     func verifiedTask(_ visible: [AXUIElement]) -> Bool {
