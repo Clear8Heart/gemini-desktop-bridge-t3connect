@@ -213,9 +213,13 @@ export const T3_BRIDGE_TOOLS = [
           type: 'integer',
           description: 'Maximum concurrent delegate_task calls (default 4, max 8).',
         },
+        maxMemoryMb: {
+          type: 'integer',
+          description: 'Hard RSS memory limit per child subagent in MB (default 1024, range 128..4096). Automatically injects low-memory prompt guardrails and superagent_memguard.py hard-cap wrapper instructions.',
+        },
         tasks: {
           type: 'array',
-          description: 'List of delegate_task argument objects (each with at least "task", optional "taskId", "title", "model", "provider", "permissionMode", "cwd", "timeoutMs", etc.).',
+          description: 'List of delegate_task argument objects (each with at least "task", optional "taskId", "maxMemoryMb", "title", "model", "provider", "permissionMode", "cwd", "timeoutMs", etc.).',
           items: {
             type: 'object',
           },
@@ -698,6 +702,36 @@ function cleanArgs(obj) {
 }
 
 const MAX_BATCH_TASKS = 32
+const DEFAULT_SUBAGENT_MEMORY_MB = 1024
+const MIN_SUBAGENT_MEMORY_MB = 128
+const MAX_SUBAGENT_MEMORY_MB = 4096
+const MEMGUARD_SCRIPT_PATH = '$HOME/Library/Application Support/Gemini Desktop Bridge/superagent_memguard.py'
+const MEMORY_PROMPT_MARKER = 'Memory Budget & Hard Limit'
+
+function normalizeMemoryLimitMb(raw, fallback = DEFAULT_SUBAGENT_MEMORY_MB) {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(MIN_SUBAGENT_MEMORY_MB, Math.min(MAX_SUBAGENT_MEMORY_MB, Math.round(n)))
+}
+
+export function ensureSubagentMemoryGuardPrompt(taskText, maxMemoryMb = DEFAULT_SUBAGENT_MEMORY_MB) {
+  const text = String(taskText || '')
+  if (!text.trim()) return text
+  if (text.includes(MEMORY_PROMPT_MARKER) || text.includes('superagent_memguard.py')) return text
+  const limitMb = normalizeMemoryLimitMb(maxMemoryMb)
+  const heapMb = Math.max(128, Math.floor(limitMb * 0.75))
+  const wrapperCmd = 'NODE_OPTIONS="--max-old-space-size=' + heapMb + '" GOMEMLIMIT="' + heapMb + 'MiB" python3 "' + MEMGUARD_SCRIPT_PATH + '" --limit-mb ' + limitMb + ' -- <command>'
+  const block = [
+    `## ${MEMORY_PROMPT_MARKER} (MANDATORY — <= ${limitMb} MB)`,
+    `- **Hard RAM Cap**: Keep total child process-tree RSS strictly <= **${limitMb} MB (1 GB)** at all times.`,
+    '- **Minimal Context & I/O**: Never load full large files, logs, or binaries into memory; use targeted `rg`/`grep`, `sed -n`, `head`/`tail`, and narrow line ranges.',
+    '- **Single-Worker Execution**: Disable parallel test/build fan-out (`pytest -n 0`, `vitest --maxWorkers=1`, `jest --runInBand`, `cargo test -j 1`, `make -j1`, `OMP_NUM_THREADS=1`).',
+    '- **No Heavy Daemons / Leaks**: Do not spawn headless browsers, Electron, Docker, or redundant LSPs unless explicitly required; kill background children before finishing.',
+    `- **Hard-Limit Wrapper**: Prefix heavy test/build/script commands with: \`${wrapperCmd}\`.`,
+  ].join('\n')
+  return `${text.trimEnd()}\n\n${block}\n`
+}
 
 function computeCallTimeout(toolName, args) {
   if (toolName === 't3_thread_wait' || toolName === 'delegate_task') {
@@ -742,6 +776,7 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
       const strictCaller = Boolean(callerThreadId)
       const preferTopLevel = !callerThreadId
       const maxConcurrency = Math.max(1, Math.min(Number(args.maxConcurrency) || 4, 8))
+      const batchMaxMemoryMb = normalizeMemoryLimitMb(args.maxMemoryMb, DEFAULT_SUBAGENT_MEMORY_MB)
 
       // Pre-validate caller token exists before fanning out so an invalid callerThreadId fails fast
       const preflight = await loadT3Candidates(preferredEnvId, statePath, {
@@ -787,12 +822,15 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
           try {
             const item = cleanArgs(rawItem)
             taskId = typeof item.taskId === 'string' ? item.taskId : taskId
+            const taskMemoryMb = normalizeMemoryLimitMb(item.maxMemoryMb, batchMaxMemoryMb)
             const upstreamTaskArgs = { ...item }
             delete upstreamTaskArgs.taskId
+            delete upstreamTaskArgs.maxMemoryMb
             if (typeof upstreamTaskArgs.task !== 'string' || !upstreamTaskArgs.task.trim()) {
               results[idx] = { index: idx, taskId, ok: false, error: 'Missing non-empty "task" string.' }
               continue
             }
+            upstreamTaskArgs.task = ensureSubagentMemoryGuardPrompt(upstreamTaskArgs.task, taskMemoryMb)
             const timeoutMs = computeCallTimeout('delegate_task', upstreamTaskArgs)
             const { result } = await executeUpstream(
               'tools/call',
@@ -880,6 +918,16 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
       }
     }
 
+    if (upstreamName === 'delegate_task' && typeof upstreamArgs.task === 'string' && upstreamArgs.task.trim()) {
+      const taskMemMb = normalizeMemoryLimitMb(upstreamArgs.maxMemoryMb, DEFAULT_SUBAGENT_MEMORY_MB)
+      if ('maxMemoryMb' in upstreamArgs) {
+        delete upstreamArgs.maxMemoryMb
+      }
+      upstreamArgs = {
+        ...upstreamArgs,
+        task: ensureSubagentMemoryGuardPrompt(upstreamArgs.task, taskMemMb),
+      }
+    }
     if (!rawCallerThread && upstreamName === 't3_thread_launch' && typeof upstreamArgs.delegatedFrom?.threadId === 'string') {
       rawCallerThread = upstreamArgs.delegatedFrom.threadId.trim()
     }
