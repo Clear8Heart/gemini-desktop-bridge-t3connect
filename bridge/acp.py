@@ -3,7 +3,7 @@
 
 import base64
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
@@ -1294,11 +1294,17 @@ acp_sync.bind_acp_module(sys.modules[__name__])
 
 server.register_status_provider(lambda binding_id: t3_status(binding_id))
 
-def _auto_handoff_limits():
-    """Return (max_turns, max_bytes) for auto-rotating bloated Gemini conversations."""
+def _auto_handoff_config():
+    """Return auto-handoff config dict (turns, bytes, idle & quiet-window gates)."""
     is_maclator = os.access(Path.home() / "bin" / "launch-gemini-native", os.X_OK)
-    max_turns = 24 if is_maclator else 60
-    max_bytes = 320_000 if is_maclator else 1_024_000
+    cfg_out = {
+        "max_turns": 24 if is_maclator else 60,
+        "max_bytes": 320_000 if is_maclator else 1_024_000,
+        "min_idle_seconds": 3600,
+        "quiet_window_start_hour": 1,
+        "quiet_window_end_hour": 7,
+        "quiet_window_min_idle_seconds": 900,
+    }
     if is_maclator:
         for prof_dir in (
             Path(__file__).resolve().parent / "profiles",
@@ -1311,26 +1317,92 @@ def _auto_handoff_limits():
                     raw = json.loads(prof_path.read_text(encoding="utf-8"))
                     cfg = raw.get("auto_handoff") if isinstance(raw, dict) else None
                     if isinstance(cfg, dict):
-                        if cfg.get("max_turns") is not None:
-                            max_turns = int(cfg["max_turns"])
-                        if cfg.get("max_bytes") is not None:
-                            max_bytes = int(cfg["max_bytes"])
+                        for key in cfg_out:
+                            if cfg.get(key) is not None:
+                                cfg_out[key] = int(cfg[key])
                 except (OSError, ValueError, TypeError):
                     pass
                 break
-    env_turns = (os.environ.get("GEMINI_AUTO_HANDOFF_MAX_TURNS") or "").strip()
-    if env_turns:
-        try:
-            max_turns = int(env_turns)
-        except ValueError:
-            pass
-    env_bytes = (os.environ.get("GEMINI_AUTO_HANDOFF_MAX_BYTES") or "").strip()
-    if env_bytes:
-        try:
-            max_bytes = int(env_bytes)
-        except ValueError:
-            pass
-    return max(0, max_turns), max(0, max_bytes)
+    env_map = (
+        ("GEMINI_AUTO_HANDOFF_MAX_TURNS", "max_turns"),
+        ("GEMINI_AUTO_HANDOFF_MAX_BYTES", "max_bytes"),
+        ("GEMINI_AUTO_HANDOFF_MIN_IDLE_SECONDS", "min_idle_seconds"),
+        ("GEMINI_AUTO_HANDOFF_QUIET_START_HOUR", "quiet_window_start_hour"),
+        ("GEMINI_AUTO_HANDOFF_QUIET_END_HOUR", "quiet_window_end_hour"),
+        ("GEMINI_AUTO_HANDOFF_QUIET_MIN_IDLE_SECONDS", "quiet_window_min_idle_seconds"),
+    )
+    for env_key, cfg_key in env_map:
+        raw_val = (os.environ.get(env_key) or "").strip()
+        if raw_val:
+            try:
+                cfg_out[cfg_key] = int(raw_val)
+            except ValueError:
+                pass
+    cfg_out["max_turns"] = max(0, cfg_out["max_turns"])
+    cfg_out["max_bytes"] = max(0, cfg_out["max_bytes"])
+    cfg_out["min_idle_seconds"] = max(0, cfg_out["min_idle_seconds"])
+    cfg_out["quiet_window_min_idle_seconds"] = max(0, cfg_out["quiet_window_min_idle_seconds"])
+    return cfg_out
+
+
+def _auto_handoff_limits():
+    """Return (max_turns, max_bytes) for auto-rotating bloated Gemini conversations."""
+    cfg = _auto_handoff_config()
+    return cfg["max_turns"], cfg["max_bytes"]
+
+
+def _normalize_unix_ts(raw_ts):
+    """Normalize either CoreData epoch (2001-01-01) or Unix epoch timestamp to Unix seconds."""
+    try:
+        val = float(raw_ts or 0.0)
+    except (ValueError, TypeError):
+        return 0.0
+    if val <= 0.0:
+        return 0.0
+    if val < 1_000_000_000.0:
+        return val + 978307200.0
+    return val
+
+
+def _auto_handoff_gate_reason(
+    last_active_ts,
+    *,
+    now_ts=None,
+    min_idle_seconds=3600,
+    quiet_start_hour=1,
+    quiet_end_hour=7,
+    quiet_min_idle_seconds=900,
+):
+    """Return 'idle' or 'quiet_window' when safe to auto-rotate without breaking active CoT."""
+    if not last_active_ts or float(last_active_ts) <= 0.0:
+        return None
+    now_val = float(time.time() if now_ts is None else now_ts)
+    idle_s = max(0.0, now_val - float(last_active_ts))
+    if min_idle_seconds > 0 and idle_s >= min_idle_seconds:
+        return "idle"
+    if (
+        0 <= quiet_start_hour <= 23
+        and 0 <= quiet_end_hour <= 23
+        and quiet_start_hour != quiet_end_hour
+        and idle_s >= max(0, quiet_min_idle_seconds)
+    ):
+        now_dt = datetime.fromtimestamp(now_val)
+        last_dt = datetime.fromtimestamp(float(last_active_ts))
+
+        def _in_quiet(dt_obj):
+            h = dt_obj.hour
+            if quiet_start_hour < quiet_end_hour:
+                return quiet_start_hour <= h < quiet_end_hour
+            return h >= quiet_start_hour or h < quiet_end_hour
+
+        if _in_quiet(now_dt):
+            return "quiet_window"
+        candidate_start = now_dt.replace(hour=quiet_start_hour, minute=0, second=0, microsecond=0)
+        if candidate_start > now_dt:
+            candidate_start -= timedelta(days=1)
+        if last_dt < candidate_start <= now_dt:
+            return "quiet_window"
+    return None
 
 
 class Agent(acp_sync.SyncMixin):
@@ -2897,21 +2969,25 @@ class Agent(acp_sync.SyncMixin):
             + "\n\nCurrent request:\n"
         )
 
-    def _check_long_conversation_auto_handoff(self, binding):
-        """Return metrics dict when the bound Gemini conversation exceeds rotation limits."""
+    def _check_long_conversation_auto_handoff(self, binding, *, now_ts=None):
+        """Return metrics dict when the bound Gemini conversation exceeds limits AND is idle/quiet."""
         if not binding:
             return None
-        max_turns, max_bytes = _auto_handoff_limits()
+        cfg = _auto_handoff_config()
+        max_turns = cfg["max_turns"]
+        max_bytes = cfg["max_bytes"]
         if max_turns <= 0 and max_bytes <= 0:
             return None
         conv_id = None
         cached_msgs = []
+        last_active_ts = 0.0
         try:
             with server.read_journal() as db:
                 if db is not None:
                     stored = server.binding(db, binding)
                     conv_id = stored.get("conversation_id")
                     cached_msgs = stored.get("messages") or []
+                    last_active_ts = max(last_active_ts, _normalize_unix_ts(stored.get("updated_at")))
         except (ValueError, OSError, sqlite3.Error):
             return None
         turns_count = 0
@@ -2920,10 +2996,15 @@ class Agent(acp_sync.SyncMixin):
             try:
                 import chatstore as _chatstore
                 cs = _chatstore.read_chatstore_turns(conv_id)
-                if cs and cs.get("turns"):
-                    turns = cs["turns"]
-                    turns_count = len(turns)
-                    total_bytes = sum(int(t.get("bytes") or 0) for t in turns if isinstance(t, dict))
+                if cs:
+                    last_active_ts = max(last_active_ts, _normalize_unix_ts(cs.get("updated_at")))
+                    turns = cs.get("turns") or []
+                    if turns:
+                        turns_count = len(turns)
+                        total_bytes = sum(int(t.get("bytes") or 0) for t in turns if isinstance(t, dict))
+                        for t in turns:
+                            if isinstance(t, dict):
+                                last_active_ts = max(last_active_ts, _normalize_unix_ts(t.get("created_at")))
             except Exception:  # noqa: BLE001 - best-effort ChatStore read
                 pass
         if turns_count == 0 and cached_msgs:
@@ -2937,12 +3018,25 @@ class Agent(acp_sync.SyncMixin):
         hit_bytes = max_bytes > 0 and total_bytes >= max_bytes
         if not (hit_turns or hit_bytes):
             return None
+        now_val = float(time.time() if now_ts is None else now_ts)
+        gate_reason = _auto_handoff_gate_reason(
+            last_active_ts,
+            now_ts=now_val,
+            min_idle_seconds=cfg["min_idle_seconds"],
+            quiet_start_hour=cfg["quiet_window_start_hour"],
+            quiet_end_hour=cfg["quiet_window_end_hour"],
+            quiet_min_idle_seconds=cfg["quiet_window_min_idle_seconds"],
+        )
+        if not gate_reason:
+            return None
         return {
             "conversation_id": conv_id or "",
             "turns": turns_count,
             "bytes": total_bytes,
             "max_turns": max_turns,
             "max_bytes": max_bytes,
+            "reason": gate_reason,
+            "idle_seconds": int(max(0.0, now_val - last_active_ts)),
         }
 
     def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False, handoff_mode=False):
@@ -2962,7 +3056,7 @@ class Agent(acp_sync.SyncMixin):
                 self.active_task_ids[session] = task_id
             staging = server.SUPPORT / "acp-attachments" / task_id
             auto_handoff_info = None
-            if binding and not handoff_mode and not steer_mode:
+            if binding and not handoff_mode and not steer_mode and not goal_mode:
                 auto_handoff_info = self._check_long_conversation_auto_handoff(binding)
                 if auto_handoff_info:
                     handoff_mode = True
@@ -2974,7 +3068,9 @@ class Agent(acp_sync.SyncMixin):
                         detail=(
                             f"conv={auto_handoff_info['conversation_id']} "
                             f"turns={auto_handoff_info['turns']}/{auto_handoff_info['max_turns']} "
-                            f"bytes={auto_handoff_info['bytes']}/{auto_handoff_info['max_bytes']}"
+                            f"bytes={auto_handoff_info['bytes']}/{auto_handoff_info['max_bytes']} "
+                            f"reason={auto_handoff_info.get('reason', '')} "
+                            f"idle={auto_handoff_info.get('idle_seconds', 0)}s"
                         ),
                     )
             effective_steer = bool(steer_mode and binding and not handoff_mode)
@@ -3110,8 +3206,14 @@ class Agent(acp_sync.SyncMixin):
                     binding = None
                 if auto_handoff_info:
                     kb = max(1, auto_handoff_info["bytes"] // 1024)
+                    idle_min = max(1, int(auto_handoff_info.get("idle_seconds") or 0) // 60)
+                    reason_tag = (
+                        f"已跨夜间静默窗口（静默 {idle_min} 分钟）"
+                        if auto_handoff_info.get("reason") == "quiet_window"
+                        else f"已静默 {idle_min} 分钟"
+                    )
                     notice_text = (
-                        f"当前 Gemini 会话较长（{auto_handoff_info['turns']} 轮 / {kb} KB），"
+                        f"当前 Gemini 会话较长（{auto_handoff_info['turns']} 轮 / {kb} KB）且{reason_tag}，"
                         "已自动丢弃旧会话并新开轻量会话挂载原 T3 Thread，已注入上下文与 t3_thread_read 指引继续…"
                     )
                 else:

@@ -99,27 +99,55 @@ class HandoffCommandTests(unittest.TestCase):
 
     def test_check_long_conversation_auto_handoff_triggers_and_skips(self):
         import contextlib
+        from datetime import datetime
         agent = object.__new__(acp.Agent)
         fake_stored = {"conversation_id": "sidebar.conversation.c_big", "messages": []}
+        cfg = {
+            "max_turns": 24,
+            "max_bytes": 320_000,
+            "min_idle_seconds": 3600,
+            "quiet_window_start_hour": 1,
+            "quiet_window_end_hour": 7,
+            "quiet_window_min_idle_seconds": 900,
+        }
+        day_now = datetime(2026, 12, 18, 15, 0, 0).timestamp()
+        day_active = datetime(2026, 12, 18, 14, 50, 0).timestamp()   # 10 min ago
+        day_idle = datetime(2026, 12, 18, 13, 30, 0).timestamp()     # 90 min ago
+        quiet_now = datetime(2026, 12, 18, 1, 20, 0).timestamp()
+        quiet_active = datetime(2026, 12, 18, 1, 10, 0).timestamp()  # 10 min ago (active)
+        quiet_paused = datetime(2026, 12, 18, 0, 50, 0).timestamp()  # 30 min ago (crossed 01:00)
 
         @contextlib.contextmanager
         def fake_read_journal():
             yield object()
 
-        with mock.patch.object(acp.server, "read_journal", fake_read_journal),              mock.patch.object(acp.server, "binding", return_value=fake_stored),              mock.patch.object(acp, "_auto_handoff_limits", return_value=(24, 320_000)):
+        with mock.patch.object(acp.server, "read_journal", fake_read_journal), \
+             mock.patch.object(acp.server, "binding", return_value=fake_stored), \
+             mock.patch.object(acp, "_auto_handoff_config", return_value=cfg):
             # Below limits -> None
-            with mock.patch("chatstore.read_chatstore_turns", return_value={"turns": [{"bytes": 1000}] * 10}):
-                self.assertIsNone(agent._check_long_conversation_auto_handoff("conv-1"))
-            # Exceeds turn limit -> triggers
-            with mock.patch("chatstore.read_chatstore_turns", return_value={"turns": [{"bytes": 1000}] * 24}):
-                hit = agent._check_long_conversation_auto_handoff("conv-1")
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"updated_at": day_idle - 978307200.0, "turns": [{"bytes": 1000}] * 10}):
+                self.assertIsNone(agent._check_long_conversation_auto_handoff("conv-1", now_ts=day_now))
+            # Exceeds limits but active daytime (10 min idle) -> protected, None
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"updated_at": day_active - 978307200.0, "turns": [{"bytes": 1000}] * 30}):
+                self.assertIsNone(agent._check_long_conversation_auto_handoff("conv-1", now_ts=day_now))
+            # Missing timestamp -> fail-safe, None
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"turns": [{"bytes": 1000}] * 30}):
+                self.assertIsNone(agent._check_long_conversation_auto_handoff("conv-1", now_ts=day_now))
+            # Active late-night chat (< 15 min idle) -> protected, None
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"updated_at": quiet_active - 978307200.0, "turns": [{"bytes": 1000}] * 30}):
+                self.assertIsNone(agent._check_long_conversation_auto_handoff("conv-1", now_ts=quiet_now))
+            # Exceeds turn limit + idle >= 60 min -> triggers with reason='idle'
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"updated_at": day_idle - 978307200.0, "turns": [{"bytes": 1000}] * 24}):
+                hit = agent._check_long_conversation_auto_handoff("conv-1", now_ts=day_now)
                 self.assertIsNotNone(hit)
                 self.assertEqual(hit["turns"], 24)
-            # Exceeds byte limit -> triggers even with fewer turns
-            with mock.patch("chatstore.read_chatstore_turns", return_value={"turns": [{"bytes": 40_000}] * 9}):
-                hit = agent._check_long_conversation_auto_handoff("conv-1")
+                self.assertEqual(hit["reason"], "idle")
+            # Exceeds byte limit + quiet window pause (>= 15 min) -> triggers with reason='quiet_window'
+            with mock.patch("chatstore.read_chatstore_turns", return_value={"updated_at": quiet_paused - 978307200.0, "turns": [{"bytes": 40_000}] * 9}):
+                hit = agent._check_long_conversation_auto_handoff("conv-1", now_ts=quiet_now)
                 self.assertIsNotNone(hit)
                 self.assertEqual(hit["bytes"], 360_000)
+                self.assertEqual(hit["reason"], "quiet_window")
 
 if __name__ == "__main__":
     unittest.main()

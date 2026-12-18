@@ -50,6 +50,10 @@
   },
   "auto_handoff": {
     "max_turns": 24,
-    "max_bytes": 320000
+    "max_bytes": 320000,
+    "min_idle_seconds": 3600,
+    "quiet_window_start_hour": 1,
+    "quiet_window_end_hour": 7,
+    "quiet_window_min_idle_seconds": 900
   }
 }
