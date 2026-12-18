@@ -171,6 +171,11 @@ precondition(shouldScanSelectedWindow(status: .ready, hasSheet: true, lastFallba
 precondition(!shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 102.9))
 precondition(!shouldScanSelectedWindow(status: .ready, hasSheet: false, lastFallbackScan: 100, now: 102.9))
 precondition(shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 103.0))
+// Verify tighter fallback intervals used for mid-stream "继续"/"允许" detection
+precondition(!shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 100.7, fallbackInterval: 0.8))
+precondition(shouldScanSelectedWindow(status: .running, hasSheet: false, lastFallbackScan: 100, now: 100.85, fallbackInterval: 0.8))
+precondition(!shouldScanSelectedWindow(status: .ready, hasSheet: false, lastFallbackScan: 100, now: 101.4, fallbackInterval: 1.5))
+precondition(shouldScanSelectedWindow(status: .ready, hasSheet: false, lastFallbackScan: 100, now: 101.55, fallbackInterval: 1.5))
 
 struct MockAXNode: Equatable {
     let role: String

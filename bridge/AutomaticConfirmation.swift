@@ -359,6 +359,8 @@ final class AutomaticConfirmation {
     private var lastActiveYieldCheck: TimeInterval = 0
     private var userYieldUntil: TimeInterval = 0
     private var lastIdleParkAt: TimeInterval = 0
+    private var latestScannedRows: [AXUIElement] = []
+    private let thoughtCaptureQueue = DispatchQueue(label: "gemini.bridge.thought-capture", qos: .utility)
     private let axBackoffLock = NSLock()
     private var axBackoff = AXUnresponsiveBackoff(
         delays: hostProfile.swiftBudgets.confirmationRetryDelaysS
@@ -758,7 +760,10 @@ final class AutomaticConfirmation {
             let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
             log("Allow \(best.action) \(session) via=full_access_sheet AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
             if outcome == .success {
-                captureDisplayedThought(in: window, session: session, action: best.action)
+                let rowsSnapshot = latestScannedRows
+                if !rowsSnapshot.isEmpty {
+                    captureDisplayedThoughtAsync(rows: rowsSnapshot, session: session, action: best.action)
+                }
             }
             return true
         }
@@ -769,9 +774,11 @@ final class AutomaticConfirmation {
                                   status: SidebarTaskStatus, force: Bool, expectedTitle: String = "",
                                   allowBoundedFallback: Bool = true) -> Bool {
         let uptime = ProcessInfo.processInfo.systemUptime
+        let fallbackInterval: TimeInterval = (status == .running) ? 0.8 : 1.5
         guard force || shouldScanSelectedWindow(
             status: status, hasSheet: false,
-            lastFallbackScan: lastFallbackScan[window, default: -.infinity], now: uptime
+            lastFallbackScan: lastFallbackScan[window, default: -.infinity], now: uptime,
+            fallbackInterval: fallbackInterval
         ) else {
             return false
         }
@@ -780,6 +787,7 @@ final class AutomaticConfirmation {
         let recentBudget: TimeInterval = usesNativeLauncher ? 0.80 : 0.45
         let boundedBudget: TimeInterval = usesNativeLauncher ? 0.70 : 0.35
         let found = recentMessageRows(in: window, until: uptime + rowBudget)
+        latestScannedRows = found.rows
         if found.hasSheet {
             return confirmWhitelistedSheet(in: window, outline: outline, session: session, expectedTitle: expectedTitle)
         }
@@ -799,11 +807,11 @@ final class AutomaticConfirmation {
 
     private func windowMatchesTarget(_ window: AXUIElement, outline: AXUIElement, session: String,
                                      expectedTitle: String) -> Bool {
-        if let selected = selectedButton(in: outline) {
-            return selected.id == session && windowMatchesSelection(window, selected)
-        }
         if !expectedTitle.isEmpty, normalizedWindowTitle(label(window)) == expectedTitle {
             return true
+        }
+        if let selected = selectedButton(in: outline) {
+            return selected.id == session && windowMatchesSelection(window, selected)
         }
         return false
     }
@@ -812,11 +820,11 @@ final class AutomaticConfirmation {
                                           expectedTitle: String = "") -> Bool {
         let started = ProcessInfo.processInfo.systemUptime
         let deadline = started + rules.postSwitchConfirmSeconds
-        let fastOnlyUntil = started + min(0.55, rules.postSwitchConfirmSeconds * 0.5)
+        let fastOnlyUntil = started + min(0.20, rules.postSwitchConfirmSeconds * 0.25)
         var attempt = 0
         while !interrupted() {
             let now = ProcessInfo.processInfo.systemUptime
-            let allowFullFallback = now >= fastOnlyUntil || attempt >= 5
+            let allowFullFallback = now >= fastOnlyUntil || attempt >= 2
             if scanConfirmation(in: window, outline: outline, session: session, status: .attention, force: true,
                                 expectedTitle: expectedTitle, allowBoundedFallback: allowFullFallback) {
                 return true
@@ -826,7 +834,7 @@ final class AutomaticConfirmation {
                   windowMatchesTarget(window, outline: outline, session: session, expectedTitle: expectedTitle) else {
                 break
             }
-            Thread.sleep(forTimeInterval: 0.04)
+            Thread.sleep(forTimeInterval: 0.025)
         }
         return false
     }
@@ -851,7 +859,10 @@ final class AutomaticConfirmation {
         let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
         log("Allow \(action) \(session) AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
         if outcome == .success {
-            captureDisplayedThought(in: window, session: session, action: action)
+            let rowsSnapshot = latestScannedRows
+            if !rowsSnapshot.isEmpty {
+                captureDisplayedThoughtAsync(rows: rowsSnapshot, session: session, action: action)
+            }
         }
         return true
     }
@@ -929,76 +940,70 @@ final class AutomaticConfirmation {
         return lines.joined(separator: "\n")
     }
 
-    private func captureDisplayedThought(in window: AXUIElement, session: String, action: String) {
-        guard let callback = onThoughtCaptured, !interrupted() else { return }
-        let rowDeadline = ProcessInfo.processInfo.systemUptime + 0.55
-        let found = recentMessageRows(in: window, until: rowDeadline)
-        guard !found.rows.isEmpty else {
-            log("Thought capture empty \(session) action=\(action) rows=0")
-            return
-        }
+    private func captureDisplayedThoughtAsync(rows: [AXUIElement], session: String, action: String) {
+        guard let callback = onThoughtCaptured, !rows.isEmpty else { return }
+        let suffixRows = Array(rows.suffix(4).reversed())
+        thoughtCaptureQueue.async { [weak self] in
+            guard let self else { return }
+            let scanDeadline = ProcessInfo.processInfo.systemUptime + 0.40
+            let attrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXChildren"] as CFArray
+            var snippets: [String] = []
+            var rowSnippets: [[String]] = []
+            var totalVisited = 0
+            for row in suffixRows {
+                guard ProcessInfo.processInfo.systemUptime < scanDeadline else { break }
+                var hitUserBoundary = false
+                var isCompletedAssistantRow = false
+                var collected: [String] = []
+                var bfs: [(AXUIElement, Int)] = [(row, 0)]
+                var idx = 0
+                var visited = 0
+                while idx < bfs.count && visited < 120 && ProcessInfo.processInfo.systemUptime < scanDeadline {
+                    let (node, depth) = bfs[idx]
+                    idx += 1
+                    visited += 1
+                    totalVisited += 1
+                    var raw: CFArray?
+                    guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &raw) == .success,
+                          let fields = raw as? [Any], fields.count == 6,
+                          let role = fields[0] as? String else { continue }
+                    let id = fields[1] as? String ?? ""
+                    let title = fields[2] as? String ?? ""
+                    let desc = fields[3] as? String ?? ""
+                    let val = fields[4] as? String ?? ""
 
-        let scanDeadline = ProcessInfo.processInfo.systemUptime + 0.65
-        let attrs = ["AXRole", "AXIdentifier", "AXTitle", "AXDescription", "AXValue", "AXChildren"] as CFArray
-        var snippets: [String] = []
-
-        // Scan recent rows from newest to oldest, stopping at the latest user prompt boundary
-        // so we only extract native thinking/step text from the currently running assistant turn.
-        var rowSnippets: [[String]] = []
-        var totalVisited = 0
-        for row in found.rows.suffix(4).reversed() {
-            guard ProcessInfo.processInfo.systemUptime < scanDeadline, !interrupted() else { break }
-            var hitUserBoundary = false
-            var isCompletedAssistantRow = false
-            var collected: [String] = []
-            var bfs: [(AXUIElement, Int)] = [(row, 0)]
-            var idx = 0
-            var visited = 0
-            while idx < bfs.count && visited < 160 && ProcessInfo.processInfo.systemUptime < scanDeadline && !interrupted() {
-                let (node, depth) = bfs[idx]
-                idx += 1
-                visited += 1
-                totalVisited += 1
-                var raw: CFArray?
-                guard AXUIElementCopyMultipleAttributeValues(node, attrs, [], &raw) == .success,
-                      let fields = raw as? [Any], fields.count == 6,
-                      let role = fields[0] as? String else { continue }
-                let id = fields[1] as? String ?? ""
-                let title = fields[2] as? String ?? ""
-                let desc = fields[3] as? String ?? ""
-                let val = fields[4] as? String ?? ""
-
-                if id.contains("userMessage.expandButton") {
-                    hitUserBoundary = true
-                    break
+                    if id.contains("userMessage.expandButton") {
+                        hitUserBoundary = true
+                        break
+                    }
+                    if id == "copy-button" || id == "thumb-up-unselected" || id == "thumb-down-unselected" {
+                        isCompletedAssistantRow = true
+                        break
+                    }
+                    if role == "AXStaticText" {
+                        let text = !val.isEmpty ? val : (!desc.isEmpty ? desc : title)
+                        if !text.isEmpty { collected.append(text) }
+                    }
+                    if depth < 10, let kids = fields[5] as? [AXUIElement], !kids.isEmpty {
+                        for child in kids.prefix(40) { bfs.append((child, depth + 1)) }
+                    }
                 }
-                if id == "copy-button" || id == "thumb-up-unselected" || id == "thumb-down-unselected" {
-                    isCompletedAssistantRow = true
-                    break
-                }
-                if role == "AXStaticText" {
-                    let text = !val.isEmpty ? val : (!desc.isEmpty ? desc : title)
-                    if !text.isEmpty { collected.append(text) }
-                }
-                if depth < 10, let kids = fields[5] as? [AXUIElement], !kids.isEmpty {
-                    for child in kids.prefix(40) { bfs.append((child, depth + 1)) }
+                if hitUserBoundary { break }
+                if !isCompletedAssistantRow && !collected.isEmpty {
+                    rowSnippets.append(collected)
                 }
             }
-            if hitUserBoundary { break }
-            if !isCompletedAssistantRow && !collected.isEmpty {
-                rowSnippets.append(collected)
+            for batch in rowSnippets.reversed() {
+                snippets.append(contentsOf: batch)
             }
+            let normalized = Self.normalizeThoughtSnippets(snippets)
+            guard !normalized.isEmpty else {
+                self.log("Thought capture empty \(session) action=\(action) rows=\(suffixRows.count) visited=\(totalVisited)")
+                return
+            }
+            self.log("Thought captured \(session) action=\(action) chars=\(normalized.count)")
+            callback(session, action, normalized)
         }
-        for batch in rowSnippets.reversed() {
-            snippets.append(contentsOf: batch)
-        }
-        let normalized = Self.normalizeThoughtSnippets(snippets)
-        guard !normalized.isEmpty else {
-            log("Thought capture empty \(session) action=\(action) rows=\(found.rows.count) visited=\(totalVisited)")
-            return
-        }
-        log("Thought captured \(session) action=\(action) chars=\(normalized.count)")
-        callback(session, action, normalized)
     }
 
     private var lastRetryDeferLog: TimeInterval = -.infinity
@@ -1676,23 +1681,40 @@ final class AutomaticConfirmation {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else { return false }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 1.0 : 0.6)
-        var rawFocused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(root, "AXFocusedWindow" as CFString, &rawFocused) == .success,
-              let window = rawFocused, CFGetTypeID(window) == AXUIElementGetTypeID() else {
-            return false
+        var axWindow: AXUIElement?
+        for winAttr in ["AXFocusedWindow", "AXMainWindow"] {
+            var rawWin: CFTypeRef?
+            if AXUIElementCopyAttributeValue(root, winAttr as CFString, &rawWin) == .success,
+               let win = rawWin, CFGetTypeID(win) == AXUIElementGetTypeID() {
+                axWindow = (win as! AXUIElement)
+                break
+            }
         }
-        let axWindow = window as! AXUIElement
+        if axWindow == nil {
+            var rawWins: CFTypeRef?
+            if AXUIElementCopyAttributeValue(root, "AXWindows" as CFString, &rawWins) == .success,
+               let wins = rawWins as? [AXUIElement], let first = wins.first {
+                axWindow = first
+            }
+        }
+        guard let axWindow else { return false }
         guard let outline = sidebar(in: axWindow) else { return false }
         guard let selected = selectedButton(in: outline), !selected.id.isEmpty else { return false }
         let selCanon = canonicalConversationID(selected.id) ?? selected.id
         let expCanon = canonicalConversationID(expectedConvID) ?? expectedConvID
         guard selCanon == expCanon else { return false }
+        let expectedTitle = normalizedSidebarTitle(selected.description.isEmpty ? selected.title : selected.description)
         let until = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 0.9 : 0.5)
         let recent = recentMessageRows(in: axWindow, until: until)
+        latestScannedRows = recent.rows
+        if recent.hasSheet {
+            return confirmWhitelistedSheet(in: axWindow, outline: outline, session: selected.id, expectedTitle: expectedTitle)
+        }
         guard !recent.rows.isEmpty else { return false }
-        var scan = Scan(session: selected.id, pending: recent.rows.reversed().map { ($0, false) })
+        // pressConfirmation pops from the end (LIFO); keep chronological order so newest rows are scanned first.
+        var scan = Scan(session: selected.id, pending: recent.rows.map { ($0, false) })
         return pressConfirmation(in: &scan, window: axWindow, outline: outline, until: until,
-                                 recentOnly: true, expectedTitle: "", checkSheet: recent.hasSheet)
+                                 recentOnly: true, expectedTitle: expectedTitle, checkSheet: false)
     }
 
     @discardableResult

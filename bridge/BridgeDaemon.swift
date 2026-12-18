@@ -1664,8 +1664,8 @@ final class BridgeDaemon {
             let urgentAllow = (allowNeedsWindow || diagAllow) && backoffRemaining <= 0
             let sinceAllow = ProcessInfo.processInfo.systemUptime - lastAllowScanAt
             let normalInterval: TimeInterval = usesNativeLauncher
-                ? (hasPins ? (diagHealthy ? 1.0 : 0.40) : 2.5)
-                : (hasPins ? (diagHealthy ? 0.5 : 0.25) : 1.5)
+                ? (hasPins ? (diagHealthy ? 0.50 : 0.30) : 1.2)
+                : (hasPins ? (diagHealthy ? 0.25 : 0.18) : 0.8)
             let allowInterval: TimeInterval = (axTriggered || diagAllow) ? 0.05 : (urgentAllow ? (allow.hasPendingSwitch && usesNativeLauncher ? 0.20 : 0.08) : normalInterval)
             let allowPreemptsNormal = !draining && backoffRemaining <= 0 && sinceAllow >= allowInterval
             let holdNormalForAllow = allowNeedsWindow || diagAllow || backoffRemaining > 0
@@ -1827,20 +1827,26 @@ final class BridgeDaemon {
                 let result = runQueuedJob(job, allowDeadline: allowDeadline)
                 let jobElapsedMs = Int((ProcessInfo.processInfo.systemUptime - jobStarted) * 1000)
                 var piggybackedConfirm = false
+                var urgentAllowHint = false
                 if job.request.action == "query", let rawConvID = job.request.conversationID {
                     let st = result["status"] as? String ?? ""
                     let phase = result["phase"] as? String ?? ""
-                    let shouldPiggyback = ["attention_required", "running", "submission_unknown", "failed", "idle_without_reply", "conversation_not_found"].contains(st)
+                    let shouldPiggyback = ["attention_required", "sidebar_waiting", "running", "submission_unknown", "failed", "idle_without_reply", "conversation_not_found"].contains(st)
                         || phase == "read_yielded"
                     if shouldPiggyback && !isDraining() && allow.axBackoffRemaining <= 0 {
                         piggybackedConfirm = allow.piggybackCheckActiveWindow(expectedConvID: rawConvID)
                         if piggybackedConfirm {
                             lastAllowScanAt = ProcessInfo.processInfo.systemUptime
+                        } else if st == "attention_required" || st == "sidebar_waiting" {
+                            urgentAllowHint = true
                         }
                     }
                 }
                 condition.lock()
                 inFlightQuery = nil
+                if urgentAllowHint {
+                    axEventPending = true
+                }
                 lastAction = job.request.action
                 lastActionStatus = result["status"] as? String ?? ""
                 lastActionMs = jobElapsedMs
