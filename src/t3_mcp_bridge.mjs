@@ -350,23 +350,33 @@ export async function loadT3Candidates(preferredEnvId = '', statePath = getT3Sta
     if (nowMs - ts >= REJECTED_TOKEN_TTL_MS) rejectedTokens.delete(k)
   }
 
-  pool.sort((a, b) => {
+  // B1-3: When preferTopLevel && !wantCaller, exclude delegated child threads if any top-level session exists
+  // so a transient 401/5xx on the parent token never silently daisy-chains into a child thread.
+  let filteredPool = pool
+  if (preferTopLevel && !wantCaller) {
+    const topLevelOnly = pool.filter(c => !isDelegatedChildThread(c.threadId))
+    if (topLevelOnly.length > 0) {
+      filteredPool = topLevelOnly
+    }
+  }
+
+  filteredPool.sort((a, b) => {
     const aDead = rejectedTokens.has(cacheKey(a)) ? 1 : 0
     const bDead = rejectedTokens.has(cacheKey(b)) ? 1 : 0
     if (aDead !== bDead) return aDead - bDead
-    if (wantEnv) {
-      const aMatch = a.environmentId === wantEnv ? 1 : 0
-      const bMatch = b.environmentId === wantEnv ? 1 : 0
-      if (aMatch !== bMatch) return bMatch - aMatch
-    }
     if (preferTopLevel && !wantCaller) {
       const aChild = isDelegatedChildThread(a.threadId) ? 1 : 0
       const bChild = isDelegatedChildThread(b.threadId) ? 1 : 0
       if (aChild !== bChild) return aChild - bChild
     }
+    if (wantEnv) {
+      const aMatch = a.environmentId === wantEnv ? 1 : 0
+      const bMatch = b.environmentId === wantEnv ? 1 : 0
+      if (aMatch !== bMatch) return bMatch - aMatch
+    }
     return b.updatedAt - a.updatedAt
   })
-  return pool
+  return filteredPool
 }
 
 function parseMcpBody(text, contentType, expectedId) {
@@ -409,6 +419,7 @@ async function postJsonRpc(candidate, payload, { sessionId = null, timeoutMs = D
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal: controller.signal,
     })
     const bodyText = await response.text()
@@ -437,39 +448,52 @@ function putSessionCache(key, value) {
   sessionCache.set(key, value)
 }
 
+const inflightInit = new Map()
+
 async function ensureUpstreamSession(candidate, timeoutMs = 15_000) {
   const key = cacheKey(candidate)
   const cached = sessionCache.get(key)
   if (cached?.sessionId) return cached
+  const pending = inflightInit.get(key)
+  if (pending) return pending
 
-  const id = nextRpcId++
-  const { parsed, sessionId } = await postJsonRpc(
-    candidate,
-    {
-      jsonrpc: '2.0',
-      id,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2025-03-26',
-        capabilities: {},
-        clientInfo: { name: 'gemini-t3-mcp-bridge', version: '1.0.0' },
+  const initPromise = (async () => {
+    const id = nextRpcId++
+    const { parsed, sessionId } = await postJsonRpc(
+      candidate,
+      {
+        jsonrpc: '2.0',
+        id,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'gemini-t3-mcp-bridge', version: '1.0.0' },
+        },
       },
-    },
-    { timeoutMs },
-  )
-  if (parsed?.error) {
-    throw new Error(`T3 MCP initialize error: ${parsed.error.message || JSON.stringify(parsed.error)}`)
-  }
-  // Best-effort MCP initialized notification (ignore errors on servers that do not require it).
-  await postJsonRpc(
-    candidate,
-    { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
-    { sessionId, timeoutMs: 5000 },
-  ).catch(() => {})
+      { timeoutMs },
+    )
+    if (parsed?.error) {
+      throw new Error(`T3 MCP initialize error: ${parsed.error.message || JSON.stringify(parsed.error)}`)
+    }
+    // Best-effort MCP initialized notification (ignore errors on servers that do not require it).
+    await postJsonRpc(
+      candidate,
+      { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+      { sessionId, timeoutMs: 5000 },
+    ).catch(() => {})
 
-  const entry = { sessionId, tools: null, toolsAt: 0 }
-  putSessionCache(key, entry)
-  return entry
+    const entry = { sessionId, tools: null, toolsAt: 0 }
+    putSessionCache(key, entry)
+    return entry
+  })()
+
+  inflightInit.set(key, initPromise)
+  try {
+    return await initPromise
+  } finally {
+    if (inflightInit.get(key) === initPromise) inflightInit.delete(key)
+  }
 }
 
 async function rpcWithCandidate(candidate, method, params, timeoutMs) {
@@ -496,11 +520,16 @@ async function rpcWithCandidate(candidate, method, params, timeoutMs) {
     } catch (error) {
       // Stale Mcp-Session-Id (404): re-initialize once with the same auth token.
       if (error?.httpStatus === 404 && attempt === 0) {
-        sessionCache.delete(key)
+        if (sessionCache.get(key) === state) sessionCache.delete(key)
         continue
       }
-      if (error?.httpStatus === 401 || error?.httpStatus === 403 || !error?.httpStatus) {
-        sessionCache.delete(key)
+      // B1-5: Do not evict healthy sessionCache on application-level JSON-RPC errors (rpcCode !== undefined).
+      if (
+        error?.httpStatus === 401
+        || error?.httpStatus === 403
+        || (!error?.httpStatus && error?.rpcCode === undefined)
+      ) {
+        if (sessionCache.get(key) === state) sessionCache.delete(key)
         if (error?.httpStatus === 401 || error?.httpStatus === 403) {
           rejectedTokens.set(key, Date.now())
         }
@@ -642,6 +671,14 @@ function searchTools(tools, query, limit) {
   }
 }
 
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 function cleanArgs(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {}
   const out = {}
@@ -651,14 +688,16 @@ function cleanArgs(obj) {
   if (typeof out.threadId === 'string') {
     const m = T3_THREAD_URL_RE.exec(out.threadId.trim())
     if (m) {
-      const envId = decodeURIComponent(m[1])
-      const tid = decodeURIComponent(m[2])
+      const envId = safeDecodeURIComponent(m[1])
+      const tid = safeDecodeURIComponent(m[2])
       if (!out.environmentId && envId) out.environmentId = envId
       out.threadId = tid
     }
   }
   return out
 }
+
+const MAX_BATCH_TASKS = 32
 
 function computeCallTimeout(toolName, args) {
   if (toolName === 't3_thread_wait' || toolName === 'delegate_task') {
@@ -672,8 +711,8 @@ function computeCallTimeout(toolName, args) {
 }
 
 export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = {}) {
-  const args = cleanArgs(rawArgs)
   try {
+    const args = cleanArgs(rawArgs)
     if (toolName === 't3_tool_search') {
       const upstreamTools = await fetchUpstreamTools({ statePath })
       const payload = searchTools(upstreamTools, args.query, args.limit)
@@ -687,6 +726,12 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
         return {
           isError: true,
           content: [{ type: 'text', text: 't3_delegate_batch requires a non-empty "tasks" array.' }],
+        }
+      }
+      if (args.tasks.length > MAX_BATCH_TASKS) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `t3_delegate_batch accepts at most ${MAX_BATCH_TASKS} tasks per batch (got ${args.tasks.length}).` }],
         }
       }
       const parsedCaller = parseThreadRef(typeof args.callerThreadId === 'string' ? args.callerThreadId : '')
@@ -711,7 +756,26 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
             : 'No active T3 Code ACP MCP credentials found in t3-acp-mcp.json.',
         )
       }
-      const resolvedCaller = callerThreadId || preflight[0].threadId || ''
+
+      // B1-2: When callerThreadId is omitted, probe candidates to lock the first LIVE top-level session
+      // so an expired preflight[0] token does not block failover to preflight[1].
+      let resolvedCaller = callerThreadId
+      if (!resolvedCaller) {
+        for (const cand of preflight) {
+          try {
+            await ensureUpstreamSession(cand, 10_000)
+            resolvedCaller = cand.threadId || ''
+            break
+          } catch (err) {
+            if (err?.httpStatus === 401 || err?.httpStatus === 403) {
+              rejectedTokens.set(cacheKey(cand), Date.now())
+            }
+          }
+        }
+        if (!resolvedCaller) {
+          resolvedCaller = preflight[0].threadId || ''
+        }
+      }
 
       const results = new Array(args.tasks.length)
       let cursor = 0
@@ -719,15 +783,16 @@ export async function handleT3BridgeToolCall(toolName, rawArgs, { statePath } = 
         while (cursor < args.tasks.length) {
           const idx = cursor++
           const rawItem = args.tasks[idx]
-          const item = cleanArgs(rawItem)
-          const taskId = typeof item.taskId === 'string' ? item.taskId : `task-${idx + 1}`
-          const upstreamTaskArgs = { ...item }
-          delete upstreamTaskArgs.taskId
-          if (typeof upstreamTaskArgs.task !== 'string' || !upstreamTaskArgs.task.trim()) {
-            results[idx] = { index: idx, taskId, ok: false, error: 'Missing non-empty "task" string.' }
-            continue
-          }
+          let taskId = `task-${idx + 1}`
           try {
+            const item = cleanArgs(rawItem)
+            taskId = typeof item.taskId === 'string' ? item.taskId : taskId
+            const upstreamTaskArgs = { ...item }
+            delete upstreamTaskArgs.taskId
+            if (typeof upstreamTaskArgs.task !== 'string' || !upstreamTaskArgs.task.trim()) {
+              results[idx] = { index: idx, taskId, ok: false, error: 'Missing non-empty "task" string.' }
+              continue
+            }
             const timeoutMs = computeCallTimeout('delegate_task', upstreamTaskArgs)
             const { result } = await executeUpstream(
               'tools/call',
