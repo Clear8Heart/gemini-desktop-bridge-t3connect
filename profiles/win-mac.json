@@ -20,10 +20,16 @@
     "window_lease_base_ms": 26000,
     "window_lease_unfinished_ms": 35000,
     "allow_preempt_budget_s": 22.0,
-    "idle_park_floor_s": 300.0,
+    "idle_park_floor_s": 900.0,
     "idle_park_settle_grace_s": 25.0,
     "confirmation_tracked_only": true,
-    "confirmation_retry_delays_s": [1.5, 2.5, 4.0, 6.0, 8.0],
+    "confirmation_retry_delays_s": [
+      1.5,
+      2.5,
+      4.0,
+      6.0,
+      8.0
+    ],
     "composer_capture_wait_s": 20.0,
     "composer_submission_unconfirmed_s": 15.0,
     "sidebar_max_step_timeout_s": 2.5,
