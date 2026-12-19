@@ -40,7 +40,8 @@ def preamble(cwd: str | None = None, compact: bool = False, **_ignored) -> str:
         return (
             "[本机工具] Cloud Terminal MCP（node='win-mac'|'deemac'|'lamac'，默认 win-mac）；"
             "网络/高风险走 task(sh.exec, base64)+t3-sudo；>15s 后台落盘；"
-            "共享区 /ws/shared（无.git）、/ws/code（ws-sync）。\n"
+            "共享区 /ws/shared（无.git）、/ws/code（ws-sync）；"
+            "回复默认用结构化 Markdown（标题/列表/加粗/行内代码），覆盖纯自然段风格。\n"
         )
 
     task_ids, targets = _load_registry_summary()
@@ -52,5 +53,6 @@ def preamble(cwd: str | None = None, compact: bool = False, **_ignored) -> str:
         f"- 登记任务：{'/'.join(task_ids) if task_ids else '无'}；目标：{'/'.join(targets) if targets else '无'}。",
         "- 跨线程协作调 `t3_thread_*` / `t3_tool_search`；扩展按需调 `skill_list`/`skill_read`、`magpie_find_tools`/`magpie_call_tool`。",
         "- 共享工作区 `/ws`：文档/数据放 `/ws/shared`（Syncthing，禁 `.git`），代码放 `/ws/code`（接力 `ws-sync wip-push/wip-pull`）。",
+        "- 回复格式：当前为 T3 工程/讨论会话，默认使用结构化 Markdown（标题、列表、加粗、行内代码、表格）组织要点，覆盖纯自然段风格。",
     ]
     return "\n".join(lines) + "\n"
