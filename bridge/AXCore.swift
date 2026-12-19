@@ -326,17 +326,31 @@ func attachmentRow<Element>(in root: Element, named name: String, continuing: ()
     return nil
 }
 
+private let sidebarCacheLock = NSLock()
 private var cachedSidebarWindow: AXUIElement?
 private var cachedSidebarOutline: AXUIElement?
 
 func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool) -> AXUIElement? {
     guard continuing() else { return nil }
-    if let cw = cachedSidebarWindow, let co = cachedSidebarOutline,
-       CFEqual(cw, window), label(co, "AXRole") == "AXOutline" {
-        return co
+    sidebarCacheLock.lock()
+    let cachedW = cachedSidebarWindow
+    let cachedO = cachedSidebarOutline
+    sidebarCacheLock.unlock()
+    if let cw = cachedW, let co = cachedO, CFEqual(cw, window) {
+        var rawCached: CFArray?
+        if AXUIElementCopyMultipleAttributeValues(co, ["AXRole", "AXWindow"] as CFArray, [], &rawCached) == .success,
+           let fields = rawCached as? [Any], fields.count == 2,
+           (fields[0] as? String) == "AXOutline" {
+            let ownerRef = fields[1] as AnyObject
+            if CFGetTypeID(ownerRef) == AXUIElementGetTypeID(), CFEqual(ownerRef, window) {
+                return co
+            }
+        }
     }
+    sidebarCacheLock.lock()
     cachedSidebarWindow = nil
     cachedSidebarOutline = nil
+    sidebarCacheLock.unlock()
     var level = [window]
     for _ in 0...depthLimit {
         var next: [AXUIElement] = []
@@ -346,8 +360,10 @@ func findSidebar(in window: AXUIElement, depthLimit: Int, continuing: () -> Bool
             guard AXUIElementCopyMultipleAttributeValues(element, ["AXRole", "AXChildren"] as CFArray, [], &raw) == .success,
                   let fields = raw as? [Any], fields.count == 2, let role = fields[0] as? String else { continue }
             if role == "AXOutline" {
+                sidebarCacheLock.lock()
                 cachedSidebarWindow = window
                 cachedSidebarOutline = element
+                sidebarCacheLock.unlock()
                 return element
             }
             if ["AXWindow", "AXGroup", "AXSplitGroup", "AXScrollArea", "AXUnknown"].contains(role),

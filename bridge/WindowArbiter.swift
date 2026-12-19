@@ -221,12 +221,18 @@ final class WindowArbiter {
         let best = sorted[0]
         // Anti-starvation: never defer urgentControl; otherwise, if the same kind has won
         // 2+ consecutive leases and another peer waiter (<= completedRead) is waiting, give
-        // the other waiter one fair turn.
+        // the other waiter one fair turn. After 3+ consecutive same-kind grants, allow any
+        // alternate waiter (including normalUI) so read/query traffic cannot starve indefinitely.
         if best.priority != .urgentControl,
            best.kind == lastGrantedKind,
-           consecutiveSameKindGrants >= 2,
-           let alternate = sorted.first(where: { $0.kind != lastGrantedKind && $0.priority <= .completedRead }) {
-            return alternate
+           consecutiveSameKindGrants >= 2 {
+            if let alternate = sorted.first(where: { $0.kind != lastGrantedKind && $0.priority <= .completedRead }) {
+                return alternate
+            }
+            if consecutiveSameKindGrants >= 3,
+               let anyAlternate = sorted.first(where: { $0.kind != lastGrantedKind }) {
+                return anyAlternate
+            }
         }
         return best
     }

@@ -262,7 +262,7 @@ class TestAcpWatchReconcileGating(unittest.TestCase):
 
 
 class TestWatchdogFourGateOverride(unittest.TestCase):
-    def _base_proc(self, rss_mb=2250.0, uptime_hours=20.0):
+    def _base_proc(self, rss_mb=2850.0, uptime_hours=20.0):
         return {
             "running": True,
             "pid": 4242,
@@ -274,7 +274,7 @@ class TestWatchdogFourGateOverride(unittest.TestCase):
         }
 
     def test_hard_rss_overrides_bridge_busy_only_when_all_four_gates_pass(self):
-        proc = self._base_proc(rss_mb=2250.0, uptime_hours=20.0)
+        proc = self._base_proc(rss_mb=2850.0, uptime_hours=20.0)
         ping = {"status": "ready", "ui_busy": False, "queued": 0, "ax_backoff_s": 0.0}
         now = 10_000.0
 

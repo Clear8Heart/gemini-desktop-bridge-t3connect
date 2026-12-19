@@ -329,6 +329,7 @@ final class AutomaticConfirmation {
     private let support: URL
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private let clock = ISO8601DateFormatter()
+    private let logClockLock = NSLock()
     private let rotatingLog: RotatingLog?
     private let interruptedHook: (() -> Bool)?
     private let onThoughtCaptured: ((String, String, String) -> Void)?
@@ -511,7 +512,10 @@ final class AutomaticConfirmation {
     }
 
     func log(_ message: String) {
-        let line = "\(clock.string(from: Date())) \(message)\n"
+        logClockLock.lock()
+        let stamp = clock.string(from: Date())
+        logClockLock.unlock()
+        let line = "\(stamp) \(message)\n"
         if let rotatingLog {
             rotatingLog.write(line)
         } else if let data = line.data(using: .utf8) {
@@ -560,8 +564,10 @@ final class AutomaticConfirmation {
         cachedMessageContainers.removeAll()
         lastConfirmationSession = nil
         pendingSwitch = nil
+        axBackoffLock.lock()
         lastPinsCheck = 0
         cachedHasPins = false
+        axBackoffLock.unlock()
         recordAXHealthy()
         releasePriorityLock(priority)
     }
@@ -596,22 +602,29 @@ final class AutomaticConfirmation {
 
     func hasActivePins() -> Bool {
         let uptime = ProcessInfo.processInfo.systemUptime
+        axBackoffLock.lock()
         if uptime - lastPinsCheck < 2.0 {
-            return cachedHasPins
+            let cached = cachedHasPins
+            axBackoffLock.unlock()
+            return cached
         }
-        lastPinsCheck = uptime
+        axBackoffLock.unlock()
         let folder = support.appendingPathComponent("conversation-pins")
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         let now = Date().timeIntervalSince1970
+        var active = false
         for file in files where file.pathExtension == "json" {
             guard let data = try? Data(contentsOf: file),
                   let pin = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let expiration = pin["expires_at"] as? TimeInterval, expiration > now else { continue }
-            cachedHasPins = true
-            return true
+            active = true
+            break
         }
-        cachedHasPins = false
-        return false
+        axBackoffLock.lock()
+        lastPinsCheck = uptime
+        cachedHasPins = active
+        axBackoffLock.unlock()
+        return active
     }
 
     private func pruneExpiredPinsIfNeeded() {
@@ -778,13 +791,14 @@ final class AutomaticConfirmation {
                   windowMatchesTarget(window, outline: outline, session: session, expectedTitle: expectedTitle),
                   !interrupted() else { continue }
             lastPress[key] = now
-            AXUIElementSetMessagingTimeout(best.element, usesNativeLauncher ? 4.0 : 2.5)
+            AXUIElementSetMessagingTimeout(best.element, usesNativeLauncher ? 1.5 : 1.0)
             let outcome = AXUIElementPerformAction(best.element, "AXPress" as CFString)
             lastVisit[session] = ProcessInfo.processInfo.systemUptime
             recordPressOutcome(outcome, isAllowConfirm: true)
-            if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_sheet=-25204") }
+            if outcome == .success { emptyVisitCount.removeValue(forKey: session) }
             actionCount &+= 1
             let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
+            onPressMeasured?(best.action, pressMilliseconds)
             log("Allow \(best.action) \(session) via=full_access_sheet AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
             if outcome == .success {
                 let rowsSnapshot = latestScannedRows
@@ -1320,14 +1334,14 @@ final class AutomaticConfirmation {
                 }
                 lastPress["\(session)|\(chosen.action)"] = ProcessInfo.processInfo.systemUptime
                 lastConfirmationSession = session
-                AXUIElementSetMessagingTimeout(chosen.element, usesNativeLauncher ? 4.0 : 2.5)
+                AXUIElementSetMessagingTimeout(chosen.element, usesNativeLauncher ? 1.5 : 1.0)
                 let outcome = AXUIElementPerformAction(chosen.element, "AXPress" as CFString)
                 lastVisit[session] = ProcessInfo.processInfo.systemUptime
                 recordPressOutcome(outcome, isAllowConfirm: true)
                 if outcome == .success { emptyVisitCount.removeValue(forKey: session) }
-                if outcome == .cannotComplete { recordAXTimeout(reason: "AXPress_dropdown=-25204") }
                 actionCount &+= 1
                 let pressMilliseconds = Int((ProcessInfo.processInfo.systemUptime - now) * 1000)
+                onPressMeasured?(chosen.action, pressMilliseconds)
                 log("Allow \(chosen.action) \(session) via=split_dropdown AXPress=\(outcome.rawValue) press_ms=\(pressMilliseconds)")
                 return true
             }

@@ -38,7 +38,7 @@ DEFAULT_POLICY = {
     "max_uptime_hours": 18.0,
     "rss_rotate_mb": 1200.0,
     "maclator_rss_rotate_mb": 2400.0,
-    "maclator_rss_hard_rotate_mb": 2200.0,
+    "maclator_rss_hard_rotate_mb": 2800.0,
     "bridge_busy_defer_override_ticks": 10,
     "wal_quiet_seconds_for_override": 30.0,
     "rss_rotate_min_uptime_hours": 2.0,
@@ -604,10 +604,12 @@ def evaluate_watchdog(
 
     # Trigger B0: explicit on-demand emergency nudge from server/daemon
     if isinstance(nudge, dict) and nudge.get("reason"):
+        if send_lock_held:
+            return _defer_protected("emergency_nudge")
         return _emergency_restart(
             "emergency_nudge",
             f"nudge_reason={nudge.get('reason')} ax_timeouts={ax_timeouts} health={health_status}",
-            allow_in_protected=True,
+            allow_in_protected=not is_maclator,
         )
 
     # Trigger B0.5: BridgeDaemon binary was overwritten on disk and its AX IPC is failing.
@@ -747,7 +749,7 @@ def evaluate_watchdog(
     busy_override_tag = ""
     if not is_bridge_idle:
         next_state["consecutive_bridge_busy_defer"] = int(next_state.get("consecutive_bridge_busy_defer", 0)) + 1
-        hard_rss_limit = float(cfg.get("maclator_rss_hard_rotate_mb") or 2200.0)
+        hard_rss_limit = float(cfg.get("maclator_rss_hard_rotate_mb") or 2800.0)
         override_ticks = int(cfg.get("bridge_busy_defer_override_ticks") or 10)
         wal_quiet_min = float(cfg.get("wal_quiet_seconds_for_override") or 30.0)
         hard_rss_breach = is_maclator and rss_mb >= hard_rss_limit
@@ -756,6 +758,9 @@ def evaluate_watchdog(
             bool(sidebar_window_found)
             and sidebar_running == 0
             and not bool(send_lock_held)
+            and not bool(ui_busy)
+            and queued == 0
+            and ax_backoff_s <= 0.0
             and wal_quiet_seconds is not None
             and float(wal_quiet_seconds) >= wal_quiet_min
         )
@@ -1435,6 +1440,12 @@ def _run_once_impl(*, dry_run=False, verbose=False):
             if ensure_nice(int(proc["pid"]), target_nice=target_nice):
                 log_line(f"RENICE pid={proc['pid']} nice=+{target_nice}")
         save_state(decision["state"])
+        if nudge is not None and decision["action"] != "restart":
+            consume_nudge()
+            log_line(
+                f"NUDGE_CONSUMED_NO_RESTART action={decision['action']} "
+                f"reason={decision.get('reason')} nudge_reason={nudge.get('reason')}"
+            )
         if decision["action"] == "restart_daemon":
             log_line(
                 f"RESTART_DAEMON daemon_pid={daemon_ping.get('pid')} "

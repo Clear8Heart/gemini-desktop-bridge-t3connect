@@ -2055,11 +2055,12 @@ final class BridgeDaemon {
             }
 
             condition.lock()
-            let axTriggered = axEventPending
             let diagAllow = diagnosticAllowPending
             let hintPending = confirmHintPending
             let allowNeedsWindow = allow.hasPendingSwitch || confirmations.reservesWindow
-            let urgent = allowNeedsWindow || diagAllow || hintPending || axTriggered
+            // Routine AX notifications (kAXCreated/kAXTitleChanged during streaming) must NOT
+            // escalate to .urgentConfirm — only explicit confirmation signals reserve urgent priority.
+            let urgent = allowNeedsWindow || diagAllow || hintPending
             let backoffRemaining = allow.axBackoffRemaining(urgent: urgent)
             if backoffRemaining <= 0 {
                 axEventPending = false
@@ -2181,7 +2182,8 @@ final class BridgeDaemon {
             hasPins = allow.hasActivePins()
             let pendingSwitch = allow.hasPendingSwitch
             condition.lock()
-            let hasImmediateSignal = axEventPending || diagnosticAllowPending || confirmHintPending
+            let hasImmediateSignal = diagnosticAllowPending || confirmHintPending
+            let axWakePending = axEventPending
             let urgentConfirmationPost = pendingSwitch || confirmations.reservesWindow || diagnosticAllowPending || confirmHintPending
             let postBackoff = allow.axBackoffRemaining(urgent: urgentConfirmationPost)
             let recentActivity = (now - lastActivityTime < 10)
@@ -2192,6 +2194,8 @@ final class BridgeDaemon {
                 sleepSecs = usesNativeLauncher ? 0.20 : 0.08
             } else if confirmations.reservesWindow {
                 sleepSecs = 0.08
+            } else if axWakePending {
+                sleepSecs = usesNativeLauncher ? 0.40 : 0.20
             } else if activeRecent {
                 sleepSecs = usesNativeLauncher ? (diagHealthyPost ? 1.0 : 0.40) : (diagHealthyPost ? 0.5 : 0.25)
             } else {

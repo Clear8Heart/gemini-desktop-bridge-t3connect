@@ -105,9 +105,10 @@ def bridge_file_message(message, files, directory=None):
 
 
 def recovery_prompt(item):
+    raw_prompt = item.get("prompt_text") or item.get("acp_first_prompt") or ""
     if item.get("files_via_bridge"):
-        return item["prompt_text"]
-    return bridge_file_message(item["prompt_text"], item.get("files"), item.get("shared_folder") or item.get("directory"))
+        return raw_prompt
+    return bridge_file_message(raw_prompt, item.get("files"), item.get("shared_folder") or item.get("directory"))
 
 
 ID = {"type": "string", "description": "Unique caller-provided ID. Reuse it for retries of the same request."}
@@ -537,7 +538,9 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
                 break
             if unresponsive_streak >= 3:
                 try:
-                    bridge_gate.write_watchdog_nudge(SUPPORT, reason=status)
+                    ping_now = invoke_daemon("ping", 1) or {}
+                    if not ping_now.get("ui_busy") and float(ping_now.get("ax_backoff_s") or 0.0) <= 0.0:
+                        bridge_gate.write_watchdog_nudge(SUPPORT, reason=status)
                 except OSError:
                     pass
         elif status in {"daemon_restarting", "app_starting", "watchdog_restarting"}:
@@ -1699,13 +1702,17 @@ def continue_native_turn(observed, recovery_tail, *, cancelled):
                 marker = f"{item['marker'][:-1]} recovery {attempt}]"
                 title = binding(db, item["binding_id"])["title"]
                 recovery_message = marker + "\n继续"
-                if item.get("prompt_text"):
+                if item.get("prompt_text") or item.get("acp_first_prompt"):
                     instructions = (
                         "\nContinue the original request below. Check previous work before repeating completed actions.\n\n"
                     )
                     original_prompt = recovery_prompt(item)
                     if len(marker) + len(instructions) + len(original_prompt) <= MAX_MESSAGE_CHARS:
                         recovery_message = marker + instructions + original_prompt
+                    else:
+                        budget = MAX_MESSAGE_CHARS - len(marker) - len(instructions) - 32
+                        if budget > 200:
+                            recovery_message = marker + instructions + original_prompt[:budget] + "\n...[truncated]"
                 options = {}
                 if model := item.get("model") or item.get("selected_model"):
                     options["model"] = model
