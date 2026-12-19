@@ -666,7 +666,9 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                 self.assertTrue(done.wait(timeout=3.0))
 
             self.assertEqual(sent[0]["result"]["sessionId"], probe_sid)
-            self.assertEqual(store2.active_lease_counts(), {})
+            # Atomic 15s alloc reservation lease may still be active right after session/new,
+            # while no prompt/session lease or sticky record is created for probe sessions.
+            self.assertEqual(store2.active_lease_counts(), {"lamac": 1})
             self.assertEqual(store2.list_sticky(), [])
             self.assertEqual(router.session_leases, {})
 
@@ -706,13 +708,14 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                 router.handle_request({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
                 self.assertTrue(done_new.wait(timeout=3.0))
                 self.assertTrue(mirror_called.wait(timeout=3.0))
-                # No lease acquired on session/new
-                self.assertEqual(store.active_lease_counts(), {})
+                # Only the short atomic alloc reservation lease is held on session/new (no prompt lease)
+                self.assertEqual(store.active_lease_counts(), {"lamac": 1})
+                self.assertEqual(router.session_leases, {})
                 self.assertEqual(mirrored[0][0], "win-mac")
                 self.assertEqual(mirrored[0][1], "lamac")
                 self.assertIn("thread:thread-mirror-1", mirrored[0][2])
 
-                # Sending session/prompt acquires lease; worker response releases it
+                # Sending session/prompt acquires prompt lease; worker response releases it
                 router.handle_request({
                     "jsonrpc": "2.0",
                     "id": 2,
@@ -720,10 +723,12 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                     "params": {"sessionId": real_sid, "prompt": [{"type": "text", "text": "hi"}]},
                 })
                 self.assertTrue(prompt_sent.wait(timeout=3.0))
-                self.assertEqual(store.active_lease_counts(), {"lamac": 1})
+                self.assertEqual(store.active_lease_counts(), {"lamac": 2})
+                self.assertEqual(len(router.session_leases), 1)
 
                 router._handle_worker_message("lamac", {"jsonrpc": "2.0", "id": 2, "result": {"stopReason": "end_turn"}})
-                self.assertEqual(store.active_lease_counts(), {})
+                self.assertEqual(store.active_lease_counts(), {"lamac": 1})
+                self.assertEqual(router.session_leases, {})
 
 
 class ACPPoolTargetEnvironmentTest(unittest.TestCase):

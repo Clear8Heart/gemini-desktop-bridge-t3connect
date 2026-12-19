@@ -1757,7 +1757,7 @@ class ServerTest(unittest.TestCase):
         finish_original = threading.Event()
         followup_started = threading.Event()
 
-        def prompt(request_id, session, parts, cancelled):
+        def prompt(request_id, session, parts, cancelled, **kwargs):
             if request_id == 1:
                 original_started.set()
                 if finish_original.wait(3) and cancelled.is_set():
@@ -3226,7 +3226,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             release_list.wait(timeout=3)
             return {"status": "not_selected"}
 
-        def fake_prompt(req_id, session, parts, cancelled):
+        def fake_prompt(req_id, session, parts, cancelled, **kwargs):
             cancelled.wait(timeout=3)
             if cancelled.is_set():
                 prompt_cancelled.set()
