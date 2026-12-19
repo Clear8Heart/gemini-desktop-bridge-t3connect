@@ -1475,6 +1475,7 @@ class Agent(acp_sync.SyncMixin):
         self.state_lock = threading.Lock()
         self.active = {}
         self.active_task_ids = {}
+        self.turn_interrupts = {}
         self.pending_steers = {}
         self._recent_cancelled = {}
         self.stop_workers = set()
@@ -1547,17 +1548,57 @@ class Agent(acp_sync.SyncMixin):
             return txt or None
         return None
 
+    def _trigger_stop_for_task_locked(self, task_id):
+        should_stop = (
+            task_id is not None
+            and task_id not in self.stop_workers
+            and task_id not in self.stop_events
+        )
+        if not should_stop:
+            return None
+        self.stop_workers.add(task_id)
+        settled = threading.Event()
+        self.stop_events[task_id] = settled
+        return settled
+
+    def _start_stop_task(self, task_id, settled):
+        if settled is None or not task_id:
+            return
+        threading.Thread(
+            target=self.stop_task_after_cancel,
+            args=(task_id, settled),
+            daemon=True,
+        ).start()
+
     def _enqueue_steer(self, session, text):
         msg_id = "steer-" + uuid.uuid4().hex[:12]
         entry = {"messageId": msg_id, "text": str(text).strip(), "queued_at": time.time()}
+        settled = None
+        task_id = None
+        interrupting = False
         with self.state_lock:
             self.pending_steers.setdefault(session, []).append(entry)
+            turn_interrupt = self.turn_interrupts.get(session)
+            task_id = self.active_task_ids.get(session)
+            if turn_interrupt is not None:
+                turn_interrupt.set()
+                interrupting = True
+            if task_id is not None:
+                settled = self._trigger_stop_for_task_locked(task_id)
+                interrupting = True
+        if settled is not None:
+            self._start_stop_task(task_id, settled)
         preview = entry["text"].replace("\n", " ")[:120]
+        notice = (
+            f"🧭 已收到中途打断（steer），正在停止当前生成并在原会话中插入新指令：{preview}"
+            if interrupting
+            else f"🧭 已收到中途引导（steer），将在当前步骤衔接处立即生效：{preview}"
+        )
         self.update(session, {
             "sessionUpdate": "agent_thought_chunk",
-            "content": {"type": "text", "text": f"🧭 已收到中途引导（steer），将在当前步骤衔接处立即生效：{preview}"},
+            "content": {"type": "text", "text": notice},
         })
-        return {"queued": True, "messageId": msg_id}
+        return {"queued": True, "interrupting": interrupting, "messageId": msg_id}
 
     def _consume_pending_steers(self, session):
         with self.state_lock:
@@ -2662,6 +2703,11 @@ class Agent(acp_sync.SyncMixin):
                             stage_text=f"正在执行第 {next_turn_num} 轮",
                         )
                 turn_started = time.monotonic()
+                turn_cancelled = threading.Event()
+                with self.state_lock:
+                    self.turn_interrupts[session] = turn_cancelled
+                    if cancelled.is_set():
+                        turn_cancelled.set()
                 try:
                     outcome, binding, raw_reply = self._execute_prompt_turn(
                         session,
@@ -2671,7 +2717,7 @@ class Agent(acp_sync.SyncMixin):
                         binding,
                         pending,
                         thread,
-                        cancelled,
+                        turn_cancelled,
                         goal_mode=bool(goal_drive or active_goal),
                         steer_mode=turn_steer_mode,
                         handoff_mode=bool(handoff_parsed and loop_turn_index == 0),
@@ -2723,6 +2769,8 @@ class Agent(acp_sync.SyncMixin):
                     return
                 finally:
                     with self.state_lock:
+                        if self.turn_interrupts.get(session) is turn_cancelled:
+                            self.turn_interrupts.pop(session, None)
                         self._pending_goal_turn_prefix.pop(session, None)
                         self._active_goal_turn_meta.pop(session, None)
                 turn_error_retries = 0
@@ -2734,6 +2782,19 @@ class Agent(acp_sync.SyncMixin):
                         self.goal_store.bind_scope(goal_scopes, binding)
                     goal_scopes = new_scopes
                 if outcome == "cancelled":
+                    if not cancelled.is_set():
+                        steers = self._consume_pending_steers(session)
+                        if steers:
+                            combined_steer = "\n\n".join(s["text"] for s in steers)
+                            self.update(session, {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {"type": "text", "text": f"🧭 已打断上一轮生成，正在原 Gemini 会话中插入指令：{combined_steer[:120]}"},
+                            })
+                            current_parts = [{"type": "text", "text": combined_steer}]
+                            current_context = ""
+                            current_message = combined_steer
+                            turn_steer_mode = True
+                            continue
                     if goal_drive or active_goal:
                         paused_cancel = self.goal_store.update_status(goal_scopes, "paused", reason="已停止当前轮次")
                         if paused_cancel:
@@ -4005,8 +4066,17 @@ class Agent(acp_sync.SyncMixin):
                     self.update(session, update)
                     prior_progress = (label, options)
             if cancelled.is_set():
+                with self.state_lock:
+                    is_steer_interrupt = bool(self.pending_steers.get(session))
+                    late_settled = self._trigger_stop_for_task_locked(task_id) if task_id else None
+                if late_settled is not None:
+                    self._start_stop_task(task_id, late_settled)
                 self.wait_for_stop(task_id)
                 stop_waited = True
+                if is_steer_interrupt:
+                    self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed",
+                                          "title": _with_goal_badge("已打断当前生成，准备在原 Gemini 会话中插入 steer 指令")})
+                    return ("cancelled", binding, None)
                 detail = f"Stopped waiting in T3 Code. Use /sync {task_id} to retrieve the original Gemini reply."
                 if binding and thread == THREAD_PREFIX + binding:
                     try:
@@ -4247,6 +4317,9 @@ class Agent(acp_sync.SyncMixin):
                 had_active = bool(active or task_id)
                 if active:
                     active[0].set()
+                turn_interrupt = self.turn_interrupts.get(session)
+                if turn_interrupt is not None:
+                    turn_interrupt.set()
                 self.pending_steers.pop(session, None)
                 if had_active and session:
                     self._recent_cancelled[session] = {
@@ -4256,21 +4329,9 @@ class Agent(acp_sync.SyncMixin):
                         "had_active": True,
                         "binding": None,
                     }
-                should_stop = (
-                    task_id is not None
-                    and task_id not in self.stop_workers
-                    and task_id not in self.stop_events
-                )
-                if should_stop:
-                    self.stop_workers.add(task_id)
-                    settled = threading.Event()
-                    self.stop_events[task_id] = settled
-            if should_stop:
-                threading.Thread(
-                    target=self.stop_task_after_cancel,
-                    args=(task_id, settled),
-                    daemon=True,
-                ).start()
+                settled = self._trigger_stop_for_task_locked(task_id)
+            if settled is not None:
+                self._start_stop_task(task_id, settled)
             return
         if method == "_session/steer":
             msg_text = params.get("message")
