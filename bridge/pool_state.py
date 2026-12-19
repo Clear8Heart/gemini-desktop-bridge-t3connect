@@ -484,6 +484,7 @@ class PoolStateStore:
         robin_conversation_id: str | None = None,
         title: str | None = None,
         preferred_node=_UNSET,
+        clear_binding: bool = False,
         updated_at: float | None = None,
     ) -> None:
         clean = list(dict.fromkeys(k for k in keys if isinstance(k, str) and k))
@@ -494,6 +495,20 @@ class PoolStateStore:
         update_pref = preferred_node is not _UNSET
         pref_val = ((str(preferred_node).strip() or None) if preferred_node is not None else None) if update_pref else None
         pref_clause = "preferred_node=excluded.preferred_node, " if update_pref else ""
+        if clear_binding:
+            binding_clauses = (
+                "binding_id=excluded.binding_id, "
+                "conversation_id=excluded.conversation_id, "
+                "robin_conversation_id=excluded.robin_conversation_id, "
+                "title=excluded.title, "
+            )
+        else:
+            binding_clauses = (
+                "binding_id=COALESCE(excluded.binding_id, sticky_routes.binding_id), "
+                "conversation_id=COALESCE(excluded.conversation_id, sticky_routes.conversation_id), "
+                "robin_conversation_id=COALESCE(excluded.robin_conversation_id, sticky_routes.robin_conversation_id), "
+                "title=COALESCE(NULLIF(excluded.title, ''), sticky_routes.title), "
+            )
         with self.lock, contextlib.closing(self._connect()) as db:
             with db:
                 for key in clean:
@@ -503,10 +518,7 @@ class PoolStateStore:
                         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET "
                         "node_id=excluded.node_id, "
-                        "binding_id=COALESCE(excluded.binding_id, sticky_routes.binding_id), "
-                        "conversation_id=COALESCE(excluded.conversation_id, sticky_routes.conversation_id), "
-                        "robin_conversation_id=COALESCE(excluded.robin_conversation_id, sticky_routes.robin_conversation_id), "
-                        "title=COALESCE(NULLIF(excluded.title, ''), sticky_routes.title), "
+                        f"{binding_clauses}"
                         f"{pref_clause}"
                         "updated_at=MAX(sticky_routes.updated_at, excluded.updated_at), "
                         "last_used_at=excluded.last_used_at "
@@ -668,6 +680,18 @@ class PoolStateStore:
         with self.lock, contextlib.closing(self._connect()) as db:
             with db:
                 db.execute("DELETE FROM node_leases WHERE lease_id=?", (lease_id,))
+
+    def refresh_lease(self, lease_id: str | None, *, ttl: float = DEFAULT_LEASE_TTL) -> bool:
+        if not lease_id:
+            return False
+        now = time.time()
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                cur = db.execute(
+                    "UPDATE node_leases SET expires_at=MAX(expires_at, ?) WHERE lease_id=?",
+                    (now + ttl, lease_id),
+                )
+                return bool(cur.rowcount)
 
     def active_lease_counts(self) -> dict[str, int]:
         now = time.time()

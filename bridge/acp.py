@@ -1281,6 +1281,15 @@ def detached_task(db, session, *, completed_only=False):
 
 
 
+class ACPBridgeError(ValueError):
+    """Structured bridge error carrying optional machine-readable bridge_code and task_id."""
+
+    def __init__(self, message: str, *, bridge_code: str | None = None, task_id: str = ""):
+        super().__init__(message)
+        self.bridge_code = (str(bridge_code).strip() or None) if bridge_code is not None else None
+        self.task_id = str(task_id or "")
+
+
 RETRYABLE_NOT_SUBMITTED_CODES = acp_errors.RETRYABLE_NOT_SUBMITTED_CODES
 
 
@@ -1709,8 +1718,14 @@ class Agent(acp_sync.SyncMixin):
     def result(self, request_id, result):
         self.send({"id": request_id, "result": result})
 
-    def error(self, request_id, message, code=-32000):
-        self.send({"id": request_id, "error": {"code": code, "message": acp_errors.format_user_error(message)}})
+    def error(self, request_id, message, code=-32000, *, bridge_code=None, task_id=""):
+        err_obj = {
+            "code": code,
+            "message": acp_errors.format_user_error(message, code=bridge_code, task_id=task_id),
+        }
+        if bridge_code:
+            err_obj["data"] = {"bridge_code": str(bridge_code)}
+        self.send({"id": request_id, "error": err_obj})
 
     def selection(self, session):
         if BINDING_ID.fullmatch(session or ""):
@@ -2950,7 +2965,12 @@ class Agent(acp_sync.SyncMixin):
                     last_checkpoint=acp_goal.extract_checkpoint_excerpt(raw_reply or ""),
                 )
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
-            self.error(request_id, str(error))
+            self.error(
+                request_id,
+                str(error),
+                bridge_code=getattr(error, "bridge_code", None),
+                task_id=getattr(error, "task_id", ""),
+            )
 
     @staticmethod
     def _binding_handoff_history(binding, *, max_turns=8, max_chars=5000):
@@ -3416,7 +3436,11 @@ class Agent(acp_sync.SyncMixin):
                                       "title": _with_goal_badge("Gemini submission cancelled")})
                 return ("cancelled", binding, None)
             if result["status"] in {"busy", "not_submitted"}:
-                raise ValueError(result.get("detail", "Gemini did not submit the prompt."))
+                raise ACPBridgeError(
+                    result.get("detail", "Gemini did not submit the prompt."),
+                    bridge_code=result.get("code"),
+                    task_id=task_id,
+                )
             if orig_rehome_binding:
                 self._rehome_binding_from_submission(orig_rehome_binding, result, task_id)
                 binding = orig_rehome_binding
@@ -4006,7 +4030,11 @@ class Agent(acp_sync.SyncMixin):
                                       "title": _with_goal_badge(detail)})
                 return ("cancelled", binding, None)
             if result["status"] != "completed":
-                raise ValueError(f"Gemini task {task_id}: {result.get('detail') or result['status']}")
+                raise ACPBridgeError(
+                    f"Gemini task {task_id}: {result.get('detail') or result['status']}",
+                    bridge_code=result.get("code") or result.get("status"),
+                    task_id=task_id,
+                )
             ran_tool_loop = False
             candidate_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply") or "")
             if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=None):

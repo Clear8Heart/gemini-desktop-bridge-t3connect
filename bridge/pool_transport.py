@@ -396,6 +396,7 @@ def push_sticky_to_peer(
     robin_conversation_id: str | None = None,
     title: str | None = None,
     preferred_node=_UNSET,
+    clear_binding: bool = False,
     timeout: float = 5.0,
     run_fn=subprocess.run,
 ) -> None:
@@ -404,6 +405,8 @@ def push_sticky_to_peer(
         return
     pool_script = str(Path(peer.remote_acp).with_name("acp_pool.py"))
     cli = ["--record-sticky", owner_node_id]
+    if clear_binding:
+        cli.append("--clear-binding")
     if binding_id:
         cli.extend(["--binding-id", binding_id])
     if conversation_id:

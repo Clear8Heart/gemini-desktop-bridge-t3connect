@@ -154,11 +154,67 @@ def clear_active_run(support_dir: Path, item: dict[str, Any]) -> int:
     return removed
 
 
+def _resolve_ssh_host_port(host: str, config_path: Path | None = None) -> tuple[str, int]:
+    """Resolve SSH config HostName and Port for an alias (first-match-wins), defaulting to (host, 22)."""
+    import fnmatch
+
+    cfg = config_path if config_path is not None else (Path.home() / ".ssh" / "config")
+    resolved_host = host
+    resolved_port = 22
+    found_host = False
+    found_port = False
+    try:
+        lines = cfg.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return (resolved_host, resolved_port)
+    in_match = False
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        key, val = parts[0].lower(), parts[1].strip()
+        if key == "host":
+            patterns = val.split()
+            matched = False
+            negated = False
+            for pat in patterns:
+                if pat.startswith("!"):
+                    if fnmatch.fnmatchcase(host, pat[1:]):
+                        negated = True
+                elif fnmatch.fnmatchcase(host, pat):
+                    matched = True
+            in_match = matched and not negated
+            continue
+        if key == "match":
+            in_match = False
+            continue
+        if not in_match:
+            continue
+        if key == "hostname" and not found_host and val:
+            resolved_host = val.split()[0]
+            found_host = True
+        elif key == "port" and not found_port and val:
+            try:
+                p = int(val.split()[0])
+                if 1 <= p <= 65535:
+                    resolved_port = p
+                    found_port = True
+            except ValueError:
+                pass
+        if found_host and found_port:
+            break
+    return (resolved_host, resolved_port)
+
+
 def _default_probe_host(host: str, timeout: float = 2.0) -> bool:
     if not host or host == "local":
         return True
+    target_host, target_port = _resolve_ssh_host_port(host)
     try:
-        with socket.create_connection((host, 22), timeout=timeout):
+        with socket.create_connection((target_host, target_port), timeout=timeout):
             return True
     except OSError:
         return False

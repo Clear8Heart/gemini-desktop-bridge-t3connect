@@ -200,6 +200,8 @@ class ACPPoolRouter:
         self._probe_failures: dict[str, int] = {}
         self._degraded_until: dict[str, float] = {}
         self._route_notice_state: dict[str, tuple] = {}
+        self._cancelled_sessions: set[str] = set()
+        self._active_tool_calls: dict[str, str] = {}  # session_id -> active toolCallId
 
     def _session_lock(self, session_id: str) -> threading.Lock:
         with self.lock:
@@ -361,6 +363,7 @@ class ACPPoolRouter:
         conversation_id: str | None = None,
         title: str | None = None,
         preferred_node=_UNSET,
+        clear_binding: bool = False,
     ) -> None:
         if not self.config.sync_on_complete or not owner_node_id or not keys:
             return
@@ -379,6 +382,7 @@ class ACPPoolRouter:
                         conversation_id=conversation_id,
                         title=title,
                         preferred_node=preferred_node,
+                        clear_binding=clear_binding,
                         run_fn=self.run_fn,
                     )
 
@@ -871,6 +875,7 @@ class ACPPoolRouter:
                 robin_conversation_id=None,
                 title=None,
                 preferred_node=target,
+                clear_binding=True,
             )
             self._mirror_sticky_async(
                 target,
@@ -879,6 +884,7 @@ class ACPPoolRouter:
                 conversation_id=None,
                 title=None,
                 preferred_node=target,
+                clear_binding=True,
             )
             _pool_log(f"handoff_cross_node session={session_id} target={target} thread={thread_id or '-'}")
             return {
@@ -925,7 +931,8 @@ class ACPPoolRouter:
         goal_resumes: list[tuple] = []
         silent_failovers: list[tuple] = []
         running_takeovers: list[tuple] = []
-        regular_errors: list = []
+        cancelled_prompts: list[tuple] = []
+        regular_errors: list[tuple] = []
         with self.lock:
             if self.workers.get(node_id) is worker:
                 self.workers.pop(node_id, None)
@@ -940,9 +947,11 @@ class ACPPoolRouter:
                     lid = self.session_leases.pop(sid, None)
                     if lid:
                         released_leases.append(lid)
+            orphaned_sessions: dict = {}
             for req_id, info in list(self.inflight_prompts.items()):
                 if info[0] == node_id:
                     self.inflight_prompts.pop(req_id, None)
+                    orphaned_sessions[req_id] = info[1]
                     lid = self.session_leases.pop(info[1], None)
                     if lid:
                         released_leases.append(lid)
@@ -951,6 +960,15 @@ class ACPPoolRouter:
             for req_id in orphaned_ids or []:
                 meta = self.inflight_goal_meta.pop(req_id, None)
                 fmeta = self.inflight_failover_meta.pop(req_id, None)
+                sid = (
+                    (fmeta.get("session_id") if isinstance(fmeta, dict) else None)
+                    or (meta.get("session_id") if isinstance(meta, dict) else None)
+                    or orphaned_sessions.get(req_id)
+                )
+                if sid and sid in self._cancelled_sessions:
+                    tool_id = self._active_tool_calls.pop(sid, None)
+                    cancelled_prompts.append((req_id, sid, tool_id))
+                    continue
                 if meta and meta.get("is_goal") and int(meta.get("retries", 0)) < MAX_GOAL_DISCONNECT_RETRIES:
                     goal_resumes.append((req_id, meta))
                 elif self.config.allow_failover and fmeta and not fmeta.get("submitted_progress"):
@@ -966,12 +984,43 @@ class ACPPoolRouter:
                     self._degraded_until[node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
                     running_takeovers.append((req_id, fmeta))
                 else:
-                    regular_errors.append(req_id)
+                    tool_id = self._active_tool_calls.pop(sid, None) if sid else None
+                    regular_errors.append((req_id, sid, tool_id))
         for lid in released_leases:
             self.state.release_lease(lid)
         for bid in released_bindings:
             self.state.release_binding_lease(bid, owner_node=node_id)
-        for req_id in regular_errors:
+        for req_id, sid, tool_id in cancelled_prompts:
+            if tool_id and sid:
+                _send_json({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tool_id,
+                            "status": "failed",
+                            "title": "Gemini task cancelled",
+                        },
+                    },
+                })
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+        for req_id, sid, tool_id in regular_errors:
+            if tool_id and sid:
+                _send_json({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tool_id,
+                            "status": "failed",
+                            "title": f"Gemini node '{node_id}' disconnected",
+                        },
+                    },
+                })
             _send_error(req_id, f"Gemini node '{node_id}' disconnected. Use /sync or retry.")
         for req_id, fmeta in silent_failovers:
             fallback_err = {
@@ -1317,13 +1366,23 @@ class ACPPoolRouter:
                 skip_failover_reason: str | None = None
                 if origin_node is not None and len(self.config.nodes) > 1:
                     def _probe_origin(sid: str) -> dict:
-                        probe = self.probe_fn(
-                            origin_node,
-                            with_bindings=False,
-                            find_session=known_bid or sid,
-                            timeout=4.0,
-                            run_fn=self.run_fn,
-                        )
+                        try:
+                            probe = self.probe_fn(
+                                origin_node,
+                                with_bindings=False,
+                                find_session=known_bid or sid,
+                                timeout=4.0,
+                                retries=0,
+                                run_fn=self.run_fn,
+                            )
+                        except TypeError:
+                            probe = self.probe_fn(
+                                origin_node,
+                                with_bindings=False,
+                                find_session=known_bid or sid,
+                                timeout=4.0,
+                                run_fn=self.run_fn,
+                            )
                         if not isinstance(probe, dict):
                             return {}
                         matched = probe.get("matched_session") or {}
@@ -1493,7 +1552,17 @@ class ACPPoolRouter:
                         ))
                     )
                 )
+                refresh_bid = None
+                refresh_lid = None
                 with self.lock:
+                    if upd_kind == "tool_call":
+                        tc_id = update.get("toolCallId")
+                        if isinstance(tc_id, str) and tc_id:
+                            self._active_tool_calls[sid] = tc_id
+                    elif upd_kind == "tool_call_update" and update.get("status") in {"completed", "failed"}:
+                        tc_id = update.get("toolCallId")
+                        if tc_id and self._active_tool_calls.get(sid) == tc_id:
+                            self._active_tool_calls.pop(sid, None)
                     trigger_post_submit_sync = False
                     if is_post_submit:
                         for fm in self.inflight_failover_meta.values():
@@ -1513,12 +1582,15 @@ class ACPPoolRouter:
                                 trigger_mid_goal_sync = True
                     if now - self._last_lease_refresh.get(sid, 0.0) >= LEASE_REFRESH_INTERVAL:
                         for info in self.inflight_prompts.values():
-                            if info[0] == node_id and info[1] == sid and info[2]:
-                                refresh_bid = info[2]
+                            if info[0] == node_id and info[1] == sid:
+                                refresh_bid = info[2] or self.session_bindings.get(sid)
+                                refresh_lid = self.session_leases.get(sid)
                                 self._last_lease_refresh[sid] = now
                                 break
                 if refresh_bid:
                     self.state.acquire_binding_lease(refresh_bid, node_id, session_key=sid)
+                if refresh_lid:
+                    self.state.refresh_lease(refresh_lid, ttl=self.config.lease_ttl)
                 if trigger_mid_goal_sync or trigger_post_submit_sync:
                     threading.Thread(
                         target=self._post_prompt_sync,
@@ -1540,6 +1612,7 @@ class ACPPoolRouter:
                 failover_meta = self.inflight_failover_meta.pop(msg_id, None)
                 if prompt_info is not None:
                     lease_id = self.session_leases.pop(prompt_info[1], None)
+                    self._active_tool_calls.pop(prompt_info[1], None)
             if prompt_info is not None:
                 p_node_id, p_session_id, p_binding_id = prompt_info
                 self.state.release_lease(lease_id)
@@ -1548,13 +1621,17 @@ class ACPPoolRouter:
                 if "error" in msg and self.config.allow_failover and failover_meta and not failover_meta.get("submitted_progress"):
                     err_obj = msg.get("error")
                     err_text = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj or "")
-                    if is_silent_failover_error(err_text):
+                    err_data = err_obj.get("data") if isinstance(err_obj, dict) else None
+                    bridge_code = str(err_data.get("bridge_code") or "") if isinstance(err_data, dict) else ""
+                    if is_silent_failover_error(err_text) or (
+                        bridge_code and bridge_code in acp_errors.RETRYABLE_NOT_SUBMITTED_CODES
+                    ):
                         with self.lock:
                             self._degraded_until[p_node_id] = time.monotonic() + DEFAULT_CIRCUIT_COOLDOWN
                         threading.Thread(
                             target=self._attempt_silent_failover,
                             args=(msg_id, failover_meta),
-                            kwargs={"original_error_msg": msg, "reason": err_text},
+                            kwargs={"original_error_msg": msg, "reason": bridge_code or err_text},
                             daemon=True,
                         ).start()
                         return
@@ -1604,9 +1681,16 @@ class ACPPoolRouter:
             title=title,
         )
         if binding_id:
+            need_binding_lease = False
             with self.lock:
                 self.session_nodes[binding_id] = owner_node_id
                 self.session_bindings[session_id] = binding_id
+                for rid, info in list(self.inflight_prompts.items()):
+                    if info[0] == owner_node_id and info[1] == session_id and not info[2]:
+                        self.inflight_prompts[rid] = (info[0], info[1], binding_id)
+                        need_binding_lease = True
+            if need_binding_lease:
+                self.state.acquire_binding_lease(binding_id, owner_node_id, session_key=session_id)
         _pool_log(
             f"post_prompt_sync session={session_id} owner={owner_node_id} "
             f"binding_id={binding_id or '-'} robin={robin_id or '-'}"
@@ -2564,6 +2648,8 @@ class ACPPoolRouter:
         # bypass session_lock & failover probes so interrupt-restart and mid-flight steer arrive immediately.
         if method in {"session/cancel", "_session/steer"}:
             with self.lock:
+                if method == "session/cancel":
+                    self._cancelled_sessions.add(session_id)
                 fast_node_id = self.session_nodes.get(session_id)
                 if not fast_node_id:
                     for _rid, (nid, sid, _bid) in self.inflight_prompts.items():
@@ -2579,6 +2665,10 @@ class ACPPoolRouter:
                     fast_worker.send(forwarded_fast)
 
                 threading.Thread(target=self._run_guarded, args=(req_id, fast_forward), daemon=True).start()
+                return
+            if method == "session/cancel":
+                if req_id is not None:
+                    _send_json({"jsonrpc": "2.0", "id": req_id, "result": {}})
                 return
 
         if method == "session/set_config_option" and params.get("configId") == ENV_CONFIG_ID:
@@ -2679,6 +2769,7 @@ class ACPPoolRouter:
                 if method == "session/prompt" and req_id is not None:
                     is_goal_req = _is_goal_prompt_request(params)
                     with self.lock:
+                        self._cancelled_sessions.discard(session_id)
                         known_bid = (
                             self.session_bindings.get(session_id)
                             or self.session_failover_aliases.get(session_id)
@@ -2927,6 +3018,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--robin-conversation-id", default=None, help="Optional robin_conversation_id for --record-sticky")
     p.add_argument("--title", default=None, help="Optional title for --record-sticky")
     p.add_argument("--preferred-node", default=None, help="Optional preferred_node ('auto' or node ID) for --record-sticky")
+    p.add_argument("--clear-binding", action="store_true", help="Explicitly clear stored binding/conversation/title fields in --record-sticky")
     return p
 
 
@@ -2952,6 +3044,7 @@ def main(argv=None) -> int:
             robin_conversation_id=options.robin_conversation_id,
             title=options.title,
             preferred_node=pref_arg,
+            clear_binding=bool(options.clear_binding),
         )
         print(json.dumps({"ok": True, "node_id": options.record_sticky[0], "keys": options.record_sticky[1:]}))
         return 0

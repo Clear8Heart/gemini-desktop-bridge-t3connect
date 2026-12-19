@@ -627,7 +627,23 @@ class RemoteTunnel:
     def _fail_prompt(self, message):
         if self.inflight_prompt:
             request_id, session = self.inflight_prompt
+            task_id = self.task_id
             self.inflight_prompt = None
+            self.task_id = None
+            if task_id and session:
+                _send_local_json({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": task_id,
+                            "status": "failed",
+                            "title": "Gemini task cancelled" if self.cancelled else "Gemini connection interrupted",
+                        },
+                    },
+                })
             if self.cancelled:
                 _send_local_json({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "cancelled"}})
             else:
@@ -645,9 +661,20 @@ class RemoteTunnel:
         self._internal_request(child, {"jsonrpc": "2.0", "method": "session/load", "params": params}, session)
 
     def _reattach(self, child):
+        pending_cancel = getattr(self, "_pending_remote_cancel_session", None)
+        if pending_cancel:
+            self._pending_remote_cancel_session = None
+            cancel_req = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": pending_cancel}}
+            with contextlib.suppress(OSError, ValueError):
+                write_line(child.stdin, (json.dumps(cancel_req) + "\n").encode())
         if not self.inflight_prompt:
             return
         if self.cancelled:
+            _, cancel_session = self.inflight_prompt
+            if cancel_session and cancel_session != pending_cancel:
+                cancel_req = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": cancel_session}}
+                with contextlib.suppress(OSError, ValueError):
+                    write_line(child.stdin, (json.dumps(cancel_req) + "\n").encode())
             self._fail_prompt("")
             return
         request_id, session = self.inflight_prompt
@@ -664,6 +691,8 @@ class RemoteTunnel:
             self.disconnected = False
             session = self.inflight_prompt[1] if self.inflight_prompt else self.active_session_id
             if self.cancelled:
+                if session:
+                    self._pending_remote_cancel_session = session
                 self._fail_prompt("")
             try:
                 valid = session and (acp.BINDING_ID.fullmatch(session) or session == acp.t3_session_id()
