@@ -430,6 +430,10 @@ def stop_priority(*, wait_seconds=20):
             yield
         finally:
             try:
+                fcntl.flock(admission, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
                 fcntl.flock(stop_gate, fcntl.LOCK_UN)
             except OSError:
                 pass

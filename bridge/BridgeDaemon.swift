@@ -518,6 +518,7 @@ final class BridgeDaemon {
     var lastUnboundMiss: (marker: String, selection: String?, delay: TimeInterval, until: TimeInterval)?
     var allowActionVersion: UInt64 = 0
     var lastScrollRevealAt: [String: TimeInterval] = [:]
+    var lastCachePruneAt: TimeInterval = 0
     var lastActivityTime: TimeInterval = 0
     var lastSubmitAt: TimeInterval = 0
     var lastParkedAt: TimeInterval = 0
@@ -585,6 +586,26 @@ final class BridgeDaemon {
     func isBinaryStale() -> Bool {
         guard let initial = initialBinaryIdentity else { return false }
         return Self.binaryIdentityChanged(initial: initial, current: Self.readBinaryIdentity(path: executablePath))
+    }
+
+    func pruneStaleCachesLocked(uptimeNow: TimeInterval) {
+        guard (uptimeNow - lastCachePruneAt) >= 60.0 else { return }
+        lastCachePruneAt = uptimeNow
+        if !submitBaselineTurns.isEmpty {
+            submitBaselineTurns = submitBaselineTurns.filter { (uptimeNow - $0.value.recordedAt) < 120.0 }
+        }
+        if !chatStoreLastBytesGrowthAt.isEmpty {
+            chatStoreLastBytesGrowthAt = chatStoreLastBytesGrowthAt.filter { (uptimeNow - $0.value) < 300.0 }
+        }
+        if !liveThoughtsByConv.isEmpty {
+            liveThoughtsByConv = liveThoughtsByConv.filter { (uptimeNow - $0.value.updatedAt) < 600.0 }
+        }
+        if !completedReadCooldown.isEmpty {
+            completedReadCooldown = completedReadCooldown.filter { $0.value > uptimeNow }
+        }
+        if !lastScrollRevealAt.isEmpty {
+            lastScrollRevealAt = lastScrollRevealAt.filter { (uptimeNow - $0.value) < 300.0 }
+        }
     }
 
     func wakeConfirmationWorker() {
@@ -1998,7 +2019,7 @@ final class BridgeDaemon {
                     }
                     if isSubmit {
                         let st = result["status"] as? String ?? ""
-                        if !["running", "completed", "submission_unknown"].contains(st) {
+                        if st != "submission_unknown" {
                             submitBaselineTurns.removeValue(forKey: convID)
                         }
                     }
@@ -2202,6 +2223,7 @@ final class BridgeDaemon {
                 sleepSecs = usesNativeLauncher ? 2.5 : 1.5
             }
             let uptimePost = ProcessInfo.processInfo.systemUptime
+            pruneStaleCachesLocked(uptimeNow: uptimePost)
             let postParkSettle = lastParkedAt > 0
                 ? max(0.0, (usesNativeLauncher ? 4.0 : 1.5) - (uptimePost - lastParkedAt))
                 : 0.0

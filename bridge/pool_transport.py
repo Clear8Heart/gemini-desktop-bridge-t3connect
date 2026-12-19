@@ -441,58 +441,99 @@ def sync_all_nodes(config: PoolConfig, *, run_fn=subprocess.run) -> dict:
         node.id for node in config.nodes if config.effective_account(node.id) != primary_account
     )
 
+    def _run_per_node(nodes: list[NodeConfig], fn) -> dict[str, tuple[object, Exception | None]]:
+        if not nodes:
+            return {}
+        if len(nodes) == 1:
+            n = nodes[0]
+            try:
+                return {n.id: (fn(n), None)}
+            except Exception as err:  # noqa: BLE001
+                return {n.id: (None, err)}
+        out: dict[str, tuple[object, Exception | None]] = {}
+        with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+            futures = {executor.submit(fn, n): n.id for n in nodes}
+            for fut in as_completed(futures):
+                nid = futures[fut]
+                try:
+                    out[nid] = (fut.result(), None)
+                except Exception as err:  # noqa: BLE001
+                    out[nid] = (None, err)
+        return out
+
+    exported_bindings = _run_per_node(sync_nodes, lambda n: export_node_bindings(n, run_fn=run_fn))
     for node in sync_nodes:
-        try:
-            items = export_node_bindings(node, run_fn=run_fn)
-            reachable_nodes.append(node)
-            for item in items:
-                bid = item.get("binding_id")
-                cid = item.get("conversation_id")
-                if not bid or not isinstance(cid, str) or not cid.strip():
-                    continue
-                cur = merged.get(bid)
-                if cur is None:
-                    merged[bid] = item
-                    continue
-                item_resolved = bool(item.get("robin_resolved"))
-                cur_resolved = bool(cur.get("robin_resolved"))
-                item_ts = float(item.get("updated_at") or 0.0)
-                cur_ts = float(cur.get("updated_at") or 0.0)
-                if (item_resolved, item_ts) > (cur_resolved, cur_ts):
-                    merged[bid] = item
-        except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
-            node_errors[node.id] = _format_transport_error(error, node=node)[:200]
+        items, error = exported_bindings.get(node.id, (None, None))
+        if error is not None:
+            if isinstance(error, (PoolError, OSError, ValueError, subprocess.SubprocessError)):
+                node_errors[node.id] = _format_transport_error(error, node=node)[:200]
+                continue
+            raise error
+        reachable_nodes.append(node)
+        for item in (items or []):
+            bid = item.get("binding_id")
+            cid = item.get("conversation_id")
+            if not bid or not isinstance(cid, str) or not cid.strip():
+                continue
+            cur = merged.get(bid)
+            if cur is None:
+                merged[bid] = item
+                continue
+            item_resolved = bool(item.get("robin_resolved"))
+            cur_resolved = bool(cur.get("robin_resolved"))
+            item_ts = float(item.get("updated_at") or 0.0)
+            cur_ts = float(cur.get("updated_at") or 0.0)
+            if (item_resolved, item_ts) > (cur_resolved, cur_ts):
+                merged[bid] = item
 
     all_bindings = list(merged.values())
     results: dict[str, dict] = {}
+    imported_bindings = _run_per_node(
+        reachable_nodes, lambda n: import_node_bindings(n, all_bindings, run_fn=run_fn)
+    )
     for node in reachable_nodes:
-        try:
-            results[node.id] = import_node_bindings(node, all_bindings, run_fn=run_fn)
-        except (PoolError, OSError, ValueError, subprocess.SubprocessError) as error:
-            node_errors[node.id] = str(error)[:200]
+        res, error = imported_bindings.get(node.id, (None, None))
+        if error is not None:
+            if isinstance(error, (PoolError, OSError, ValueError, subprocess.SubprocessError)):
+                node_errors[node.id] = str(error)[:200]
+                continue
+            raise error
+        results[node.id] = res
 
     # Best-effort two-way sync of Goal records across all reachable nodes.
     merged_goals: dict[str, dict] = {}
+    exported_goals = _run_per_node(reachable_nodes, lambda n: export_node_goals(n, run_fn=run_fn))
     for node in reachable_nodes:
-        with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
-            for goal in export_node_goals(node, run_fn=run_fn):
-                scope = goal.get("scope")
-                if not isinstance(scope, str) or not scope.strip():
-                    continue
-                cur = merged_goals.get(scope)
-                if cur is None:
-                    merged_goals[scope] = goal
-                    continue
-                inc_key = (float(goal.get("updated_at") or 0.0), int(goal.get("iterations") or 0))
-                cur_key = (float(cur.get("updated_at") or 0.0), int(cur.get("iterations") or 0))
-                if inc_key > cur_key:
-                    merged_goals[scope] = goal
+        goals, error = exported_goals.get(node.id, (None, None))
+        if error is not None:
+            if isinstance(error, (PoolError, OSError, ValueError, subprocess.SubprocessError)):
+                continue
+            raise error
+        for goal in (goals or []):
+            scope = goal.get("scope")
+            if not isinstance(scope, str) or not scope.strip():
+                continue
+            cur = merged_goals.get(scope)
+            if cur is None:
+                merged_goals[scope] = goal
+                continue
+            inc_key = (float(goal.get("updated_at") or 0.0), int(goal.get("iterations") or 0))
+            cur_key = (float(cur.get("updated_at") or 0.0), int(cur.get("iterations") or 0))
+            if inc_key > cur_key:
+                merged_goals[scope] = goal
     all_goals = list(merged_goals.values())
     synced_goals: dict[str, dict] = {}
     if all_goals:
+        imported_goals = _run_per_node(
+            reachable_nodes, lambda n: import_node_goals(n, all_goals, run_fn=run_fn)
+        )
         for node in reachable_nodes:
-            with contextlib.suppress(PoolError, OSError, ValueError, subprocess.SubprocessError):
-                synced_goals[node.id] = import_node_goals(node, all_goals, run_fn=run_fn)
+            res, error = imported_goals.get(node.id, (None, None))
+            if error is not None:
+                if isinstance(error, (PoolError, OSError, ValueError, subprocess.SubprocessError)):
+                    continue
+                raise error
+            synced_goals[node.id] = res
 
     return {
         "total_bindings": len(all_bindings),
