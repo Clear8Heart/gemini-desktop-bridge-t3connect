@@ -234,6 +234,83 @@ class SuperAgentSlashTests(unittest.TestCase):
             help_txt = superagent_slash.handle_superagent_control("help", "", db_path=Path(tmp) / "sa.db")
             self.assertIn("Gemini 4 Hydrogen", help_txt)
             self.assertIn("GPT-6.3 Astra (high)", help_txt)
+            self.assertIn("/superagent uiloop", help_txt)
+            self.assertIn("/superagent bugloop", help_txt)
+            self.assertIn("/superagent e2eloop", help_txt)
+
+    def test_loop_preset_subcommands_uiloop_bugloop_e2eloop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            discover = self._make_fake_discover(Path(tmp))
+
+            # 1. /superagent uiloop defaults to proto + concurrency=3 + write_isolated + checker + prototype verify gate
+            ui_proto = superagent_slash.compose_slash_message(
+                "/superagent uiloop 打磨课程市场卡片",
+                discover_fn=discover,
+                caller_thread_id="thread-ui-1",
+            )
+            self.assertTrue(ui_proto.startswith('/goal --verify "python3 scripts/loop-ui-gate.py --phase prototype" '))
+            self.assertIn("maxConcurrency=3", ui_proto)
+            self.assertIn("Isolation Mode: `write_isolated`", ui_proto)
+            self.assertIn("Independent Checker Gate: ENABLED", ui_proto)
+            self.assertIn("[Loop Preset Contract: uiloop:proto]", ui_proto)
+            self.assertIn("max_iterations=5", ui_proto)
+            self.assertIn("打磨课程市场卡片", ui_proto)
+
+            # 2. /superagent uiloop prod switches verify gate, skills, and supports --concurrency override
+            ui_prod = superagent_slash.compose_slash_message(
+                "/superagent uiloop prod --concurrency 2 接入已拍板课程市场原型",
+                discover_fn=discover,
+                caller_thread_id="thread-ui-2",
+            )
+            self.assertTrue(
+                ui_prod.startswith(
+                    '/goal --verify "python3 scripts/loop-ui-gate.py --phase prod && npm run check && npm run qa:ui" '
+                )
+            )
+            self.assertIn("maxConcurrency=2", ui_prod)
+            self.assertIn("[Loop Preset Contract: uiloop:prod]", ui_prod)
+            self.assertIn("apple-design/SKILL.md", ui_prod)
+
+            # 3. /superagent bugloop defaults to concurrency=3 + test/typecheck/go test verify + find-bugs skill
+            bug = superagent_slash.compose_slash_message(
+                "/superagent bugloop 修复课堂刷新后状态丢失",
+                discover_fn=discover,
+                caller_thread_id="thread-bug-1",
+            )
+            self.assertTrue(
+                bug.startswith(
+                    '/goal --verify "npm run test && npm run typecheck && (cd server && go test ./internal/app/...)" '
+                )
+            )
+            self.assertIn("maxConcurrency=3", bug)
+            self.assertIn("[Loop Preset Contract: bugloop]", bug)
+            self.assertIn("find-bugs/SKILL.md", bug)
+            self.assertIn("修复课堂刷新后状态丢失", bug)
+
+            # 4. /superagent e2eloop defaults to smoke + concurrency=3 + loop-e2e-gate.py; supports bare invocation & full
+            e2e_bare = superagent_slash.compose_slash_message(
+                "/superagent e2eloop",
+                discover_fn=discover,
+                caller_thread_id="thread-e2e-1",
+            )
+            self.assertTrue(
+                e2e_bare.startswith(
+                    '/goal --verify "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && python3 scripts/loop-e2e-gate.py" '
+                )
+            )
+            self.assertIn("maxConcurrency=3", e2e_bare)
+            self.assertIn("[Loop Preset Contract: e2eloop:smoke]", e2e_bare)
+            self.assertIn("scope: smoke", e2e_bare)
+
+            e2e_full = superagent_slash.compose_slash_message(
+                "/superagent e2eloop full +handoff deemac 发版前全量回归",
+                discover_fn=discover,
+                caller_thread_id="thread-e2e-2",
+            )
+            self.assertTrue(e2e_full.startswith('/handoff deemac /goal --verify "npm run test'))
+            self.assertIn("[Loop Preset Contract: e2eloop:full]", e2e_full)
+            self.assertIn("scope: full | 发版前全量回归", e2e_full)
+            self.assertIn("maxConcurrency=3", e2e_full)
 
 
 if __name__ == "__main__":

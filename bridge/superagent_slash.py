@@ -87,9 +87,9 @@ def _default_checker_target() -> tuple[str, str, str]:
 
 SUPERAGENT_COMMAND = {
     "name": "superagent",
-    "description": "多 Agent 并发编排（默认 Hydrogen，deemac 默认 Neon，可选 --checker 启用 Astra High 复核；支持 +goal / +handoff / +<skill> / -> 流水线）",
+    "description": "多 Agent 并发编排（默认 Hydrogen，deemac 默认 Neon，可选 --checker 启用 Astra High；内置 uiloop / bugloop / e2eloop 闭环子命令，默认并发上限 3）",
     "input": {
-        "hint": "[+goal --verify \"...\"] [+skill | /skill -> /skill] [--mode ...] [--model M] [--checker] <目标> | gc [--apply] [--hours 24] | trace <id> | status <run_id> | list | claims"
+        "hint": "uiloop [proto|prod] <目标> | bugloop <目标> | e2eloop [smoke|full] [备注] | [+goal --verify \"...\"] [+skill] [--concurrency 3] [--checker] <目标> | gc | trace | status | list | claims"
     },
 }
 
@@ -104,6 +104,92 @@ DEFAULT_SUPERAGENT_DB = (
 _BUILTINS = frozenset({"sync", "goal", "handoff", "superagent"})
 _CONTROL_SUBCMDS = frozenset({"status", "list", "claims", "gc", "trace", "help"})
 _KNOWN_NODES = frozenset({"deemac", "lamac", "win-mac"})
+
+DEFAULT_LOOP_CONCURRENCY = 3
+
+_LOOP_PRESETS: dict[str, dict[str, Any]] = {
+    "uiloop:proto": {
+        "label": "UI Loop · Stage 1 原型打磨（Short Spec + 查站偷师 → 交互 HTML 原型）",
+        "mode": "write_isolated",
+        "concurrency": DEFAULT_LOOP_CONCURRENCY,
+        "require_checker": True,
+        "verify_cmd": "python3 scripts/loop-ui-gate.py --phase prototype",
+        "default_skills": ("extract-taste", "baseline-ui", "impeccable"),
+        "max_iterations": 5,
+        "max_stagnant": 2,
+        "default_objective": "按 .codex/loops/ui-polish-prototype/objective.md 执行 Stage 1 原型闭环，产出 Short Spec、参考站提取与全状态可交互 HTML 原型并生成待审批清单。",
+        "done_criteria": (
+            "生产路径 (`app/`、`lib/`、`server/`) 零修改；`taste/<feature>/spec.md`（<=40非空行含 Why/Non-Goals/Tesler/Reuse）、"
+            "`sources.md`（>=2 URL）与含 `data-preview-state` 边缘态切换的 `public/preview-<feature>.html` 全部通过 `loop-ui-gate.py --phase prototype`；"
+            "生成 `state/approval.pending.json` 后停止并等待人工 `approve-ui`。"
+        ),
+        "stop_criteria": "触碰生产目录立即熔断；连续 2 轮无新进展或超过 5 轮自动写 `RALPH-BLOCKED.md` 停止。",
+    },
+    "uiloop:prod": {
+        "label": "UI Loop · Stage 2 生产接入（1-to-1 对齐 + 真后端联通 + 全视口 QA）",
+        "mode": "write_isolated",
+        "concurrency": DEFAULT_LOOP_CONCURRENCY,
+        "require_checker": True,
+        "verify_cmd": "python3 scripts/loop-ui-gate.py --phase prod && npm run check && npm run qa:ui",
+        "default_skills": ("apple-design", "emil-design-eng", "web-design-guidelines", "craft-review", "break-ui"),
+        "max_iterations": 8,
+        "max_stagnant": 2,
+        "default_objective": "按 .codex/loops/ui-polish-prod/objective.md 将已拍板原型 1-to-1 接入生产组件，核验真实 Go 后端联通、全视口适配与 Checker 三维评分卡。",
+        "done_criteria": (
+            "`.codex/loops/ui-polish-prod/approval.json` 有效（严禁 `QI_UI_QUICK=1`）；`npm run check` 与全视口 `npm run qa:ui` 0 违规；"
+            "具备真实 Go 后端联通与 `<400ms` 感知响应证据；Checker 三维评分卡（Craft & Motion / Usability & Cognition / System & Shipping）0 个 P0；输出 Tailscale 验收链接与局部前后对比 HTML。"
+        ),
+        "stop_criteria": "缺少有效 `approval.json` 立即阻塞；连续 2 轮无进展或超过 8 轮自动写 `RALPH-BLOCKED.md` 停止。",
+    },
+    "bugloop": {
+        "label": "Bug Loop · 定向根因排查 + 同类扫雷 + 回归单测闭环",
+        "mode": "write_isolated",
+        "concurrency": DEFAULT_LOOP_CONCURRENCY,
+        "require_checker": True,
+        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...)",
+        "default_skills": ("find-bugs", "matt-diagnosing-bugs", "matt-tdd", "differential-review", "verification-before-completion"),
+        "max_iterations": 6,
+        "max_stagnant": 2,
+        "default_objective": "复现目标问题并定位第一性原理根因，先补失败回归测试再最小根治，完成全仓同类问题扫雷并由独立 Checker 复核。",
+        "done_criteria": (
+            "复现用例先红后绿（附新增防回归单测/断言）；完成全仓同类扫雷；`--verify` 全套测试与类型检查退出码为 0；"
+            "独立 Checker（`find-bugs` + `differential-review`）审定 0 个 P0/P1 且未弱化既有测试。"
+        ),
+        "stop_criteria": "连续 2 轮同错无收敛、超过 6 轮、缺少复现样本或试图修改/删减既有断言时立即停止并写 `RALPH-BLOCKED.md`。",
+    },
+    "e2eloop:smoke": {
+        "label": "E2E Loop · 学生全链路冒烟自测与自修闭环（scope: smoke · 15 条 ★ + 16 条 Blurt）",
+        "mode": "write_isolated",
+        "concurrency": DEFAULT_LOOP_CONCURRENCY,
+        "require_checker": True,
+        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && python3 scripts/loop-e2e-gate.py",
+        "default_skills": ("ego-browser", "dogfood", "matt-diagnosing-bugs", "differential-review", "verification-before-completion"),
+        "max_iterations": 10,
+        "max_stagnant": 3,
+        "default_objective": "scope: smoke | 按 .codex/loops/e2e-student/objective.md 分片并行执行核心 15 条 ★ 用例、按钮调用链审计（button-flow-ledger.md）与 16 条 Blurt 历史回归，按目录锁并行根治全部 P0/P1 并更新 4 本台账。",
+        "done_criteria": (
+            "`loop-e2e-gate.py` 全绿（4 本台账无占位符、证据文件真实非空、零明文密钥）；`e2e-report.md` 覆盖 `>= 15` 且 `FAIL=0`；"
+            "`bug-ledger.md` 范围内 `P0/P1=0`（每条 `FIXED` 含同类扫雷与回归测试路径）；`button-flow-ledger.md` 无 `DEAD_CLICK_FAIL`；`blurt-regression-ledger.md` 16/16 全绿。"
+        ),
+        "stop_criteria": "外部服务/测试账号/PDF 样本缺失时如实写 `RALPH-BLOCKED.md`（严禁伪造通过）；连续 3 轮无进展或超过 10 轮自动熔断。",
+    },
+    "e2eloop:full": {
+        "label": "E2E Loop · 发版前全量学生端 E2E 自测与自修闭环（scope: full · 36 条 M1–M8 + 16 条 Blurt）",
+        "mode": "write_isolated",
+        "concurrency": DEFAULT_LOOP_CONCURRENCY,
+        "require_checker": True,
+        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && python3 scripts/loop-e2e-gate.py",
+        "default_skills": ("ego-browser", "dogfood", "break-ui", "matt-diagnosing-bugs", "differential-review", "find-bugs", "verification-before-completion"),
+        "max_iterations": 10,
+        "max_stagnant": 3,
+        "default_objective": "scope: full | 按 .codex/loops/e2e-student/objective.md 分片并行执行 M1–M8 全量 36 条用例、按钮调用链审计与 16 条 Blurt 回归，彻底清零 P0/P1 并完成 1440/820/390 三端回查。",
+        "done_criteria": (
+            "`loop-e2e-gate.py` 全绿（4 本台账无占位符、证据文件真实非空、零明文密钥）；`e2e-report.md` 覆盖 `>= 36` 且 `FAIL=0`；"
+            "`bug-ledger.md` 范围内 `P0/P1=0`；`button-flow-ledger.md` 无 `DEAD_CLICK_FAIL`；`blurt-regression-ledger.md` 16/16 全绿；1440/820/390 三端无连带退化。"
+        ),
+        "stop_criteria": "外部服务/测试账号/PDF 样本缺失时如实写 `RALPH-BLOCKED.md`（严禁伪造通过）；连续 3 轮无进展或超过 10 轮自动熔断。",
+    },
+}
 
 
 def parse_superagent_control(text: str) -> tuple[str, str] | None:
@@ -143,7 +229,11 @@ def handle_superagent_control(
         c_prov, c_model, c_effort = _default_checker_target()
         return (
             "### `/superagent` 用法与复合语法\n\n"
-            "- **并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--max-memory-mb 1024] [--model M] [--checker] <任务目标>`\n"
+            "- **内置闭环子命令（默认 `--mode write_isolated --concurrency 3 --checker` + 自动挂载 `+goal --verify`）**：\n"
+            "  - `/superagent uiloop [proto|prod] [flags] <目标>`：UI 原型拍板（默认 `proto`，上限 5 轮）或生产 1-to-1 接入（`prod`，上限 8 轮）\n"
+            "  - `/superagent bugloop [flags] <目标>`：定向根因排查 + 先红后绿回归单测 + 同类扫雷（上限 6 轮）\n"
+            "  - `/superagent e2eloop [smoke|full] [flags] [备注]`：学生全链路 E2E 自测与自修（默认 `smoke` 15 条 ★ + 16 条 Blurt；`full` 36 条 M1–M8，上限 10 轮）\n"
+            "- **通用并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--max-memory-mb 1024] [--model M] [--checker] <任务目标>`\n"
             f"- **默认模型策略**：当前节点 Worker 默认 `{w_label}`（`{w_prov}` / `{w_model}`；`deemac` 默认 `{DEEMAC_WORKER_LABEL}` / `{DEEMAC_WORKER_MODEL}`，其他节点默认 `{DEFAULT_WORKER_LABEL}` / `{DEFAULT_WORKER_MODEL}`，均可用 `--model M` 覆盖）；加 `--checker` 时可选启用独立复核审查，默认 `{DEFAULT_CHECKER_LABEL}`（`{c_prov}` / `{c_model}` · `reasoningEffort={c_effort}`）\n"
             "- **复合 Skill**：`/superagent +find-bugs +apple-design <目标>`（也支持 `/find-bugs +apple-design <目标>` 多 Skill 串联）\n"
             "- **复合 `/goal`（跨轮硬验收）**：`/superagent +goal --verify \"<cmd>\" +find-bugs <目标>` 或 `/goal --verify \"<cmd>\" /superagent <目标>`\n"
@@ -339,18 +429,44 @@ def _format_verify_flag(cmd: str | None) -> str:
     return f'--verify "{escaped}" '
 
 
+def _extract_loop_preset(body: str) -> tuple[str | None, str]:
+    """Detect leading `uiloop [proto|prod]`, `bugloop`, or `e2eloop [smoke|full]` subcommand."""
+    rem = body.lstrip()
+    m = re.match(r"^(uiloop|bugloop|e2eloop)(?:\s+(.*))?$", rem, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return None, body
+    head = m.group(1).lower()
+    tail = (m.group(2) or "").lstrip()
+    if head == "uiloop":
+        m_stage = re.match(r"^(proto|prototype|prod|production)(?:\s+(.*))?$", tail, re.IGNORECASE | re.DOTALL)
+        if m_stage:
+            stage_raw = m_stage.group(1).lower()
+            stage = "prod" if stage_raw.startswith("prod") else "proto"
+            return f"uiloop:{stage}", (m_stage.group(2) or "").lstrip()
+        return "uiloop:proto", tail
+    if head == "e2eloop":
+        m_scope = re.match(r"^(smoke|full)(?:\s+(.*))?$", tail, re.IGNORECASE | re.DOTALL)
+        if m_scope:
+            return f"e2eloop:{m_scope.group(1).lower()}", (m_scope.group(2) or "").lstrip()
+        return "e2eloop:smoke", tail
+    return "bugloop", tail
+
+
 def _parse_superagent_directive(
     body: str,
     skill_map: Mapping[str, Path],
 ) -> dict[str, Any]:
-    """Parse flags, skills, +goal/+handoff modifiers, and `->` pipeline stages after `/superagent`."""
-    mode = "auto"
-    concurrency = 4
+    """Parse flags, loop presets, skills, +goal/+handoff modifiers, and `->` pipeline stages after `/superagent`."""
+    preset_key, body_after_preset = _extract_loop_preset(body.strip())
+    preset = _LOOP_PRESETS.get(preset_key) if preset_key else None
+
+    mode = str(preset["mode"]) if preset else "auto"
+    concurrency = int(preset["concurrency"]) if preset else 4
     max_memory_mb = DEFAULT_SUBAGENT_MEMORY_MB
-    require_checker = False
+    require_checker = bool(preset["require_checker"]) if preset else False
     model = ""
-    compose_goal = False
-    verify_cmd: str | None = None
+    compose_goal = bool(preset)
+    verify_cmd: str | None = str(preset["verify_cmd"]) if preset else None
     compose_handoff = False
     handoff_node = ""
     skills: list[tuple[str, Path]] = []
@@ -366,8 +482,12 @@ def _parse_superagent_directive(
             skills.append((name, md))
         return True
 
+    if preset:
+        for sname in preset.get("default_skills", ()):
+            _add_skill(sname)
+
     # First extract `--verify "..."` if present anywhere before objective so shlex preserves quotes
-    vcmd, cleaned = _extract_verify_flag(body.strip())
+    vcmd, cleaned = _extract_verify_flag(body_after_preset.strip())
     if vcmd:
         verify_cmd = vcmd
         compose_goal = True
@@ -488,7 +608,9 @@ def _parse_superagent_directive(
                 "handoff_node": handoff_node,
                 "skills": skills,
                 "stages": stages,
-                "objective": objective_tail,
+                "loop_preset_key": preset_key,
+                "loop_preset": preset,
+                "objective": objective_tail or (str(preset["default_objective"]) if preset else ""),
             }
 
     # Standard leading skill consumption
@@ -498,6 +620,14 @@ def _parse_superagent_directive(
             rem = rem[m_skill.end():].lstrip()
             continue
         break
+
+    final_objective = rem.strip()
+    if preset:
+        if not final_objective:
+            final_objective = str(preset["default_objective"])
+        elif preset_key and preset_key.startswith("e2eloop:") and not re.search(r"(?i)\bscope\s*:", final_objective):
+            scope_name = preset_key.split(":", 1)[1]
+            final_objective = f"scope: {scope_name} | {final_objective}"
 
     return {
         "mode": mode,
@@ -511,7 +641,9 @@ def _parse_superagent_directive(
         "handoff_node": handoff_node,
         "skills": skills,
         "stages": stages,
-        "objective": rem.strip(),
+        "loop_preset_key": preset_key,
+        "loop_preset": preset,
+        "objective": final_objective,
     }
 
 
@@ -590,6 +722,16 @@ def _render_superagent_envelope(
     lines.append(
         "- Worker Output Contract: Require every child subagent to end with a JSON `ResultEnvelope` (`task_id`, `status`, `summary`, `changed_files`, `evidence`, `blocker`)."
     )
+    loop_preset = parsed.get("loop_preset")
+    if isinstance(loop_preset, Mapping):
+        lines.extend([
+            "",
+            f"[Loop Preset Contract: {parsed.get('loop_preset_key')}]",
+            f"- Preset: {loop_preset['label']}",
+            f"- Budget & Stagnation Guard: `max_iterations={loop_preset['max_iterations']}`, `max_stagnant={loop_preset['max_stagnant']}`, `max_concurrency={conc}`",
+            f"- Done Criteria (ALL required): {loop_preset['done_criteria']}",
+            f"- Stop / Blocked Criteria: {loop_preset['stop_criteria']}",
+        ])
     if objective:
         lines.extend(["", "## Objective", objective])
     return "\n".join(lines)
