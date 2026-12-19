@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Expose explicitly bound Gemini Desktop tasks to an ACP client."""
 
+from __future__ import annotations
+
 import base64
 import contextlib
+from typing import Optional
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -1284,7 +1287,7 @@ def detached_task(db, session, *, completed_only=False):
 class ACPBridgeError(ValueError):
     """Structured bridge error carrying optional machine-readable bridge_code and task_id."""
 
-    def __init__(self, message: str, *, bridge_code: str | None = None, task_id: str = ""):
+    def __init__(self, message: str, *, bridge_code: Optional[str] = None, task_id: str = ""):
         super().__init__(message)
         self.bridge_code = (str(bridge_code).strip() or None) if bridge_code is not None else None
         self.task_id = str(task_id or "")
