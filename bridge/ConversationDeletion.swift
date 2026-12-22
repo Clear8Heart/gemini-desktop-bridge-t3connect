@@ -173,14 +173,23 @@ final class ConversationDeletion {
         return zip(controls, roles).compactMap { $0.1 == "AXSheet" ? $0.0 : nil }
     }
 
-    private func inventoryOnce() throws -> Inventory {
-        guard let rows = attr(outline, "AXRows") as? [AXUIElement], !rows.isEmpty,
+    private func inventoryOnce(visibleOnly: Bool = false) throws -> Inventory {
+        let rawRows: [AXUIElement]?
+        if visibleOnly, let vis = attr(outline, "AXVisibleRows") as? [AXUIElement], !vis.isEmpty {
+            rawRows = vis
+        } else {
+            rawRows = attr(outline, "AXRows") as? [AXUIElement]
+        }
+        guard let rows = rawRows, !rows.isEmpty,
               let selected = attr(outline, "AXSelectedRows") as? [AXUIElement], selected.count <= 1 else { throw unavailable }
         var snapshot = Inventory(selection: selected)
         for row in rows {
             try checkpoint()
             guard let cells = attr(row, "AXChildren") as? [AXUIElement], cells.count == 1,
-                  let cell = cells.first, label(cell, "AXRole") == "AXCell" else { throw unavailable }
+                  let cell = cells.first, label(cell, "AXRole") == "AXCell" else {
+                if visibleOnly { continue }
+                throw unavailable
+            }
             for node in try children(cell) {
                 guard let fields = batchAttrs(node, ["AXRole", "AXIdentifier", "AXDescription"]),
                       let role = fields[0] as? String else { throw unavailable }
@@ -195,17 +204,21 @@ final class ConversationDeletion {
                 }
             }
         }
-        guard !snapshot.buttons.isEmpty, let fresh = attr(outline, "AXRows") as? [AXUIElement],
-              fresh == rows else { throw unavailable }
+        if visibleOnly {
+            guard !snapshot.buttons.isEmpty else { throw unavailable }
+        } else {
+            guard !snapshot.buttons.isEmpty, let fresh = attr(outline, "AXRows") as? [AXUIElement],
+                  fresh == rows else { throw unavailable }
+        }
         try checkpoint()
         return snapshot
     }
 
-    private func inventory() throws -> Inventory {
+    private func inventory(visibleOnly: Bool = false) throws -> Inventory {
         for attempt in 0..<5 {
             try checkpoint()
             do {
-                return try inventoryOnce()
+                return try inventoryOnce(visibleOnly: visibleOnly)
             } catch let error as BridgeError where error.code == unavailable.code && attempt < 4 {
                 Thread.sleep(forTimeInterval: 0.08)
             }
@@ -242,16 +255,42 @@ final class ConversationDeletion {
     }
 
     private func confirmation(_ sheet: AXUIElement) throws -> (confirm: AXUIElement, cancel: AXUIElement) {
-        let items = try children(sheet)
-        let texts = items.filter { label($0, "AXRole") == "AXStaticText" }.map { label($0, "AXValue") }
-        guard items.count == 4, texts.count == 2, owns(window, sheet),
-              let confirm = asAXElement(attr(sheet, "AXDefaultButton")),
-              let cancel = asAXElement(attr(sheet, "AXCancelButton")),
-              items.contains(confirm), items.contains(cancel),
-              [confirm, cancel].allSatisfy({ owns(sheet, $0) && label($0, "AXRole") == "AXButton" && attr($0, "AXEnabled") as? Bool == true }),
-              label(confirm, "AXIdentifier") == "action-button-1", label(cancel, "AXIdentifier") == "action-button-2",
-              DeleteTarget.matchesSheet(title: texts[0], message: texts[1], confirm: label(confirm, "AXDescription"),
-                                        cancel: label(cancel, "AXDescription")) else { throw dialog }
+        guard owns(window, sheet) else { throw dialog }
+        var allItems: [AXUIElement] = []
+        var queue: [(AXUIElement, Int)] = [(sheet, 0)]
+        while !queue.isEmpty {
+            let (el, depth) = queue.removeFirst()
+            if depth > 0 { allItems.append(el) }
+            if depth < 3, let kids = try? children(el) {
+                for k in kids { queue.append((k, depth + 1)) }
+            }
+        }
+        let texts = allItems
+            .filter { label($0, "AXRole") == "AXStaticText" }
+            .map { label($0, "AXValue") }
+            .filter { !$0.isEmpty }
+        let buttons = allItems.filter {
+            label($0, "AXRole") == "AXButton" && attr($0, "AXEnabled") as? Bool == true
+        }
+        func btnText(_ b: AXUIElement) -> String {
+            for a in ["AXTitle", "AXDescription"] {
+                let s = label(b, a).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+            return label(b).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let confirmCandidates = buttons.filter { ["删除", "Delete"].contains(btnText($0)) }
+        let cancelCandidates = buttons.filter { ["取消", "Cancel"].contains(btnText($0)) }
+        let joinedText = texts.joined(separator: " ")
+        let isDeleteChatDialog =
+            (joinedText.contains("删除") && (joinedText.contains("对话") || joinedText.contains("聊天") || joinedText.contains("活动"))) ||
+            (joinedText.localizedCaseInsensitiveContains("delete") &&
+             (joinedText.localizedCaseInsensitiveContains("chat") || joinedText.localizedCaseInsensitiveContains("conversation") || joinedText.localizedCaseInsensitiveContains("activity")))
+        guard isDeleteChatDialog, confirmCandidates.count == 1, cancelCandidates.count == 1,
+              let confirm = confirmCandidates.first, let cancel = cancelCandidates.first else {
+            let bSummary = buttons.map { "\(btnText($0))[\(label($0, "AXIdentifier"))]" }.joined(separator: ",")
+            throw BridgeError("delete_dialog_mismatch", "Sheet mismatch: texts=\(texts) buttons=[\(bSummary)]")
+        }
         return (confirm, cancel)
     }
 
@@ -268,13 +307,22 @@ final class ConversationDeletion {
 
     func run() throws -> [String: Any] {
         guard try sheets().isEmpty else { throw dialog }
-        let initial = try inventory()
+        if let visInitial = try? inventory(visibleOnly: true),
+           visInitial.menus.isEmpty,
+           visInitial.targetRow != nil,
+           visInitial.buttons[target.id] != nil {
+            return try deleteVisible(visInitial, visibleOnly: true)
+        }
+        if let allRows = attr(outline, "AXRows") as? [AXUIElement], allRows.count > 80 {
+            throw BridgeError("conversation_not_found", "Target ID is not in visible rows of a large (\(allRows.count)-row) sidebar.")
+        }
+        let initial = try inventory(visibleOnly: false)
         guard initial.menus.isEmpty else { throw dialog }
         guard let row = initial.targetRow, let button = initial.buttons[target.id] else {
             throw BridgeError("conversation_not_found", "That exact ID is absent from Gemini's loaded sidebar.")
         }
         guard let visible = attr(outline, "AXVisibleRows") as? [AXUIElement] else { throw unavailable }
-        if visible.contains(row) { return try deleteVisible(initial) }
+        if visible.contains(row) { return try deleteVisible(initial, visibleOnly: false) }
         try checkIdle(button, row: row, selection: initial.selection)
         guard let rows = attr(outline, "AXRows") as? [AXUIElement], let index = rows.firstIndex(of: row),
               let fraction = DeleteTarget.scrollFraction(index: index, rows: rows.count, visible: visible.count),
@@ -292,14 +340,13 @@ final class ConversationDeletion {
             }
         }
         Thread.sleep(forTimeInterval: 0.35)
-        let refreshed = try inventory()
-        guard refreshed.ids == initial.ids, refreshed.selection == initial.selection, refreshed.menus.isEmpty,
-              let freshRow = refreshed.targetRow,
-              (attr(outline, "AXVisibleRows") as? [AXUIElement])?.contains(freshRow) == true else { throw changed }
-        return try deleteVisible(refreshed)
+        let refreshed = try inventory(visibleOnly: true)
+        guard refreshed.menus.isEmpty, refreshed.targetRow != nil,
+              refreshed.buttons[target.id] != nil else { throw changed }
+        return try deleteVisible(refreshed, visibleOnly: true)
     }
 
-    private func deleteVisible(_ initial: Inventory) throws -> [String: Any] {
+    private func deleteVisible(_ initial: Inventory, visibleOnly: Bool = false) throws -> [String: Any] {
         var names: CFArray?
         guard let button = initial.buttons[target.id], let row = initial.targetRow, let cell = asAXElement(attr(button, "AXParent")),
               label(row, "AXRole") == "AXRow", label(cell, "AXRole") == "AXCell",
@@ -312,17 +359,40 @@ final class ConversationDeletion {
         try checkpoint()
         let shown = AXUIElementPerformAction(button, "AXShowMenu" as CFString)
         let menuError = BridgeError("delete_menu_mismatch", "The target cell did not expose exactly one Delete command.")
-        let menu = try waitForOne(menuError) { try children(cell).filter { label($0, "AXRole") == "AXMenu" } }
-        defer {
-            if owns(cell, menu), (try? children(cell).contains(menu)) == true {
-                _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
-            }
+        func findMenus() -> [AXUIElement] {
+            let cellMenus = ((try? children(cell)) ?? []).filter { label($0, "AXRole") == "AXMenu" }
+            if !cellMenus.isEmpty { return cellMenus }
+            let btnMenus = ((try? children(button)) ?? []).filter { label($0, "AXRole") == "AXMenu" }
+            if !btnMenus.isEmpty { return btnMenus }
+            return ((try? children(window)) ?? []).filter { label($0, "AXRole") == "AXMenu" }
         }
-        let choices = try children(menu).filter { ["删除", "Delete"].contains(label($0)) }
-        guard shown == .success || shown == .cannotComplete, owns(cell, menu),
+        let menu: AXUIElement
+        do {
+            menu = try waitForOne(menuError) { findMenus() }
+        } catch {
+            let cellRoles = ((try? children(cell)) ?? []).map { label($0, "AXRole") }
+            let winRoles = ((try? children(window)) ?? []).map { label($0, "AXRole") }
+            throw BridgeError("delete_menu_mismatch", "No menu opened (shown=\(shown.rawValue), cell=\(cellRoles), win=\(winRoles)).")
+        }
+        defer {
+            _ = AXUIElementPerformAction(menu, "AXCancel" as CFString)
+        }
+        let menuItems = try children(menu)
+        let choices = menuItems.filter { item in
+            guard label(item, "AXRole") == "AXMenuItem" else { return false }
+            let t = label(item)
+            let title = label(item, "AXTitle")
+            let desc = label(item, "AXDescription")
+            return ["删除", "Delete", "删除对话", "Delete chat"].contains(t)
+                || ["删除", "Delete", "删除对话", "Delete chat"].contains(title)
+                || ["删除", "Delete", "删除对话", "Delete chat"].contains(desc)
+        }
+        guard shown == .success || shown == .cannotComplete,
               choices.count == 1, let choice = choices.first, owns(menu, choice),
-              label(choice, "AXRole") == "AXMenuItem", label(choice, "AXIdentifier") == "performAction",
-              attr(choice, "AXEnabled") as? Bool == true, try sheets().isEmpty else { throw menuError }
+              attr(choice, "AXEnabled") as? Bool == true, try sheets().isEmpty else {
+            let summary = menuItems.map { "\(label($0, "AXRole"))[\(label($0, "AXIdentifier"))]:\(label($0))/\(label($0, "AXTitle"))" }.joined(separator: ",")
+            throw BridgeError("delete_menu_mismatch", "Unexpected menu items (shown=\(shown.rawValue), count=\(choices.count)): \(summary)")
+        }
         try validate(button, cell: cell, row: row)
         guard AXUIElementPerformAction(choice, "AXPress" as CFString) == .success else { throw menuError }
         let sheet = try waitForOne(dialog, sheets)
@@ -333,8 +403,8 @@ final class ConversationDeletion {
                 _ = AXUIElementPerformAction(actions.cancel, "AXPress" as CFString)
             }
         }
-        let current = try inventory()
-        guard current.menus.isEmpty, current.ids == initial.ids, current.targetRow == row,
+        let current = try inventory(visibleOnly: visibleOnly)
+        guard current.menus.isEmpty, current.targetRow == row,
               current.buttons[target.id] == button else { throw changed }
         try checkIdle(button, row: row, selection: initial.selection)
         try validate(button, cell: cell, row: row)
@@ -348,12 +418,24 @@ final class ConversationDeletion {
         var verifiedReads = 0
         repeat {
             Thread.sleep(forTimeInterval: 0.18)
-            if let open = try? sheets(), open.isEmpty, let after = try? inventory(), after.menus.isEmpty,
-               target.preview ? after.ids == initial.ids : target.verifiesRemoval(before: initial.ids, after: after.ids) {
-                verifiedReads += 1
-                if verifiedReads == 2 && actionResult == .success {
-                    return ["status": target.preview ? "delete_preview" : "deleted", "conversation_id": target.id,
-                            "sidebar_verified": true, "other_ids_preserved": true, "retry_safe": false]
+            if let open = try? sheets(), open.isEmpty, let after = try? inventory(visibleOnly: visibleOnly), after.menus.isEmpty {
+                let removedOK: Bool
+                if target.preview {
+                    removedOK = after.ids == initial.ids
+                } else if visibleOnly {
+                    removedOK = !after.ids.contains(target.id) &&
+                        initial.ids.subtracting([target.id]).isSubset(of: after.ids)
+                } else {
+                    removedOK = target.verifiesRemoval(before: initial.ids, after: after.ids)
+                }
+                if removedOK {
+                    verifiedReads += 1
+                    if verifiedReads == 2 && actionResult == .success {
+                        return ["status": target.preview ? "delete_preview" : "deleted", "conversation_id": target.id,
+                                "sidebar_verified": true, "other_ids_preserved": true, "retry_safe": false]
+                    }
+                } else {
+                    verifiedReads = 0
                 }
             } else {
                 verifiedReads = 0
@@ -361,5 +443,62 @@ final class ConversationDeletion {
         } while Date().timeIntervalSince1970 < until && !interrupted()
         return ["status": "delete_unconfirmed", "conversation_id": target.id, "may_have_deleted": !target.preview,
                 "retry_safe": false, "detail": "Could not verify the sidebar change. Inspect Gemini before any further action."]
+    }
+}
+
+extension Gemini {
+    func sidebarPage() throws -> [String: Any] {
+        guard let main = mainWindow(), let outline = sidebarOutline(main) else {
+            throw BridgeError("sidebar_unavailable", "Gemini did not expose an open sidebar.")
+        }
+        func readRows(_ rows: [AXUIElement]) -> [String] {
+            var ids: [String] = []
+            var seen = Set<String>()
+            for row in rows {
+                if Date().timeIntervalSince1970 >= request.deadline || shouldYield() { break }
+                if let hit = sidebarConversationWithID(in: row),
+                   hit.id.hasPrefix(DeleteTarget.prefix),
+                   seen.insert(hit.id).inserted {
+                    ids.append(hit.id)
+                }
+            }
+            return ids
+        }
+        func readVisible() -> [String] {
+            let vis = (attr(outline, "AXVisibleRows") as? [AXUIElement]) ?? []
+            if !vis.isEmpty { return readRows(vis) }
+            let all = (attr(outline, "AXRows") as? [AXUIElement]) ?? []
+            return readRows(Array(all.prefix(40)))
+        }
+        let beforeIDs = readVisible()
+        var afterIDs = beforeIDs
+        var scrolled = false
+        if request.scrollToBottom == true,
+           let scroll = asAXElement(attr(outline, "AXParent")),
+           label(scroll, "AXRole") == "AXScrollArea",
+           let bar = asAXElement(attr(scroll, "AXVerticalScrollBar")) {
+            let cur = (attr(bar, "AXValue") as? Double) ?? 0.0
+            if cur > 0.92 {
+                _ = AXUIElementSetAttributeValue(bar, "AXValue" as CFString, NSNumber(value: 0.85))
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+            if AXUIElementSetAttributeValue(bar, "AXValue" as CFString, NSNumber(value: 1.0)) == .success {
+                scrolled = true
+                let waitUntil = min(request.deadline - 1.5, Date().timeIntervalSince1970 + 1.8)
+                while Date().timeIntervalSince1970 < waitUntil && !shouldYield() {
+                    Thread.sleep(forTimeInterval: 0.15)
+                }
+                afterIDs = readVisible()
+            }
+        }
+        let totalRows = (attr(outline, "AXRows") as? [AXUIElement])?.count ?? afterIDs.count
+        return [
+            "status": "ready",
+            "scrolled": scrolled,
+            "before_count": beforeIDs.count,
+            "loaded_count": afterIDs.count,
+            "total_rows": totalRows,
+            "ids": afterIDs,
+        ]
     }
 }

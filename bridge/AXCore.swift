@@ -217,6 +217,7 @@ struct Request: Decodable {
     var nativeConversationID: String? { canonicalConversationID(conversationID ?? conversation_id) }
     let dryRun: Bool?
     let confirmed: Bool?
+    let scrollToBottom: Bool?
     let conversationTitle: String?
     let captureConversation: Bool?
     let priorMatches: Int?

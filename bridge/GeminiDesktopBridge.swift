@@ -522,6 +522,7 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
                 case "snapshot": result = try gemini.snapshot()
                 case "select": result = try gemini.selectTask()
                 case "discover": result = try gemini.discoverTasks()
+                case "sidebar_page": result = try gemini.sidebarPage()
                 default: throw BridgeError("invalid_request", "Unknown helper action.")
                 }
             } catch let bridgeError as BridgeError {
