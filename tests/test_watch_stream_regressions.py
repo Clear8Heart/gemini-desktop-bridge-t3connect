@@ -566,15 +566,15 @@ class WatchStreamRegressionTests(unittest.TestCase):
         emitted = []
         tracker = acp.LiveProgressTracker("acp-task-1", emitted.append)
 
-        # 1. Plan received + thinking
+        # 1. Plan received + thinking (emits fallback thinking line once when no native thought yet)
         t1 = tracker.consume({"app_flow": "plan_received", "stage": "thinking", "bytes": 289})
         self.assertEqual(t1, "Gemini is thinking...")
         thoughts = [e["content"]["text"] for e in emitted if e["sessionUpdate"] == "agent_thought_chunk"]
-        self.assertEqual(thoughts, [])
+        self.assertEqual(thoughts, ["Gemini is thinking...\n"])
 
-        # Duplicate thinking update must not emit synthetic thought chunks
+        # Duplicate thinking update must not emit duplicate thought chunks
         tracker.consume({"app_flow": "plan_received", "stage": "thinking", "bytes": 320})
-        self.assertEqual(len(emitted), 0)
+        self.assertEqual(len(emitted), 1)
 
         # 2. Tool starts -> detail enriches -> tool finishes
         t2 = tracker.consume({"stage": "thinking", "tool": "terminal:start_process", "tool_phase": "running", "tool_seq": 1})
@@ -609,6 +609,21 @@ class WatchStreamRegressionTests(unittest.TestCase):
         self.assertEqual(tool_done["status"], "completed")
         self.assertEqual(tool_done["title"], "terminal:start_process: npm test (1.4s)")
         self.assertEqual(tracker.latest_title, "Gemini is writing response (6.5 KB)")
+        thoughts = [e["content"]["text"] for e in emitted if e["sessionUpdate"] == "agent_thought_chunk"]
+        self.assertEqual(thoughts, ["Gemini is thinking...\n", "Gemini is writing response (6.5 KB)...\n"])
+
+        # Growth >= 4 KB emits a streaming KB chunk; small growth (< 4 KB) does not spam
+        tracker.consume({"stage": "responding", "bytes": 7500})
+        tracker.consume({"stage": "responding", "bytes": 11200})
+        thoughts = [e["content"]["text"] for e in emitted if e["sessionUpdate"] == "agent_thought_chunk"]
+        self.assertEqual(
+            thoughts,
+            [
+                "Gemini is thinking...\n",
+                "Gemini is writing response (6.5 KB)...\n",
+                "Gemini streaming response (10.9 KB)...\n",
+            ],
+        )
 
         # 3. Unclosed tool closes cleanly on close_open()
         tracker.consume({"stage": "responding", "bytes": 7000, "tool": "view_file", "tool_phase": "running", "tool_seq": 2})

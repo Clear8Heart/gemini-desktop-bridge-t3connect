@@ -268,6 +268,7 @@ class LiveProgressTracker:
         self.last_thought_bytes = 0
         self.last_thought_seq = 0
         self.last_thought_text = ""
+        self.has_native_thought = False
         self.emitted_thought_lines = set()
         self.last_plan_stage = ""
         self.last_plan_bytes = 0
@@ -335,6 +336,7 @@ class LiveProgressTracker:
                 self.last_thought_seq = thought_seq
             self.last_thought_text = thought_text
             if new_lines:
+                self.has_native_thought = True
                 self._emit_thought("\n".join(new_lines) + "\n")
 
         if app_flow == "plan_received" and app_flow != self.last_app_flow:
@@ -342,12 +344,17 @@ class LiveProgressTracker:
 
         if stage == "thinking" and self.last_stage != "thinking":
             self.last_stage = "thinking"
+            if not self.has_native_thought:
+                self._emit_thought("Gemini is thinking...\n")
         elif stage == "responding":
             if self.last_stage != "responding":
                 self.last_stage = "responding"
                 self.last_thought_bytes = bytes_val
+                suffix = f" ({bytes_val / 1024:.1f} KB)" if bytes_val >= 1024 else ""
+                self._emit_thought(f"Gemini is writing response{suffix}...\n")
             elif bytes_val - self.last_thought_bytes >= 4096:
                 self.last_thought_bytes = bytes_val
+                self._emit_thought(f"Gemini streaming response ({bytes_val / 1024:.1f} KB)...\n")
 
         if tool_name and tool_seq > 0:
             base_title = f"{tool_name}: {tool_detail}" if tool_detail else tool_name
