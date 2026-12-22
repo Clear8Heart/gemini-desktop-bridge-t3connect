@@ -212,6 +212,8 @@ final class BridgeDaemon {
     let allow: AutomaticConfirmation
     let condition = NSCondition()
     let confirmCondition = NSCondition()
+    private var confirmWakeSeq: UInt64 = 0
+    private var confirmDraining = false
     let windowArbiter = WindowArbiter()
     let latencyTracker = ActionLatencyTracker()
     static func highPriorityRank(_ action: String) -> Int {
@@ -221,24 +223,6 @@ final class BridgeDaemon {
         case "submit": return 2
         default: return 3
         }
-    }
-
-    /// Pure fairness helpers for multi-session queueing so every queued session gets
-    /// a turn for Allow confirmation or input/submit without starvation.
-    static func shouldYieldHighPriorityForAllow(
-        topRank: Int,
-        lastJobWasHigh: Bool,
-        sinceAllow: TimeInterval,
-        allowNeedsWindow: Bool,
-        diagAllow: Bool,
-        distinctHighSessions: Int,
-        hasPins: Bool,
-        backoffRemaining: TimeInterval
-    ) -> Bool {
-        guard topRank > 0, backoffRemaining <= 0, lastJobWasHigh else { return false }
-        if (allowNeedsWindow || diagAllow) && sinceAllow >= 1.0 { return true }
-        if (distinctHighSessions > 1 || hasPins) && sinceAllow >= 2.0 { return true }
-        return false
     }
 
     static func pickFairHighPriorityIndex(
@@ -519,6 +503,7 @@ final class BridgeDaemon {
     var allowActionVersion: UInt64 = 0
     var lastScrollRevealAt: [String: TimeInterval] = [:]
     var lastCachePruneAt: TimeInterval = 0
+    var lastMemoryReclaimAt: TimeInterval = 0
     var lastActivityTime: TimeInterval = 0
     var lastSubmitAt: TimeInterval = 0
     var lastParkedAt: TimeInterval = 0
@@ -591,6 +576,7 @@ final class BridgeDaemon {
     func pruneStaleCachesLocked(uptimeNow: TimeInterval) {
         guard (uptimeNow - lastCachePruneAt) >= 60.0 else { return }
         lastCachePruneAt = uptimeNow
+        let wallNow = Date().timeIntervalSince1970
         if !submitBaselineTurns.isEmpty {
             submitBaselineTurns = submitBaselineTurns.filter { (uptimeNow - $0.value.recordedAt) < 120.0 }
         }
@@ -606,12 +592,39 @@ final class BridgeDaemon {
         if !lastScrollRevealAt.isEmpty {
             lastScrollRevealAt = lastScrollRevealAt.filter { (uptimeNow - $0.value) < 300.0 }
         }
+        if !recentQueryResults.isEmpty {
+            recentQueryResults = recentQueryResults.filter { (wallNow - $0.value.finishedAt) < 60.0 }
+        }
+        if !watchedSessions.isEmpty {
+            watchedSessions = watchedSessions.filter { $0.value.expiresAt > wallNow }
+        }
+        allow.pruneStaleCaches(now: wallNow)
+        if (uptimeNow - lastMemoryReclaimAt) >= 300.0 {
+            lastMemoryReclaimAt = uptimeNow
+            DaemonRuntime.reclaimUnusedMemory()
+        }
     }
 
-    func wakeConfirmationWorker() {
+    func wakeConfirmationWorker(draining: Bool = false) {
         confirmCondition.lock()
+        if draining { confirmDraining = true }
+        confirmWakeSeq &+= 1
         confirmCondition.signal()
         confirmCondition.unlock()
+    }
+
+    func currentConfirmWakeSeq() -> UInt64 {
+        confirmCondition.lock()
+        defer { confirmCondition.unlock() }
+        return confirmWakeSeq
+    }
+
+    func waitConfirmationWake(since seq: UInt64, timeout: TimeInterval) {
+        confirmCondition.lock()
+        defer { confirmCondition.unlock() }
+        if confirmWakeSeq == seq && !confirmDraining {
+            confirmCondition.wait(until: Date(timeIntervalSinceNow: max(0.03, timeout)))
+        }
     }
 
     func notifyConfirmationHint() {
@@ -654,12 +667,13 @@ final class BridgeDaemon {
             let daemon = Unmanaged<BridgeDaemon>.fromOpaque(refcon).takeUnretainedValue()
             daemon.notifyAXEvent()
         }
-        while true {
+        var processCache = GeminiProcessCache(refreshInterval: 5.0)
+        DaemonRuntime.runLoop {
             condition.lock()
             let stop = draining
             condition.unlock()
-            if stop { break }
-            let livePID = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first?.processIdentifier ?? 0
+            if stop { return false }
+            let livePID = processCache.currentPID(bundleID: geminiID)
             if livePID != observedPID {
                 if let obs = observer {
                     CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
@@ -686,6 +700,7 @@ final class BridgeDaemon {
             } else {
                 Thread.sleep(forTimeInterval: 0.5)
             }
+            return true
         }
         if let obs = observer, let elem = appElement {
             for notif in notifications {
@@ -737,17 +752,14 @@ final class BridgeDaemon {
         condition.lock()
         let stop = draining || pendingStops > 0 || inFlightStop
         let holderPriority = currentConfirmLeasePriority ?? .backgroundConfirm
+        let hasQueuedUrgentControl = highPriorityQueue.contains {
+            $0.request.action == "stop" || $0.request.action == "answer-input"
+        }
+        let hasQueuedHigh = pendingSubmits > 0 || !highPriorityQueue.isEmpty
         condition.unlock()
-        if stop { return true }
+        if stop || hasQueuedUrgentControl { return true }
+        if holderPriority >= .backgroundConfirm && hasQueuedHigh { return true }
         return windowArbiter.shouldPreempt(holderPriority: holderPriority)
-    }
-
-    func hasPendingAllowPreempt() -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return draining || pendingSubmits > 0 || pendingStops > 0 ||
-            !highPriorityQueue.isEmpty || inFlightHighPriority || inFlightStop ||
-            (!allow.hasPendingSwitch && normalQueue.contains(where: { isCompletedResultQueryLocked($0.request) }))
     }
 
     func isDraining() -> Bool {
@@ -779,7 +791,7 @@ final class BridgeDaemon {
         condition.unlock()
 
         windowArbiter.shutdown()
-        wakeConfirmationWorker()
+        wakeConfirmationWorker(draining: true)
 
         if !alreadyDraining {
             allow.log("BridgeDaemon draining")
@@ -894,19 +906,19 @@ final class BridgeDaemon {
         sigintSource = intr
 
         allow.log("BridgeDaemon started pid=\(getpid()) mode=async_arbiter")
-        Thread.detachNewThread { [weak self] in
+        DaemonRuntime.spawnThread(name: "bridge.accept") { [weak self] in
             self?.acceptLoop()
         }
         axObserverGroup.enter()
-        Thread.detachNewThread {
+        DaemonRuntime.spawnThread(name: "bridge.ax-observer") {
             defer { self.axObserverGroup.leave() }
             self.axObserverLoop()
         }
-        Thread.detachNewThread { [weak self] in
+        DaemonRuntime.spawnThread(name: "bridge.diagnostic-log") { [weak self] in
             self?.diagnosticLogLoop()
         }
         workerGroup.enter()
-        Thread.detachNewThread {
+        DaemonRuntime.spawnThread(name: "bridge.confirm-worker") {
             defer { self.workerGroup.leave() }
             self.confirmationWorkerLoop(priorityLock: priority)
         }
@@ -928,16 +940,16 @@ final class BridgeDaemon {
     }
 
     func acceptLoop() {
-        while true {
+        DaemonRuntime.runLoop {
             condition.lock()
             let fd = listenFD
             let stop = draining
             condition.unlock()
-            if stop || fd < 0 { break }
+            if stop || fd < 0 { return false }
 
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let polled = Darwin.poll(&pfd, 1, 200)
-            if polled <= 0 { continue }
+            if polled <= 0 { return true }
 
             var addr = sockaddr_un()
             var len = socklen_t(MemoryLayout<sockaddr_un>.size)
@@ -946,7 +958,7 @@ final class BridgeDaemon {
                     Darwin.accept(fd, sockPtr, &len)
                 }
             }
-            if clientFD < 0 { continue }
+            if clientFD < 0 { return true }
 
             var noSigPipe: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -960,14 +972,15 @@ final class BridgeDaemon {
                     "retry_safe": true,
                 ], to: clientFD)
                 Darwin.close(clientFD)
-                continue
+                return true
             }
             activeHandlers += 1
             condition.unlock()
 
-            Thread.detachNewThread { [weak self] in
+            DaemonRuntime.spawnThread(name: "bridge.client-handler") { [weak self] in
                 self?.handleClient(clientFD)
             }
+            return true
         }
     }
 
@@ -1049,15 +1062,15 @@ final class BridgeDaemon {
         }
         var firstRequest = true
         var pending = Data()
-        while true {
+        DaemonRuntime.runLoop {
             let timeoutMs: Int32 = firstRequest ? 2000 : 15000
-            guard let frame = readLine(from: fd, pending: &pending, timeoutMs: timeoutMs) else { return }
+            guard let frame = readLine(from: fd, pending: &pending, timeoutMs: timeoutMs) else { return false }
             guard let request = try? JSONDecoder().decode(Request.self, from: frame.line) else {
                 sendJSON(["status": "invalid_request", "detail": "Malformed daemon request.", "may_have_submitted": false], to: fd)
-                return
+                return false
             }
             firstRequest = false
-            if !handleSingleRequest(fd: fd, frame: frame, pending: &pending, request: request) { return }
+            return handleSingleRequest(fd: fd, frame: frame, pending: &pending, request: request)
         }
     }
 
@@ -1715,11 +1728,11 @@ final class BridgeDaemon {
     /// physical AX execution critical section. Completely decoupled from local Allow scanning.
     func schedulerWorkerLoop() {
         var lastBinaryCheckAt: TimeInterval = 0
-        while true {
+        DaemonRuntime.runLoop {
             condition.lock()
             if draining && highPriorityQueue.isEmpty && normalQueue.isEmpty {
                 condition.unlock()
-                break
+                return false
             }
             var nextJob: ClientRequest?
             var isHigh = false
@@ -1814,7 +1827,7 @@ final class BridgeDaemon {
                         condition.unlock()
                         allow.log("BridgeDaemon binary_updated_on_disk; initiating graceful restart")
                         beginShutdown()
-                        continue
+                        return true
                     }
                 }
                 if !draining {
@@ -1822,7 +1835,7 @@ final class BridgeDaemon {
                     condition.wait(until: Date(timeIntervalSinceNow: max(0.03, waitSecs)))
                 }
                 condition.unlock()
-                continue
+                return true
             }
 
             var submitPointQueryTarget: (storePath: String, rawConvID: String, convID: String)?
@@ -2032,6 +2045,7 @@ final class BridgeDaemon {
             condition.broadcast()
             condition.unlock()
             job.finish(with: result)
+            return true
         }
     }
 
@@ -2045,10 +2059,10 @@ final class BridgeDaemon {
         var confirmations = ConfirmationSchedule()
         var hasPins = false
 
-        while true {
+        DaemonRuntime.runLoop {
             if isDraining() {
                 allow.resetState(priority: priorityLock)
-                break
+                return false
             }
 
             let trusted = cachedAXIsProcessTrusted()
@@ -2065,16 +2079,14 @@ final class BridgeDaemon {
             }
 
             if state != "running" {
+                let pauseWakeSeq = currentConfirmWakeSeq()
                 allow.resetState(priority: priorityLock)
                 confirmations.scanned(actionable: false, madeProgress: false)
-                confirmCondition.lock()
-                if !isDraining() {
-                    confirmCondition.wait(until: Date(timeIntervalSinceNow: 2.0))
-                }
-                confirmCondition.unlock()
-                continue
+                waitConfirmationWake(since: pauseWakeSeq, timeout: 2.0)
+                return true
             }
 
+            let preReadWakeSeq = currentConfirmWakeSeq()
             condition.lock()
             let diagAllow = diagnosticAllowPending
             let hintPending = confirmHintPending
@@ -2083,25 +2095,17 @@ final class BridgeDaemon {
             // escalate to .urgentConfirm — only explicit confirmation signals reserve urgent priority.
             let urgent = allowNeedsWindow || diagAllow || hintPending
             let backoffRemaining = allow.axBackoffRemaining(urgent: urgent)
-            if backoffRemaining <= 0 {
-                axEventPending = false
-                diagnosticAllowPending = false
-                confirmHintPending = false
-            }
             condition.unlock()
 
             if backoffRemaining > 0 {
-                confirmCondition.lock()
-                if !isDraining() {
-                    confirmCondition.wait(until: Date(timeIntervalSinceNow: max(0.05, min(2.0, backoffRemaining))))
-                }
-                confirmCondition.unlock()
-                continue
+                waitConfirmationWake(since: preReadWakeSeq, timeout: max(0.05, min(2.0, backoffRemaining)))
+                return true
             }
 
             let leasePriority: WindowLeasePriority = urgent ? .urgentConfirm : .backgroundConfirm
             let leaseKind = urgent ? "confirm_urgent" : "confirm_bg"
             let leaseTimeout: TimeInterval = urgent ? 3.0 : 0.35
+            var leaseTimedOut = false
 
             if let lease = windowArbiter.acquire(
                 kind: leaseKind,
@@ -2110,6 +2114,9 @@ final class BridgeDaemon {
                 cancelCheck: { [weak self] in self?.isDraining() ?? true }
             ) {
                 condition.lock()
+                axEventPending = false
+                diagnosticAllowPending = false
+                confirmHintPending = false
                 currentConfirmLeasePriority = leasePriority
                 let wallNow = Date().timeIntervalSince1970
                 let uptimeNow = ProcessInfo.processInfo.systemUptime
@@ -2197,11 +2204,14 @@ final class BridgeDaemon {
                         madeProgress: madeProgress
                     )
                 }
+            } else {
+                leaseTimedOut = true
             }
 
             let now = Date().timeIntervalSince1970
             hasPins = allow.hasActivePins()
             let pendingSwitch = allow.hasPendingSwitch
+            let postReadWakeSeq = currentConfirmWakeSeq()
             condition.lock()
             let hasImmediateSignal = diagnosticAllowPending || confirmHintPending
             let axWakePending = axEventPending
@@ -2236,13 +2246,14 @@ final class BridgeDaemon {
             let stop = draining
             condition.unlock()
 
-            if !stop && (!hasImmediateSignal || postBackoff > 0) {
-                confirmCondition.lock()
-                if !isDraining() {
-                    confirmCondition.wait(until: Date(timeIntervalSinceNow: max(0.03, sleepSecs)))
+            if !stop {
+                if !hasImmediateSignal || postBackoff > 0 {
+                    waitConfirmationWake(since: postReadWakeSeq, timeout: sleepSecs)
+                } else if leaseTimedOut {
+                    waitConfirmationWake(since: postReadWakeSeq, timeout: 0.05)
                 }
-                confirmCondition.unlock()
             }
+            return true
         }
     }
 
@@ -2277,7 +2288,8 @@ final class BridgeDaemon {
         }
         defer { close(lockFD) }
 
-        let lockDeadline = job.request.action == "submit" ? job.request.deadline : min(job.request.deadline, Date().timeIntervalSince1970 + 8)
+        let maxExternalLockWait: TimeInterval = isHigh ? 2.0 : 1.0
+        let lockDeadline = min(job.request.deadline, Date().timeIntervalSince1970 + maxExternalLockWait)
         var locked = false
         while Date().timeIntervalSince1970 < lockDeadline && !job.isCancelled() {
             if !isHigh && hasPendingStops() {
@@ -2288,6 +2300,9 @@ final class BridgeDaemon {
             }
             if flock(lockFD, LOCK_EX | LOCK_NB) == 0 {
                 locked = true
+                break
+            }
+            if windowArbiter.shouldPreempt(holderPriority: lease.priority) {
                 break
             }
             Thread.sleep(forTimeInterval: 0.03)
@@ -2379,6 +2394,9 @@ final class BridgeDaemon {
             supportURL: support,
             yieldCheck: { [weak self] in
                 guard let self else { return true }
+                if job.request.action == "stop" {
+                    return self.isDraining()
+                }
                 if isHigh {
                     return self.hasPendingStops() || (lease.priority > .urgentControl && self.windowArbiter.hasWaiter(atOrAbove: .urgentControl))
                 }

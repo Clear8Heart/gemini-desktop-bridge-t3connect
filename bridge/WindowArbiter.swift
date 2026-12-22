@@ -67,6 +67,7 @@ final class WindowArbiter {
     // Observability counters
     private var totalGrants: UInt64 = 0
     private var preemptHits: UInt64 = 0
+    private var currentLeasePreemptCounted = false
     private var lastLeaseMs: Int = 0
     private var grantsByKind: [String: UInt64] = [:]
 
@@ -120,19 +121,30 @@ final class WindowArbiter {
             condition.wait(until: Date(timeIntervalSinceNow: max(0.005, slice)))
         }
 
-        return waiter.grantedLease
+        if let granted = waiter.grantedLease {
+            if isShutdown || cancelCheck?() == true {
+                releaseLocked(granted, now: ProcessInfo.processInfo.systemUptime)
+                return nil
+            }
+            return granted
+        }
+        return nil
     }
 
     func release(_ lease: WindowLease) {
         let now = ProcessInfo.processInfo.systemUptime
         condition.lock()
         defer { condition.unlock() }
+        releaseLocked(lease, now: now)
+    }
 
+    private func releaseLocked(_ lease: WindowLease, now: TimeInterval) {
         guard let active = currentLease, active.token == lease.token else {
             return
         }
         lastLeaseMs = max(0, Int((now - active.acquiredAt) * 1000))
         currentLease = nil
+        currentLeasePreemptCounted = false
 
         if !isShutdown, let next = pickNextWaiterLocked() {
             waiters.removeAll { $0.id == next.id }
@@ -148,7 +160,8 @@ final class WindowArbiter {
         defer { condition.unlock() }
         if isShutdown { return true }
         let hit = waiters.contains { !$0.cancelled && $0.priority < holderPriority }
-        if hit {
+        if hit && !currentLeasePreemptCounted {
+            currentLeasePreemptCounted = true
             preemptHits &+= 1
         }
         return hit
@@ -195,6 +208,7 @@ final class WindowArbiter {
         nextToken &+= 1
         let lease = WindowLease(token: token, kind: kind, priority: priority, acquiredAt: now)
         currentLease = lease
+        currentLeasePreemptCounted = false
         totalGrants &+= 1
         grantsByKind[kind, default: 0] &+= 1
         if kind == lastGrantedKind {

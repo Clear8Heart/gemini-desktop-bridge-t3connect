@@ -1,4 +1,5 @@
 bridge/HostProfile.swift
+bridge/DaemonRuntime.swift
 bridge/AXCore.swift
 bridge/SidebarNavigator.swift
 bridge/ComposerActions.swift

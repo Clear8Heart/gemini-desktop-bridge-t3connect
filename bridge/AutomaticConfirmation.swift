@@ -537,16 +537,16 @@ final class AutomaticConfirmation {
         defer { close(priority) }
         var previous = ""
         var ticks = 0
-        while true {
+        DaemonRuntime.runLoop {
             let trusted = cachedAXIsProcessTrusted()
             let state = !trusted ? "accessibility_required" : (paused ? "paused" : "running")
             if state != previous {
-                try respond(["status": state, "pid": getpid()], to: support.appendingPathComponent("allow-state.json"))
+                try? respond(["status": state, "pid": getpid()], to: support.appendingPathComponent("allow-state.json"))
                 log("Allow \(state)")
                 previous = state
             }
             if state == "running" {
-                _ = autoreleasepool { scanCycle(priority: priority) }
+                _ = scanCycle(priority: priority)
                 ticks += 1
                 if ticks % rules.heartbeatTicks == 0 { log("Allow heartbeat") }
             } else {
@@ -554,6 +554,26 @@ final class AutomaticConfirmation {
             }
             let interval = pendingSwitch == nil ? 0.4 : 0.12
             Thread.sleep(forTimeInterval: state == "running" ? interval : 2)
+            return true
+        }
+    }
+
+    func pruneStaleCaches(now: TimeInterval = Date().timeIntervalSince1970, maxAge: TimeInterval = 600.0) {
+        if !lastPress.isEmpty {
+            lastPress = lastPress.filter { (now - $0.value) < maxAge }
+        }
+        if !lastVisit.isEmpty {
+            let staleKeys = lastVisit.filter { (now - $0.value) >= maxAge }.map(\.key)
+            for key in staleKeys {
+                lastVisit.removeValue(forKey: key)
+                emptyVisitCount.removeValue(forKey: key)
+            }
+        }
+        if !lastSkipAllowOnceLog.isEmpty {
+            lastSkipAllowOnceLog = lastSkipAllowOnceLog.filter { (now - $0.value) < maxAge }
+        }
+        if !lastSplitDropdownAttempt.isEmpty {
+            lastSplitDropdownAttempt = lastSplitDropdownAttempt.filter { (now - $0.value) < maxAge }
         }
     }
 
@@ -1709,57 +1729,6 @@ final class AutomaticConfirmation {
         log("Allow selected \(pending.id) switch_ms=\(milliseconds)\(matchedByTitle ? " via=title" : "")")
         pendingSwitch = nil
         return true
-    }
-
-    /// Lightweight same-window confirmation check piggybacked after an in-window query,
-    /// avoiding a separate AXWindows + sidebar switch cycle when the window is already focused.
-    @discardableResult
-    func piggybackCheckActiveWindow(expectedConvID: String) -> Bool {
-        guard !paused, !interrupted(), axBackoffRemaining <= 0 else { return false }
-        let lock = open(support.appendingPathComponent("helper.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW,
-                        S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP | S_IROTH | S_IWOTH)
-        guard lock >= 0 else { return false }
-        defer { close(lock) }
-        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return false }
-        defer { flock(lock, LOCK_UN) }
-        guard !interrupted() else { return false }
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else { return false }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 1.0 : 0.6)
-        var axWindow: AXUIElement?
-        for winAttr in ["AXFocusedWindow", "AXMainWindow"] {
-            var rawWin: CFTypeRef?
-            if AXUIElementCopyAttributeValue(root, winAttr as CFString, &rawWin) == .success,
-               let win = rawWin, CFGetTypeID(win) == AXUIElementGetTypeID() {
-                axWindow = (win as! AXUIElement)
-                break
-            }
-        }
-        if axWindow == nil {
-            var rawWins: CFTypeRef?
-            if AXUIElementCopyAttributeValue(root, "AXWindows" as CFString, &rawWins) == .success,
-               let wins = rawWins as? [AXUIElement], let first = wins.first {
-                axWindow = first
-            }
-        }
-        guard let axWindow else { return false }
-        guard let outline = sidebar(in: axWindow) else { return false }
-        guard let selected = selectedButton(in: outline), !selected.id.isEmpty else { return false }
-        let selCanon = canonicalConversationID(selected.id) ?? selected.id
-        let expCanon = canonicalConversationID(expectedConvID) ?? expectedConvID
-        guard selCanon == expCanon else { return false }
-        let expectedTitle = normalizedSidebarTitle(selected.description.isEmpty ? selected.title : selected.description)
-        let until = ProcessInfo.processInfo.systemUptime + (usesNativeLauncher ? 0.9 : 0.5)
-        let recent = recentMessageRows(in: axWindow, until: until)
-        latestScannedRows = recent.rows
-        if recent.hasSheet {
-            return confirmWhitelistedSheet(in: axWindow, outline: outline, session: selected.id, expectedTitle: expectedTitle)
-        }
-        guard !recent.rows.isEmpty else { return false }
-        // pressConfirmation pops from the end (LIFO); keep chronological order so newest rows are scanned first.
-        var scan = Scan(session: selected.id, pending: recent.rows.map { ($0, false) })
-        return pressConfirmation(in: &scan, window: axWindow, outline: outline, until: until,
-                                 recentOnly: true, expectedTitle: expectedTitle, checkSheet: false)
     }
 
     @discardableResult

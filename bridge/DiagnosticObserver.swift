@@ -460,11 +460,11 @@ extension BridgeDaemon {
         var lastChatStoreMap: [String: ChatStoreSummary] = [:]
         var chatStoreSeeded = false
         var chunk = [UInt8](repeating: 0, count: 16384)
-        while true {
+        DaemonRuntime.runLoop {
             condition.lock()
             let stop = draining
             condition.unlock()
-            if stop { break }
+            if stop { return false }
             let now = ProcessInfo.processInfo.systemUptime
             if currentPath.isEmpty || now - lastDirScanAt >= 5.0 {
                 lastDirScanAt = now
@@ -768,6 +768,7 @@ extension BridgeDaemon {
                 }
             }
             Thread.sleep(forTimeInterval: 0.25)
+            return true
         }
     }
 

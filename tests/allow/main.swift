@@ -314,19 +314,7 @@ precondition(isSensitiveSystemDialog(texts: ["需要辅助功能权限才能继�
 precondition(!isSensitiveSystemDialog(texts: ["新功能介绍", "了解 Gemini 最新更新", "跳过"]))
 precondition(!isSensitiveSystemDialog(texts: ["What's new in Gemini", "Close"]))
 
-// Multi-session fairness & Allow interleaving (Phase 1 scheduling)
-precondition(BridgeDaemon.shouldYieldHighPriorityForAllow(
-    topRank: 2, lastJobWasHigh: true, sinceAllow: 2.2, allowNeedsWindow: false,
-    diagAllow: false, distinctHighSessions: 2, hasPins: true, backoffRemaining: 0
-))
-precondition(!BridgeDaemon.shouldYieldHighPriorityForAllow(
-    topRank: 0, lastJobWasHigh: true, sinceAllow: 5.0, allowNeedsWindow: true,
-    diagAllow: true, distinctHighSessions: 2, hasPins: true, backoffRemaining: 0
-), "stop (rank 0) must never be delayed for Allow scan")
-precondition(!BridgeDaemon.shouldYieldHighPriorityForAllow(
-    topRank: 2, lastJobWasHigh: false, sinceAllow: 3.0, allowNeedsWindow: true,
-    diagAllow: false, distinctHighSessions: 2, hasPins: true, backoffRemaining: 0
-))
+// Multi-session fairness (high-priority round-robin)
 precondition(BridgeDaemon.pickFairHighPriorityIndex(
     ranks: [2, 2], convIDs: ["c_a", "c_b"], lastActiveConvID: "c_a", consecutiveLocalityHits: 1
 ) == 1, "Round-robin should rotate to another queued session after 1 hit")
@@ -913,6 +901,54 @@ do {
     precondition(wokenResult == nil, "Shutdown must wake waiters with nil")
     precondition(shutdownArbiter.acquire(kind: "stop", priority: .urgentControl, timeout: 0.1) == nil)
     shutdownArbiter.release(sLease)
+
+    // 7. arbiter_preempt_hits counts at most once per preempted lease across repeated polls
+    let hitArbiter = WindowArbiter()
+    let hLease = hitArbiter.acquire(kind: "confirm_bg", priority: .backgroundConfirm, timeout: 1.0)!
+    let hGroup = DispatchGroup()
+    hGroup.enter()
+    Thread.detachNewThread {
+        if let l = hitArbiter.acquire(kind: "submit", priority: .submit, timeout: 2.0) {
+            hitArbiter.release(l)
+        }
+        hGroup.leave()
+    }
+    Thread.sleep(forTimeInterval: 0.03)
+    for _ in 0..<20 {
+        precondition(hitArbiter.shouldPreempt(holderPriority: .backgroundConfirm))
+    }
+    let hits = (hitArbiter.observabilityMetrics()["arbiter_preempt_hits"] as? UInt64) ?? 0
+    precondition(hits == 1, "Repeated shouldPreempt polls on same lease must count once, got \(hits)")
+    hitArbiter.release(hLease)
+    precondition(hGroup.wait(timeout: .now() + 2.0) == .success)
+
+    // 8. Lost-wakeup guard via confirmWakeSeq and queued high-priority preemption
+    let daemonDir = FileManager.default.temporaryDirectory.appendingPathComponent("plan-a-reg-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: daemonDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: daemonDir) }
+    let testDaemon = BridgeDaemon(support: daemonDir)
+    let seqBefore = testDaemon.currentConfirmWakeSeq()
+    testDaemon.wakeConfirmationWorker()
+    let waitT0 = ProcessInfo.processInfo.systemUptime
+    testDaemon.waitConfirmationWake(since: seqBefore, timeout: 2.0)
+    let waitElapsed = ProcessInfo.processInfo.systemUptime - waitT0
+    precondition(waitElapsed < 0.2, "confirmWakeSeq must prevent lost wakeup sleep, elapsed=\(waitElapsed)")
+
+    testDaemon.condition.lock()
+    testDaemon.currentConfirmLeasePriority = .backgroundConfirm
+    testDaemon.pendingSubmits = 1
+    testDaemon.condition.unlock()
+    precondition(testDaemon.shouldInterruptConfirmation(), "Queued submit must preempt backgroundConfirm even when arbiter has no waiter")
+
+    testDaemon.condition.lock()
+    testDaemon.currentConfirmLeasePriority = .urgentConfirm
+    testDaemon.condition.unlock()
+    precondition(!testDaemon.shouldInterruptConfirmation(), "Queued submit must NOT preempt urgentConfirm")
+
+    testDaemon.condition.lock()
+    testDaemon.pendingSubmits = 0
+    testDaemon.currentConfirmLeasePriority = nil
+    testDaemon.condition.unlock()
 }
 
 // MARK: - ActionLatencyTracker Tests
