@@ -1007,6 +1007,11 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
         if existing["fingerprint"] not in accepted_fingerprints or existing.get("acp_session") != acp_session:
             raise ValueError("This task_id already identifies a different request")
         return expose(existing), None
+    # The bounded readiness wait can expire, or a burst can start while queued.
+    # Preserve idempotent reads above, but never start a new turn on a broken link.
+    if network_interrupted():
+        return {"task_id": args["task_id"], "status": "not_submitted", "code": bridge_gate.NETWORK_BLOCK,
+                "detail": "Gemini 网络中断，正在重连。本次请求尚未发送，请稍后重试。"}, None
     if acp_session:
         previous = acp_first_task(db, acp_session)
         if previous:
@@ -1208,8 +1213,18 @@ def _read_gemini_mcp_gate_state():
     return bridge_gate.read_gemini_mcp_gate_state(SUPPORT)
 
 
+def network_interrupted(*, wake=False):
+    interrupted = bridge_gate.network_interrupted(_read_gemini_mcp_gate_state(), time.time())
+    if interrupted and wake:
+        bridge_gate.request_network_probe()
+    return interrupted
+
+
 def _mcp_gate_block_reason(state, now, expect_custom_mcp):
-    return bridge_gate.mcp_gate_block_reason(state, now, expect_custom_mcp)
+    reason = bridge_gate.mcp_gate_block_reason(state, now, expect_custom_mcp)
+    if reason == bridge_gate.NETWORK_BLOCK:
+        bridge_gate.request_network_probe()
+    return reason
 
 
 def wait_for_mcp_registration_ready(cancelled=None, *, max_total_wait=120.0):
@@ -1663,7 +1678,7 @@ def _has_live_blocking_running_task(db, task_id, now):
 
 def continue_native_turn(observed, recovery_tail, *, cancelled):
     task_id = observed["task_id"]
-    if time.time() < observed.get("native_recovery_next", 0) or submission_pending():
+    if time.time() < observed.get("native_recovery_next", 0) or submission_pending() or network_interrupted():
         return expose(observed)
     try:
         with submission_priority(cancelled, wait_seconds=0):

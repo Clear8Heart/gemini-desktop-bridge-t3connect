@@ -135,6 +135,7 @@ DELIVERY_GRACE_SECONDS = 20.0
 DELIVERY_CLAIM_SECONDS = 30.0
 
 BUSY_RETRY_SECONDS = 90
+NETWORK_WAIT_TITLE = "Gemini 网络中断，正在重连，保留原任务…"
 BUSY_DETAIL = "Gemini Desktop is busy with another task."
 TOOL_OUTPUT_LIMIT = 12000
 
@@ -2103,7 +2104,8 @@ class Agent(acp_sync.SyncMixin):
             if status not in TRACKING_STATES:
                 raise ValueError(f"Gemini task {task_id}: {result.get('detail') or status}")
             chat_silent = result.get("_chat_silent_seconds")
-            if status == "attention_required":
+            network_down = server.network_interrupted(wake=True)
+            if network_down or status == "attention_required":
                 last_real_activity_at = time.monotonic()
                 silent_stall_probed = False
                 probing_silent_stall = False
@@ -2124,6 +2126,8 @@ class Agent(acp_sync.SyncMixin):
                 )
             title = ("Queued behind the previous Gemini turn, which needs attention in Gemini Desktop"
                      if status == "attention_required" else "Queued behind the previous Gemini turn")
+            if network_down and status != "attention_required" and result.get("phase") != "waiting_for_input":
+                title = NETWORK_WAIT_TITLE
             if title != previous_title:
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool,
                                       "title": title, "status": "pending"})
@@ -2170,6 +2174,7 @@ class Agent(acp_sync.SyncMixin):
             0.2 if server.daemon_socket_path().exists() else 2
         )
         unconfirmed_streak = 0
+        network_down = False
         last_real_activity_at = time.monotonic()
         last_chat_sig = None
         last_stream_sample = None
@@ -2201,7 +2206,12 @@ class Agent(acp_sync.SyncMixin):
                 last_real_activity_at = time.monotonic()
                 silent_stall_probed = False
             chat_silent = result.get("_chat_silent_seconds")
-            if result.get("status") == "attention_required":
+            interrupted = server.network_interrupted(wake=True)
+            if interrupted != network_down and result.get("status") == "running" and result.get("phase") != "waiting_for_input":
+                self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "in_progress",
+                                      "title": NETWORK_WAIT_TITLE if interrupted else "正在等待 Gemini 返回工具结果…"})
+            network_down = interrupted
+            if network_down or result.get("status") == "attention_required":
                 last_real_activity_at = time.monotonic()
                 silent_stall_probed = False
                 probing_silent_stall = False
@@ -3666,11 +3676,24 @@ class Agent(acp_sync.SyncMixin):
             silent_stall_probed = False
             silent_warned_5m = False
             silent_mid_probed_10m = False
+            network_down = False
             while result["status"] in TRACKING_STATES and wait_to_poll(
                 task_id, tracking_deadline, cancelled, interval=interval,
             ):
                 use_long_poll = server.daemon_socket_path().exists()
                 poll_started = time.monotonic()
+                # SSH workers don't subscribe to DaemonWatchStream. Check the same
+                # incremental log cursor in both modes and keep polling the original task.
+                interrupted = server.network_interrupted(wake=True)
+                if interrupted != network_down:
+                    network_down = interrupted
+                    # Give Gemini a full polling window to catch up after reconnection.
+                    last_real_activity_at = poll_started
+                    silent_stall_probed = silent_warned_5m = silent_mid_probed_10m = False
+                    acp_errors.record_diagnostic(
+                        task_id=task_id, phase="network", code=bridge_gate.NETWORK_BLOCK if network_down else "gate_cleared",
+                        recovery_action="await_reconnect" if network_down else "resume_tracking",
+                    )
                 in_native_recovery = result.get("phase") in {
                     "native_recovery_sending", "native_recovery_waiting", "recovery_waiting",
                 }
@@ -3792,6 +3815,7 @@ class Agent(acp_sync.SyncMixin):
                                       and (result.get("turn_observed") or result.get("status") == "running")):
                                     skip_query_this_tick = True
                                 elif (ev.get("event") in {"sidebar", "heartbeat"}
+                                      and not network_down
                                       and ev.get("sidebar_status") in {"running", "generating"}
                                       and result.get("turn_observed")):
                                     chat_silent = ev.get("chat_silent_seconds")
@@ -3867,7 +3891,7 @@ class Agent(acp_sync.SyncMixin):
                                     silent_mid_probed_10m = False
                                 last_chat_activity_sig = res_chat_sig
                             res_chat_silent = result.get("_chat_silent_seconds")
-                            if not probing_silent_stall and isinstance(res_chat_silent, (int, float)):
+                            if not network_down and not probing_silent_stall and isinstance(res_chat_silent, (int, float)):
                                 if _should_probe_silent_running_stall(
                                     time.monotonic(),
                                     last_real_activity_at,
@@ -4149,6 +4173,11 @@ class Agent(acp_sync.SyncMixin):
                     elif code in {"helper_busy", "helper_timeout", "helper_exited_without_response",
                                   "helper_launch_failed", "helper_launch_uncertain"}:
                         label = "Gemini reply read interrupted. Retrying the original task"
+                if (network_down and result["status"] in {"running", "submission_unknown", "attention_required"}
+                        and result.get("phase") not in {"user_input_required", "waiting_for_input", "completed_reply_unavailable"}
+                        and result.get("code") not in {"confirmation_pending", "stop_pending"}
+                        and not options and input_request is None and answer is None):
+                    label = NETWORK_WAIT_TITLE
                 if label:
                     label = _with_goal_badge(label)
                 if label and (label, options) != prior_progress:

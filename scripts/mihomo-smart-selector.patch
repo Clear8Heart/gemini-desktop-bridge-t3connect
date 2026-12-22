@@ -1,0 +1,157 @@
+--- a/mihomo-smart-selector.py
++++ b/mihomo-smart-selector.py
+@@ -476,7 +476,7 @@
+             history.pop(k, None)
+             quarantine.pop(k, None)
+
+-    # Probe all non-quarantined nodes + current; quarantined nodes wait until expiry.
++    # Probe quarantined backups early only when the ordinary set is unusable.
+     to_probe = [
+         n for n in candidates
+         if n == current or now >= float((quarantine.get(n) or {}).get("until", 0))
+@@ -484,24 +484,50 @@
+     if not to_probe:
+         to_probe = list(candidates)
+
++    use_ai_check = bool(gcfg.get("ai_check")) and ai_checks is not None
++
++    def is_ai_blocked(n: str) -> bool:
++        return bool(use_ai_check and (ai_checks.get(n) or {}).get("blocked"))
++
++    def probe_batch(nodes, round_id):
++        results: dict[str, int] = {}
++        uncached: list[str] = []
++        for n in nodes:
++            key = (n, probe_url, expected, timeout_ms, round_id)
++            if probe_cache is not None and key in probe_cache:
++                results[n] = probe_cache[key]
++            else:
++                uncached.append(n)
++        if uncached:
++            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(uncached))) as pool:
++                delays = pool.map(lambda n: client.probe_delay(n, probe_url, expected, timeout_ms), uncached)
++                for n, delay in zip(uncached, delays):
++                    results[n] = delay
++                    if probe_cache is not None:
++                        probe_cache[(n, probe_url, expected, timeout_ms, round_id)] = delay
++        return results
++
+     rounds = max(1, bootstrap_rounds)
+     for r_idx in range(rounds):
+         ts = now if r_idx == 0 else max(now, time.time())
+-        results: dict[str, int] = {}
+-        uncached: list[str] = []
+-        for n in to_probe:
+-            ckey = (n, probe_url, expected, timeout_ms, r_idx)
+-            if probe_cache is not None and ckey in probe_cache:
+-                results[n] = probe_cache[ckey]
+-            else:
+-                uncached.append(n)
+-        if uncached:
+-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(uncached)))) as pool:
+-                fresh = dict(zip(uncached, pool.map(lambda n: client.probe_delay(n, probe_url, expected, timeout_ms), uncached)))
+-            for n, d in fresh.items():
+-                results[n] = d
+-                if probe_cache is not None:
+-                    probe_cache[(n, probe_url, expected, timeout_ms, r_idx)] = d
++        results = probe_batch(to_probe, r_idx)
++        # Check excluded backups BEFORE the mass-failure guard. A failed subset
++        # says nothing about the quarantined routes. Never use an old score as proof.
++        if not any(d > 0 and not is_ai_blocked(n) for n, d in results.items()):
++            backups = [n for n in candidates if n not in results and not is_ai_blocked(n)]
++            if backups:
++                # Negative round IDs keep both fresh probes distinct from ordinary samples.
++                first = probe_batch(backups, -2 * r_idx - 1)
++                confirmed = probe_batch([n for n, d in first.items() if d > 0], -2 * r_idx - 2)
++                recovered = [n for n, d in confirmed.items() if d > 0]
++                for n in recovered:
++                    # Start a new sampling window so old failures do not instantly trip again.
++                    quarantine[n]["until"] = 0
++                    history[n] = [{"t": ts, "d": first[n]}]
++                    results[n] = confirmed[n]
++                    to_probe.append(n)
++                append_log(log_path, {"ts": ts, "event": "rescue_probe", "group": group_name,
++                                      "probed": len(backups), "recovered": recovered})
+         # Mass-failure / local-outage guard: if >=3 distinct nodes are probed and 100%
+         # return 0 simultaneously, this is almost certainly a local Wi-Fi/sleep/uplink
+         # outage rather than every proxy dying at once. Skip recording & quarantining.
+@@ -551,13 +577,9 @@
+     def is_quarantined(n: str) -> bool:
+         return now < float((quarantine.get(n) or {}).get("until", 0))
+
+-    use_ai_check = bool(gcfg.get("ai_check")) and ai_checks is not None
+-
+-    def is_ai_blocked(n: str) -> bool:
+-        return bool((ai_checks.get(n) or {}).get("blocked", False)) if (use_ai_check and ai_checks is not None) else False
+-
+     def rank_pool(pool_nodes: list[str]) -> tuple[list[tuple[float, str]], bool]:
+-        eligible = [n for n in pool_nodes if not is_ai_blocked(n)]
++        eligible = [n for n in pool_nodes if n in results and not is_ai_blocked(n)
++                    and metrics[n]["consec_fail"] == 0]
+         healthy = [(metrics[n]["score"], n) for n in eligible if not is_quarantined(n) and metrics[n]["ok"] > 0 and metrics[n]["avail"] >= MIN_AVAILABILITY]
+         if healthy:
+             return sorted(healthy), True
+@@ -750,6 +772,35 @@
+         res_out = reconcile_group(DeadUplinkClient(), outage_proxies, {"group": "G3"}, outage_state, now, None)
+         assert res_out.get("skipped") == "local_outage", res_out
+         assert not outage_state.get("history") and not outage_state.get("quarantine"), outage_state
++        # A dead subset must not mask a working backup. One lucky sample or
++        # a cached score is insufficient, and blocked nodes cannot be selected.
++        class RescueClient(FakeClient):
++            def probe_delay(self, node, *args):
++                self.probes.append(node)
++                if node == "backup":
++                    return 375
++                if node == "flaky" and self.probes.count(node) == 1:
++                    return 55
++                return 0
++
++        rescue = RescueClient()
++        names = ["A", "B", "C", "backup", "flaky", "blocked"]
++        routes = {n: {"type": "Vless"} for n in names}
++        routes["AI"] = {"type": "Selector", "now": "A", "all": names}
++        gcfg = {"group": "AI", "ai_check": True}
++        checks = {"blocked": {"blocked": True}}
++        state = {"quarantine": {n: {"until": now + 900} for n in names[3:]},
++                 "history": {"flaky": [{"t": now - 45, "d": 10}]}}
++        result = reconcile_group(rescue, routes, gcfg, state, now, None, ai_checks=checks)
++        assert result["selected"] == "backup" and rescue.selected == [("AI", "backup")], result
++        assert rescue.probes.count("backup") == 2 and rescue.probes.count("flaky") == 2
++        assert "blocked" not in rescue.probes and "flaky" in result["quarantined"]
++        assert "backup" not in result["quarantined"]
++        routes["AI"]["now"] = "backup"
++        rescue.probes.clear()
++        reconcile_group(rescue, routes, gcfg, state, now + 45, None, ai_checks=checks)
++        assert "flaky" not in rescue.probes and len(rescue.selected) == 1
++
+         ai_proxies = {"G_AI": {"type": "Selector", "now": "CN_NODE", "all": ["CN_NODE", "SG_NODE"]}, "CN_NODE": {"type": "Vless"}, "SG_NODE": {"type": "Vless"}}
+         class AiTestClient:
+             def __init__(self) -> None:
+@@ -775,6 +826,7 @@
+         "degraded_hysteresis": "ok",
+         "captive_and_pause": "ok",
+         "local_outage_guard": "ok",
++        "quarantine_rescue": "ok",
+     })
+     return 0
+
+@@ -817,11 +869,18 @@
+         ai_checks = state.setdefault("ai_checks", {})
+         now = time.time()
+         probe_cache: dict[tuple[str, str, str, int, int], int] = {}
++        # A Bridge wake-up should not queue behind unrelated, slow background checks.
++        try:
++            probe_at = cfg_path.with_name("bridge-probe").stat().st_mtime
++        except OSError:
++            probe_at = 0.0
++        urgent = not bootstrap and state.get("updated_at", 0) < probe_at and 0 <= now - probe_at < 45
+         summaries = []
+         for gcfg in cfg.get("groups") or []:
+             gname = gcfg["group"]
+             gs = groups_state.setdefault(gname, {})
+-            refresh_ai_checks(client, proxies, gcfg, ai_checks, now, log_path, bootstrap=bootstrap)
++            if not urgent:
++                refresh_ai_checks(client, proxies, gcfg, ai_checks, now, log_path, bootstrap=bootstrap)
+             rounds = 3 if bootstrap else 1
+             res = reconcile_group(
+                 client, proxies, gcfg, gs, now, log_path,

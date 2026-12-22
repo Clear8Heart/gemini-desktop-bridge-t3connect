@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import time
 
 DIAG_TAIL_BYTES = 524288
@@ -15,6 +17,42 @@ _REG_TOOLS_RE = re.compile(r"\[RemoteControl\] Registering with (\d+) tools")
 _MCP_CUSTOM_SERVERS_CACHE = {"checked_at": 0.0, "has_custom": False}
 _OBSERVED_MAX_TOOLS = 0
 _LOG_CURSOR_CACHE: dict[str, dict] = {}
+NETWORK_BLOCK = "gemini_network_interrupted"
+# Gemini can spend ~160 seconds on one reconnect. Allow the next failure
+# to renew the hold, but never strand a node on an old or truncated log.
+NETWORK_HOLD_SECONDS = 210.0
+_STREAM_FAILURE = re.compile(r"\[Stream\] Failure diagnostics: errorDomain=com\.google\.iRPC\.Error, errorCode=(?:14|4)\b")
+
+
+def network_interrupted(state, now):
+    last = (state or {}).get("network_outage_at", 0.0)
+    return last > 0 and 0 <= now - last < NETWORK_HOLD_SECONDS
+
+
+def request_network_probe():
+    """Coalesce concurrent ACP workers into one non-destructive launchd wake-up."""
+    home = Path.home()
+    label = "local.mihomo-smart-selector"
+    config = home / ".config/mihomo-smart-selector/config.json"
+    if not config.is_file() or not (home / "Library/LaunchAgents" / (label + ".plist")).is_file():
+        return False
+    try:
+        with config.with_name("bridge-probe").open("a+b") as marker:
+            fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stat = os.fstat(marker.fileno())
+            if stat.st_size and 0 <= time.time() - stat.st_mtime < 45:
+                return False
+            marker.truncate(0)
+            marker.write(b"probe\n")
+            marker.flush()
+        # Without -k, launchd leaves an in-flight selector alone.
+        proc = subprocess.run(
+            ["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{label}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def reset_caches():
@@ -87,8 +125,10 @@ def has_custom_local_mcp_servers():
 
 def _parse_diagnostic_lines(text: str, state: dict) -> None:
     for line in text.splitlines():
-        if ("RemoteControl" not in line and "iRPC.Error code=14" not in line
-                and "ToolMentionServiceError" not in line):
+        stream_failure = "Failure diagnostics:" in line and _STREAM_FAILURE.search(line)
+        stream_data = bool(state.get("last_stream_failure")) and "[Stream]" in line and "RECV#" in line
+        if (not stream_failure and not stream_data and "RemoteControl" not in line
+                and "iRPC.Error code=14" not in line and "ToolMentionServiceError" not in line):
             continue
         m_ts = _DIAG_TS_RE.match(line)
         if not m_ts:
@@ -98,6 +138,18 @@ def _parse_diagnostic_lines(text: str, state: dict) -> None:
             ts = time.mktime(time.strptime(ts_raw[:15], "%Y%m%d-%H%M%S")) + int(ts_raw[16:19]) / 1000.0
         except Exception:
             continue
+        # One failed turn also produces loop-exit and RemoteControl errors. Count
+        # only the canonical per-stream record, never the duplicate side effects.
+        if stream_failure:
+            previous = state.get("last_stream_failure", 0.0)
+            if (previous and 0 <= ts - previous <= 3) or network_interrupted(state, ts):
+                state["network_outage_at"] = ts
+            state["last_stream_failure"] = ts
+            state["last_err"] = ts
+        elif stream_data or "[RemoteControl] Device registered successfully" in line:
+            # Buffered frames can arrive a few milliseconds after the socket drops.
+            if ts - state.get("last_stream_failure", 0.0) >= 1.0:
+                state["network_outage_at"] = state["last_stream_failure"] = 0.0
         m_reg = _REG_TOOLS_RE.search(line)
         if m_reg:
             state["last_reg_start"] = ts
@@ -153,6 +205,7 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
                 parsed["last_reg_tools"] = None
                 parsed["last_reg_ok"] = 0.0
                 parsed["last_err"] = 0.0
+                parsed["last_stream_failure"] = parsed["network_outage_at"] = 0.0
             try:
                 with latest.open("rb") as fh:
                     read_start = max(prev_offset, latest_st.st_size - DIAG_TAIL_BYTES)
@@ -230,6 +283,7 @@ def read_gemini_mcp_gate_state(support_dir: Path, *, logs_dir: Path | None = Non
         "max_reg_tools": observed_max,
         "last_reg_ok": parsed["last_reg_ok"],
         "last_err": parsed["last_err"],
+        "network_outage_at": parsed.get("network_outage_at", 0.0),
         "last_relaunch_at": last_relaunch_at,
         **({"log_gap": True} if log_gap else {}),
     }
@@ -336,6 +390,8 @@ def gate_max_wait_seconds(reason: str) -> float:
 def mcp_gate_block_reason(state, now, expect_custom_mcp):
     if not state:
         return None
+    if network_interrupted(state, now):
+        return NETWORK_BLOCK
     reg_start = state["last_reg_start"]
     reg_ok = state["last_reg_ok"]
     reg_tools = state["last_reg_tools"]

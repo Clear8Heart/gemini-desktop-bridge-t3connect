@@ -383,6 +383,7 @@ class SyncMixin:
         answer_retry_count = 0
         answer_next_retry_at = 0.0
         target_session = session or binding
+        network_notice = False
         try:
             while _acp().wait_to_poll(task_id, deadline, cancelled, interval):
                 use_long_poll = _acp().server.daemon_socket_path().exists()
@@ -409,6 +410,14 @@ class SyncMixin:
                         interval = 0.2
                     else:
                         interval = max(0.2, 5.0 - elapsed) if use_long_poll else 2
+                if (target_session and result.get("status") == "running"
+                        and result.get("phase") != "waiting_for_input" and not input_request):
+                    interrupted = _acp().server.network_interrupted(wake=True)
+                    if interrupted != network_notice:
+                        network_notice = interrupted
+                        message = _acp().NETWORK_WAIT_TITLE if interrupted else "正在同步原任务…"
+                        self.update(target_session, {"sessionUpdate": "agent_thought_chunk",
+                                                     "content": {"type": "text", "text": message + "\n"}})
                 if result.get("phase") == "user_input_required" and result.get("status") == "attention_required":
                     options = tuple(result.get("input_options", ()))
                     question = result.get("input_question")
@@ -1649,6 +1658,7 @@ class SyncMixin:
         snap_waiting_for_user = False
         saw_activity_since_attach = False
         silent_stall_probed = False
+        network_down = False
         while time.monotonic() < deadline:
             if cancelled.wait(interval):
                 if acp_session:
@@ -1760,8 +1770,18 @@ class SyncMixin:
                                 sidebar_confirms_running = True
                             elif st:
                                 need_full_read = True
+            interrupted = _acp().server.network_interrupted(wake=True)
+            if interrupted != network_down:
+                network_down = interrupted
+                silent_stall_probed = False
+                last_real_activity_at = time.monotonic()
+                if acp_session and not snap_waiting_for_user:
+                    self.update(acp_session, {
+                        "sessionUpdate": "tool_call_update", **tool, "status": "in_progress",
+                        "title": _acp().NETWORK_WAIT_TITLE if network_down else "正在同步原任务…",
+                    })
             if (
-                sidebar_confirms_running
+                sidebar_confirms_running and not network_down
                 and snap_silent_seconds is not None
                 and _acp()._should_probe_silent_running_stall(
                     time.monotonic(),
@@ -1891,7 +1911,7 @@ class SyncMixin:
             unavailable_streak = 0
             if live_status == "running":
                 preview = self._tail_preview_from_messages(live_msgs or [])
-                if acp_session and preview and preview != last_preview:
+                if acp_session and preview and preview != last_preview and not network_down:
                     last_preview = preview
                     self.update(acp_session, {
                         "sessionUpdate": "tool_call_update",
