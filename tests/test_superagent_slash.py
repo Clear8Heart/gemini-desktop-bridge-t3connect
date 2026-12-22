@@ -242,34 +242,37 @@ class SuperAgentSlashTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             discover = self._make_fake_discover(Path(tmp))
 
-            # 1. /superagent uiloop defaults to proto + concurrency=3 + write_isolated + checker + prototype verify gate
-            ui_proto = superagent_slash.compose_slash_message(
+            # 1. /superagent uiloop unified single loop + 4-layer checklist + visual acceptance goal
+            ui_loop = superagent_slash.compose_slash_message(
                 "/superagent uiloop 打磨课程市场卡片",
                 discover_fn=discover,
                 caller_thread_id="thread-ui-1",
             )
-            self.assertTrue(ui_proto.startswith('/goal --verify "python3 scripts/loop-ui-gate.py --phase prototype" '))
-            self.assertIn("maxConcurrency=3", ui_proto)
-            self.assertIn("Isolation Mode: `write_isolated`", ui_proto)
-            self.assertIn("Independent Checker Gate: ENABLED", ui_proto)
-            self.assertIn("[Loop Preset Contract: uiloop:proto]", ui_proto)
-            self.assertIn("max_iterations=5", ui_proto)
-            self.assertIn("打磨课程市场卡片", ui_proto)
+            self.assertTrue(
+                ui_loop.startswith(
+                    '/goal --verify "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills" '
+                )
+            )
+            self.assertIn("maxConcurrency=3", ui_loop)
+            self.assertIn("Isolation Mode: `write_isolated`", ui_loop)
+            self.assertIn("Independent Checker Gate: ENABLED", ui_loop)
+            self.assertIn("[Loop Preset Contract: uiloop]", ui_loop)
+            self.assertIn("max_iterations=10", ui_loop)
+            self.assertIn("uiloop-checklist.md", ui_loop)
+            self.assertIn("每一个页面和每一个最小组件", ui_loop)
+            self.assertIn("真图视觉验收", ui_loop)
+            self.assertIsNotNone(acp_goal.parse_goal_command(ui_loop))
+            self.assertIn("打磨课程市场卡片", ui_loop)
 
-            # 2. /superagent uiloop prod switches verify gate, skills, and supports --concurrency override
-            ui_prod = superagent_slash.compose_slash_message(
-                "/superagent uiloop prod --concurrency 2 接入已拍板课程市场原型",
+            # 2. /superagent uiloop supports --concurrency override without proto/prod split
+            ui_override = superagent_slash.compose_slash_message(
+                "/superagent uiloop --concurrency 2 审查全部页面和最小组件",
                 discover_fn=discover,
                 caller_thread_id="thread-ui-2",
             )
-            self.assertTrue(
-                ui_prod.startswith(
-                    '/goal --verify "python3 scripts/loop-ui-gate.py --phase prod && npm run check && npm run qa:ui" '
-                )
-            )
-            self.assertIn("maxConcurrency=2", ui_prod)
-            self.assertIn("[Loop Preset Contract: uiloop:prod]", ui_prod)
-            self.assertIn("apple-design/SKILL.md", ui_prod)
+            self.assertIn("maxConcurrency=2", ui_override)
+            self.assertIn("[Loop Preset Contract: uiloop]", ui_override)
+            self.assertIn("审查全部页面和最小组件", ui_override)
 
             # 3. /superagent bugloop defaults to concurrency=3 + test/typecheck/go test verify + find-bugs skill
             bug = superagent_slash.compose_slash_message(

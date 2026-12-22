@@ -89,7 +89,7 @@ SUPERAGENT_COMMAND = {
     "name": "superagent",
     "description": "多 Agent 并发编排（默认 Hydrogen，deemac 默认 Neon，可选 --checker 启用 Astra High；内置 uiloop / bugloop / e2eloop 闭环子命令，默认并发上限 3）",
     "input": {
-        "hint": "uiloop [proto|prod] <目标> | bugloop <目标> | e2eloop [smoke|full] [备注] | [+goal --verify \"...\"] [+skill] [--concurrency 3] [--checker] <目标> | gc | trace | status | list | claims"
+        "hint": "uiloop <目标> | bugloop <目标> | e2eloop [smoke|full] [备注] | [+goal --verify \"...\"] [+skill] [--concurrency 3] [--checker] <目标> | gc | trace | status | list | claims"
     },
 }
 
@@ -108,38 +108,25 @@ _KNOWN_NODES = frozenset({"deemac", "lamac", "win-mac"})
 DEFAULT_LOOP_CONCURRENCY = 3
 
 _LOOP_PRESETS: dict[str, dict[str, Any]] = {
-    "uiloop:proto": {
-        "label": "UI Loop · Stage 1 原型打磨（Short Spec + 查站偷师 → 交互 HTML 原型）",
+    "uiloop": {
+        "label": "UI Loop · 全页面与最小组件打磨 + 视觉验收闭环",
         "mode": "write_isolated",
         "concurrency": DEFAULT_LOOP_CONCURRENCY,
         "require_checker": True,
-        "verify_cmd": "python3 scripts/loop-ui-gate.py --phase prototype",
-        "default_skills": ("extract-taste", "baseline-ui", "impeccable"),
-        "max_iterations": 5,
+        "verify_cmd": "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills",
+        "checklist_path": "/ws/shared/qilaoshi-agent-loops/loops/ui-polish-shared/uiloop-checklist.md",
+        "preflight_cmd": "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills",
+        "default_skills": ("impeccable", "baseline-ui", "emil-design-eng", "break-ui"),
+        "max_iterations": 10,
         "max_stagnant": 2,
-        "default_objective": "按 .codex/loops/ui-polish-prototype/objective.md 执行 Stage 1 原型闭环，产出 Short Spec、参考站提取与全状态可交互 HTML 原型并生成待审批清单。",
+        "default_objective": "按 uiloop-checklist.md 盘点范围内全部页面与最小组件，逐项完成四层反 AI 味与工程微细节打磨、极端数据压测及多视口真图视觉验收。",
         "done_criteria": (
-            "生产路径 (`app/`、`lib/`、`server/`) 零修改；`taste/<feature>/spec.md`（<=40非空行含 Why/Non-Goals/Tesler/Reuse）、"
-            "`sources.md`（>=2 URL）与含 `data-preview-state` 边缘态切换的 `public/preview-<feature>.html` 全部通过 `loop-ui-gate.py --phase prototype`；"
-            "生成 `state/approval.pending.json` 后停止并等待人工 `approve-ui`。"
+            "【唯一总验收标准】范围内每一个页面和每一个最小组件均已盘点建档并全部满足："
+            "(1) 通过 `uiloop-checklist.md` 四层规则（L1 静态+DOM 探针含 L3-G01~G05 几何反作弊 / L2 反 AI 味 / L3 微细节与 `break-ui` 压测 / L4 健康分 >=16）与三证放行门；"
+            "(2) `uiloop-preflight.mjs` 与项目自带校验 0 个 P0/P1；"
+            "(3) Round 0 先拍 Before 基线真图，按 4–6 张/批 + 2× 局部特写裁剪（弹窗底栏/表单行/复选框/按钮组/收起侧栏）送交独立对抗式 Checker（按对齐/控件比例/裁切/对比度/密度/退化 6 栏写实证，严禁空口或自审 PASS）裁决 `PASS`，输出含顶部局部特写 Contact Sheet 与 Before/After 并排对比的单文件 HTML 验收报告。"
         ),
-        "stop_criteria": "触碰生产目录立即熔断；连续 2 轮无新进展或超过 5 轮自动写 `RALPH-BLOCKED.md` 停止。",
-    },
-    "uiloop:prod": {
-        "label": "UI Loop · Stage 2 生产接入（1-to-1 对齐 + 真后端联通 + 全视口 QA）",
-        "mode": "write_isolated",
-        "concurrency": DEFAULT_LOOP_CONCURRENCY,
-        "require_checker": True,
-        "verify_cmd": "python3 scripts/loop-ui-gate.py --phase prod && npm run check && npm run qa:ui",
-        "default_skills": ("apple-design", "emil-design-eng", "web-design-guidelines", "craft-review", "break-ui"),
-        "max_iterations": 8,
-        "max_stagnant": 2,
-        "default_objective": "按 .codex/loops/ui-polish-prod/objective.md 将已拍板原型 1-to-1 接入生产组件，核验真实 Go 后端联通、全视口适配与 Checker 三维评分卡。",
-        "done_criteria": (
-            "`.codex/loops/ui-polish-prod/approval.json` 有效（严禁 `QI_UI_QUICK=1`）；`npm run check` 与全视口 `npm run qa:ui` 0 违规；"
-            "具备真实 Go 后端联通与 `<400ms` 感知响应证据；Checker 三维评分卡（Craft & Motion / Usability & Cognition / System & Shipping）0 个 P0；输出 Tailscale 验收链接与局部前后对比 HTML。"
-        ),
-        "stop_criteria": "缺少有效 `approval.json` 立即阻塞；连续 2 轮无进展或超过 8 轮自动写 `RALPH-BLOCKED.md` 停止。",
+        "stop_criteria": "单轮最多修 Top 3-5 项；任一页面或最小组件未达标或未通过真图视觉验收前严禁完成；连续 2 轮无收敛或超 10 轮写 `RALPH-BLOCKED.md` 输出 `ESCALATE`。",
     },
     "bugloop": {
         "label": "Bug Loop · 定向根因排查 + 同类扫雷 + 回归单测闭环",
@@ -230,7 +217,7 @@ def handle_superagent_control(
         return (
             "### `/superagent` 用法与复合语法\n\n"
             "- **内置闭环子命令（默认 `--mode write_isolated --concurrency 3 --checker` + 自动挂载 `+goal --verify`）**：\n"
-            "  - `/superagent uiloop [proto|prod] [flags] <目标>`：UI 原型拍板（默认 `proto`，上限 5 轮）或生产 1-to-1 接入（`prod`，上限 8 轮）\n"
+            "  - `/superagent uiloop [flags] <目标>`：全页面与最小组件端到端打磨（四层反 AI 味 + 工程微细节 + 真图视觉验收闭环，上限 10 轮）\n"
             "  - `/superagent bugloop [flags] <目标>`：定向根因排查 + 先红后绿回归单测 + 同类扫雷（上限 6 轮）\n"
             "  - `/superagent e2eloop [smoke|full] [flags] [备注]`：学生全链路 E2E 自测与自修（默认 `smoke` 15 条 ★ + 16 条 Blurt；`full` 36 条 M1–M8，上限 10 轮）\n"
             "- **通用并发编排**：`/superagent [--mode read_only|write_isolated] [--concurrency 4] [--max-memory-mb 1024] [--model M] [--checker] <任务目标>`\n"
@@ -430,7 +417,7 @@ def _format_verify_flag(cmd: str | None) -> str:
 
 
 def _extract_loop_preset(body: str) -> tuple[str | None, str]:
-    """Detect leading `uiloop [proto|prod]`, `bugloop`, or `e2eloop [smoke|full]` subcommand."""
+    """Detect leading `uiloop`, `bugloop`, or `e2eloop [smoke|full]` subcommand."""
     rem = body.lstrip()
     m = re.match(r"^(uiloop|bugloop|e2eloop)(?:\s+(.*))?$", rem, re.IGNORECASE | re.DOTALL)
     if not m:
@@ -438,12 +425,7 @@ def _extract_loop_preset(body: str) -> tuple[str | None, str]:
     head = m.group(1).lower()
     tail = (m.group(2) or "").lstrip()
     if head == "uiloop":
-        m_stage = re.match(r"^(proto|prototype|prod|production)(?:\s+(.*))?$", tail, re.IGNORECASE | re.DOTALL)
-        if m_stage:
-            stage_raw = m_stage.group(1).lower()
-            stage = "prod" if stage_raw.startswith("prod") else "proto"
-            return f"uiloop:{stage}", (m_stage.group(2) or "").lstrip()
-        return "uiloop:proto", tail
+        return "uiloop", tail
     if head == "e2eloop":
         m_scope = re.match(r"^(smoke|full)(?:\s+(.*))?$", tail, re.IGNORECASE | re.DOTALL)
         if m_scope:
@@ -702,7 +684,8 @@ def _render_superagent_envelope(
         )
         lines.append(
             f"- Independent Checker Gate: ENABLED — after all worker waves complete/merge, spawn a fresh read-only `review` subagent "
-            f"with `target={chk_target_json}` ({DEFAULT_CHECKER_LABEL}) to audit the final diff & evidence before reporting completion."
+            f"with `target={chk_target_json}` ({DEFAULT_CHECKER_LABEL}) to audit the final diff & evidence before reporting completion. "
+            f"If that checker provider is unavailable or disabled, MUST fall back to a fresh read-only `gemini-desktop-bridge` Checker subagent — NEVER self-approve in the main thread."
         )
     if skills:
         lines.append("- Attached Skills (load & pass relevant SKILL.md paths to corresponding workers):")
@@ -729,6 +712,16 @@ def _render_superagent_envelope(
             f"[Loop Preset Contract: {parsed.get('loop_preset_key')}]",
             f"- Preset: {loop_preset['label']}",
             f"- Budget & Stagnation Guard: `max_iterations={loop_preset['max_iterations']}`, `max_stagnant={loop_preset['max_stagnant']}`, `max_concurrency={conc}`",
+            *(
+                [f"- Checklist Reference: `{loop_preset['checklist_path']}`"]
+                if loop_preset.get("checklist_path")
+                else []
+            ),
+            *(
+                [f"- Preflight Gate Command: `{loop_preset['preflight_cmd']}`"]
+                if loop_preset.get("preflight_cmd")
+                else []
+            ),
             f"- Done Criteria (ALL required): {loop_preset['done_criteria']}",
             f"- Stop / Blocked Criteria: {loop_preset['stop_criteria']}",
         ])
