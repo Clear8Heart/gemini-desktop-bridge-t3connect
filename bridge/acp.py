@@ -49,10 +49,13 @@ DEFAULT_EFFORT = {"value": "default", "name": "Use Gemini’s current thinking l
 SYNC_COMMAND = acp_skills.SYNC_COMMAND
 GOAL_COMMAND = acp_goal.GOAL_COMMAND
 HANDOFF_COMMAND = acp_skills.HANDOFF_COMMAND
+KEEP_COMMAND = acp_skills.KEEP_COMMAND
+UNKEEP_COMMAND = acp_skills.UNKEEP_COMMAND
 _SYNC_TARGET_RE = acp_skills._SYNC_TARGET_RE
 _parse_sync_command = acp_skills.parse_sync_command
 _parse_goal_command = acp_goal.parse_goal_command
 _parse_handoff_command = acp_skills.parse_handoff_command
+_parse_keep_command = acp_skills.parse_keep_command
 _SYNC_STATUS_ZH = acp_skills._SYNC_STATUS_ZH
 _status_zh = acp_skills.status_zh
 SKILL_DIRS = acp_skills.SKILL_DIRS
@@ -1355,6 +1358,57 @@ def _probe_memory_pressure(now):
         return cached_pct, cached_high
 
 
+_KEEP_SESSIONS_LOCK = threading.Lock()
+
+
+def _keep_sessions_path() -> Path:
+    return server.SUPPORT / "keep-sessions.json"
+
+
+def _load_local_keep_sessions() -> set:
+    path = _keep_sessions_path()
+    if not path.is_file():
+        return set()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {str(x) for x in raw if isinstance(x, str) and x}
+        if isinstance(raw, dict):
+            return {str(k) for k, v in raw.items() if isinstance(k, str) and k and v}
+    except (OSError, ValueError, TypeError):
+        pass
+    return set()
+
+
+def _is_local_keep_session(scopes) -> bool:
+    clean = [s for s in (scopes or ()) if isinstance(s, str) and s]
+    if not clean:
+        return False
+    with _KEEP_SESSIONS_LOCK:
+        kept = _load_local_keep_sessions()
+    return any(s in kept for s in clean)
+
+
+def _set_local_keep_session(scopes, enabled: bool) -> None:
+    clean = [s for s in (scopes or ()) if isinstance(s, str) and s]
+    if not clean:
+        return
+    path = _keep_sessions_path()
+    with _KEEP_SESSIONS_LOCK:
+        kept = _load_local_keep_sessions()
+        if enabled:
+            kept.update(clean)
+        else:
+            kept.difference_update(clean)
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(sorted(kept), ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
 def _auto_handoff_config():
     """Return auto-handoff config dict (turns, bytes, idle & quiet-window gates)."""
     is_maclator = os.access(Path.home() / "bin" / "launch-gemini-native", os.X_OK)
@@ -1610,13 +1664,13 @@ class Agent(acp_sync.SyncMixin):
             })
         return steers
 
-    def _start_prompt_worker(self, session, request_id, parts, prompt_t3_override, previous, cancelled, finished, *, steer_hint=False):
+    def _start_prompt_worker(self, session, request_id, parts, prompt_t3_override, previous, cancelled, finished, *, steer_hint=False, keep_session_hint=False):
         def run_prompt():
             save_t3_acp_mcp_context(override=prompt_t3_override)
             try:
                 if previous:
                     previous[1].wait()
-                self.prompt(request_id, session, parts, cancelled, steer_hint=steer_hint)
+                self.prompt(request_id, session, parts, cancelled, steer_hint=steer_hint, keep_session_hint=keep_session_hint)
             finally:
                 with self.state_lock:
                     if self.active.get(session) == (cancelled, finished):
@@ -2394,7 +2448,7 @@ class Agent(acp_sync.SyncMixin):
             return f"⚙️ 已将当前 Goal 最大自动续跑轮数调整为 **{updated['max_turns']} 轮**（当前已完成 {updated['iterations']} 轮）。"
         return None
 
-    def prompt(self, request_id, session, parts, cancelled, *, steer_hint=False):
+    def prompt(self, request_id, session, parts, cancelled, *, steer_hint=False, keep_session_hint=False):
         try:
             if not parts or any(not isinstance(part, dict) for part in parts):
                 raise ValueError("Gemini Desktop ACP requires a text or attachment prompt.")
@@ -2449,9 +2503,38 @@ class Agent(acp_sync.SyncMixin):
             sync_parsed = _parse_sync_command(message) if all_text else None
             goal_parsed = _parse_goal_command(message) if not sync_parsed else None
             handoff_parsed = _parse_handoff_command(message) if not (sync_parsed or goal_parsed) else None
+            keep_parsed = _parse_keep_command(message) if (all_text and not (sync_parsed or goal_parsed or handoff_parsed)) else None
             if goal_parsed and not all_text and goal_parsed[0] in {"status", "list", "pause", "clear", "complete", "max"}:
                 goal_parsed = None
             goal_scopes = self._goal_scopes(binding, pending, session, thread)
+            if keep_parsed:
+                kcmd, kpayload = keep_parsed
+                if kcmd == "status":
+                    kept = bool(keep_session_hint) or _is_local_keep_session(goal_scopes)
+                    state_label = "已开启（默认不丢会话）" if kept else "未开启（沿用默认长会话自动轮换策略）"
+                    self.text(
+                        session,
+                        "assistant",
+                        f"- **会话锁定状态**：**{state_label}**\n\n"
+                        "用法：`/keep` 开启锁定、`/unkeep`（或 `/keep off`）解除锁定、`/keep status` 查看当前状态。",
+                    )
+                else:
+                    enabled = bool(kpayload)
+                    _set_local_keep_session(goal_scopes, enabled)
+                    if enabled:
+                        self.text(
+                            session,
+                            "assistant",
+                            "🔒 已为当前线程开启 **不丢会话锁定（`/keep`）**：跳过长会话自动轮换（`auto_handoff`）。如需恢复默认策略，发送 `/unkeep`。",
+                        )
+                    else:
+                        self.text(
+                            session,
+                            "assistant",
+                            "🔓 已解除当前线程的 **不丢会话锁定（`/unkeep`）**，恢复默认长会话自动轮换策略。",
+                        )
+                self.result(request_id, {"stopReason": "end_turn"})
+                return
             is_restart_notice = message.lstrip().startswith(RESTART_NOTICE)
             restart_goal_resume = False
             restart_task = None
@@ -2582,8 +2665,12 @@ class Agent(acp_sync.SyncMixin):
                         self.text(session, "assistant", "当前会话没有可恢复的 Goal。请先使用 `/goal <目标>` 创建。")
                         self.result(request_id, {"stopReason": "end_turn"})
                         return
-                    if existing["status"] == "completed":
-                        self.text(session, "assistant", "当前 Goal 已标记完成。如需开启新目标，请直接发送 `/goal <新目标>`。")
+                    if existing["status"] == "completed" and gcmd != "steer":
+                        self.text(
+                            session,
+                            "assistant",
+                            "当前 Goal 已标记完成。如需补充要求并重开继续推进，请发送 `/goal steer <补充要求>`；如需开启全新目标，请直接发送 `/goal <新目标>`。",
+                        )
                         self.result(request_id, {"stopReason": "end_turn"})
                         return
                     active_goal = self.goal_store.update_status(
@@ -2709,6 +2796,13 @@ class Agent(acp_sync.SyncMixin):
                     if cancelled.is_set():
                         turn_cancelled.set()
                 try:
+                    turn_kwargs = {"goal_mode": bool(goal_drive or active_goal)}
+                    if turn_steer_mode:
+                        turn_kwargs["steer_mode"] = True
+                    if handoff_parsed and loop_turn_index == 0:
+                        turn_kwargs["handoff_mode"] = True
+                    if keep_session_hint:
+                        turn_kwargs["keep_session_hint"] = True
                     outcome, binding, raw_reply = self._execute_prompt_turn(
                         session,
                         current_parts,
@@ -2718,9 +2812,7 @@ class Agent(acp_sync.SyncMixin):
                         pending,
                         thread,
                         turn_cancelled,
-                        goal_mode=bool(goal_drive or active_goal),
-                        steer_mode=turn_steer_mode,
-                        handoff_mode=bool(handoff_parsed and loop_turn_index == 0),
+                        **turn_kwargs,
                     )
                 except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as turn_err:
                     with self.state_lock:
@@ -3172,7 +3264,7 @@ class Agent(acp_sync.SyncMixin):
             "idle_seconds": int(max(0.0, now_val - last_active_ts)),
         }
 
-    def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False, handoff_mode=False):
+    def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False, handoff_mode=False, keep_session_hint=False):
         staging = None
         submitted = False
         tool = None
@@ -3189,7 +3281,10 @@ class Agent(acp_sync.SyncMixin):
                 self.active_task_ids[session] = task_id
             staging = server.SUPPORT / "acp-attachments" / task_id
             auto_handoff_info = None
-            if binding and not handoff_mode and not steer_mode and not goal_mode:
+            keep_active = bool(keep_session_hint) or _is_local_keep_session(
+                self._goal_scopes(binding, pending, session, thread)
+            )
+            if binding and not handoff_mode and not steer_mode and not goal_mode and not keep_active:
                 auto_handoff_info = self._check_long_conversation_auto_handoff(binding)
                 if auto_handoff_info:
                     handoff_mode = True
@@ -4408,6 +4503,7 @@ class Agent(acp_sync.SyncMixin):
             live_steer_txt = None
             raw_meta = params.get("_meta")
             steer_hint = bool(isinstance(raw_meta, dict) and raw_meta.get("steer"))
+            keep_session_hint = bool(isinstance(raw_meta, dict) and raw_meta.get("bridgeKeepSession"))
             with self.state_lock:
                 self.closing.discard(session)
                 if isinstance(params.get("cwd"), str) and params["cwd"]:
@@ -4433,6 +4529,7 @@ class Agent(acp_sync.SyncMixin):
                 self._start_prompt_worker(
                     session, request_id, parts, prompt_t3_override, previous, cancelled, finished,
                     steer_hint=steer_hint,
+                    keep_session_hint=keep_session_hint,
                 )
         elif method == "session/set_config_option":
             def work():

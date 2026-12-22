@@ -790,14 +790,14 @@ class AcpGoalTests(unittest.TestCase):
         self.assertIn("acp_goal.py", watch_names)
         self.assertIn("policy_shim.py", watch_names)
 
-        # policy_shim.preamble injects local terminal MCP ID cleanly and remains single-line strippable in compact mode
+        # policy_shim.preamble injects Cloud Terminal MCP guidance cleanly and remains single-line strippable in compact mode
         with mock.patch.dict(os.environ, {"GEMINI_LOCAL_TERMINAL_MCP_ID": "terminal-a1b2c3"}):
             compact = policy_shim.preamble(cwd="/tmp", compact=True)
             full = policy_shim.preamble(cwd="/tmp", compact=False)
-        self.assertIn("terminal-a1b2c3", compact)
+        self.assertIn("Cloud Terminal MCP", compact)
         self.assertEqual(compact.strip().count("\n"), 0)
         self.assertEqual(acp_context.sanitize_conversation_text(compact + "真实用户消息"), "真实用户消息")
-        self.assertIn("terminal-a1b2c3", full)
+        self.assertIn("Cloud Terminal MCP", full)
         self.assertIn("ConnectTimeout=8", full)
 
 

@@ -384,6 +384,7 @@ class PoolStateStore:
                     "robin_conversation_id TEXT, "
                     "title TEXT, "
                     "preferred_node TEXT, "
+                    "keep_session INTEGER NOT NULL DEFAULT 0, "
                     "updated_at REAL NOT NULL, "
                     "last_used_at REAL NOT NULL)"
                 )
@@ -392,6 +393,8 @@ class PoolStateStore:
                     db.execute("ALTER TABLE sticky_routes ADD COLUMN robin_conversation_id TEXT")
                 if "preferred_node" not in cols:
                     db.execute("ALTER TABLE sticky_routes ADD COLUMN preferred_node TEXT")
+                if "keep_session" not in cols:
+                    db.execute("ALTER TABLE sticky_routes ADD COLUMN keep_session INTEGER NOT NULL DEFAULT 0")
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS pool_settings ("
                     "key TEXT PRIMARY KEY, "
@@ -439,7 +442,7 @@ class PoolStateStore:
         placeholders = ",".join("?" for _ in clean)
         with self.lock, contextlib.closing(self._connect()) as db:
             rows = db.execute(
-                f"SELECT key, node_id, binding_id, conversation_id, robin_conversation_id, title, preferred_node, updated_at, last_used_at "
+                f"SELECT key, node_id, binding_id, conversation_id, robin_conversation_id, title, preferred_node, updated_at, last_used_at, keep_session "
                 f"FROM sticky_routes WHERE key IN ({placeholders}) ORDER BY updated_at DESC",
                 clean,
             ).fetchall()
@@ -462,6 +465,15 @@ class PoolStateStore:
                     if row[6]:
                         pref = row[6]
                         break
+            keep_flag = bool(chosen[9]) or any(bool(row[9]) for row in rows)
+            if not keep_flag:
+                setting_keys = [f"keep:{k}" for k in clean]
+                s_placeholders = ",".join("?" for _ in setting_keys)
+                row_s = db.execute(
+                    f"SELECT 1 FROM pool_settings WHERE key IN ({s_placeholders}) AND value='1' LIMIT 1",
+                    setting_keys,
+                ).fetchone()
+                keep_flag = row_s is not None
             return {
                 "key": chosen[0],
                 "node_id": chosen[1],
@@ -470,6 +482,7 @@ class PoolStateStore:
                 "robin_conversation_id": chosen[4],
                 "title": chosen[5],
                 "preferred_node": pref or None,
+                "keep_session": keep_flag,
                 "updated_at": chosen[7],
                 "last_used_at": chosen[8],
             }
@@ -484,6 +497,7 @@ class PoolStateStore:
         robin_conversation_id: str | None = None,
         title: str | None = None,
         preferred_node=_UNSET,
+        keep_session=_UNSET,
         clear_binding: bool = False,
         updated_at: float | None = None,
     ) -> None:
@@ -495,6 +509,7 @@ class PoolStateStore:
         update_pref = preferred_node is not _UNSET
         pref_val = ((str(preferred_node).strip() or None) if preferred_node is not None else None) if update_pref else None
         pref_clause = "preferred_node=excluded.preferred_node, " if update_pref else ""
+        update_keep = keep_session is not _UNSET
         if clear_binding:
             binding_clauses = (
                 "binding_id=excluded.binding_id, "
@@ -511,25 +526,82 @@ class PoolStateStore:
             )
         with self.lock, contextlib.closing(self._connect()) as db:
             with db:
+                if update_keep:
+                    keep_val = 1 if keep_session else 0
+                    keep_clause = "keep_session=excluded.keep_session, "
+                else:
+                    setting_keys = [f"keep:{k}" for k in clean]
+                    s_placeholders = ",".join("?" for _ in setting_keys)
+                    kept_row = db.execute(
+                        f"SELECT 1 FROM pool_settings WHERE key IN ({s_placeholders}) AND value='1' LIMIT 1",
+                        setting_keys,
+                    ).fetchone()
+                    keep_val = 1 if kept_row is not None else 0
+                    keep_clause = "keep_session=MAX(sticky_routes.keep_session, excluded.keep_session), "
                 for key in clean:
                     db.execute(
                         "INSERT INTO sticky_routes("
-                        "key, node_id, binding_id, conversation_id, robin_conversation_id, title, preferred_node, updated_at, last_used_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "key, node_id, binding_id, conversation_id, robin_conversation_id, title, preferred_node, keep_session, updated_at, last_used_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET "
                         "node_id=excluded.node_id, "
                         f"{binding_clauses}"
                         f"{pref_clause}"
+                        f"{keep_clause}"
                         "updated_at=MAX(sticky_routes.updated_at, excluded.updated_at), "
                         "last_used_at=excluded.last_used_at "
                         "WHERE excluded.updated_at >= sticky_routes.updated_at",
-                        (key, node_id, binding_id, conversation_id, robin_conversation_id, title or "", pref_val, ts, now),
+                        (key, node_id, binding_id, conversation_id, robin_conversation_id, title or "", pref_val, keep_val, ts, now),
                     )
                 db.execute(
                     "INSERT INTO node_history(node_id, last_assigned_at) VALUES (?, ?) "
                     "ON CONFLICT(node_id) DO UPDATE SET last_assigned_at=MAX(node_history.last_assigned_at, excluded.last_assigned_at)",
                     (node_id, now),
                 )
+
+    def set_keep_session(self, keys: list[str], keep: bool) -> None:
+        clean = list(dict.fromkeys(k for k in keys if isinstance(k, str) and k))
+        if not clean:
+            return
+        now = time.time()
+        val = 1 if keep else 0
+        placeholders = ",".join("?" for _ in clean)
+        with self.lock, contextlib.closing(self._connect()) as db:
+            with db:
+                db.execute(
+                    f"UPDATE sticky_routes SET keep_session=? WHERE key IN ({placeholders})",
+                    [val, *clean],
+                )
+                for k in clean:
+                    skey = f"keep:{k}"
+                    if keep:
+                        db.execute(
+                            "INSERT INTO pool_settings(key, value, updated_at) VALUES (?, '1', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at",
+                            (skey, now),
+                        )
+                    else:
+                        db.execute("DELETE FROM pool_settings WHERE key=?", (skey,))
+
+    def is_keep_session(self, keys: list[str]) -> bool:
+        clean = list(dict.fromkeys(k for k in keys if isinstance(k, str) and k))
+        if not clean:
+            return False
+        placeholders = ",".join("?" for _ in clean)
+        setting_keys = [f"keep:{k}" for k in clean]
+        s_placeholders = ",".join("?" for _ in setting_keys)
+        with self.lock, contextlib.closing(self._connect()) as db:
+            row = db.execute(
+                f"SELECT 1 FROM sticky_routes WHERE key IN ({placeholders}) AND keep_session=1 LIMIT 1",
+                clean,
+            ).fetchone()
+            if row is not None:
+                return True
+            row_s = db.execute(
+                f"SELECT 1 FROM pool_settings WHERE key IN ({s_placeholders}) AND value='1' LIMIT 1",
+                setting_keys,
+            ).fetchone()
+            return row_s is not None
 
     def get_setting(self, key: str) -> str | None:
         if not key:
@@ -710,7 +782,7 @@ class PoolStateStore:
     def list_sticky(self, limit: int = 50) -> list[dict]:
         with self.lock, contextlib.closing(self._connect()) as db:
             rows = db.execute(
-                "SELECT key, node_id, binding_id, conversation_id, title, preferred_node, updated_at, last_used_at "
+                "SELECT key, node_id, binding_id, conversation_id, title, preferred_node, updated_at, last_used_at, keep_session "
                 "FROM sticky_routes ORDER BY last_used_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -722,6 +794,7 @@ class PoolStateStore:
                     "conversation_id": r[3],
                     "title": r[4],
                     "preferred_node": r[5] or None,
+                    "keep_session": bool(r[8]),
                     "updated_at": r[6],
                     "last_used_at": r[7],
                 }

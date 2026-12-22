@@ -448,7 +448,7 @@ class ACPPoolRouter:
         node = self.config.node_by_id(node_id)
         ttl_hours = float(getattr(node, "ephemeral_ttl_hours", 0.0) or 0.0)
         updated_at = float(sticky.get("updated_at") or 0.0)
-        if ttl_hours > 0 and updated_at > 0 and (time.time() - updated_at) > ttl_hours * 3600.0:
+        if not sticky.get("keep_session") and ttl_hours > 0 and updated_at > 0 and (time.time() - updated_at) > ttl_hours * 3600.0:
             return True, f"ttl_expired>{ttl_hours:g}h"
         bid = known_binding_id or sticky.get("binding_id")
         if bid and isinstance(probe, dict) and probe.get("reachable"):
@@ -463,6 +463,7 @@ class ACPPoolRouter:
         *,
         sticky_node_id: str | None = None,
         find_session: str | None = None,
+        keep_session: bool = False,
     ) -> tuple[str, str | None, dict[str, dict]]:
         """Allocate a node for session/new, honoring existing thread sticky node then soft-preference default_node."""
         probes = probe_all_nodes(
@@ -492,6 +493,7 @@ class ACPPoolRouter:
                 probes,
                 self.state,
                 prefer_local=self.config.prefer_local,
+                prefer_native=keep_session,
                 exclude_nodes=degraded | {preferred_node},
                 nodes=self.config.nodes,
             )
@@ -506,6 +508,7 @@ class ACPPoolRouter:
                 probes,
                 self.state,
                 prefer_local=self.config.prefer_local,
+                prefer_native=keep_session,
                 exclude_nodes=degraded,
                 nodes=self.config.nodes,
             )
@@ -828,6 +831,58 @@ class ACPPoolRouter:
             self._emit_assistant_text(session_id, info["message"])
             _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
             return
+
+    def _handle_keep_command(self, req_id, session_id: str, cmd: str, payload) -> None:
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        with self.lock:
+            known_bid = self.session_bindings.get(session_id) or self.session_failover_aliases.get(session_id)
+            cached_node = self.session_nodes.get(session_id)
+        base_keys = _sticky_keys_for(session_id, binding_id=known_bid, thread_id=thread_id)
+        sticky = self.state.lookup_sticky(base_keys)
+        all_keys = _sticky_keys_for(
+            session_id,
+            binding_id=known_bid or (sticky or {}).get("binding_id"),
+            conversation_id=(sticky or {}).get("conversation_id"),
+            robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+            thread_id=thread_id,
+        )
+        actual_node = cached_node or (sticky or {}).get("node_id")
+        if cmd == "status":
+            kept = bool((sticky or {}).get("keep_session")) or self.state.is_keep_session(all_keys)
+            state_label = "已开启（默认不丢会话）" if kept else "未开启（沿用默认轮换/清理策略）"
+            lines = [
+                f"- **会话锁定状态**：**{state_label}**",
+                f"- **当前所在节点**：`{self._node_display(actual_node) if actual_node else '未分配'}`",
+            ]
+            if thread_id:
+                lines.append(f"- **T3 线程**：`{thread_id}`")
+            if known_bid or (sticky or {}).get("binding_id"):
+                lines.append(f"- **Gemini Binding**：`{known_bid or (sticky or {}).get('binding_id')}`")
+            lines.append("")
+            lines.append("用法：`/keep` 开启锁定、`/unkeep`（或 `/keep off`）解除锁定、`/keep status` 查看当前状态。")
+            self._emit_assistant_text(session_id, "\n".join(lines))
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            return
+        enabled = bool(payload)
+        self.state.set_keep_session(all_keys, enabled)
+        _pool_log(
+            f"keep_session={'on' if enabled else 'off'} session={session_id} "
+            f"thread={thread_id or '-'} node={actual_node or '-'}"
+        )
+        if enabled:
+            msg = (
+                "🔒 已为当前线程开启 **不丢会话锁定（`/keep`）**：\n"
+                "- 跳过长会话自动轮换（`auto_handoff`）\n"
+                "- 跳过临时节点 24 小时过期重置（`ephemeral_ttl_hours`）\n"
+                "- 新建分配时优先原生 ARM64 节点\n\n"
+                "如需恢复默认策略，发送 `/unkeep` 即可；如需手动开新会话，仍可随时使用 `/handoff`。"
+            )
+        else:
+            msg = (
+                "🔓 已解除当前线程的 **不丢会话锁定（`/unkeep`）**，恢复默认的长会话自动轮换与临时节点过期策略。"
+            )
+        self._emit_assistant_text(session_id, msg)
+        _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
 
     def _prepare_cross_node_handoff(self, session_id: str, raw_target: str) -> dict:
         """Switch session to `raw_target` node for a fresh-conversation /handoff without carrying over the old conversation_id."""
@@ -1748,7 +1803,30 @@ class ACPPoolRouter:
         Returns ``(effective_probe, live_worker_fallback)``.
         """
         cur_probe = probe if isinstance(probe, dict) else {}
-        if node_id in degraded or not self._is_transient_probe_timeout(cur_probe):
+        if node_id in degraded:
+            return cur_probe, False
+        block_reason = str(cur_probe.get("block_reason") or "")
+        if not cur_probe.get("ready") and block_reason in {"register_in_flight", "recent_irpc_or_tool_error"}:
+            node = self.config.node_by_id(node_id)
+            if node is not None:
+                for _attempt in range(2):
+                    time.sleep(1.0)
+                    retried = self.probe_fn(
+                        node,
+                        with_bindings=False,
+                        find_session=find_session,
+                        timeout=self.config.probe_timeout,
+                        run_fn=self.run_fn,
+                    )
+                    if isinstance(retried, dict):
+                        cur_probe = retried
+                        if retried.get("ready"):
+                            _pool_log(f"recovered transient {block_reason} on '{node_id}' after re-probe")
+                            return retried, False
+                        if str(retried.get("block_reason") or "") not in {"register_in_flight", "recent_irpc_or_tool_error"}:
+                            break
+            return cur_probe, False
+        if not self._is_transient_probe_timeout(cur_probe):
             return cur_probe, False
         with self.lock:
             live_worker = self.workers.get(node_id)
@@ -2297,11 +2375,19 @@ class ACPPoolRouter:
             if request.get("method") == "session/prompt" and isinstance(orig_sid, str) and orig_sid:
                 with self.lock:
                     cached_init = dict(self.session_init_params.get(orig_sid) or {})
+                    known_bid = self.session_bindings.get(orig_sid) or self.session_failover_aliases.get(orig_sid)
                 extra = {}
                 if cached_init.get("cwd") and not request["params"].get("cwd"):
                     extra["cwd"] = cached_init["cwd"]
                 if cached_init.get("mcpServers") and not request["params"].get("mcpServers"):
                     extra["mcpServers"] = cached_init["mcpServers"]
+                thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+                keep_keys = _sticky_keys_for(orig_sid, binding_id=known_bid or sid, thread_id=thread_id)
+                if self.state.is_keep_session(keep_keys):
+                    cur_meta = request["params"].get("_meta")
+                    meta_copy = dict(cur_meta) if isinstance(cur_meta, dict) else {}
+                    meta_copy["bridgeKeepSession"] = True
+                    extra["_meta"] = meta_copy
                 if extra:
                     request = {
                         **request,
@@ -2520,10 +2606,14 @@ class ACPPoolRouter:
                     if sticky_node_id and self.config.is_ephemeral_node(sticky_node_id)
                     else None
                 )
+                keep_session = bool((existing_sticky or {}).get("keep_session")) or (
+                    self.state.is_keep_session([f"thread:{thread_id}"]) if thread_id else False
+                )
                 node_id, fallback_reason, alloc_probes = self._allocate_new_session_node(
                     preferred_default,
                     sticky_node_id=sticky_node_id,
                     find_session=ephemeral_find_bid,
+                    keep_session=keep_session,
                 )
                 ephemeral_reset = False
                 ephemeral_reason = ""
@@ -2690,6 +2780,13 @@ class ACPPoolRouter:
                     self._handle_env_command(req_id, session_id, env_cmd[0], env_cmd[1])
 
                 threading.Thread(target=self._run_guarded, args=(req_id, work_env_cmd), daemon=True).start()
+                return
+            keep_cmd = acp.acp_skills.parse_keep_command(env_text) if env_text else None
+            if keep_cmd is not None:
+                def work_keep_cmd():
+                    self._handle_keep_command(req_id, session_id, keep_cmd[0], keep_cmd[1])
+
+                threading.Thread(target=self._run_guarded, args=(req_id, work_keep_cmd), daemon=True).start()
                 return
             handoff_already_routed = bool(request.pop("_handoff_routed", False))
             handoff_rest = None if handoff_already_routed else _parse_handoff_command(env_text)

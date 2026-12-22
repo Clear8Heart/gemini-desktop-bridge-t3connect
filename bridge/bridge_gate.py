@@ -44,6 +44,12 @@ def probe_daemon_readiness(ping_fn) -> dict:
     status = str(ping.get("status") or "")
     if status in {"restarting", "daemon_restarting"}:
         return {"daemon_alive": True, "block_reason": "daemon_restarting"}
+    if status == "window_not_ready":
+        return {
+            "daemon_alive": True,
+            "block_reason": "window_not_ready",
+            "queued": int(ping.get("queued") or 0),
+        }
     ax_backoff = ping.get("ax_backoff_s") or 0
     try:
         if float(ax_backoff) > 0:

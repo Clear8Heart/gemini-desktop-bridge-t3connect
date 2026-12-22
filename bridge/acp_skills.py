@@ -17,6 +17,18 @@ HANDOFF_COMMAND = {
     "input": {"hint": "可选: [deemac|lamac|win-mac] [继续执行的补充指令]"},
 }
 
+KEEP_COMMAND = {
+    "name": "keep",
+    "description": "锁定当前 T3 线程默认不丢会话（跳过长会话自动轮换与 24h 临时会话过期清理）；支持 /keep | /keep status | /keep off",
+    "input": {"hint": "可选: status | off"},
+}
+
+UNKEEP_COMMAND = {
+    "name": "unkeep",
+    "description": "解除当前 T3 线程的会话锁定，恢复默认长会话自动轮换与临时节点过期策略",
+    "input": {"hint": ""},
+}
+
 _SYNC_TARGET_RE = re.compile(
     r"acp-[A-Za-z0-9_-]+|gemini-[a-f0-9]{24}|(?:sidebar\.conversation\.)?c_[a-zA-Z0-9_-]+"
 )
@@ -106,6 +118,29 @@ def parse_handoff_command(text):
     return ("handoff", rest)
 
 
+def parse_keep_command(text):
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    low = stripped.lower()
+    if low == "/unkeep":
+        return ("keep", False)
+    if low == "/keep":
+        return ("keep", True)
+    if not low.startswith("/keep"):
+        return None
+    if len(low) > 5 and not low[5].isspace():
+        return None
+    rest = low[5:].strip()
+    if rest in {"", "on", "enable", "true", "1"}:
+        return ("keep", True)
+    if rest in {"off", "disable", "false", "0"}:
+        return ("keep", False)
+    if rest in {"status", "info"}:
+        return ("status", None)
+    return None
+
+
 def status_zh(status):
     if not status:
         return "未知"
@@ -161,7 +196,7 @@ SUPERAGENT_COMMAND = superagent_slash.SUPERAGENT_COMMAND
 def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
     commands = []
     skill_map = {}
-    builtin_commands = [SYNC_COMMAND, GOAL_COMMAND, HANDOFF_COMMAND, SUPERAGENT_COMMAND]
+    builtin_commands = [SYNC_COMMAND, GOAL_COMMAND, HANDOFF_COMMAND, KEEP_COMMAND, UNKEEP_COMMAND, SUPERAGENT_COMMAND]
     roots = [d for d in skill_dirs if d.is_dir()]
     if not roots:
         return builtin_commands, skill_map
@@ -178,7 +213,7 @@ def discover_skill_commands(*, skill_dirs=SKILL_DIRS):
             if not parsed:
                 continue
             name, desc = parsed
-            if name in {"sync", "goal", "handoff", "superagent"} or name in skill_map:
+            if name in {"sync", "goal", "handoff", "keep", "unkeep", "superagent"} or name in skill_map:
                 continue
             skill_map[name] = skill_md.resolve()
             commands.append({

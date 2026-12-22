@@ -225,6 +225,7 @@ def select_idle_node(
     state_store: PoolStateStore,
     *,
     prefer_local: bool = False,
+    prefer_native: bool = False,
     exclude_nodes: set[str] | tuple[str, ...] = (),
     nodes: list[NodeConfig] | None = None,
 ) -> dict:
@@ -286,6 +287,23 @@ def select_idle_node(
             local_rank = 0 if (prefer_local and p.get("is_local")) else 1
             latency = float(p.get("latency_ms") or 0.0)
             maclator_cap_rank = 1 if (runtime_kind == "maclator" and (active_bindings + lease_count) >= 1) else 0
+            if prefer_native:
+                return (
+                    mem_rank,
+                    maclator_cap_rank,
+                    runtime_rank,
+                    one_active_rank,
+                    send_rank,
+                    ui_rank,
+                    weighted_load,
+                    spillover_idle_rank,
+                    active_bindings,
+                    lease_count,
+                    lru,
+                    local_rank,
+                    latency,
+                    nid,
+                )
             return (
                 mem_rank,
                 maclator_cap_rank,

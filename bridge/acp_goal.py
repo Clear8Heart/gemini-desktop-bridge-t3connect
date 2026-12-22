@@ -21,7 +21,7 @@ GOAL_COMMAND = {
     "input": {"hint": "[--verify \"<cmd>\"] 目标描述，或 status | list | steer <补充> | verify <cmd|off> | pause | resume | clear | complete | max <N>"},
 }
 
-MAX_OBJECTIVE_CHARS = 4000
+MAX_OBJECTIVE_CHARS = 8000
 HARD_MAX_TURNS = 5000
 DEFAULT_MAX_TURNS = max(
     1,
@@ -133,6 +133,32 @@ def _terminate_process_group(proc: subprocess.Popen, grace_seconds: float = 2.0)
             proc.wait(timeout=1.0)
 
 
+def _build_verify_env() -> dict[str, str]:
+    """Ensure non-login /bin/sh verify commands can find user-installed node/npm/pnpm/go/python."""
+    env = dict(os.environ)
+    home = os.path.expanduser("~")
+    extra_dirs = [
+        os.path.join(home, ".local", "bin"),
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        os.path.join(home, "Library", "pnpm"),
+        os.path.join(home, ".volta", "bin"),
+        os.path.join(home, ".bun", "bin"),
+        os.path.join(home, "go", "bin"),
+        os.path.join(home, ".cargo", "bin"),
+    ]
+    current = [d for d in env.get("PATH", "").split(":") if d]
+    merged: list[str] = []
+    for d in extra_dirs + current:
+        if d and d not in merged and os.path.isdir(d):
+            merged.append(d)
+    if merged:
+        env["PATH"] = ":".join(merged)
+    return env
+
+
 def run_verify_command(
     verify_cmd: str,
     cwd: str | None = None,
@@ -153,6 +179,7 @@ def run_verify_command(
             proc = subprocess.Popen(
                 ["/bin/sh", "-c", cmd],
                 cwd=work_dir,
+                env=_build_verify_env(),
                 stdout=out_f,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
