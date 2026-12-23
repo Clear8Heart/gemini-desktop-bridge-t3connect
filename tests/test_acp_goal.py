@@ -800,6 +800,37 @@ class AcpGoalTests(unittest.TestCase):
         self.assertIn("Cloud Terminal MCP", full)
         self.assertIn("ConnectTimeout=8", full)
 
+    def test_verify_missing_cwd_fails_fast_and_flags_host_config_error(self):
+        missing_dir = "/tmp/nonexistent-zhipilot-verify-dir-99999"
+        with mock.patch.object(acp_goal, "_probe_remote_dir", return_value=False):
+            passed, rc, out = acp_goal.run_verify_command("npm run test", cwd=missing_dir)
+        self.assertFalse(passed)
+        self.assertEqual(rc, 2)
+        self.assertIn("HOST_VERIFY_CWD_MISSING", out)
+        self.assertTrue(acp_goal.is_host_verify_config_error(rc, out, missing_dir))
+
+        # Peer routing: when cwd exists on win-mac, resolve_verify_host_and_cwd returns ("win-mac", path)
+        remote_repo = "/Users/layuncheng/Workspace/code/zhipilot"
+        with mock.patch.object(acp_goal.os.path, "isdir", return_value=False), \
+             mock.patch.object(acp_goal, "_local_verify_node_id", return_value="deemac"), \
+             mock.patch.object(acp_goal, "_probe_remote_dir", side_effect=lambda h, p, timeout=5.0: h == "win-mac" and p == remote_repo):
+            host, resolved = acp_goal.resolve_verify_host_and_cwd(remote_repo)
+        self.assertEqual(host, "win-mac")
+        self.assertEqual(resolved, remote_repo)
+
+        # Explicit host prefix parsing
+        self.assertEqual(
+            acp_goal.parse_remote_cwd("win-mac:/Users/layuncheng/Workspace/code/zhipilot"),
+            ("win-mac", "/Users/layuncheng/Workspace/code/zhipilot"),
+        )
+
+        home_err = "npm error ENOENT: no such file or directory, open '/Users/dee/package.json'"
+        self.assertTrue(acp_goal.is_host_verify_config_error(254, home_err, str(Path.home())))
+        self.assertTrue(acp_goal.is_host_verify_config_error(254, home_err, None))
+        # Real test failure inside a valid repo directory should NOT be classified as host config error
+        with tempfile.TemporaryDirectory() as td:
+            self.assertFalse(acp_goal.is_host_verify_config_error(1, "FAIL src/app.test.ts: expected 1 to be 2", td))
+
 
 if __name__ == "__main__":
     unittest.main()

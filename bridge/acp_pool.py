@@ -36,6 +36,7 @@ import uuid
 
 import acp
 import acp_errors
+import model_identity
 import remote_acp
 
 import pool_state
@@ -420,19 +421,29 @@ class ACPPoolRouter:
         """Apply node-level default_model on new/refreshed sessions without overriding explicit user choices."""
         if node is None or not node.default_model or not session_id:
             return
-        with self.lock:
-            existing_model = (self.session_non_env_configs.get(session_id) or {}).get("model")
-            if existing_model:
+        default = node.default_model
+        option = next((opt for opt in (response_result or {}).get("configOptions", [])
+                       if isinstance(opt, dict) and opt.get("id") == "model"), None)
+        if option is not None:
+            advertised = {item["value"]: {"label": item.get("name")} for item in option.get("options", [])
+                          if isinstance(item, dict) and isinstance(item.get("value"), str)}
+            default = model_identity.resolve_slug(default, advertised)
+            if default not in advertised:
                 return
-            self.session_non_env_configs.setdefault(session_id, {})["model"] = node.default_model
+        with self.lock:
+            if (self.session_non_env_configs.get(session_id) or {}).get("model"):
+                return
+        try:
+            reply = worker.call_sync("session/set_model", {"sessionId": session_id, "modelId": default}, timeout=5.0)
+        except (PoolError, OSError, ValueError):
+            return
+        if "error" in reply:
+            return
+        with self.lock:
+            self.session_non_env_configs.setdefault(session_id, {}).setdefault("model", default)
             self.session_synced_workers.setdefault(session_id, set()).add(node.id)
-        with contextlib.suppress(PoolError, OSError, ValueError):
-            worker.call_sync("session/set_model", {"sessionId": session_id, "modelId": node.default_model}, timeout=5.0)
-        if isinstance(response_result, dict) and isinstance(response_result.get("configOptions"), list):
-            for opt in response_result["configOptions"]:
-                if isinstance(opt, dict) and opt.get("id") == "model":
-                    opt["currentValue"] = node.default_model
-                    break
+        if option is not None:
+            option["currentValue"] = default
 
     def _is_ephemeral_sticky_stale(
         self,

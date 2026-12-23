@@ -15,6 +15,7 @@ from pathlib import PurePosixPath
 import re
 from typing import Any, Mapping, Sequence
 
+import model_identity
 from superagent_memguard import (
     DEFAULT_SUBAGENT_MEMORY_MB,
     normalize_memory_limit_mb,
@@ -176,11 +177,30 @@ class RouteProfile:
         }
 
 
+def resolve_gemini_tier_model(tier: str = "fast", *, support_dir=None) -> tuple[str, str]:
+    """Use the same public model IDs and live labels as the ACP picker."""
+    from pathlib import Path
+    import sqlite3
+    import journal_store
+
+    norm = str(tier or "fast").strip().lower()
+    slug, fallback = model_identity.TIERS.get(norm, model_identity.TIERS["fast"])
+    root = Path(support_dir) if support_dir else Path.home() / "Library/Application Support/Gemini Desktop Bridge"
+    try:
+        models = model_identity.index_task_models(journal_store.read_model_catalog(root, "task"))
+    except (OSError, sqlite3.Error):
+        models = {}
+    return slug, models.get(slug, {}).get("label", fallback)
+
+
+DEFAULT_WORKER_MODEL = model_identity.TIERS["fast"][0]
+DEEMAC_WORKER_MODEL = model_identity.TIERS["deep"][0]
+
 DEFAULT_ROLE_ROUTES: dict[str, RouteProfile] = {
     "planner": RouteProfile(
         role="planner",
         provider="gemini-desktop-bridge",
-        model="gemini-8b0ee5cabd04d5ba",
+        model=DEFAULT_WORKER_MODEL,
         reasoning_effort="medium",
         permission_mode="read-only",
         mode="read_only",
@@ -188,7 +208,7 @@ DEFAULT_ROLE_ROUTES: dict[str, RouteProfile] = {
     "coder": RouteProfile(
         role="coder",
         provider="gemini-desktop-bridge",
-        model="gemini-8b0ee5cabd04d5ba",
+        model=DEFAULT_WORKER_MODEL,
         reasoning_effort="medium",
         permission_mode="workspace-write",
         mode="write_isolated",
@@ -212,15 +232,12 @@ DEFAULT_ROLE_ROUTES: dict[str, RouteProfile] = {
     "qa": RouteProfile(
         role="qa",
         provider="gemini-desktop-bridge",
-        model="gemini-8b0ee5cabd04d5ba",
+        model=DEFAULT_WORKER_MODEL,
         reasoning_effort="medium",
         permission_mode="read-only",
         mode="read_only",
     ),
 }
-
-
-DEEMAC_WORKER_MODEL = "gemini-5fd0a487730c84de"  # Gemini 4 Neon
 
 
 def is_deemac_node(node: str = "") -> bool:
@@ -290,9 +307,9 @@ def resolve_route(
         not override_model.strip()
         and provider == "gemini-desktop-bridge"
         and norm_role in {"planner", "coder", "qa"}
-        and is_deemac_node(node)
     ):
-        model = DEEMAC_WORKER_MODEL
+        tier = "deep" if is_deemac_node(node) else "fast"
+        model, _ = resolve_gemini_tier_model(tier)
     mode = override_mode.strip() or base.mode
     permission_mode = base.permission_mode
 

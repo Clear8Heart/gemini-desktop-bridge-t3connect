@@ -133,9 +133,10 @@ class ModelSwitchBackTests(unittest.TestCase):
                 }
 
             pool = acp_pool.ACPPoolRouter(cfg, state_store=state, probe_fn=fake_probe)
-            allocated_node, fallback_reason = pool._allocate_new_session_node(
+            allocated_node, fallback_reason, probes = pool._allocate_new_session_node(
                 "lamac", sticky_node_id="win-mac"
             )
+            self.assertTrue(probes[allocated_node]["ready"])
             self.assertEqual(allocated_node, "win-mac")
             self.assertIsNone(fallback_reason)
 

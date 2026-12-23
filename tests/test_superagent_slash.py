@@ -152,7 +152,11 @@ class SuperAgentSlashTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             discover = self._make_fake_discover(Path(tmp))
 
-            # 1. Without --model or --checker on win-mac/lamac: defaults to Gemini 4 Hydrogen, no checker gate
+            from superagent_contract import resolve_gemini_tier_model, resolve_route
+            fast_slug, fast_label = resolve_gemini_tier_model("fast")
+            deep_slug, deep_label = resolve_gemini_tier_model("deep")
+
+            # 1. Without --model or --checker on win-mac/lamac: defaults to fast tier, no checker gate
             out_default = superagent_slash.compose_slash_message(
                 "/superagent 批量扫描仓库文档",
                 discover_fn=discover,
@@ -160,20 +164,20 @@ class SuperAgentSlashTests(unittest.TestCase):
                 node="win-mac",
             )
             self.assertIn('"providerInstanceId": "gemini-desktop-bridge"', out_default)
-            self.assertIn('"model": "gemini-8b0ee5cabd04d5ba"', out_default)
-            self.assertIn("Gemini 4 Hydrogen", out_default)
+            self.assertIn(f'"model": "{fast_slug}"', out_default)
+            self.assertIn(fast_label, out_default)
             self.assertNotIn("Independent Checker Gate: ENABLED", out_default)
             self.assertNotIn("gpt-6.3-astra", out_default)
 
-            # 1b. On or targeting deemac: defaults to Gemini 4 Neon
+            # 1b. On or targeting deemac: defaults to deep tier (Neon)
             out_deemac = superagent_slash.compose_slash_message(
                 "/superagent 批量扫描仓库文档",
                 discover_fn=discover,
                 caller_thread_id="thread-dee",
                 node="deemac",
             )
-            self.assertIn('"model": "gemini-5fd0a487730c84de"', out_deemac)
-            self.assertIn("Gemini 4 Neon", out_deemac)
+            self.assertIn(f'"model": "{deep_slug}"', out_deemac)
+            self.assertIn(deep_label, out_deemac)
 
             out_ho_deemac = superagent_slash.compose_slash_message(
                 "/superagent +handoff deemac 审查核心模块",
@@ -181,8 +185,8 @@ class SuperAgentSlashTests(unittest.TestCase):
                 caller_thread_id="thread-ho-dee",
                 node="win-mac",
             )
-            self.assertIn('"model": "gemini-5fd0a487730c84de"', out_ho_deemac)
-            self.assertIn("Gemini 4 Neon", out_ho_deemac)
+            self.assertIn(f'"model": "{deep_slug}"', out_ho_deemac)
+            self.assertIn(deep_label, out_ho_deemac)
 
             out_ho_prefix = superagent_slash.compose_slash_message(
                 "/handoff deemac /superagent 审查核心模块",
@@ -190,13 +194,12 @@ class SuperAgentSlashTests(unittest.TestCase):
                 caller_thread_id="thread-ho-pre",
                 node="win-mac",
             )
-            self.assertIn('"model": "gemini-5fd0a487730c84de"', out_ho_prefix)
-            self.assertIn("Gemini 4 Neon", out_ho_prefix)
+            self.assertIn(f'"model": "{deep_slug}"', out_ho_prefix)
+            self.assertIn(deep_label, out_ho_prefix)
 
-            from superagent_contract import resolve_route
-            self.assertEqual(resolve_route("coder", node="deemac").model, "gemini-5fd0a487730c84de")
-            self.assertEqual(resolve_route("planner", node="deemac").model, "gemini-5fd0a487730c84de")
-            self.assertEqual(resolve_route("coder", node="win-mac").model, "gemini-8b0ee5cabd04d5ba")
+            self.assertEqual(resolve_route("coder", node="deemac").model, deep_slug)
+            self.assertEqual(resolve_route("planner", node="deemac").model, deep_slug)
+            self.assertEqual(resolve_route("coder", node="win-mac").model, fast_slug)
 
             # 2. With --checker: enables GPT-6.3 Astra High independent reviewer
             out_chk = superagent_slash.compose_slash_message(
@@ -205,7 +208,7 @@ class SuperAgentSlashTests(unittest.TestCase):
                 caller_thread_id="thread-chk",
                 node="win-mac",
             )
-            self.assertIn('"model": "gemini-8b0ee5cabd04d5ba"', out_chk)
+            self.assertIn(f'"model": "{fast_slug}"', out_chk)
             self.assertIn("Independent Checker Gate: ENABLED", out_chk)
             self.assertIn('"providerInstanceId": "magpie-codex"', out_chk)
             self.assertIn('"model": "vps/codex/gpt-6.3-astra"', out_chk)
@@ -232,7 +235,7 @@ class SuperAgentSlashTests(unittest.TestCase):
 
             # 5. Help text documents both Hydrogen default and Astra High checker
             help_txt = superagent_slash.handle_superagent_control("help", "", db_path=Path(tmp) / "sa.db")
-            self.assertIn("Gemini 4 Hydrogen", help_txt)
+            self.assertIn(fast_label, help_txt)
             self.assertIn("GPT-6.3 Astra (high)", help_txt)
             self.assertIn("/superagent uiloop", help_txt)
             self.assertIn("/superagent bugloop", help_txt)
@@ -250,7 +253,7 @@ class SuperAgentSlashTests(unittest.TestCase):
             )
             self.assertTrue(
                 ui_loop.startswith(
-                    '/goal --verify "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills" '
+                    '/goal --verify "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills && node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-gate.mjs ." '
                 )
             )
             self.assertIn("maxConcurrency=3", ui_loop)
@@ -260,7 +263,7 @@ class SuperAgentSlashTests(unittest.TestCase):
             self.assertIn("max_iterations=10", ui_loop)
             self.assertIn("uiloop-checklist.md", ui_loop)
             self.assertIn("每一个页面和每一个最小组件", ui_loop)
-            self.assertIn("真图视觉验收", ui_loop)
+            self.assertIn("uiloop-gate.mjs", ui_loop)
             self.assertIsNotNone(acp_goal.parse_goal_command(ui_loop))
             self.assertIn("打磨课程市场卡片", ui_loop)
 
@@ -274,21 +277,74 @@ class SuperAgentSlashTests(unittest.TestCase):
             self.assertIn("[Loop Preset Contract: uiloop]", ui_override)
             self.assertIn("审查全部页面和最小组件", ui_override)
 
-            # 3. /superagent bugloop defaults to concurrency=3 + test/typecheck/go test verify + find-bugs skill
+            # 3. /superagent bugloop defaults to concurrency=3 + find-bugs skill, and auto-detects verify_cmd from cwd (never hardcoding qilaoshi template)
             bug = superagent_slash.compose_slash_message(
                 "/superagent bugloop 修复课堂刷新后状态丢失",
                 discover_fn=discover,
                 caller_thread_id="thread-bug-1",
             )
-            self.assertTrue(
-                bug.startswith(
-                    '/goal --verify "npm run test && npm run typecheck && (cd server && go test ./internal/app/...)" '
-                )
-            )
+            self.assertTrue(bug.startswith("/goal "))
+            self.assertFalse(bug.startswith("/goal --verify "))
             self.assertIn("maxConcurrency=3", bug)
             self.assertIn("[Loop Preset Contract: bugloop]", bug)
             self.assertIn("find-bugs/SKILL.md", bug)
             self.assertIn("修复课堂刷新后状态丢失", bug)
+
+            # 3b. bugloop auto-detects verify_cmd for a local Node + Go repo, frontend-only repo, and respects --no-verify / remote paths
+            with tempfile.TemporaryDirectory() as repo_td:
+                repo_root = Path(repo_td)
+                node_go_repo = repo_root / "node_go_repo"
+                (node_go_repo / "server" / "internal" / "app").mkdir(parents=True)
+                (node_go_repo / "package.json").write_text('{"scripts":{"test":"vitest","typecheck":"tsc"}}', encoding="utf-8")
+                (node_go_repo / "server" / "go.mod").write_text("module example.com/app\n", encoding="utf-8")
+                bug_ng = superagent_slash.compose_slash_message(
+                    "/superagent bugloop 修复课堂刷新后状态丢失",
+                    discover_fn=discover,
+                    caller_thread_id="thread-bug-ng",
+                    cwd=str(node_go_repo),
+                )
+                self.assertTrue(
+                    bug_ng.startswith(
+                        '/goal --verify "npm run test && npm run typecheck && (cd server && go test ./internal/app/...)" '
+                    )
+                )
+
+                fe_repo = repo_root / "fe_repo"
+                (fe_repo / "frontend").mkdir(parents=True)
+                (fe_repo / "frontend" / "package.json").write_text('{"scripts":{"test":"vitest","typecheck":"tsc"}}', encoding="utf-8")
+                bug_fe = superagent_slash.compose_slash_message(
+                    "/superagent bugloop 修复前端表单校验",
+                    discover_fn=discover,
+                    caller_thread_id="thread-bug-fe",
+                    cwd=str(fe_repo),
+                )
+                self.assertTrue(
+                    bug_fe.startswith('/goal --verify "(cd frontend && npm run test) && (cd frontend && npm run typecheck)" ')
+                )
+
+                bug_nov = superagent_slash.compose_slash_message(
+                    "/superagent bugloop --no-verify 修复前端表单校验",
+                    discover_fn=discover,
+                    caller_thread_id="thread-bug-nov",
+                    cwd=str(node_go_repo),
+                )
+                self.assertFalse(bug_nov.startswith("/goal --verify "))
+
+                bug_off = superagent_slash.compose_slash_message(
+                    "/superagent bugloop --verify off 修复前端表单校验",
+                    discover_fn=discover,
+                    caller_thread_id="thread-bug-off",
+                    cwd=str(node_go_repo),
+                )
+                self.assertFalse(bug_off.startswith("/goal --verify "))
+
+                bug_remote = superagent_slash.compose_slash_message(
+                    "/superagent bugloop 修复 win-mac:/Users/layuncheng/Workspace/code/zhipilot 里的 bug",
+                    discover_fn=discover,
+                    caller_thread_id="thread-bug-remote",
+                    cwd=str(node_go_repo),
+                )
+                self.assertFalse(bug_remote.startswith("/goal --verify "))
 
             # 4. /superagent e2eloop defaults to smoke + concurrency=3 + loop-e2e-gate.py; supports bare invocation & full
             e2e_bare = superagent_slash.compose_slash_message(
@@ -298,7 +354,7 @@ class SuperAgentSlashTests(unittest.TestCase):
             )
             self.assertTrue(
                 e2e_bare.startswith(
-                    '/goal --verify "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && python3 scripts/loop-e2e-gate.py" '
+                    '/goal --verify "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && QI_LOOP_STRICT_EVIDENCE=1 QI_E2E_V2_STRICT=1 python3 scripts/loop-e2e-gate.py" '
                 )
             )
             self.assertIn("maxConcurrency=3", e2e_bare)

@@ -118,9 +118,41 @@ def read_journal(support_dir: Path):
         yield db
 
 
-def model_catalog(db, mode):
+def model_catalog_record(db, mode):
     row = db.execute("SELECT item FROM model_catalog WHERE mode=?", (mode,)).fetchone()
-    return json.loads(row[0])["models"] if row else []
+    if not row:
+        return {}
+    try:
+        data = json.loads(row[0])
+        return data if isinstance(data, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def model_catalog(db, mode):
+    record = model_catalog_record(db, mode)
+    models = record.get("models")
+    return models if isinstance(models, list) else []
+
+
+def save_model_catalog(db, mode, result, *, updated_at=None, app_version=None):
+    prev_models = model_catalog(db, mode)
+    previous_efforts = {m["label"]: m.get("efforts", []) for m in prev_models if isinstance(m, dict) and "label" in m}
+    prev_sig = [(m.get("label"), bool(m.get("available"))) for m in prev_models if isinstance(m, dict)]
+    models = result.get("models") or []
+    for model in models:
+        if not model.get("selected") and model.get("label") in previous_efforts:
+            model["efforts"] = previous_efforts[model["label"]]
+    new_sig = [(m.get("label"), bool(m.get("available"))) for m in models if isinstance(m, dict)]
+    payload = dict(result)
+    payload["updated_at"] = float(time.time() if updated_at is None else updated_at)
+    if app_version:
+        payload["app_version"] = str(app_version)
+    db.execute(
+        "INSERT INTO model_catalog VALUES (?, ?) ON CONFLICT(mode) DO UPDATE SET item=excluded.item",
+        (mode, json.dumps(payload, ensure_ascii=False)),
+    )
+    return prev_sig != new_sig
 
 
 def model_selector_label(db, mode, requested):
@@ -135,11 +167,17 @@ def model_selector_label(db, mode, requested):
     return short if short and sum(short_label(label) == short for label in labels) == 1 else None
 
 
-def read_model_catalog(support_dir: Path, mode):
+def read_model_catalog_record(support_dir: Path, mode):
     with read_journal(support_dir) as db:
         if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_catalog'").fetchone():
-            return []
-        return model_catalog(db, mode)
+            return {}
+        return model_catalog_record(db, mode)
+
+
+def read_model_catalog(support_dir: Path, mode):
+    record = read_model_catalog_record(support_dir, mode)
+    models = record.get("models")
+    return models if isinstance(models, list) else []
 
 
 def read_shared_folders(support_dir: Path):

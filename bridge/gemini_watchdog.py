@@ -71,6 +71,7 @@ DEFAULT_POLICY = {
     "history_prune_interval_days": 1.0,
     "cache_cleanup_max_age_days": 7.0,
     "cache_cleanup_keep_perf_logs": 5,
+    "model_catalog_refresh_interval_hours": 6.0,
 }
 
 
@@ -136,6 +137,7 @@ def load_policy():
         "GEMINI_WATCHDOG_HISTORY_PRUNE_INTERVAL_DAYS": ("history_prune_interval_days", float),
         "GEMINI_WATCHDOG_CACHE_CLEANUP_MAX_AGE_DAYS": ("cache_cleanup_max_age_days", float),
         "GEMINI_WATCHDOG_CACHE_CLEANUP_KEEP_PERF_LOGS": ("cache_cleanup_keep_perf_logs", int),
+        "GEMINI_WATCHDOG_MODEL_REFRESH_HOURS": ("model_catalog_refresh_interval_hours", float),
     }
     for env_key, (policy_key, cast) in env_map.items():
         raw = os.environ.get(env_key)
@@ -1332,6 +1334,48 @@ def restart_bridge_daemon(daemon_pid=None):
     return False
 
 
+def maybe_refresh_model_catalog(*, policy=None, now=None):
+    """Refresh task model_catalog during idle ticks when missing, stale, or after Gemini.app version change."""
+    cfg = policy or load_policy()
+    now_ts = time.time() if now is None else float(now)
+    interval_s = max(300.0, float(cfg.get("model_catalog_refresh_interval_hours", 6.0)) * 3600.0)
+    record = server.read_model_catalog_record("task")
+    models = record.get("models") if isinstance(record, dict) else None
+    updated_at = float(record.get("updated_at") or 0.0) if isinstance(record, dict) else 0.0
+    recorded_ver = str(record.get("app_version") or "").strip() if isinstance(record, dict) else ""
+    current_ver = server._gemini_app_version() or ""
+
+    reason = None
+    if not models:
+        reason = "empty"
+    elif updated_at <= 0.0 or (now_ts - updated_at) >= interval_s:
+        reason = "stale"
+    elif current_ver and recorded_ver != current_ver:
+        reason = f"app_version_changed:{recorded_ver or 'none'}->{current_ver}"
+    if not reason:
+        return {"status": "fresh"}
+
+    stamps = _load_vacuum_stamps()
+    last_attempt = float(stamps.get("model_catalog_attempt") or 0.0)
+    if (now_ts - last_attempt) < 1800.0:
+        return {"status": "cooldown", "reason": reason}
+    stamps["model_catalog_attempt"] = now_ts
+    _save_vacuum_stamps(stamps)
+
+    prev_labels = [m.get("label") for m in (models or []) if isinstance(m, dict)]
+    res = server.refresh_model_catalog("task", timeout_seconds=35)
+    if res.get("status") == "ready":
+        new_labels = [m.get("label") for m in (res.get("models") or []) if isinstance(m, dict)]
+        changed = prev_labels != new_labels
+        log_line(
+            f"MODEL_CATALOG_REFRESHED reason={reason} changed={str(changed).lower()} "
+            f"count={len(new_labels)} labels={json.dumps(new_labels, ensure_ascii=False)}"
+        )
+    else:
+        log_line(f"MODEL_CATALOG_REFRESH_DEFERRED reason={reason} status={res.get('status')}")
+    return res
+
+
 def run_once(*, dry_run=False, verbose=False):
     if STOP_FILE.exists():
         return {"action": "noop", "reason": "paused_by_stop_file"}
@@ -1416,6 +1460,17 @@ def _run_once_impl(*, dry_run=False, verbose=False):
             pass
         if not proc.get("running"):
             maintain_offline_chat_store()
+        if (
+            proc.get("running")
+            and decision["action"] == "noop"
+            and not send_lock
+            and not daemon_ping.get("ui_busy")
+            and (not frontmost or (idle_s is not None and idle_s >= 60.0))
+        ):
+            try:
+                maybe_refresh_model_catalog(policy=policy, now=now)
+            except Exception as err:
+                log_line(f"MODEL_CATALOG_REFRESH_ERROR err={err}")
         if proc.get("running") and peer_lease is not None:
             try:
                 takeover = peer_lease.reconcile_peer_takeovers(

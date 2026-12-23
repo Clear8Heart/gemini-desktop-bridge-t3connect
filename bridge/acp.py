@@ -39,6 +39,7 @@ import acp_skills
 import acp_sync
 import acp_watch
 import bridge_gate
+import model_identity
 import server
 import t3_adapter
 
@@ -159,10 +160,7 @@ def remote_mode():
 
 
 def task_models():
-    return {
-        "gemini-" + hashlib.sha256(model["label"].encode()).hexdigest()[:16]: model
-        for model in server.read_model_catalog("task") if model["available"]
-    }
+    return model_identity.index_task_models(server.read_model_catalog("task"))
 
 
 def task_folders():
@@ -282,8 +280,11 @@ def session_binding(session):
 
 def updated_selection(selection, option, value, models):
     model, effort = selection
-    if option == "model" and (value == MODEL or value in models):
-        return (value, "default") if value != model else (model, effort)
+    model = model_identity.resolve_slug(model, models)
+    if option == "model":
+        value = model_identity.resolve_slug(value, models)
+        if value == MODEL or value in models:
+            return (value, "default") if value != model else (model, effort)
     if option == "effort" and value in {
         level["value"] for level in models.get(model, {}).get("efforts", [])
     } | {"default"}:
@@ -1837,6 +1838,9 @@ class Agent(acp_sync.SyncMixin):
     def configuration(self, session, models):
         binding = session_binding(session)
         model_id, effort = self.selection(binding or pending_session(session) or session)
+        model_id = model_identity.resolve_slug(model_id, models)
+        if model_id not in models:
+            model_id = MODEL
         options = [DEFAULT] + [{"value": key, "name": model["label"]} for key, model in models.items()]
         config = [{"id": "model", "category": "model", "name": "Gemini model", "type": "select",
                    "currentValue": model_id, "options": options}]
@@ -2509,6 +2513,7 @@ class Agent(acp_sync.SyncMixin):
                 message,
                 discover_fn=discover_skill_commands,
                 caller_thread_id=thread or "",
+                cwd=self.working_directories.get(session) or "",
             )
             sync_parsed = _parse_sync_command(message) if all_text else None
             goal_parsed = _parse_goal_command(message) if not sync_parsed else None
@@ -2771,6 +2776,8 @@ class Agent(acp_sync.SyncMixin):
             loop_turn_index = 0
             turn_error_retries = 0
             tool_disconnect_retries = 0
+            last_verify_fail_sig: tuple[int, str] | None = None
+            verify_fail_streak = 0
             while True:
                 cur_goal_snapshot = self.goal_store.get(goal_scopes) if (goal_drive or active_goal) else None
                 next_turn_num = (int(cur_goal_snapshot["iterations"]) + 1) if cur_goal_snapshot else (loop_turn_index + 1)
@@ -2941,13 +2948,46 @@ class Agent(acp_sync.SyncMixin):
                             self.result(request_id, {"stopReason": "cancelled"})
                             return
                         if not v_passed:
+                            is_host_cfg_err = acp_goal.is_host_verify_config_error(v_rc, v_out, verify_cwd)
+                            fail_sig = (int(v_rc), (v_out or "").strip()[:300])
+                            if fail_sig == last_verify_fail_sig:
+                                verify_fail_streak += 1
+                            else:
+                                last_verify_fail_sig = fail_sig
+                                verify_fail_streak = 1
+                            fail_reason = (
+                                f"宿主硬验收配置/目录不匹配 (exit={v_rc})"
+                                if is_host_cfg_err
+                                else f"硬验收失败 (exit={v_rc})"
+                            )
                             updated_vfail = self.goal_store.record_turn(
                                 goal_scopes,
                                 elapsed_delta=turn_elapsed,
                                 reply_text=raw_reply or "",
-                                reason=f"硬验收失败 (exit={v_rc})",
-                                skip_stagnation=True,
+                                reason=fail_reason,
+                                skip_stagnation=not is_host_cfg_err,
                             )
+                            if is_host_cfg_err or verify_fail_streak >= 2:
+                                pause_reason = (
+                                    f"宿主硬验收配置/目录不匹配 (exit={v_rc})，已熔断暂停"
+                                    if is_host_cfg_err
+                                    else f"硬验收连续 {verify_fail_streak} 轮相同报错 (exit={v_rc})，已熔断暂停"
+                                )
+                                paused_v = self.goal_store.update_status(goal_scopes, "paused", reason=pause_reason)
+                                snippet = (v_out or "").strip()[:400]
+                                self.text(
+                                    session,
+                                    "assistant",
+                                    f"\n\n🛑 **{pause_reason}**\n"
+                                    f"- 命令：`{verify_cmd}`\n"
+                                    f"- 宿主目录：`{verify_cwd or '(未设置)'}`\n"
+                                    + (f"- 输出摘要：`{snippet}`\n" if snippet else "")
+                                    + "- 解除方式：发送 `/goal verify off` 或 `/goal verify \"<匹配当前仓库的命令>\"` 后 `/goal resume`，或发送 `/goal clear` 结束当前 Goal Mode。",
+                                )
+                                if paused_v:
+                                    self._emit_goal_plan(session, paused_v, status_override="paused")
+                                self.result(request_id, {"stopReason": "end_turn"})
+                                return
                             self.text(
                                 session,
                                 "assistant",
@@ -2969,6 +3009,8 @@ class Agent(acp_sync.SyncMixin):
                                 self._emit_goal_plan(session, paused_v, status_override="paused")
                             self.result(request_id, {"stopReason": "end_turn"})
                             return
+                        last_verify_fail_sig = None
+                        verify_fail_streak = 0
                         self.text(session, "assistant", f"\n\n✅ **硬验收通过**（`{verify_cmd}` exit=0）。")
                     done = self.goal_store.record_turn(
                         goal_scopes,
@@ -3395,7 +3437,8 @@ class Agent(acp_sync.SyncMixin):
             if binding:
                 args["binding_id"] = binding
             if model != MODEL:
-                selected = task_models().get(model)
+                models = task_models()
+                selected = models.get(model_identity.resolve_slug(model, models))
                 if selected is None:
                     effort = "default"
                     self.update(session, {"sessionUpdate": "agent_thought_chunk", "content": {

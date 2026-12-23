@@ -586,8 +586,55 @@ def read_journal():
     return journal_store.read_journal(SUPPORT)
 
 
+_LAST_SELF_HEAL_CATALOG_AT = 0.0
+
+
+def _gemini_app_version():
+    plist_path = Path("/Applications/Gemini.app/Contents/Info.plist")
+    if not plist_path.is_file():
+        return None
+    try:
+        import plistlib
+        with plist_path.open("rb") as fh:
+            data = plistlib.load(fh)
+        return str(data.get("CFBundleVersion") or data.get("CFBundleShortVersionString") or "").strip() or None
+    except Exception:
+        return None
+
+
+def _invalidate_t3_model_caches():
+    # The hashed acp-model-options files belong to multiple providers. The
+    # Bridge owns only its own picker snapshot, and its option IDs stay valid.
+    path = Path.home() / ".t3" / "caches" / "gemini-desktop-bridge.json"
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
 def read_model_catalog(mode):
     return journal_store.read_model_catalog(SUPPORT, mode)
+
+
+def read_model_catalog_record(mode):
+    return journal_store.read_model_catalog_record(SUPPORT, mode)
+
+
+def refresh_model_catalog(mode="task", *, allow_busy=False, timeout_seconds=44):
+    if not allow_busy:
+        with journal(wait_seconds=4) as db:
+            active = db.execute(
+                "SELECT id FROM task WHERE active=1 AND json_extract(item, '$.status') != 'timed_out'",
+            ).fetchone()
+        if active:
+            return {"status": "busy", "active_task_id": active[0], "detail": "Query the active task first."}
+    result = invoke_with_foreground_recovery("models", timeout_seconds, mode=mode)
+    result.pop("may_have_submitted", None)
+    if result.get("status") == "ready":
+        app_ver = _gemini_app_version()
+        with journal(wait_seconds=4) as db, db:
+            changed = journal_store.save_model_catalog(db, mode, result, app_version=app_ver)
+        if changed:
+            _invalidate_t3_model_caches()
+    return result
 
 
 def read_shared_folders():
@@ -1290,6 +1337,17 @@ def submit_to_window(mode, args, handoff_items, cancelled, acp_session=None):
         if submitted is not None:
             result["code"] = result["status"]
             result["status"] = "submission_unknown" if submitted else "not_submitted"
+            if (not submitted and result["code"] in {"model_unavailable", "model_not_selected"}):
+                global _LAST_SELF_HEAL_CATALOG_AT
+                now_mono = time.monotonic()
+                if now_mono - _LAST_SELF_HEAL_CATALOG_AT >= 30.0:
+                    _LAST_SELF_HEAL_CATALOG_AT = now_mono
+                    try:
+                        refreshed = refresh_model_catalog(mode, allow_busy=True, timeout_seconds=25)
+                        if refreshed.get("status") == "ready":
+                            result["catalog_refreshed"] = True
+                    except Exception:
+                        pass
         if (request.get("conversationID") and not result.get("turn_observed")
                 and (result["status"] == "submission_unknown" or
                      (result["status"] == "running" and "press" in (result.get("submission_timings_ms") or {})))):
@@ -2035,25 +2093,15 @@ def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long
                 for task in tasks if "binding_id" in task
             ]}
         return result
-    if name in {"gemini_list_models", "gemini_get_weekly_quota"}:
-        action = "models" if name == "gemini_list_models" else "quota"
+    if name == "gemini_list_models":
+        return refresh_model_catalog(args["mode"])
+    if name == "gemini_get_weekly_quota":
         with journal(wait_seconds=4) as db:
-            active = db.execute(
-                "SELECT id FROM task WHERE active=1 AND (? != 'models' OR json_extract(item, '$.status') != 'timed_out')",
-                (action,),
-            ).fetchone()
+            active = db.execute("SELECT id FROM task WHERE active=1").fetchone()
         if active:
             return {"status": "busy", "active_task_id": active[0], "detail": "Query the active task first."}
-        result = invoke_with_foreground_recovery(action, 44 if action == "models" else 28, mode=args.get("mode"))
+        result = invoke_with_foreground_recovery("quota", 28, mode=args.get("mode"))
         result.pop("may_have_submitted", None)
-        if action == "models" and result["status"] == "ready":
-            with journal(wait_seconds=4) as db, db:
-                previous = {model["label"]: model.get("efforts", []) for model in model_catalog(db, args["mode"])}
-                for model in result["models"]:
-                    if not model["selected"] and model["label"] in previous:
-                        model["efforts"] = previous[model["label"]]
-                db.execute("INSERT INTO model_catalog VALUES (?, ?) ON CONFLICT(mode) DO UPDATE SET item=excluded.item",
-                           (args["mode"], json.dumps(result, ensure_ascii=False)))
         return result
     with journal(wait_seconds=4) as db:
         task_id = args["task_id"]

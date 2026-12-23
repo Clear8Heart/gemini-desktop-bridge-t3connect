@@ -317,6 +317,21 @@ class PoolSpilloverTests(unittest.TestCase):
         model_opt = next(o for o in resp["result"]["configOptions"] if o["id"] == "model")
         self.assertEqual(model_opt["currentValue"], NEON_MODEL)
 
+    def test_default_alias_uses_advertised_id_only_after_worker_accepts_it(self) -> None:
+        router = acp_pool.ACPPoolRouter(self.cfg, state_store=self.store)
+        worker = FakeWorker("deemac")
+        node = self.cfg.node_by_id("deemac")
+        node.default_model = "gemini-176fec66c83cabd3"
+        result = worker.call_sync("session/new", {})["result"]
+        with mock.patch.object(worker, "call_sync", return_value={"error": {"code": -32000}}):
+            router._apply_node_default_model(node, worker, "new", result)
+        self.assertEqual(result["configOptions"][0]["currentValue"], HYDROGEN_MODEL)
+        self.assertNotIn("new", router.session_non_env_configs)
+        router._apply_node_default_model(node, worker, "new", result)
+        self.assertEqual(worker.calls[-1][1]["modelId"], NEON_MODEL)
+        self.assertEqual(result["configOptions"][0]["currentValue"], NEON_MODEL)
+        self.assertEqual(router.session_non_env_configs["new"]["model"], NEON_MODEL)
+
     def test_ephemeral_deemac_thread_reuse_resets_after_24h_on_session_new(self) -> None:
         old_ts = time.time() - (25 * 3600)
         self.store.record_sticky(

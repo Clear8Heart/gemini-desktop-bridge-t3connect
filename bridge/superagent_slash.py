@@ -34,7 +34,7 @@ import sqlite3
 from typing import Any, Callable, Mapping
 
 import acp_goal
-from superagent_contract import DEEMAC_WORKER_MODEL, is_deemac_node
+from superagent_contract import DEEMAC_WORKER_MODEL, is_deemac_node, resolve_gemini_tier_model
 from superagent_gc import (
     DEFAULT_SUPPORT_DIR,
     export_gemini_session_trace,
@@ -54,9 +54,8 @@ from superagent_worktree import PathClaimStore
 
 
 DEFAULT_WORKER_PROVIDER = "gemini-desktop-bridge"
-DEFAULT_WORKER_MODEL = "gemini-8b0ee5cabd04d5ba"  # Gemini 4 Hydrogen
-DEFAULT_WORKER_LABEL = "Gemini 4 Hydrogen"
-DEEMAC_WORKER_LABEL = "Gemini 4 Neon"
+DEFAULT_WORKER_MODEL, DEFAULT_WORKER_LABEL = resolve_gemini_tier_model("fast")
+_, DEEMAC_WORKER_LABEL = resolve_gemini_tier_model("deep")
 
 DEFAULT_CHECKER_PROVIDER = "magpie-codex"
 DEFAULT_CHECKER_MODEL = "vps/codex/gpt-6.3-astra"  # GPT-6.3 Astra
@@ -66,13 +65,19 @@ DEFAULT_CHECKER_LABEL = "GPT-6.3 Astra (high)"
 
 def _default_worker_target(*, node: str = "") -> tuple[str, str, str]:
     provider = os.environ.get("SUPERAGENT_DEFAULT_PROVIDER", "").strip() or DEFAULT_WORKER_PROVIDER
+    fast_slug, fast_label = resolve_gemini_tier_model("fast")
+    deep_slug, deep_label = resolve_gemini_tier_model("deep")
     env_model = os.environ.get("SUPERAGENT_DEFAULT_MODEL", "").strip()
     if env_model:
-        label = DEEMAC_WORKER_LABEL if env_model == DEEMAC_WORKER_MODEL else DEFAULT_WORKER_LABEL
+        label = (
+            deep_label
+            if env_model == deep_slug
+            else (fast_label if env_model == fast_slug else env_model)
+        )
         return provider, env_model, label
     if is_deemac_node(node):
-        return provider, DEEMAC_WORKER_MODEL, DEEMAC_WORKER_LABEL
-    return provider, DEFAULT_WORKER_MODEL, DEFAULT_WORKER_LABEL
+        return provider, deep_slug, deep_label
+    return provider, fast_slug, fast_label
 
 
 def _default_checker_target() -> tuple[str, str, str]:
@@ -87,9 +92,9 @@ def _default_checker_target() -> tuple[str, str, str]:
 
 SUPERAGENT_COMMAND = {
     "name": "superagent",
-    "description": "多 Agent 并发编排（默认 Hydrogen，deemac 默认 Neon，可选 --checker 启用 Astra High；内置 uiloop / bugloop / e2eloop 闭环子命令，默认并发上限 3）",
+    "description": "多 Agent 并发编排（默认动态匹配最新日常模型，deemac 默认 Neon，可选 --checker 启用 Astra High；内置 uiloop / bugloop / e2eloop 闭环子命令，默认并发上限 3）",
     "input": {
-        "hint": "uiloop <目标> | bugloop <目标> | e2eloop [smoke|full] [备注] | [+goal --verify \"...\"] [+skill] [--concurrency 3] [--checker] <目标> | gc | trace | status | list | claims"
+        "hint": "uiloop <目标> | bugloop <目标> | e2eloop [smart|smoke|full] [备注] | [+goal --verify \"...\"] [+skill] [--concurrency 3] [--checker] <目标> | gc | trace | status | list | claims"
     },
 }
 
@@ -109,70 +114,89 @@ DEFAULT_LOOP_CONCURRENCY = 3
 
 _LOOP_PRESETS: dict[str, dict[str, Any]] = {
     "uiloop": {
-        "label": "UI Loop · 全页面与最小组件打磨 + 视觉验收闭环",
+        "label": "UI Loop v1.2 · 全页面与最小组件打磨 + 反偷懒硬门禁视觉验收闭环",
         "mode": "write_isolated",
         "concurrency": DEFAULT_LOOP_CONCURRENCY,
         "require_checker": True,
-        "verify_cmd": "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills",
+        "verify_cmd": "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills && node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-gate.mjs .",
         "checklist_path": "/ws/shared/qilaoshi-agent-loops/loops/ui-polish-shared/uiloop-checklist.md",
         "preflight_cmd": "node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills",
         "default_skills": ("impeccable", "baseline-ui", "emil-design-eng", "break-ui"),
         "max_iterations": 10,
         "max_stagnant": 2,
-        "default_objective": "按 uiloop-checklist.md 盘点范围内全部页面与最小组件，逐项完成四层反 AI 味与工程微细节打磨、极端数据压测及多视口真图视觉验收。",
+        "default_objective": "按 uiloop-checklist.md 先生成 .uiloop/inventory.json 盘点范围内全部页面与弹窗，逐项完成四层反 AI 味与工程微细节打磨、运行时 DOM 探针落盘（.uiloop/dom-probe.json）、Before/After 与 2× 局部特写单文件报告，以及独立对抗式 Checker 签章回执（.uiloop/checker-verdict.json），通过 uiloop-gate.mjs 硬门禁。",
         "done_criteria": (
             "【唯一总验收标准】范围内每一个页面和每一个最小组件均已盘点建档并全部满足："
-            "(1) 通过 `uiloop-checklist.md` 四层规则（L1 静态+DOM 探针含 L3-G01~G05 几何反作弊 / L2 反 AI 味 / L3 微细节与 `break-ui` 压测 / L4 健康分 >=16）与三证放行门；"
-            "(2) `uiloop-preflight.mjs` 与项目自带校验 0 个 P0/P1；"
-            "(3) Round 0 先拍 Before 基线真图，按 4–6 张/批 + 2× 局部特写裁剪（弹窗底栏/表单行/复选框/按钮组/收起侧栏）送交独立对抗式 Checker（按对齐/控件比例/裁切/对比度/密度/退化 6 栏写实证，严禁空口或自审 PASS）裁决 `PASS`，输出含顶部局部特写 Contact Sheet 与 Before/After 并排对比的单文件 HTML 验收报告。"
+            "(1) `uiloop-preflight.mjs` 与项目自带校验 0 个 P0/P1；"
+            "(2) `uiloop-gate.mjs` 4 重硬凭证全绿：`.uiloop/inventory.json` 全量盘点、`.uiloop/dom-probe.json`（含 L1-D01~D08 + L3-G01~G05，0 P0/P1 且绑定当前 `codeTreeHash`）、单文件 `uiloop-acceptance-report.html`（晚于最新源码修改、内嵌真图 >= 2×清单数、含 Before/After 与 2× 局部特写 Contact Sheet）、以及独立对抗式 Checker 签章回执 `.uiloop/checker-verdict.json`（`independent: true`、6 栏像素观察零占位、绑定当前 `codeTreeHash`）。"
         ),
-        "stop_criteria": "单轮最多修 Top 3-5 项；任一页面或最小组件未达标或未通过真图视觉验收前严禁完成；连续 2 轮无收敛或超 10 轮写 `RALPH-BLOCKED.md` 输出 `ESCALATE`。",
+        "stop_criteria": "单轮最多修 Top 3-5 项；任一页面或最小组件未达标或 `uiloop-gate.mjs` 未绿前严禁完成；连续 2 轮无收敛或超 10 轮写 `RALPH-BLOCKED.md` 输出 `ESCALATE`。",
     },
     "bugloop": {
         "label": "Bug Loop · 定向根因排查 + 同类扫雷 + 回归单测闭环",
         "mode": "write_isolated",
         "concurrency": DEFAULT_LOOP_CONCURRENCY,
         "require_checker": True,
-        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...)",
+        "verify_cmd": "",
+        "auto_detect_verify": True,
         "default_skills": ("find-bugs", "matt-diagnosing-bugs", "matt-tdd", "differential-review", "verification-before-completion"),
         "max_iterations": 6,
         "max_stagnant": 2,
         "default_objective": "复现目标问题并定位第一性原理根因，先补失败回归测试再最小根治，完成全仓同类问题扫雷并由独立 Checker 复核。",
         "done_criteria": (
-            "复现用例先红后绿（附新增防回归单测/断言）；完成全仓同类扫雷；`--verify` 全套测试与类型检查退出码为 0；"
+            "复现用例先红后绿（附新增防回归单测/断言）；完成全仓同类扫雷；"
+            "若已绑定 `--verify` 硬验收命令则退出码必须为 0，否则需在目标仓库跑通对应技术栈的单元测试与类型检查；"
             "独立 Checker（`find-bugs` + `differential-review`）审定 0 个 P0/P1 且未弱化既有测试。"
         ),
         "stop_criteria": "连续 2 轮同错无收敛、超过 6 轮、缺少复现样本或试图修改/删减既有断言时立即停止并写 `RALPH-BLOCKED.md`。",
     },
-    "e2eloop:smoke": {
-        "label": "E2E Loop · 学生全链路冒烟自测与自修闭环（scope: smoke · 15 条 ★ + 16 条 Blurt）",
+    "e2eloop:smart": {
+        "label": "E2E Loop v2 · Diff 感知精准路由快检闭环（scope: smart · 按 git diff 自动收窄模块/画像/探针）",
         "mode": "write_isolated",
         "concurrency": DEFAULT_LOOP_CONCURRENCY,
         "require_checker": True,
-        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && python3 scripts/loop-e2e-gate.py",
+        "verify_cmd": "npm run test && npm run typecheck && QI_LOOP_STRICT_EVIDENCE=1 QI_E2E_V2_STRICT=1 python3 scripts/loop-e2e-gate.py",
+        "default_skills": ("ego-browser", "dogfood", "matt-diagnosing-bugs", "differential-review", "verification-before-completion"),
+        "max_iterations": 6,
+        "max_stagnant": 2,
+        "default_objective": "scope: smart | 先运行 `node /ws/shared/qilaoshi-agent-loops/scripts/diff-smart-scope.mjs --markdown`（或仓库 `scripts/e2e/diff-smart-scope.mjs`）根据当前 git diff 精准路由受影响模块、路由、破坏者画像与 Blurt 探针（仅改样式则聚焦 uiloop 局部裁剪与遮挡/tooltip，改后端/语音则定向跑 5 轮课堂与混沌点击，命中核心设施自动升 full），写入 `state/feedback.md`（`scope: smart`）并完成 Phase A 只读探索 + Phase B 根治与独立 Checker 验收。",
+        "done_criteria": (
+            "`diff-smart-scope.mjs` 路由命中的模块、路由、画像与 Blurt 探针全部完成真机实测并落盘 `adversarial-findings.md`（P0/P1=0）；"
+            "若改动涉及 Go 源码则追加跑通对应 `go test`；`QI_LOOP_STRICT_EVIDENCE=1 QI_E2E_V2_STRICT=1 python3 scripts/loop-e2e-gate.py` 全绿且绑定本轮 `code_tree_hash`。"
+        ),
+        "stop_criteria": "外部服务/测试账号/PDF 样本缺失时如实写 `RALPH-BLOCKED.md`；连续 2 轮无进展或超过 6 轮自动熔断。",
+    },
+    "e2eloop:smoke": {
+        "label": "E2E Loop v2 · 对抗式探索 + Blurt 探针 + 冒烟自修闭环（scope: smoke · 2+ 画像 + 15 ★ + 16 Blurt）",
+        "mode": "write_isolated",
+        "concurrency": DEFAULT_LOOP_CONCURRENCY,
+        "require_checker": True,
+        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && QI_LOOP_STRICT_EVIDENCE=1 QI_E2E_V2_STRICT=1 python3 scripts/loop-e2e-gate.py",
         "default_skills": ("ego-browser", "dogfood", "matt-diagnosing-bugs", "differential-review", "verification-before-completion"),
         "max_iterations": 10,
         "max_stagnant": 3,
-        "default_objective": "scope: smoke | 按 .codex/loops/e2e-student/objective.md 分片并行执行核心 15 条 ★ 用例、按钮调用链审计（button-flow-ledger.md）与 16 条 Blurt 历史回归，按目录锁并行根治全部 P0/P1 并更新 4 本台账。",
+        "default_objective": "scope: smoke | 先跑 scripts/loop-receipt.py start e2e-student；Phase A 由只读破坏者扮演 >=2 类真实学生画像（急性子乱点党/完整5轮上课党）并执行 scripts/e2e/stage1-blurt-probes.mjs（文案污染/语音复读与教学原地打转/异步混沌竞态/遮挡与盲点图标）落盘 adversarial-findings.md；Phase B 并行根治全部 P0/P1、重跑 15 条 ★ 用例与 16 条 Blurt 回归（严禁复用历史 commit/旧日报充数）并由独立 Checker 复审。",
         "done_criteria": (
-            "`loop-e2e-gate.py` 全绿（4 本台账无占位符、证据文件真实非空、零明文密钥）；`e2e-report.md` 覆盖 `>= 15` 且 `FAIL=0`；"
-            "`bug-ledger.md` 范围内 `P0/P1=0`（每条 `FIXED` 含同类扫雷与回归测试路径）；`button-flow-ledger.md` 无 `DEAD_CLICK_FAIL`；`blurt-regression-ledger.md` 16/16 全绿。"
+            "`QI_LOOP_STRICT_EVIDENCE=1 QI_E2E_V2_STRICT=1 python3 scripts/loop-e2e-gate.py` 全绿（5 本台账无占位符、本轮新鲜证据绑定 code_tree_hash、严禁旧日报充数、零明文密钥）；"
+            "`adversarial-findings.md` 覆盖 >=2 类真实画像 + 4 类 Blurt 探针且 P0/P1=0；`e2e-report.md` 覆盖 `>= 15` 且 `FAIL=0`；"
+            "`bug-ledger.md` 范围内 `P0/P1=0`；`button-flow-ledger.md` 无 `DEAD_CLICK_FAIL`；`blurt-regression-ledger.md` 16/16 均附本轮真实文件证据。"
         ),
         "stop_criteria": "外部服务/测试账号/PDF 样本缺失时如实写 `RALPH-BLOCKED.md`（严禁伪造通过）；连续 3 轮无进展或超过 10 轮自动熔断。",
     },
     "e2eloop:full": {
-        "label": "E2E Loop · 发版前全量学生端 E2E 自测与自修闭环（scope: full · 36 条 M1–M8 + 16 条 Blurt）",
+        "label": "E2E Loop v2 · 发版前全量对抗探索 + Blurt 探针 + 三端闭环（scope: full · 3 画像 + 36 M1–M8 + 16 Blurt）",
         "mode": "write_isolated",
         "concurrency": DEFAULT_LOOP_CONCURRENCY,
         "require_checker": True,
-        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && python3 scripts/loop-e2e-gate.py",
+        "verify_cmd": "npm run test && npm run typecheck && (cd server && go test ./internal/app/...) && QI_LOOP_STRICT_EVIDENCE=1 QI_E2E_V2_STRICT=1 python3 scripts/loop-e2e-gate.py",
         "default_skills": ("ego-browser", "dogfood", "break-ui", "matt-diagnosing-bugs", "differential-review", "find-bugs", "verification-before-completion"),
         "max_iterations": 10,
         "max_stagnant": 3,
-        "default_objective": "scope: full | 按 .codex/loops/e2e-student/objective.md 分片并行执行 M1–M8 全量 36 条用例、按钮调用链审计与 16 条 Blurt 回归，彻底清零 P0/P1 并完成 1440/820/390 三端回查。",
+        "default_objective": "scope: full | 先跑 scripts/loop-receipt.py start e2e-student；Phase A 由只读破坏者扮演全部 3 类真实学生画像（急性子乱点党/完整5轮上课党/移动端弱网用户）并执行 scripts/e2e/stage1-blurt-probes.mjs（4 类 Blurt 探针）落盘 adversarial-findings.md；Phase B 并行根治全部 P0/P1、重跑 M1–M8 全量 36 条用例与 16 条 Blurt 回归（严禁旧日报充数）并完成 1440/820/390 三端回查与独立 Checker 复审。",
         "done_criteria": (
-            "`loop-e2e-gate.py` 全绿（4 本台账无占位符、证据文件真实非空、零明文密钥）；`e2e-report.md` 覆盖 `>= 36` 且 `FAIL=0`；"
-            "`bug-ledger.md` 范围内 `P0/P1=0`；`button-flow-ledger.md` 无 `DEAD_CLICK_FAIL`；`blurt-regression-ledger.md` 16/16 全绿；1440/820/390 三端无连带退化。"
+            "`QI_LOOP_STRICT_EVIDENCE=1 QI_E2E_V2_STRICT=1 python3 scripts/loop-e2e-gate.py` 全绿（5 本台账无占位符、本轮新鲜证据绑定 code_tree_hash、严禁旧日报充数、零明文密钥）；"
+            "`adversarial-findings.md` 覆盖 3 类真实画像 + 4 类 Blurt 探针且 P0/P1=0；`e2e-report.md` 覆盖 `>= 36` 且 `FAIL=0`；"
+            "`bug-ledger.md` 范围内 `P0/P1=0`；`button-flow-ledger.md` 无 `DEAD_CLICK_FAIL`；`blurt-regression-ledger.md` 16/16 均附本轮真实文件证据；1440/820/390 三端无连带退化。"
         ),
         "stop_criteria": "外部服务/测试账号/PDF 样本缺失时如实写 `RALPH-BLOCKED.md`（严禁伪造通过）；连续 3 轮无进展或超过 10 轮自动熔断。",
     },
@@ -427,16 +451,138 @@ def _extract_loop_preset(body: str) -> tuple[str | None, str]:
     if head == "uiloop":
         return "uiloop", tail
     if head == "e2eloop":
-        m_scope = re.match(r"^(smoke|full)(?:\s+(.*))?$", tail, re.IGNORECASE | re.DOTALL)
+        m_scope = re.match(r"^(smart|diff|smoke|full)(?:\s+(.*))?$", tail, re.IGNORECASE | re.DOTALL)
         if m_scope:
-            return f"e2eloop:{m_scope.group(1).lower()}", (m_scope.group(2) or "").lstrip()
+            sc = m_scope.group(1).lower()
+            if sc == "diff":
+                sc = "smart"
+            return f"e2eloop:{sc}", (m_scope.group(2) or "").lstrip()
         return "e2eloop:smoke", tail
     return "bugloop", tail
+
+
+_VERIFY_DISABLE_TOKENS = frozenset({"off", "none", "false", "disable", "disabled"})
+_REMOTE_HOST_PATH_RE = re.compile(r"\b(win-mac|lamac|deemac):/", re.IGNORECASE)
+
+
+def _is_verify_disabled_value(val: str | None) -> bool:
+    return bool(val is not None and val.strip().lower() in _VERIFY_DISABLE_TOKENS)
+
+
+def _detect_remote_project_verify_cmd(host: str, remote_path: str, timeout: float = 6.0) -> str:
+    """Inspect a peer Mac repository over SSH to infer its verify command."""
+    probe_py = (
+        "import json, os, sys\n"
+        "root = sys.argv[1]\n"
+        "def scripts(p):\n"
+        "  if not os.path.isfile(p): return {}\n"
+        "  try: d = json.load(open(p, encoding='utf-8'))\n"
+        "  except Exception: return {}\n"
+        "  s = d.get('scripts')\n"
+        "  return s if isinstance(s, dict) else {}\n"
+        "parts = []\n"
+        "rs = scripts(os.path.join(root, 'package.json'))\n"
+        "if rs:\n"
+        "  if 'test' in rs: parts.append('npm run test')\n"
+        "  if 'typecheck' in rs: parts.append('npm run typecheck')\n"
+        "else:\n"
+        "  fs = scripts(os.path.join(root, 'frontend', 'package.json'))\n"
+        "  if fs:\n"
+        "    if 'test' in fs: parts.append('(cd frontend && npm run test)')\n"
+        "    if 'typecheck' in fs: parts.append('(cd frontend && npm run typecheck)')\n"
+        "if os.path.isfile(os.path.join(root, 'server', 'go.mod')) and os.path.isdir(os.path.join(root, 'server', 'internal', 'app')):\n"
+        "  parts.append('(cd server && go test ./internal/app/...)')\n"
+        "elif os.path.isfile(os.path.join(root, 'go.mod')):\n"
+        "  parts.append('go test ./...')\n"
+        "print(' && '.join(parts))\n"
+    )
+    try:
+        import subprocess
+        res = subprocess.run(
+            [
+                "ssh",
+                "-o", "BatchMode=yes",
+                "-o", f"ConnectTimeout={max(2, int(timeout))}",
+                host,
+                f"python3 -c {shlex.quote(probe_py)} {shlex.quote(remote_path)}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=max(4.0, timeout + 2.0),
+        )
+        if res.returncode == 0:
+            return (res.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def detect_project_verify_cmd(cwd: str = "", objective: str = "") -> str:
+    """Detect a safe repository-specific verify command for ``cwd`` (local or peer Mac).
+
+    Returns ``""`` when ``cwd`` is missing across all nodes, is a non-repo home/Downloads/Desktop
+    directory, or when a local ``cwd`` conflicts with a different remote host path in ``objective``.
+    """
+    raw_cwd = (cwd or "").strip()
+    if not raw_cwd:
+        return ""
+    explicit_host, stripped_cwd = acp_goal.parse_remote_cwd(raw_cwd)
+    if explicit_host or not os.path.isdir(stripped_cwd):
+        remote_host, remote_path = acp_goal.resolve_verify_host_and_cwd(raw_cwd)
+        if remote_host and remote_path:
+            return _detect_remote_project_verify_cmd(remote_host, remote_path)
+        return ""
+    real_cwd = os.path.realpath(stripped_cwd)
+    home_dir = os.path.realpath(os.path.expanduser("~"))
+    if real_cwd == home_dir or (
+        real_cwd in {os.path.join(home_dir, "Downloads"), os.path.join(home_dir, "Desktop")}
+        and not os.path.isdir(os.path.join(real_cwd, ".git"))
+    ):
+        return ""
+    if objective and _REMOTE_HOST_PATH_RE.search(objective):
+        return ""
+
+    parts: list[str] = []
+
+    def _read_pkg_scripts(pkg_path: Path) -> dict[str, Any]:
+        if not pkg_path.is_file():
+            return {}
+        try:
+            import json
+            data = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        scripts = data.get("scripts")
+        return scripts if isinstance(scripts, dict) else {}
+
+    root = Path(real_cwd)
+    root_scripts = _read_pkg_scripts(root / "package.json")
+    if root_scripts:
+        if "test" in root_scripts:
+            parts.append("npm run test")
+        if "typecheck" in root_scripts:
+            parts.append("npm run typecheck")
+    else:
+        fe_scripts = _read_pkg_scripts(root / "frontend" / "package.json")
+        if fe_scripts:
+            if "test" in fe_scripts:
+                parts.append("(cd frontend && npm run test)")
+            if "typecheck" in fe_scripts:
+                parts.append("(cd frontend && npm run typecheck)")
+
+    if (root / "server" / "go.mod").is_file() and (root / "server" / "internal" / "app").is_dir():
+        parts.append("(cd server && go test ./internal/app/...)")
+    elif (root / "go.mod").is_file():
+        parts.append("go test ./...")
+
+    return " && ".join(parts)
 
 
 def _parse_superagent_directive(
     body: str,
     skill_map: Mapping[str, Path],
+    *,
+    cwd: str = "",
 ) -> dict[str, Any]:
     """Parse flags, loop presets, skills, +goal/+handoff modifiers, and `->` pipeline stages after `/superagent`."""
     preset_key, body_after_preset = _extract_loop_preset(body.strip())
@@ -448,7 +594,8 @@ def _parse_superagent_directive(
     require_checker = bool(preset["require_checker"]) if preset else False
     model = ""
     compose_goal = bool(preset)
-    verify_cmd: str | None = str(preset["verify_cmd"]) if preset else None
+    verify_cmd: str | None = (str(preset["verify_cmd"]).strip() or None) if preset else None
+    verify_disabled = False
     compose_handoff = False
     handoff_node = ""
     skills: list[tuple[str, Path]] = []
@@ -470,18 +617,31 @@ def _parse_superagent_directive(
 
     # First extract `--verify "..."` if present anywhere before objective so shlex preserves quotes
     vcmd, cleaned = _extract_verify_flag(body_after_preset.strip())
-    if vcmd:
-        verify_cmd = vcmd
-        compose_goal = True
+    if vcmd is not None:
+        if _is_verify_disabled_value(vcmd):
+            verify_cmd = None
+            verify_disabled = True
+        elif vcmd:
+            verify_cmd = vcmd
+            compose_goal = True
 
     # Parse leading modifiers/flags BEFORE checking for `->` pipeline stages
     rem = cleaned.lstrip()
     while rem:
+        if rem.startswith("--no-verify") and (len(rem) == 11 or rem[11].isspace()):
+            verify_cmd = None
+            verify_disabled = True
+            rem = rem[11:].lstrip()
+            continue
         if rem.startswith("--verify"):
             vc, next_rem = _extract_verify_flag(rem)
-            if vc:
-                verify_cmd = vc
-                compose_goal = True
+            if vc is not None:
+                if _is_verify_disabled_value(vc):
+                    verify_cmd = None
+                    verify_disabled = True
+                elif vc:
+                    verify_cmd = vc
+                    compose_goal = True
                 rem = next_rem.lstrip()
                 continue
         if rem.startswith("+goal") and (len(rem) == 5 or rem[5].isspace()):
@@ -578,6 +738,11 @@ def _parse_superagent_directive(
                         "checker": stage_checker,
                         "note": rest,
                     })
+            final_stage_obj = objective_tail or (str(preset["default_objective"]) if preset else "")
+            if not verify_disabled and not verify_cmd and preset and preset.get("auto_detect_verify"):
+                detected_vc = detect_project_verify_cmd(cwd, objective=final_stage_obj)
+                if detected_vc:
+                    verify_cmd = detected_vc
             return {
                 "mode": mode,
                 "concurrency": concurrency,
@@ -592,7 +757,7 @@ def _parse_superagent_directive(
                 "stages": stages,
                 "loop_preset_key": preset_key,
                 "loop_preset": preset,
-                "objective": objective_tail or (str(preset["default_objective"]) if preset else ""),
+                "objective": final_stage_obj,
             }
 
     # Standard leading skill consumption
@@ -610,6 +775,11 @@ def _parse_superagent_directive(
         elif preset_key and preset_key.startswith("e2eloop:") and not re.search(r"(?i)\bscope\s*:", final_objective):
             scope_name = preset_key.split(":", 1)[1]
             final_objective = f"scope: {scope_name} | {final_objective}"
+
+    if not verify_disabled and not verify_cmd and preset and preset.get("auto_detect_verify"):
+        detected_vc = detect_project_verify_cmd(cwd, objective=final_objective)
+        if detected_vc:
+            verify_cmd = detected_vc
 
     return {
         "mode": mode,
@@ -751,6 +921,7 @@ def compose_slash_message(
     discover_fn: Callable[[], tuple[list[dict[str, Any]], dict[str, Path]]],
     caller_thread_id: str = "",
     node: str = "",
+    cwd: str = "",
 ) -> str:
     """Compose `/superagent`, `/goal`, `/handoff`, and `/<skill>` / `+<skill>` into a unified ACP prompt.
 
@@ -773,7 +944,7 @@ def compose_slash_message(
     m_sa = re.match(r"^/superagent(?:\s+(.*))?$", stripped, re.IGNORECASE | re.DOTALL)
     if m_sa:
         body = (m_sa.group(1) or "").strip()
-        parsed = _parse_superagent_directive(body, skill_map)
+        parsed = _parse_superagent_directive(body, skill_map, cwd=cwd)
         rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id, node=node)
         if parsed["compose_handoff"]:
             prefix = f"/handoff {parsed['handoff_node']} " if parsed["handoff_node"] else "/handoff "
@@ -791,13 +962,17 @@ def compose_slash_message(
     if goal_parsed and goal_parsed[0] == "set":
         gpayload = goal_parsed[1]
         vcmd, obj = _extract_verify_flag(gpayload)
-        vflag = _format_verify_flag(vcmd)
+        vcmd_disabled = _is_verify_disabled_value(vcmd)
+        eff_outer_vcmd = None if vcmd_disabled else vcmd
+        vflag = _format_verify_flag(eff_outer_vcmd)
         if re.match(r"^/superagent(?:\s+|$)", obj, re.IGNORECASE):
             inner_body = re.sub(r"^/superagent\s*", "", obj, count=1, flags=re.IGNORECASE)
-            parsed = _parse_superagent_directive(inner_body, skill_map)
-            if vcmd and not parsed["verify_cmd"]:
-                parsed["verify_cmd"] = vcmd
-            eff_vflag = _format_verify_flag(vcmd or parsed["verify_cmd"])
+            parsed = _parse_superagent_directive(inner_body, skill_map, cwd="" if vcmd_disabled else cwd)
+            if vcmd_disabled:
+                parsed["verify_cmd"] = None
+            elif eff_outer_vcmd and not parsed["verify_cmd"]:
+                parsed["verify_cmd"] = eff_outer_vcmd
+            eff_vflag = _format_verify_flag(None if vcmd_disabled else (eff_outer_vcmd or parsed["verify_cmd"]))
             rendered = _render_superagent_envelope(parsed, caller_thread_id=caller_thread_id, node=node)
             if parsed["compose_handoff"]:
                 ho_prefix = f"/handoff {parsed['handoff_node']} " if parsed["handoff_node"] else "/handoff "
@@ -821,7 +996,8 @@ def compose_slash_message(
         prefix = f"/handoff {handoff_node} " if handoff_node else "/handoff "
         if re.match(r"^/superagent(?:\s+|$)", rest, re.IGNORECASE):
             inner_body = re.sub(r"^/superagent\s*", "", rest, count=1, flags=re.IGNORECASE)
-            parsed = _parse_superagent_directive(inner_body, skill_map)
+            effective_cwd = "" if (handoff_node and node and handoff_node != node.lower()) else cwd
+            parsed = _parse_superagent_directive(inner_body, skill_map, cwd=effective_cwd)
             rendered = _render_superagent_envelope(
                 parsed,
                 caller_thread_id=caller_thread_id,

@@ -108,6 +108,8 @@ T3 创建的会话重连时先加载已验证的绑定和历史。SSH 断线后�
 
 在 T3 Code 的 provider 设置中添加 **ACP Registry → Local command**，名称填 **Gemini Desktop Bridge**，可执行文件填上面 `acp.py` 的绝对路径。在项目的 ACP 会话列表导入绑定的任务。手机端连接这台 Mac 后，打开导入的线程即可继续发送文本。模型选择器使用最近一次 `gemini_list_models`（`mode: task`）的结果，思考强度只在所选模型支持时出现。「Use Gemini’s current model」沿用 App 当前选择。
 
+ACP 按模型名维持 ID。说明文字、菜单顺序、大小写和名称前的版本号变化时，收藏和历史会话继续使用原 ID。提交时 Bridge 读取最新的 Gemini 菜单文案。Hydrogen 到氦有单独的兼容映射，过渡版本按「氦 / Neon / Carbon」完整文案生成的 ID 也可选用。同名变体同时出现时按完整文案区分，防止误选。
+
 ## 通过 T3 Connect 让 lamac 使用 deemac 上的 Gemini Bridge
 
 T3 Connect 是跨设备使用 Gemini Bridge 的主链路。lamac 作为 T3 Code 客户端选择 deemac 环境，ACP 进程、Gemini 登录状态、辅助功能控制、任务队列、停止和回复读取都在 deemac 的 T3 Code 服务中运行。当前 Gemini Bridge 的 provider instance ID 保持为 `gemini-desktop-bridge`。

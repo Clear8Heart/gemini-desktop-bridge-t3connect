@@ -28,6 +28,7 @@ TRACKED_FILES = (
     "bridge_gate.py",
     "daemon_client.py",
     "journal_store.py",
+    "model_identity.py",
     "acp_goal.py",
     "acp_skills.py",
     "acp_errors.py",

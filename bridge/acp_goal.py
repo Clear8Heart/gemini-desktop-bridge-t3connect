@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -159,6 +160,127 @@ def _build_verify_env() -> dict[str, str]:
     return env
 
 
+_PEER_VERIFY_HOSTS = ("win-mac", "lamac", "deemac")
+_REMOTE_CWD_RE = re.compile(r"^(win-mac|lamac|deemac):(/.*)$", re.IGNORECASE)
+
+
+def parse_remote_cwd(raw_cwd: str | None) -> tuple[str | None, str]:
+    """Split an optional ``<node>:/path`` prefix into ``(node, path)``."""
+    text = (raw_cwd or "").strip()
+    m = _REMOTE_CWD_RE.match(text)
+    if m:
+        return (m.group(1).lower(), m.group(2))
+    return (None, text)
+
+
+def _local_verify_node_id() -> str:
+    env_node = (os.environ.get("GEMINI_BRIDGE_NODE") or "").strip().lower()
+    if env_node in _PEER_VERIFY_HOSTS:
+        return env_node
+    home = os.path.realpath(os.path.expanduser("~"))
+    if home == "/Users/dee" or home.startswith("/Users/dee/"):
+        return "deemac"
+    try:
+        import socket
+        hn = socket.gethostname().lower()
+        if "deemac" in hn:
+            return "deemac"
+        if "lamac" in hn or "macair1" in hn:
+            return "lamac"
+        if "win-mac" in hn or "winmac" in hn:
+            return "win-mac"
+    except OSError:
+        pass
+    return ""
+
+
+def _candidate_verify_peers(path: str) -> list[str]:
+    local_node = _local_verify_node_id()
+    if path.startswith("/Users/layuncheng/") or path == "/Users/layuncheng":
+        order = ["win-mac", "lamac"]
+    elif path.startswith("/Users/dee/") or path == "/Users/dee":
+        order = ["deemac"]
+    else:
+        order = ["win-mac", "lamac", "deemac"]
+    return [h for h in order if h != local_node]
+
+
+def _probe_remote_dir(host: str, path: str, timeout: float = 5.0) -> bool:
+    try:
+        res = subprocess.run(
+            [
+                "ssh",
+                "-o", "BatchMode=yes",
+                "-o", f"ConnectTimeout={max(2, int(timeout))}",
+                host,
+                f"test -d {shlex.quote(path)}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=max(3.0, timeout + 2.0),
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def resolve_verify_host_and_cwd(
+    cwd: str | None,
+    *,
+    probe_timeout: float = 5.0,
+) -> tuple[str | None, str]:
+    """Resolve ``cwd`` to ``(remote_host_or_None, resolved_dir)`` across the 3-Mac cluster.
+
+    Returns ``(None, "")`` when a non-empty ``cwd`` cannot be found locally or on any peer node.
+    """
+    explicit_host, path = parse_remote_cwd(cwd)
+    if not path:
+        return (None, os.path.expanduser("~"))
+    local_node = _local_verify_node_id()
+    if explicit_host:
+        if explicit_host == local_node and os.path.isdir(path):
+            return (None, path)
+        if _probe_remote_dir(explicit_host, path, timeout=probe_timeout):
+            return (explicit_host, path)
+        return (None, "")
+    if os.path.isdir(path):
+        return (None, path)
+    for peer in _candidate_verify_peers(path):
+        if _probe_remote_dir(peer, path, timeout=probe_timeout):
+            return (peer, path)
+    return (None, "")
+
+
+def is_host_verify_config_error(returncode: int, output: str, cwd: str | None = None) -> bool:
+    """Return True when a verify failure is caused by a host-side path/template mismatch
+    that the AI cannot resolve inside the target repository."""
+    if returncode == 0:
+        return False
+    text = (output or "").strip()
+    if text.startswith("HOST_VERIFY_CWD_MISSING:"):
+        return True
+    low = text.lower()
+    explicit_host, raw_cwd = parse_remote_cwd(cwd)
+    home_dir = os.path.realpath(os.path.expanduser("~"))
+    is_non_repo_home = False
+    if not raw_cwd:
+        is_non_repo_home = True
+    elif not explicit_host and os.path.isdir(raw_cwd):
+        real_cwd = os.path.realpath(raw_cwd)
+        if real_cwd == home_dir or (
+            real_cwd in {os.path.join(home_dir, "Downloads"), os.path.join(home_dir, "Desktop")}
+            and not os.path.isdir(os.path.join(real_cwd, ".git"))
+        ):
+            is_non_repo_home = True
+    if is_non_repo_home and (
+        ("enoent" in low and "package.json" in low)
+        or "no such file or directory" in low
+        or "go.mod file not found" in low
+    ):
+        return True
+    return False
+
+
 def run_verify_command(
     verify_cmd: str,
     cwd: str | None = None,
@@ -166,19 +288,46 @@ def run_verify_command(
     timeout: int = 120,
     cancelled: threading.Event | None = None,
 ) -> tuple[bool, int, str]:
-    """Run an objective verification command before accepting [GOAL_STATUS: COMPLETE]."""
+    """Run an objective verification command before accepting [GOAL_STATUS: COMPLETE].
+
+    Automatically routes over SSH to the owning peer Mac (win-mac/lamac/deemac) when
+    ``cwd`` does not exist on the local host.
+    """
     cmd = (verify_cmd or "").strip()
     if not cmd:
         return (True, 0, "")
     if cancelled is not None and cancelled.is_set():
         return (False, 130, "Verification command cancelled.")
-    work_dir = cwd if (cwd and os.path.isdir(cwd)) else os.path.expanduser("~")
+    raw_cwd = (cwd or "").strip()
+    remote_host, work_dir = resolve_verify_host_and_cwd(raw_cwd)
+    if raw_cwd and not work_dir:
+        return (
+            False,
+            2,
+            f"HOST_VERIFY_CWD_MISSING: verification working directory does not exist on this host or reachable peer nodes: {raw_cwd}",
+        )
     max_seconds = max(5, int(timeout))
     try:
         with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as out_f:
+            if remote_host:
+                remote_cmd = (
+                    "export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH; "
+                    f"cd {shlex.quote(work_dir)} && {cmd}"
+                )
+                popen_argv = [
+                    "ssh",
+                    "-o", "BatchMode=yes",
+                    "-o", "ConnectTimeout=8",
+                    remote_host,
+                    remote_cmd,
+                ]
+                popen_cwd = None
+            else:
+                popen_argv = ["/bin/sh", "-c", cmd]
+                popen_cwd = work_dir
             proc = subprocess.Popen(
-                ["/bin/sh", "-c", cmd],
-                cwd=work_dir,
+                popen_argv,
+                cwd=popen_cwd,
                 env=_build_verify_env(),
                 stdout=out_f,
                 stderr=subprocess.STDOUT,
