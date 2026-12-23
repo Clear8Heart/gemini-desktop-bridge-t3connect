@@ -3316,6 +3316,257 @@ class Agent(acp_sync.SyncMixin):
             "idle_seconds": int(max(0.0, now_val - last_active_ts)),
         }
 
+    def _prepare_turn_payload(
+        self,
+        session,
+        parts,
+        message,
+        context,
+        binding,
+        pending,
+        thread,
+        task_id,
+        staging,
+        *,
+        goal_mode=False,
+        steer_mode=False,
+        handoff_mode=False,
+        keep_session_hint=False,
+    ):
+        """Resolve handoff/steer context, attachments, preamble, and model selection for a prompt turn."""
+        context_session = binding or pending
+        auto_handoff_info = None
+        keep_active = bool(keep_session_hint) or _is_local_keep_session(
+            self._goal_scopes(binding, pending, session, thread)
+        )
+        if binding and not handoff_mode and not steer_mode and not goal_mode and not keep_active:
+            auto_handoff_info = self._check_long_conversation_auto_handoff(binding)
+            if auto_handoff_info:
+                handoff_mode = True
+                acp_errors.record_diagnostic(
+                    task_id=task_id,
+                    phase="submit",
+                    code="long_conversation_auto_handoff",
+                    recovery_action="auto_handoff_new_conversation",
+                    detail=(
+                        f"conv={auto_handoff_info['conversation_id']} "
+                        f"turns={auto_handoff_info['turns']}/{auto_handoff_info['max_turns']} "
+                        f"bytes={auto_handoff_info['bytes']}/{auto_handoff_info['max_bytes']} "
+                        f"reason={auto_handoff_info.get('reason', '')} "
+                        f"idle={auto_handoff_info.get('idle_seconds', 0)}s"
+                    ),
+                )
+        effective_steer = bool(steer_mode and binding and not handoff_mode)
+        if handoff_mode:
+            items, history = handoff_history(context, context_session)
+            handoff_ref = _handoff_source_thread(context, context_session) if history else None
+            switch_back_ref = None
+            if not history and thread and not thread.startswith(THREAD_PREFIX):
+                fb_history, fb_ref = acp_context.fallback_t3_thread_history(
+                    thread, message, acp_mod=sys.modules[__name__],
+                )
+                if fb_history:
+                    history = fb_history
+                    handoff_ref = fb_ref
+            if not history and binding:
+                history = self._binding_handoff_history(binding)
+            if not handoff_ref and thread and not thread.startswith(THREAD_PREFIX):
+                handoff_ref = acp_context.build_t3_thread_ref(
+                    thread, acp_mod=sys.modules[__name__],
+                )
+        elif effective_steer:
+            items, history = [], []
+            handoff_ref = None
+            switch_back_ref = None
+        else:
+            items, history = handoff_history(context, context_session)
+            handoff_ref = _handoff_source_thread(context, context_session) if history else None
+            switch_back_ref = None
+            reentered_binding = False
+            if binding and session and not BINDING_ID.fullmatch(session):
+                with server.read_journal() as db:
+                    if db is not None:
+                        try:
+                            prev_acp_sid = server.binding(db, binding).get("acp_session_id")
+                            if prev_acp_sid and prev_acp_sid != session:
+                                reentered_binding = True
+                        except ValueError:
+                            pass
+            other_provider_intervened = bool(
+                binding
+                and thread
+                and not thread.startswith(THREAD_PREFIX)
+                and not remote_mode()
+                and t3_adapter.has_intervening_other_provider_run(t3_userdata(), thread)
+            )
+            if not history and thread and not thread.startswith(THREAD_PREFIX):
+                if not binding or reentered_binding or other_provider_intervened:
+                    fb_history, fb_ref = acp_context.fallback_t3_thread_history(
+                        thread, message, acp_mod=sys.modules[__name__],
+                    )
+                    if fb_history:
+                        history = fb_history
+                        handoff_ref = fb_ref
+                    elif binding and (reentered_binding or other_provider_intervened):
+                        switch_back_ref = acp_context.build_t3_thread_ref(
+                            thread, acp_mod=sys.modules[__name__],
+                        )
+        files, references = prompt_attachments(parts, staging)
+        message = t3_saved_attachments(message, files)
+        with self.state_lock:
+            cwd = self.working_directories.get(session)
+        is_followup = bool(binding and not handoff_mode)
+        message = bridge_prompt(
+            message, files, references, history, cwd, staging,
+            compact=is_followup, steer=effective_steer,
+            handoff_thread=handoff_ref, switch_back_thread=switch_back_ref,
+        )
+        # 本机工具引导：默认走原生 terminal / task MCP；首轮完整提示，续轮紧凑提醒，steer 零冗余注入
+        tools_cwd = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
+        preamble = ""
+        if policy_shim is not None and cwd and not effective_steer:
+            try:
+                preamble = policy_shim.preamble(tools_cwd, compact=is_followup)
+            except Exception:  # noqa: BLE001 - 引导失败不该拖垮这一轮
+                preamble = ""
+        if preamble:
+            if len(preamble) + len(message) > server.MAX_MESSAGE_CHARS:
+                notice = "\n...[消息过长，尾部已截断]"
+                keep = max(0, server.MAX_MESSAGE_CHARS - len(preamble) - len(notice))
+                message = (message[:keep].rstrip() + notice) if keep else ""
+            message = preamble + message
+        model, effort = self.selection(context_session)
+        args = {"task_id": task_id, "message": message, "timeout_seconds": server.MAX_TRACKING_SECONDS}
+        if binding:
+            args["binding_id"] = binding
+        if model != MODEL:
+            models = task_models()
+            selected = models.get(model_identity.resolve_slug(model, models))
+            if selected is None:
+                effort = "default"
+                self.update(session, {"sessionUpdate": "agent_thought_chunk", "content": {
+                    "type": "text", "text": "The saved Gemini model is unavailable. Using Gemini’s current selection.",
+                }})
+            else:
+                args["model"] = selected["label"]
+        if effort != "default":
+            args["effort"] = effort
+        return args, message, items, handoff_mode, auto_handoff_info, effective_steer
+
+    def _finalize_completed_turn(
+        self,
+        session,
+        pending,
+        binding,
+        task_id,
+        message,
+        result,
+        tool,
+        prior_progress,
+        cancelled,
+        *,
+        goal_mode=False,
+    ):
+        """Handle leaked text tool-call followup, reply delivery, and journal/ChatStore sync."""
+        ran_tool_loop = False
+        candidate_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply") or "")
+        if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=None):
+            self._mark_internal_tool_turn_delivered(task_id)
+            follow_id = "acp-" + uuid.uuid4().hex
+            follow_message = (
+                "文本协议的 ```tool_call 代码块已停用，不会被 Bridge 解析执行。"
+                "请不要在回复中输出 ```tool_call JSON，改为直接调用已接入的原生 terminal MCP 工具"
+                "（例如 task、start_process、read_file、write_file）完成上一步操作并给出最终答复。"
+            )
+            follow_args = {
+                "task_id": follow_id,
+                "message": follow_message,
+                "timeout_seconds": server.MAX_TRACKING_SECONDS,
+                "continue_from_task_id": task_id,
+            }
+            with self.state_lock:
+                prev_active_task_id = self.active_task_ids.get(session)
+                self.active_task_ids[session] = follow_id
+            try:
+                follow_result = self.submit_tool_followup(session, follow_args, cancelled, tool)
+            except Exception:
+                with self.state_lock:
+                    if prev_active_task_id is None:
+                        self.active_task_ids.pop(session, None)
+                    else:
+                        self.active_task_ids[session] = prev_active_task_id
+                raise
+            if isinstance(follow_result, dict) and follow_result.get("status") == "completed":
+                result = follow_result
+                task_id = follow_id
+                binding = binding or result.get("binding_id")
+                ran_tool_loop = True
+            elif not isinstance(follow_result, dict) or follow_result.get("status") in {"not_submitted", "busy", "task_failed"}:
+                with self.state_lock:
+                    if prev_active_task_id is None:
+                        self.active_task_ids.pop(session, None)
+                    else:
+                        self.active_task_ids[session] = prev_active_task_id
+        raw_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply", ""))
+        with self.state_lock:
+            turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""
+        with server.journal(wait_seconds=8) as db:
+            self.deliver_reply(
+                db,
+                server.read_task(db, task_id),
+                result,
+                lambda text: self.text(
+                    session,
+                    "assistant",
+                    turn_prefix + (acp_goal.strip_goal_status_tag(text) if goal_mode else text),
+                ),
+            )
+        self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed",
+                              **({"content": []} if prior_progress[1] else {})})
+        binding = binding or result.get("binding_id")
+        with self.state_lock:
+            pending_selection = self.selections.get(pending)
+        try:
+            with server.journal(wait_seconds=8) as db:
+                if binding:
+                    stored = server.binding(db, binding)
+                    cursor = stored.get("sync_cursor", [])
+                    own_turn = [{"role": "user", "text": message}, {"role": "assistant", "text": result["reply"]}]
+                    msgs = stored["messages"]
+                    tail_matches_reply = bool(
+                        msgs
+                        and msgs[-1].get("role") == "assistant"
+                        and server.message_identity(msgs[-1]) == server.message_identity({"role": "assistant", "text": result["reply"]})
+                    )
+                    if (
+                        list(map(server.message_identity, msgs)) == list(map(server.message_identity, cursor + own_turn))
+                        or (ran_tool_loop and tail_matches_reply)
+                    ):
+                        stored["sync_cursor"] = msgs
+                    try:
+                        import chatstore as _chatstore
+                        cs = _chatstore.read_chatstore_turns(stored.get("conversation_id"))
+                        if cs and cs.get("turns"):
+                            turns = cs["turns"]
+                            if "synced_uuids" not in stored:
+                                stored["synced_uuids"] = _chatstore.bootstrap_synced_uuids(
+                                    stored, turns, align_tail=True
+                                )
+                            tail_turns = turns[-2:] if len(turns) >= 2 and turns[-1].get("role") == "assistant" and turns[-2].get("role") == "user" else turns[-1:]
+                            _chatstore.record_synced_turns(stored, tail_turns)
+                    except Exception:
+                        pass
+                    if pending_selection is not None:
+                        stored.setdefault("acp_selection", pending_selection)
+                    if session and session != PROBE_SESSION and not BINDING_ID.fullmatch(session):
+                        sids = stored.get("acp_session_ids") if isinstance(stored.get("acp_session_ids"), list) else []
+                        if session not in sids:
+                            stored["acp_session_ids"] = [*sids, session]
+                    server.save_conversation(db, stored)
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            print(f"Unable to record ACP delivery for {task_id}: {error}", file=sys.stderr)
+        return task_id, binding, raw_reply
+
     def _execute_prompt_turn(self, session, parts, message, context, binding, pending, thread, cancelled, *, goal_mode=False, steer_mode=False, handoff_mode=False, keep_session_hint=False):
         staging = None
         submitted = False
@@ -3326,128 +3577,16 @@ class Agent(acp_sync.SyncMixin):
         registered_watch_conv_id = None
         watch_stream = None
         live_progress = None
-        context_session = binding or pending
         try:
             task_id = "acp-" + uuid.uuid4().hex
             with self.state_lock:
                 self.active_task_ids[session] = task_id
             staging = server.SUPPORT / "acp-attachments" / task_id
-            auto_handoff_info = None
-            keep_active = bool(keep_session_hint) or _is_local_keep_session(
-                self._goal_scopes(binding, pending, session, thread)
+            args, message, items, handoff_mode, auto_handoff_info, effective_steer = self._prepare_turn_payload(
+                session, parts, message, context, binding, pending, thread, task_id, staging,
+                goal_mode=goal_mode, steer_mode=steer_mode, handoff_mode=handoff_mode,
+                keep_session_hint=keep_session_hint,
             )
-            if binding and not handoff_mode and not steer_mode and not goal_mode and not keep_active:
-                auto_handoff_info = self._check_long_conversation_auto_handoff(binding)
-                if auto_handoff_info:
-                    handoff_mode = True
-                    acp_errors.record_diagnostic(
-                        task_id=task_id,
-                        phase="submit",
-                        code="long_conversation_auto_handoff",
-                        recovery_action="auto_handoff_new_conversation",
-                        detail=(
-                            f"conv={auto_handoff_info['conversation_id']} "
-                            f"turns={auto_handoff_info['turns']}/{auto_handoff_info['max_turns']} "
-                            f"bytes={auto_handoff_info['bytes']}/{auto_handoff_info['max_bytes']} "
-                            f"reason={auto_handoff_info.get('reason', '')} "
-                            f"idle={auto_handoff_info.get('idle_seconds', 0)}s"
-                        ),
-                    )
-            effective_steer = bool(steer_mode and binding and not handoff_mode)
-            if handoff_mode:
-                items, history = handoff_history(context, context_session)
-                handoff_ref = _handoff_source_thread(context, context_session) if history else None
-                switch_back_ref = None
-                if not history and thread and not thread.startswith(THREAD_PREFIX):
-                    fb_history, fb_ref = acp_context.fallback_t3_thread_history(
-                        thread, message, acp_mod=sys.modules[__name__],
-                    )
-                    if fb_history:
-                        history = fb_history
-                        handoff_ref = fb_ref
-                if not history and binding:
-                    history = self._binding_handoff_history(binding)
-                if not handoff_ref and thread and not thread.startswith(THREAD_PREFIX):
-                    handoff_ref = acp_context.build_t3_thread_ref(
-                        thread, acp_mod=sys.modules[__name__],
-                    )
-            elif effective_steer:
-                items, history = [], []
-                handoff_ref = None
-                switch_back_ref = None
-            else:
-                items, history = handoff_history(context, context_session)
-                handoff_ref = _handoff_source_thread(context, context_session) if history else None
-                switch_back_ref = None
-                reentered_binding = False
-                if binding and session and not BINDING_ID.fullmatch(session):
-                    with server.read_journal() as db:
-                        if db is not None:
-                            try:
-                                prev_acp_sid = server.binding(db, binding).get("acp_session_id")
-                                if prev_acp_sid and prev_acp_sid != session:
-                                    reentered_binding = True
-                            except ValueError:
-                                pass
-                other_provider_intervened = bool(
-                    binding
-                    and thread
-                    and not thread.startswith(THREAD_PREFIX)
-                    and not remote_mode()
-                    and t3_adapter.has_intervening_other_provider_run(t3_userdata(), thread)
-                )
-                if not history and thread and not thread.startswith(THREAD_PREFIX):
-                    if not binding or reentered_binding or other_provider_intervened:
-                        fb_history, fb_ref = acp_context.fallback_t3_thread_history(
-                            thread, message, acp_mod=sys.modules[__name__],
-                        )
-                        if fb_history:
-                            history = fb_history
-                            handoff_ref = fb_ref
-                        elif binding and (reentered_binding or other_provider_intervened):
-                            switch_back_ref = acp_context.build_t3_thread_ref(
-                                thread, acp_mod=sys.modules[__name__],
-                            )
-            files, references = prompt_attachments(parts, staging)
-            message = t3_saved_attachments(message, files)
-            with self.state_lock:
-                cwd = self.working_directories.get(session)
-            is_followup = bool(binding and not handoff_mode)
-            message = bridge_prompt(
-                message, files, references, history, cwd, staging,
-                compact=is_followup, steer=effective_steer,
-                handoff_thread=handoff_ref, switch_back_thread=switch_back_ref,
-            )
-            # 本机工具引导：默认走原生 terminal / task MCP；首轮完整提示，续轮紧凑提醒，steer 零冗余注入
-            tools_cwd = cwd if cwd and os.path.isdir(cwd) else os.path.expanduser("~")
-            preamble = ""
-            if policy_shim is not None and cwd and not effective_steer:
-                try:
-                    preamble = policy_shim.preamble(tools_cwd, compact=is_followup)
-                except Exception:  # noqa: BLE001 - 引导失败不该拖垮这一轮
-                    preamble = ""
-            if preamble:
-                if len(preamble) + len(message) > server.MAX_MESSAGE_CHARS:
-                    notice = "\n...[消息过长，尾部已截断]"
-                    keep = max(0, server.MAX_MESSAGE_CHARS - len(preamble) - len(notice))
-                    message = (message[:keep].rstrip() + notice) if keep else ""
-                message = preamble + message
-            model, effort = self.selection(context_session)
-            args = {"task_id": task_id, "message": message, "timeout_seconds": server.MAX_TRACKING_SECONDS}
-            if binding:
-                args["binding_id"] = binding
-            if model != MODEL:
-                models = task_models()
-                selected = models.get(model_identity.resolve_slug(model, models))
-                if selected is None:
-                    effort = "default"
-                    self.update(session, {"sessionUpdate": "agent_thought_chunk", "content": {
-                        "type": "text", "text": "The saved Gemini model is unavailable. Using Gemini’s current selection.",
-                    }})
-                else:
-                    args["model"] = selected["label"]
-            if effort != "default":
-                args["effort"] = effort
             deadline = time.monotonic() + UI_QUEUE_SECONDS
             prior_turn_deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
             with self.state_lock:
@@ -4275,103 +4414,10 @@ class Agent(acp_sync.SyncMixin):
                     bridge_code=result.get("code") or result.get("status"),
                     task_id=task_id,
                 )
-            ran_tool_loop = False
-            candidate_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply") or "")
-            if acp_context.is_leaked_text_tool_call(candidate_reply, local_tools_mod=None):
-                self._mark_internal_tool_turn_delivered(task_id)
-                follow_id = "acp-" + uuid.uuid4().hex
-                follow_message = (
-                    "文本协议的 ```tool_call 代码块已停用，不会被 Bridge 解析执行。"
-                    "请不要在回复中输出 ```tool_call JSON，改为直接调用已接入的原生 terminal MCP 工具"
-                    "（例如 task、start_process、read_file、write_file）完成上一步操作并给出最终答复。"
-                )
-                follow_args = {
-                    "task_id": follow_id,
-                    "message": follow_message,
-                    "timeout_seconds": server.MAX_TRACKING_SECONDS,
-                    "continue_from_task_id": task_id,
-                }
-                with self.state_lock:
-                    prev_active_task_id = self.active_task_ids.get(session)
-                    self.active_task_ids[session] = follow_id
-                try:
-                    follow_result = self.submit_tool_followup(session, follow_args, cancelled, tool)
-                except Exception:
-                    with self.state_lock:
-                        if prev_active_task_id is None:
-                            self.active_task_ids.pop(session, None)
-                        else:
-                            self.active_task_ids[session] = prev_active_task_id
-                    raise
-                if isinstance(follow_result, dict) and follow_result.get("status") == "completed":
-                    result = follow_result
-                    task_id = follow_id
-                    binding = binding or result.get("binding_id")
-                    ran_tool_loop = True
-                elif not isinstance(follow_result, dict) or follow_result.get("status") in {"not_submitted", "busy", "task_failed"}:
-                    with self.state_lock:
-                        if prev_active_task_id is None:
-                            self.active_task_ids.pop(session, None)
-                        else:
-                            self.active_task_ids[session] = prev_active_task_id
-            raw_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply", ""))
-            with self.state_lock:
-                turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""
-            with server.journal(wait_seconds=8) as db:
-                self.deliver_reply(
-                    db,
-                    server.read_task(db, task_id),
-                    result,
-                    lambda text: self.text(
-                        session,
-                        "assistant",
-                        turn_prefix + (acp_goal.strip_goal_status_tag(text) if goal_mode else text),
-                    ),
-                )
-            self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed",
-                                  **({"content": []} if prior_progress[1] else {})})
-            binding = binding or result.get("binding_id")
-            with self.state_lock:
-                pending_selection = self.selections.get(pending)
-            try:
-                with server.journal(wait_seconds=8) as db:
-                    if binding:
-                        stored = server.binding(db, binding)
-                        cursor = stored.get("sync_cursor", [])
-                        own_turn = [{"role": "user", "text": message}, {"role": "assistant", "text": result["reply"]}]
-                        msgs = stored["messages"]
-                        tail_matches_reply = bool(
-                            msgs
-                            and msgs[-1].get("role") == "assistant"
-                            and server.message_identity(msgs[-1]) == server.message_identity({"role": "assistant", "text": result["reply"]})
-                        )
-                        if (
-                            list(map(server.message_identity, msgs)) == list(map(server.message_identity, cursor + own_turn))
-                            or (ran_tool_loop and tail_matches_reply)
-                        ):
-                            stored["sync_cursor"] = msgs
-                        try:
-                            import chatstore as _chatstore
-                            cs = _chatstore.read_chatstore_turns(stored.get("conversation_id"))
-                            if cs and cs.get("turns"):
-                                turns = cs["turns"]
-                                if "synced_uuids" not in stored:
-                                    stored["synced_uuids"] = _chatstore.bootstrap_synced_uuids(
-                                        stored, turns, align_tail=True
-                                    )
-                                tail_turns = turns[-2:] if len(turns) >= 2 and turns[-1].get("role") == "assistant" and turns[-2].get("role") == "user" else turns[-1:]
-                                _chatstore.record_synced_turns(stored, tail_turns)
-                        except Exception:
-                            pass
-                        if pending_selection is not None:
-                            stored.setdefault("acp_selection", pending_selection)
-                        if session and session != PROBE_SESSION and not BINDING_ID.fullmatch(session):
-                            sids = stored.get("acp_session_ids") if isinstance(stored.get("acp_session_ids"), list) else []
-                            if session not in sids:
-                                stored["acp_session_ids"] = [*sids, session]
-                        server.save_conversation(db, stored)
-            except (OSError, RuntimeError, sqlite3.Error) as error:
-                print(f"Unable to record ACP delivery for {task_id}: {error}", file=sys.stderr)
+            task_id, binding, raw_reply = self._finalize_completed_turn(
+                session, pending, binding, task_id, message, result, tool, prior_progress, cancelled,
+                goal_mode=goal_mode,
+            )
             return ("completed", binding, raw_reply)
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error):
             if tool:
