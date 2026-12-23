@@ -197,6 +197,8 @@ class ACPPoolRouter:
         self.pending_server_requests: dict = {}  # forwarded_server_req_id -> (node_id, orig_msg_id)
         self._active_guarded_tasks: int = 0
         self._session_locks: dict[str, threading.Lock] = {}
+        self._session_locks_last_used: dict[str, float] = {}
+        self.MAX_SESSION_LOCKS: int = 256
         self._alloc_lock = threading.Lock()
         self._probe_failures: dict[str, int] = {}
         self._degraded_until: dict[str, float] = {}
@@ -205,12 +207,38 @@ class ACPPoolRouter:
         self._active_tool_calls: dict[str, str] = {}  # session_id -> active toolCallId
 
     def _session_lock(self, session_id: str) -> threading.Lock:
+        now = time.monotonic()
         with self.lock:
             lock = self._session_locks.get(session_id)
             if lock is None:
                 lock = threading.Lock()
                 self._session_locks[session_id] = lock
+            self._session_locks_last_used[session_id] = now
+            if len(self._session_locks) > self.MAX_SESSION_LOCKS:
+                self._prune_session_locks_locked(keep_session_id=session_id)
             return lock
+
+    def _prune_session_locks_locked(self, *, keep_session_id: str | None = None) -> int:
+        """Evict oldest unlocked, inactive session locks to keep memory bounded."""
+        target = max(1, (self.MAX_SESSION_LOCKS * 3) // 4)
+        if len(self._session_locks) <= target:
+            return 0
+        candidates = sorted(
+            (
+                (self._session_locks_last_used.get(sid, 0.0), sid)
+                for sid, lk in self._session_locks.items()
+                if sid != keep_session_id and not lk.locked() and sid not in self.session_nodes
+            ),
+            key=lambda item: item[0],
+        )
+        evicted = 0
+        for _, sid in candidates:
+            if len(self._session_locks) <= target:
+                break
+            self._session_locks.pop(sid, None)
+            self._session_locks_last_used.pop(sid, None)
+            evicted += 1
+        return evicted
 
     def _node_display(self, node_id: str | None) -> str:
         if not node_id:
@@ -1881,7 +1909,7 @@ class ACPPoolRouter:
                         fresh_sid = cand
                         self._apply_node_default_model(target_node, target_worker, fresh_sid)
         record_keys = _sticky_keys_for(session_id, thread_id=thread_id)
-        self.state.clear_sticky_binding(record_keys)
+        self.state.detach_thread_binding(record_keys, thread_id=thread_id, acp_session=session_id)
         self.state.record_sticky(
             record_keys,
             target_node_id,
@@ -2295,7 +2323,7 @@ class ACPPoolRouter:
                             if isinstance(cand, str) and cand:
                                 fresh_sid = cand
                                 self._apply_node_default_model(owner_node, owner_worker, fresh_sid)
-                    self.state.clear_sticky_binding(keys)
+                    self.state.detach_thread_binding(keys, acp_session=session_id)
                     with self.lock:
                         self.session_nodes[session_id] = owner_id
                         self.session_bindings.pop(session_id, None)
@@ -2656,7 +2684,7 @@ class ACPPoolRouter:
                             preserved_robin = None
                             preserved_title = None
                             if thread_id:
-                                self.state.clear_sticky_binding([f"thread:{thread_id}"])
+                                self.state.detach_thread_binding([f"thread:{thread_id}"], thread_id=thread_id)
                             _pool_log(
                                 f"session/new ephemeral_reset thread={thread_id or '-'} "
                                 f"node={node_id} reason={ephemeral_reason}"

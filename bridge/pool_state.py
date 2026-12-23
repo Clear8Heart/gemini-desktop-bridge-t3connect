@@ -71,6 +71,77 @@ EMPTY_PROBE_SESSION_PREFIX = "gemini-acp-session-e3b0c44298fc1c149afbf4c8-"
 DEFAULT_PROBE_TIMEOUT = 8.0
 DEFAULT_LEASE_TTL = 45.0
 DEFAULT_BINDING_LEASE_TTL = 180.0
+
+
+def detach_tasks_thread_binding(
+    tasks_db_path: Path | str,
+    *,
+    thread_id: str | None = None,
+    binding_id: str | None = None,
+    acp_session: str | None = None,
+) -> int:
+    """Detach t3_thread_id / acp_session_id pointers in tasks.sqlite3 without deleting history."""
+    tid = (thread_id or "").strip()
+    bid = (binding_id or "").strip()
+    sid = (acp_session or "").strip()
+    if not tid and not bid and not sid:
+        return 0
+    db_path = Path(tasks_db_path)
+    if not db_path.is_file():
+        return 0
+    detached = 0
+    try:
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout=5000")
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation'"
+            ).fetchone():
+                return 0
+            rows = db.execute("SELECT id, item FROM conversation").fetchall()
+            updates: list[tuple[str, str]] = []
+            for row_id, raw in rows:
+                try:
+                    conv = json.loads(raw)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(conv, dict):
+                    continue
+                if bid and conv.get("binding_id") != bid and row_id != bid:
+                    continue
+                changed = False
+                if tid:
+                    if conv.get("t3_thread_id") == tid:
+                        conv.pop("t3_thread_id", None)
+                        changed = True
+                    tids = conv.get("t3_thread_ids")
+                    if isinstance(tids, list) and tid in tids:
+                        remaining = [x for x in tids if x != tid]
+                        if remaining:
+                            conv["t3_thread_ids"] = remaining
+                        else:
+                            conv.pop("t3_thread_ids", None)
+                        changed = True
+                if sid:
+                    if conv.get("acp_session_id") == sid:
+                        conv.pop("acp_session_id", None)
+                        changed = True
+                    sids = conv.get("acp_session_ids")
+                    if isinstance(sids, list) and sid in sids:
+                        remaining_s = [x for x in sids if x != sid]
+                        if remaining_s:
+                            conv["acp_session_ids"] = remaining_s
+                        else:
+                            conv.pop("acp_session_ids", None)
+                        changed = True
+                if changed:
+                    updates.append((json.dumps(conv, ensure_ascii=False), row_id))
+            if updates:
+                with db:
+                    db.executemany("UPDATE conversation SET item=? WHERE id=?", updates)
+                detached = len(updates)
+    except (OSError, sqlite3.Error):
+        return 0
+    return detached
 DEFAULT_CIRCUIT_COOLDOWN = 30.0
 DEFAULT_REMOTE_ACP = remote_acp.DEFAULT_REMOTE_ACP
 DEFAULT_REMOTE_PYTHON = remote_acp.DEFAULT_REMOTE_PYTHON
@@ -728,6 +799,40 @@ class PoolStateStore:
                     f"WHERE key IN ({placeholders})",
                     [ts, now, *clean],
                 )
+
+    def detach_thread_binding(
+        self,
+        keys: list[str],
+        *,
+        thread_id: str | None = None,
+        binding_id: str | None = None,
+        acp_session: str | None = None,
+        tasks_db_path: Path | str | None = None,
+        updated_at: float | None = None,
+    ) -> dict[str, int]:
+        """Atomically clear sticky_routes AND detach matching pointers in tasks.sqlite3.
+
+        Preserves historical conversation rows in tasks.sqlite3 while ensuring the next
+        run for ``thread_id`` / ``acp_session`` cannot silently re-attach to a stale
+        or broken Gemini conversation.
+        """
+        clean = [k for k in keys if isinstance(k, str) and k]
+        self.clear_sticky_binding(clean, updated_at=updated_at)
+        resolved_thread = (thread_id or "").strip() or None
+        if not resolved_thread:
+            for k in clean:
+                if k.startswith("thread:") and len(k) > len("thread:"):
+                    resolved_thread = k[len("thread:"):].strip() or None
+                    if resolved_thread:
+                        break
+        target_db = Path(tasks_db_path) if tasks_db_path is not None else self.db_path.with_name("tasks.sqlite3")
+        detached = detach_tasks_thread_binding(
+            target_db,
+            thread_id=resolved_thread,
+            binding_id=binding_id,
+            acp_session=acp_session,
+        )
+        return {"sticky_keys": len(clean), "tasks_detached": detached}
 
     def acquire_lease(self, node_id: str, session_key: str | None = None, ttl: float = DEFAULT_LEASE_TTL) -> str:
         lease_id = "lease-" + uuid.uuid4().hex
