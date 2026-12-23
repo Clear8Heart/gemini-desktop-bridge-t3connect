@@ -270,6 +270,15 @@ def select_idle_node(
                 mem_free_pct is not None and int(mem_free_pct) < 20
             )
             mem_rank = 1 if mem_pressure_high else 0
+            cpu_load_per_core = p.get("cpu_load_per_core")
+            try:
+                max_cpu_load = float(os.environ.get("GEMINI_BRIDGE_CPU_LOAD_PER_CORE_MAX", "1.5") or 1.5)
+            except (TypeError, ValueError):
+                max_cpu_load = 1.5
+            cpu_pressure_high = bool(p.get("cpu_pressure_high")) or (
+                cpu_load_per_core is not None and float(cpu_load_per_core) >= max_cpu_load
+            )
+            cpu_rank = 1 if cpu_pressure_high else 0
             runtime_kind = p.get("runtime_kind")
             runtime_rank = 0 if runtime_kind == "native" else 1
             ui_rank = 1 if p.get("ui_busy") else 0
@@ -290,6 +299,7 @@ def select_idle_node(
             if prefer_native:
                 return (
                     mem_rank,
+                    cpu_rank,
                     maclator_cap_rank,
                     runtime_rank,
                     one_active_rank,
@@ -306,6 +316,7 @@ def select_idle_node(
                 )
             return (
                 mem_rank,
+                cpu_rank,
                 maclator_cap_rank,
                 one_active_rank,
                 send_rank,

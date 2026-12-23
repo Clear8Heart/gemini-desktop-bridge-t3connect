@@ -887,6 +887,7 @@ def node_status(*, with_bindings=False, find_session=None):
                         pass
 
     mem_free_pct, mem_pressure_high = _probe_memory_pressure(now)
+    cpu_load_per_core, cpu_pressure_high = _probe_cpu_pressure(now)
     ready = bool(daemon_alive and not block_reason)
     idle = bool(
         ready
@@ -931,6 +932,8 @@ def node_status(*, with_bindings=False, find_session=None):
         "bindings_count": bindings_count,
         "mem_free_pct": mem_free_pct,
         "mem_pressure_high": mem_pressure_high,
+        "cpu_load_per_core": cpu_load_per_core,
+        "cpu_pressure_high": cpu_pressure_high,
     }
     if with_bindings:
         bindings_summary.sort(key=lambda entry: entry.get("updated_at", 0.0), reverse=True)
@@ -1358,6 +1361,30 @@ def _probe_memory_pressure(now):
         return free_pct, high
     except Exception:
         return cached_pct, cached_high
+
+
+_CPU_PROBE_CACHE = (0.0, None, False)
+
+
+def _probe_cpu_pressure(now):
+    """Fast macOS 1-minute load-per-core check (cached 5s) for soft CPU circuit-breaking."""
+    global _CPU_PROBE_CACHE
+    cached_at, cached_load, cached_high = _CPU_PROBE_CACHE
+    if now - cached_at < 5.0 and cached_load is not None:
+        return cached_load, cached_high
+    try:
+        load1 = float(os.getloadavg()[0])
+        cores = max(1, int(os.cpu_count() or 1))
+        load_per_core = round(load1 / cores, 2)
+        try:
+            max_load = float(os.environ.get("GEMINI_BRIDGE_CPU_LOAD_PER_CORE_MAX", "1.5") or 1.5)
+        except (TypeError, ValueError):
+            max_load = 1.5
+        high = load_per_core >= max_load
+        _CPU_PROBE_CACHE = (now, load_per_core, high)
+        return load_per_core, high
+    except Exception:
+        return cached_load, cached_high
 
 
 _KEEP_SESSIONS_LOCK = threading.Lock()
