@@ -1018,6 +1018,99 @@ class AcpGoalTests(unittest.TestCase):
         self.assertIn("第 1 轮", joined)
         self.assertIn("4 次工具", joined)
 
+    def test_stage_milestones_plan_command_and_silent_auto_remediation(self):
+        # 1. --plan flag & /goal plan command parsing
+        opts, rem = acp_goal.extract_goal_flags("--plan --max 12 完成三端升级")
+        self.assertTrue(opts["plan_mode"])
+        self.assertEqual(opts["max_turns"], 12)
+        self.assertEqual(rem, "完成三端升级")
+        self.assertEqual(acp_goal.parse_goal_command("/goal plan"), ("plan", None))
+        self.assertEqual(acp_goal.parse_goal_command("/goal plan 调研; 实现; 验收"), ("plan", "调研; 实现; 验收"))
+
+        # 2. Extract milestones from [GOAL_PLAN] block + clean display stripping
+        reply = (
+            "已完成阶段 1。\n"
+            "[GOAL_PLAN]\n"
+            "- [x] 阶段1：排查根因\n"
+            "- [/] 阶段2：核心代码修复\n"
+            "- [ ] 阶段3：回归测试与部署\n"
+            "[/GOAL_PLAN]\n"
+            "[GOAL_STATUS: CONTINUE]"
+        )
+        ms = acp_goal.extract_goal_milestones(reply)
+        self.assertEqual(len(ms), 3)
+        self.assertEqual(ms[0], {"title": "阶段1：排查根因", "status": "completed"})
+        self.assertEqual(ms[1], {"title": "阶段2：核心代码修复", "status": "in_progress"})
+        self.assertEqual(ms[2], {"title": "阶段3：回归测试与部署", "status": "pending"})
+        stripped = acp_goal.strip_goal_status_tag(reply)
+        self.assertNotIn("[GOAL_PLAN]", stripped)
+        self.assertNotIn("[/GOAL_PLAN]", stripped)
+        self.assertIn("阶段1：排查根因", stripped)
+
+        # 3. Persistence, ACP plan entries, status summary, and cross-Mac sync
+        with tempfile.TemporaryDirectory() as td:
+            store = acp_goal.GoalStore(support_dir=Path(td) / "src")
+            store.set_goal("s-ms", "完成重构")
+            g1 = store.record_turn(
+                ["s-ms"],
+                elapsed_delta=210.0,
+                reply_text=reply,
+                tool_calls=16,
+                outcome="rollover",
+                is_rollover=True,
+            )
+            self.assertEqual(len(g1["milestones"]), 3)
+            plan_entries = acp_goal.build_goal_plan_entries(g1, current_turn=2)
+            self.assertTrue(any(e["content"] == "M1：阶段1：排查根因" and e["status"] == "completed" for e in plan_entries))
+            self.assertTrue(any(e["content"] == "M2：阶段2：核心代码修复" and e["status"] == "in_progress" for e in plan_entries))
+            status_md = acp_goal.format_goal_status(g1)
+            self.assertIn("阶段检查点", status_md)
+            self.assertIn("1/3", status_md)
+
+            # Second consecutive high-burn turn triggers BOTH slow-turn & budget auto-remediation hints
+            g2 = store.record_turn(
+                ["s-ms"],
+                elapsed_delta=200.0,
+                reply_text="已完成阶段 2。\n[GOAL_STATUS: CONTINUE]",
+                tool_calls=18,
+                outcome="rollover",
+                is_rollover=True,
+            )
+            hints = acp_goal.detect_turn_pacing_remediation(g2, turn_elapsed=200.0, turn_tool_calls=18, budget_rollover=True)
+            self.assertEqual(len(hints), 2)
+            cont = acp_goal.build_continuation_prompt(g2, budget_rollover=True, prev_tool_calls=18, auto_pace_hints=hints)
+            self.assertIn("<milestones>", cont)
+            self.assertIn("<auto_pace>", cont)
+            self.assertIn("slow-turn auto-remediation", cont)
+            self.assertIn("budget auto-remediation", cont)
+
+            # Sync preserves milestones
+            mirror = acp_goal.GoalStore(support_dir=Path(td) / "mirror")
+            mirror.import_goals(store.export_goals())
+            self.assertEqual(len(mirror.get(["s-ms"])["milestones"]), 3)
+
+        # 4. End-to-end /goal plan manual set + view
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.goal_store.set_goal(binding, "端到端里程碑测试")
+        agent.prompt("r-plan", binding, [{"type": "text", "text": "/goal plan 拆解需求; 写代码; 跑测试"}], threading.Event())
+        chunks = [
+            f.get("params", {}).get("update", {}).get("content", {}).get("text", "")
+            for f in frames
+            if f.get("method") == "session/update"
+            and f.get("params", {}).get("update", {}).get("sessionUpdate") == "agent_message_chunk"
+        ]
+        self.assertIn("Goal 阶段检查点", "".join(chunks))
+        self.assertIn("拆解需求", "".join(chunks))
+        plan_updates = [
+            f.get("params", {}).get("update", {}).get("entries", [])
+            for f in frames
+            if f.get("method") == "session/update"
+            and f.get("params", {}).get("update", {}).get("sessionUpdate") == "plan"
+        ]
+        self.assertTrue(plan_updates and any("M1：拆解需求" in e.get("content", "") for e in plan_updates[-1]))
+
 
 if __name__ == "__main__":
     unittest.main()

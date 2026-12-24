@@ -2464,6 +2464,16 @@ class Agent(acp_sync.SyncMixin):
             return acp_goal.format_goal_status(self.goal_store.get(scopes))
         if cmd == "history":
             return acp_goal.format_goal_history(self.goal_store.get(scopes))
+        if cmd == "plan":
+            if payload is None:
+                return acp_goal.format_goal_plan_view(self.goal_store.get(scopes))
+            parsed_ms = acp_goal.parse_manual_milestones(payload)
+            if not parsed_ms:
+                return "用法：`/goal plan` 查看当前阶段检查点，或 `/goal plan 阶段1; 阶段2; 阶段3` 手动设定。"
+            updated = self.goal_store.set_milestones(scopes, parsed_ms)
+            if not updated:
+                return "当前会话没有已设置的 Goal。请先使用 `/goal [--plan] <目标>` 创建。"
+            return acp_goal.format_goal_plan_view(updated)
         if cmd == "list":
             goals = self.goal_store.list_goals(statuses=("active", "paused", "blocked"), limit=30)
             return acp_goal.format_goal_list(goals)
@@ -2549,7 +2559,7 @@ class Agent(acp_sync.SyncMixin):
             goal_parsed = _parse_goal_command(message) if not sync_parsed else None
             handoff_parsed = _parse_handoff_command(message) if not (sync_parsed or goal_parsed) else None
             keep_parsed = _parse_keep_command(message) if (all_text and not (sync_parsed or goal_parsed or handoff_parsed)) else None
-            if goal_parsed and not all_text and goal_parsed[0] in {"status", "history", "list", "pause", "clear", "complete", "max", "verify_status"}:
+            if goal_parsed and not all_text and goal_parsed[0] in {"status", "history", "plan", "list", "pause", "clear", "complete", "max", "verify_status"}:
                 goal_parsed = None
             goal_scopes = self._goal_scopes(binding, pending, session, thread)
             if keep_parsed:
@@ -2644,9 +2654,9 @@ class Agent(acp_sync.SyncMixin):
             active_goal = None
             if goal_parsed:
                 gcmd, gpayload = goal_parsed
-                if gcmd in {"status", "history", "list", "pause", "clear", "complete", "max"}:
+                if gcmd in {"status", "history", "plan", "list", "pause", "clear", "complete", "max"}:
                     self.text(session, "assistant", self._handle_goal_control(gcmd, gpayload, scopes=goal_scopes))
-                    if gcmd in {"pause", "complete", "max"}:
+                    if gcmd in {"pause", "complete", "max", "plan"}:
                         refreshed = self.goal_store.get(goal_scopes)
                         if refreshed:
                             self._emit_goal_plan(session, refreshed)
@@ -2747,7 +2757,11 @@ class Agent(acp_sync.SyncMixin):
                         old_scopes=goal_scopes,
                     )
                     goal_drive = True
-                    message = acp_goal.build_initial_prompt(active_goal, attachment_suffix=attach_suffix)
+                    message = acp_goal.build_initial_prompt(
+                        active_goal,
+                        attachment_suffix=attach_suffix,
+                        plan_mode=bool(g_opts.get("plan_mode")),
+                    )
                     verify_note = f"（硬验收：`{verify_cmd}`{verify_target_label}）" if verify_cmd else ""
                     self.update(session, {
                         "sessionUpdate": "agent_thought_chunk",
@@ -3171,23 +3185,31 @@ class Agent(acp_sync.SyncMixin):
                     and acp_goal.is_transient_tool_disconnect_reply(raw_reply or "")
                     and tool_disconnect_retries < acp_goal.TRANSIENT_TOOL_RETRY_LIMIT
                 )
+                slow_unmarked_rollover = (
+                    goal_drive
+                    and kind == "unmarked"
+                    and not tool_budget_rollover
+                    and not transient_tool_disconnect
+                    and turn_elapsed >= acp_goal.SLOW_TURN_THRESHOLD_S
+                )
                 if transient_tool_disconnect:
                     tool_disconnect_retries += 1
                 else:
                     tool_disconnect_retries = 0
+                effective_rollover = tool_budget_rollover or slow_unmarked_rollover
                 turn_outcome = (
-                    "rollover" if tool_budget_rollover
+                    "rollover" if effective_rollover
                     else ("disconnect" if transient_tool_disconnect else ("unmarked" if kind == "unmarked" else "continue"))
                 )
                 updated_goal = self.goal_store.record_turn(
                     goal_scopes,
                     elapsed_delta=turn_elapsed,
                     reply_text=raw_reply or "",
-                    unmarked=(kind == "unmarked" and not transient_tool_disconnect and not tool_budget_rollover),
+                    unmarked=(kind == "unmarked" and not transient_tool_disconnect and not effective_rollover),
                     skip_stagnation=transient_tool_disconnect,
                     tool_calls=turn_tool_calls,
                     outcome=turn_outcome,
-                    is_rollover=tool_budget_rollover,
+                    is_rollover=effective_rollover,
                 )
                 if not goal_drive:
                     if updated_goal and updated_goal["status"] == "active":
@@ -3304,6 +3326,12 @@ class Agent(acp_sync.SyncMixin):
                         current_turn=int(updated_goal["iterations"]) + 1,
                         stage_text=f"第 {updated_goal['iterations']} 轮完成，自动继续第 {int(updated_goal['iterations']) + 1} 轮",
                     )
+                auto_pace_hints = acp_goal.detect_turn_pacing_remediation(
+                    updated_goal,
+                    turn_elapsed=turn_elapsed,
+                    turn_tool_calls=turn_tool_calls,
+                    budget_rollover=effective_rollover,
+                )
                 current_parts = [{"type": "text", "text": ""}]
                 current_context = ""
                 current_message = acp_goal.build_continuation_prompt(
@@ -3313,13 +3341,14 @@ class Agent(acp_sync.SyncMixin):
                     unmarked_nudge=(
                         kind == "unmarked"
                         and not transient_tool_disconnect
-                        and not tool_budget_rollover
+                        and not effective_rollover
                         and not live_steer_text
                     ),
                     tool_retry_nudge=transient_tool_disconnect,
-                    budget_rollover=tool_budget_rollover,
+                    budget_rollover=effective_rollover,
                     prev_tool_calls=turn_tool_calls,
                     last_checkpoint=acp_goal.extract_checkpoint_excerpt(raw_reply or ""),
+                    auto_pace_hints=auto_pace_hints,
                 )
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
             self.error(

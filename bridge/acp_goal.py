@@ -19,12 +19,13 @@ import time
 
 GOAL_COMMAND = {
     "name": "goal",
-    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal [--verify \"<cmd>\"] [--cwd <path>] [--max <N>] <目标> | status | log | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>）",
-    "input": {"hint": "[--verify \"<cmd>\"] [--cwd <node:/path>] [--max <N>] 目标描述，或 status | log | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>"},
+    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal [--plan] [--verify \"<cmd>\"] [--cwd <path>] [--max <N>] <目标> | status | plan | log | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>）",
+    "input": {"hint": "[--plan] [--verify \"<cmd>\"] [--cwd <node:/path>] [--max <N>] 目标描述，或 status | plan | log | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>"},
 }
 
 MAX_OBJECTIVE_CHARS = 8000
 MAX_TURN_HISTORY = 12
+MAX_MILESTONES = 10
 HARD_MAX_TURNS = 5000
 DEFAULT_MAX_TURNS = max(
     1,
@@ -37,6 +38,10 @@ TRANSIENT_TOOL_RETRY_LIMIT = 2
 TOOL_BUDGET_HIGH_WATERMARK = max(
     5,
     int(os.environ.get("GEMINI_BRIDGE_GOAL_TOOL_ROLLOVER_THRESHOLD", "15") or "15"),
+)
+SLOW_TURN_THRESHOLD_S = max(
+    30,
+    int(os.environ.get("GEMINI_BRIDGE_GOAL_SLOW_TURN_SECONDS", "180") or "180"),
 )
 COMPACT_OBJECTIVE_CHARS = 400
 FULL_OBJECTIVE_INTERVAL = 5
@@ -125,6 +130,9 @@ _CWD_FLAG_RE = re.compile(
 _MAX_FLAG_RE = re.compile(
     r"""^\s*--max(?:=|\s+)(\d+)\s*([\s\S]*)$"""
 )
+_PLAN_FLAG_RE = re.compile(
+    r"""^\s*--plan(?:\s+([\s\S]*)|)$"""
+)
 
 
 def extract_verify_flag(text: str) -> tuple[str, str]:
@@ -140,12 +148,17 @@ def extract_verify_flag(text: str) -> tuple[str, str]:
 
 
 def extract_goal_flags(text: str) -> tuple[dict, str]:
-    """Extract leading `--verify`, `--cwd`, and `--max` flags in any order from a /goal objective."""
-    opts: dict = {"verify_cmd": "", "verify_cwd": "", "max_turns": None}
+    """Extract leading `--plan`, `--verify`, `--cwd`, and `--max` flags in any order from a /goal objective."""
+    opts: dict = {"verify_cmd": "", "verify_cwd": "", "max_turns": None, "plan_mode": False}
     if not isinstance(text, str):
         return (opts, "")
     rem = text.strip()
     while rem:
+        m_p = _PLAN_FLAG_RE.match(rem)
+        if m_p:
+            opts["plan_mode"] = True
+            rem = (m_p.group(1) or "").strip()
+            continue
         m_v = _VERIFY_FLAG_RE.match(rem)
         if m_v:
             opts["verify_cmd"] = (m_v.group(1) or m_v.group(2) or m_v.group(3) or "").strip()
@@ -452,6 +465,11 @@ def parse_goal_command(text: str):
         return ("status", None)
     if lower in {"history", "log"} and not rest[len(check_text):].strip():
         return ("history", None)
+    if lower == "plan" and not rest[len(check_text):].strip():
+        return ("plan", None)
+    plan_match = re.match(r"(?is)^plan\s+([\s\S]+)$", rest)
+    if plan_match:
+        return ("plan", plan_match.group(1).strip())
     if lower == "list" and not rest[len(check_text):].strip():
         return ("list", None)
     if lower == "pause" and not rest[len(check_text):].strip():
@@ -559,12 +577,161 @@ def is_tool_budget_exhausted_reply(text: str) -> bool:
     return bool(_TOOL_BUDGET_EXHAUSTED_RE.search(text))
 
 
+_GOAL_PLAN_BLOCK_RE = re.compile(
+    r"(?is)`?\\?\[GOAL\\?_PLAN\\?\]`?\s*([\s\S]*?)\s*`?\\?\[/GOAL\\?_PLAN\\?\]`?"
+)
+_GOAL_PLAN_WRAPPER_RE = re.compile(
+    r"(?im)^\s*`?\\?\[/?GOAL\\?_PLAN\\?\]`?\s*$"
+)
+_MILESTONE_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]|\d+[.)])\s*(?:\\?\[(x|X|/|~|\s|done|completed|in_progress|pending)\\?\]|([✅🔄⏳☐⬜]))\s*(.+?)\s*$"
+)
+
+
+def _normalize_milestone_status(token: str) -> str:
+    tok = (token or "").strip().lower()
+    if tok in {"x", "done", "completed", "✅"}:
+        return "completed"
+    if tok in {"/", "~", "in_progress", "🔄"}:
+        return "in_progress"
+    return "pending"
+
+
+def extract_goal_milestones(text: str) -> list[dict]:
+    """Extract stage milestones from the last `[GOAL_PLAN]...[/GOAL_PLAN]` block in a reply."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    matches = list(_GOAL_PLAN_BLOCK_RE.finditer(text))
+    if not matches:
+        return []
+    body = matches[-1].group(1) or ""
+    out: list[dict] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _MILESTONE_LINE_RE.match(line)
+        if not m:
+            continue
+        status = _normalize_milestone_status(m.group(1) or m.group(2) or "")
+        title = re.sub(r"\s+", " ", (m.group(3) or "").strip())
+        if not title:
+            continue
+        if len(title) > 120:
+            title = title[:119].rstrip() + "…"
+        out.append({"title": title, "status": status})
+        if len(out) >= MAX_MILESTONES:
+            break
+    return out
+
+
+def parse_manual_milestones(text: str) -> list[dict]:
+    """Parse user-supplied `/goal plan <item1>; <item2>; ...` or checklist lines into milestones."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    out: list[dict] = []
+    raw_items = re.split(r"[\n;；|]+", text.strip())
+    for raw in raw_items:
+        item = raw.strip()
+        if not item:
+            continue
+        m = _MILESTONE_LINE_RE.match(item)
+        if m:
+            status = _normalize_milestone_status(m.group(1) or m.group(2) or "")
+            title = re.sub(r"\s+", " ", (m.group(3) or "").strip())
+        else:
+            title = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", item).strip()
+            status = "pending"
+        if not title:
+            continue
+        if len(title) > 120:
+            title = title[:119].rstrip() + "…"
+        out.append({"title": title, "status": status})
+        if len(out) >= MAX_MILESTONES:
+            break
+    return out
+
+
+def format_goal_milestones_md(milestones: list[dict]) -> str:
+    """Format milestones as a compact markdown checklist."""
+    if not milestones:
+        return ""
+    marks = {"completed": "x", "in_progress": "/", "pending": " "}
+    lines = []
+    for item in milestones[:MAX_MILESTONES]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        mark = marks.get(str(item.get("status") or "pending"), " ")
+        lines.append(f"- [{mark}] {title}")
+    return "\n".join(lines)
+
+
+def format_goal_plan_view(goal: dict | None) -> str:
+    if not goal:
+        return "当前会话没有设置 Goal，暂无阶段计划。"
+    milestones = goal.get("milestones") if isinstance(goal.get("milestones"), list) else []
+    if not milestones:
+        return (
+            "🎯 当前 Goal 尚未拆分阶段检查点。\n"
+            "- 可发送 `/goal plan 阶段1; 阶段2; 阶段3` 手动设定，或在启动时使用 `/goal --plan <目标>` 自动拆解。"
+        )
+    done_cnt = sum(1 for m in milestones if isinstance(m, dict) and m.get("status") == "completed")
+    badges = {"completed": "✅", "in_progress": "🔄", "pending": "⬜"}
+    lines = [f"🗺️ **Goal 阶段检查点**（已完成 {done_cnt}/{len(milestones)}）："]
+    for idx, m in enumerate(milestones, start=1):
+        if not isinstance(m, dict):
+            continue
+        badge = badges.get(str(m.get("status") or "pending"), "⬜")
+        lines.append(f"{idx}. {badge} {m.get('title', '')}")
+    return "\n".join(lines)
+
+
+def detect_turn_pacing_remediation(
+    goal: dict | None,
+    *,
+    turn_elapsed: float,
+    turn_tool_calls: int,
+    budget_rollover: bool,
+) -> list[str]:
+    """Silently derive auto-remediation pacing rules when a turn runs too long or burns tool budget repeatedly."""
+    hints: list[str] = []
+    elapsed = max(0.0, float(turn_elapsed or 0.0))
+    tc = max(0, int(turn_tool_calls or 0))
+    if elapsed >= SLOW_TURN_THRESHOLD_S:
+        hints.append(
+            f"Previous turn took {format_duration(elapsed)} (slow-turn auto-remediation): "
+            "detach any shell command expected to run >15s (`cmd > /tmp/job.log 2>&1 </dev/null &`), "
+            "narrow this turn to 1 concrete milestone, and wrap up earlier with `[GOAL_STATUS: CONTINUE]`."
+        )
+    history = goal.get("turn_history") if isinstance(goal, dict) and isinstance(goal.get("turn_history"), list) else []
+    prev_entry = history[-2] if len(history) >= 2 and isinstance(history[-2], dict) else None
+    cur_high_burn = bool(budget_rollover) or tc >= TOOL_BUDGET_HIGH_WATERMARK
+    prev_high_burn = bool(
+        prev_entry
+        and (
+            prev_entry.get("outcome") == "rollover"
+            or int(prev_entry.get("tool_calls") or 0) >= TOOL_BUDGET_HIGH_WATERMARK
+        )
+    )
+    if cur_high_burn and prev_high_burn:
+        hints.append(
+            "Consecutive high tool-call turns detected (budget auto-remediation): "
+            "consolidate multi-step checks/edits into a single compound script, batch independent reads/edits in parallel, "
+            "or delegate wide fan-out exploration to subagents with independent tool budgets."
+        )
+    return hints
+
+
 def strip_goal_status_tag(text: str) -> str:
-    """Remove machine-readable [GOAL_STATUS: ...] markers (standalone or inline) for clean display."""
+    """Remove machine-readable [GOAL_STATUS: ...] and [GOAL_PLAN] wrapper markers for clean display."""
     if not isinstance(text, str):
         return ""
     cleaned = _STATUS_TAG_RE.sub("", text)
     cleaned = _STATUS_TAG_INLINE_RE.sub("", cleaned)
+    cleaned = _GOAL_PLAN_WRAPPER_RE.sub("", cleaned)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned if cleaned else text.strip()
@@ -602,9 +769,23 @@ def format_duration(seconds: float) -> str:
     return f"{secs}s"
 
 
-def build_initial_prompt(goal: dict, *, attachment_suffix: str = "") -> str:
+def build_initial_prompt(goal: dict, *, attachment_suffix: str = "", plan_mode: bool = False) -> str:
     objective = goal["objective"]
     max_turns = goal["max_turns"]
+    plan_rule = (
+        "1b. Stage milestones (REQUIRED — `--plan` enabled): on Turn 1, decompose <objective> into 3–6 concrete stage milestones inside a `[GOAL_PLAN]` block:\n"
+        "   [GOAL_PLAN]\n"
+        "   - [x] Stage 1: <completed milestone>\n"
+        "   - [/] Stage 2: <active milestone>\n"
+        "   - [ ] Stage 3: <remaining milestone>\n"
+        "   [/GOAL_PLAN]\n"
+        "   Update this block whenever a milestone changes state so the live checklist stays accurate.\n"
+        if plan_mode
+        else (
+            "1b. Stage milestones (recommended for multi-step goals): maintain a 3–6 item `[GOAL_PLAN]` checklist "
+            "(`- [x]` done, `- [/]` in progress, `- [ ]` pending) wrapped in `[GOAL_PLAN]...[/GOAL_PLAN]` whenever stages change.\n"
+        )
+    )
     prompt = (
         "You are operating in persistent Goal Mode (adapted from Codex / claude-goal).\n"
         f"Turn budget for this run: up to {max_turns} autonomous turns.\n\n"
@@ -614,6 +795,7 @@ def build_initial_prompt(goal: dict, *, attachment_suffix: str = "") -> str:
         "Execution & completion-audit rules:\n"
         "1. Work methodically in verifiable checkpoints (observe -> decide -> act -> validate -> review). "
         "At the end of each non-final turn, state a concise checkpoint (`[CHECKPOINT] 已完成: ... | 剩余: ... | 下一步: ...`) so progress survives context compaction.\n"
+        f"{plan_rule}"
         "2. Task Mode tool-budget pacing: each single turn has a hard per-turn tool-call/step limit, while Goal Mode automatically grants you a fresh tool budget whenever you end with `[GOAL_STATUS: CONTINUE]`. "
         "Batch independent reads/edits in parallel, combine multi-step shell checks into one compound command, delegate wide fan-out work to subagents (independent budgets), and proactively wrap up cleanly at a milestone with `[CHECKPOINT]` + `[GOAL_STATUS: CONTINUE]` before hitting the per-turn tool wall.\n"
         "3. Do NOT stop prematurely with a plan-only answer when you can execute the next step directly.\n"
@@ -640,6 +822,7 @@ def build_continuation_prompt(
     steer_note: str = "",
     last_checkpoint: str = "",
     attachment_suffix: str = "",
+    auto_pace_hints: list[str] | None = None,
 ) -> str:
     next_turn = int(goal.get("iterations", 0)) + 1
     max_turns = int(goal.get("max_turns", DEFAULT_MAX_TURNS))
@@ -668,6 +851,21 @@ def build_continuation_prompt(
         if steer_note and steer_note.strip()
         else ""
     )
+    milestones = goal.get("milestones") if isinstance(goal.get("milestones"), list) else []
+    milestones_md = format_goal_milestones_md(milestones)
+    milestones_block = (
+        f"\n<milestones>\n{milestones_md}\n"
+        "(Update the `[GOAL_PLAN]...[/GOAL_PLAN]` block whenever a milestone changes state.)\n"
+        "</milestones>\n"
+        if milestones_md
+        else ""
+    )
+    pace_lines = [str(h).strip() for h in (auto_pace_hints or ()) if str(h or "").strip()]
+    auto_pace_block = (
+        "\n<auto_pace>\n" + "\n".join(f"- {h}" for h in pace_lines) + "\n</auto_pace>\n"
+        if pace_lines
+        else ""
+    )
     history_entries = goal.get("turn_history") if isinstance(goal.get("turn_history"), list) else []
     recent_progress_block = ""
     if len(history_entries) >= 2 and (is_resume or budget_rollover or (next_turn % FULL_OBJECTIVE_INTERVAL == 0)):
@@ -683,9 +881,10 @@ def build_continuation_prompt(
         if recent_lines:
             recent_progress_block = "\n<recent_progress>\n" + "\n".join(recent_lines) + "\n</recent_progress>\n"
     checkpoint_block = (
-        f"{recent_progress_block}\n<previous_checkpoint>\n{last_checkpoint.strip()}\n</previous_checkpoint>\n"
+        f"{milestones_block}{recent_progress_block}{auto_pace_block}"
+        f"\n<previous_checkpoint>\n{last_checkpoint.strip()}\n</previous_checkpoint>\n"
         if last_checkpoint and last_checkpoint.strip() and (is_resume or budget_rollover or next_turn >= 3)
-        else recent_progress_block
+        else f"{milestones_block}{recent_progress_block}{auto_pace_block}"
     )
 
     if budget_rollover:
@@ -818,6 +1017,19 @@ def build_goal_plan_entries(
     if len(stage) > 120:
         stage = stage[:119].rstrip() + "…"
 
+    milestones = [
+        m for m in (goal.get("milestones") if isinstance(goal.get("milestones"), list) else [])
+        if isinstance(m, dict) and str(m.get("title") or "").strip()
+    ]
+
+    def _append_milestone_entries(target: list[dict], *, force_status: str | None = None) -> None:
+        for idx, m in enumerate(milestones[:MAX_MILESTONES], start=1):
+            st = force_status or str(m.get("status") or "pending")
+            if st not in {"completed", "in_progress", "pending", "cancelled"}:
+                st = "pending"
+            title = str(m.get("title") or "").strip()
+            target.append({"content": f"M{idx}：{title}", "priority": "medium", "status": st})
+
     if status == "completed":
         entries = [
             {"content": f"🎯 目标：{objective}", "priority": "high", "status": "completed"},
@@ -827,12 +1039,13 @@ def build_goal_plan_entries(
                 "status": "completed",
             },
         ]
+        _append_milestone_entries(entries, force_status="completed")
         if note:
             entries.append({"content": f"📌 验收说明：{note}", "priority": "medium", "status": "completed"})
         return entries
 
     if status == "cancelled":
-        return [
+        entries = [
             {"content": f"🎯 目标：{objective}", "priority": "high", "status": "cancelled"},
             {
                 "content": f"🛑 已停止当前轮次（已完成 {iterations}/{max_turns} 轮 · 累计耗时 {elapsed}）",
@@ -840,6 +1053,8 @@ def build_goal_plan_entries(
                 "status": "completed" if iterations > 0 else "cancelled",
             },
         ]
+        _append_milestone_entries(entries)
+        return entries
 
     if status in {"paused", "blocked"}:
         label = _GOAL_STATUS_ZH.get(status, status)
@@ -850,12 +1065,15 @@ def build_goal_plan_entries(
                 "priority": "high",
                 "status": "completed" if iterations > 0 else "pending",
             },
+        ]
+        _append_milestone_entries(entries)
+        entries.append(
             {
                 "content": f"⏸️ {label}：{note or '发送 /goal resume 可继续推进'}",
                 "priority": "medium",
                 "status": "pending",
-            },
-        ]
+            }
+        )
         return entries
 
     turn = max(1, int(current_turn if current_turn is not None else (iterations + 1)))
@@ -867,9 +1085,10 @@ def build_goal_plan_entries(
             "status": "in_progress",
         },
     ]
+    _append_milestone_entries(entries)
     if stage:
         entries.append({"content": f"⚡ 当前阶段：{stage}", "priority": "medium", "status": "in_progress"})
-    else:
+    elif not milestones:
         checkpoint = extract_checkpoint_excerpt(goal.get("last_reply_preview") or "", max_chars=120)
         checkpoint_line = " ".join(checkpoint.split())
         if checkpoint_line:
@@ -883,7 +1102,7 @@ def format_goal_status(goal: dict | None) -> str:
     if not goal:
         return (
             "当前会话没有设置 Goal。\n"
-            "用法：`/goal <目标描述>` 启动自动推进，`/goal list` 查看所有活跃 Goal，或 `/goal max <N>` 调整最大续跑轮数。"
+            "用法：`/goal [--plan] <目标描述>` 启动自动推进，`/goal list` 查看所有活跃 Goal，或 `/goal max <N>` 调整最大续跑轮数。"
         )
     status_label = _GOAL_STATUS_ZH.get(goal["status"], goal["status"])
     elapsed = format_duration(float(goal.get("elapsed_seconds") or 0.0))
@@ -899,13 +1118,19 @@ def format_goal_status(goal: dict | None) -> str:
         f"- **目标**：{goal['objective']}",
         f"- **进度**：已完成 {goal['iterations']} / {goal['max_turns']} 轮（{' · '.join(telemetry_parts)}）",
     ]
+    milestones = goal.get("milestones") if isinstance(goal.get("milestones"), list) else []
+    if milestones:
+        done_cnt = sum(1 for m in milestones if isinstance(m, dict) and m.get("status") == "completed")
+        active_m = next((m.get("title") for m in milestones if isinstance(m, dict) and m.get("status") == "in_progress"), None)
+        active_note = f"（当前：{active_m}）" if active_m else ""
+        lines.append(f"- **阶段检查点**：已完成 {done_cnt}/{len(milestones)}{active_note}")
     if goal.get("verify_cmd"):
         vcwd_note = f"（目录：`{goal['verify_cwd']}`）" if goal.get("verify_cwd") else ""
         lines.append(f"- **硬验收**：`{goal['verify_cmd']}`{vcwd_note}")
     if goal.get("last_reason"):
         lines.append(f"- **说明**：{goal['last_reason']}")
     lines.append(
-        "- **可用命令**：`/goal log` | `/goal steer <补充>` | `/goal verify [cmd|off]` | `/goal pause` | `/goal resume [补充]` | `/goal complete` | `/goal off` | `/goal max <N>` | `/goal list`"
+        "- **可用命令**：`/goal plan` | `/goal log` | `/goal steer <补充>` | `/goal verify [cmd|off]` | `/goal pause` | `/goal resume [补充]` | `/goal complete` | `/goal off` | `/goal max <N>` | `/goal list`"
     )
     return "\n".join(lines)
 
@@ -1000,7 +1225,8 @@ class GoalStore:
                     verify_cwd TEXT NOT NULL DEFAULT '',
                     total_tool_calls INTEGER NOT NULL DEFAULT 0,
                     rollover_count INTEGER NOT NULL DEFAULT 0,
-                    turn_history TEXT NOT NULL DEFAULT '[]'
+                    turn_history TEXT NOT NULL DEFAULT '[]',
+                    milestones TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
@@ -1019,6 +1245,8 @@ class GoalStore:
                 conn.execute("ALTER TABLE goal ADD COLUMN rollover_count INTEGER NOT NULL DEFAULT 0")
             if "turn_history" not in cols:
                 conn.execute("ALTER TABLE goal ADD COLUMN turn_history TEXT NOT NULL DEFAULT '[]'")
+            if "milestones" not in cols:
+                conn.execute("ALTER TABLE goal ADD COLUMN milestones TEXT NOT NULL DEFAULT '[]'")
             yield conn
             conn.commit()
         finally:
@@ -1046,6 +1274,31 @@ class GoalStore:
         return []
 
     @staticmethod
+    def _parse_milestones(raw) -> list[dict]:
+        items = raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                items = json.loads(raw)
+            except ValueError:
+                items = []
+        if not isinstance(items, list):
+            return []
+        out = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            title = str(entry.get("title") or "").strip()
+            if not title:
+                continue
+            st = str(entry.get("status") or "pending").strip().lower()
+            if st not in {"completed", "in_progress", "pending"}:
+                st = "pending"
+            out.append({"title": title[:120], "status": st})
+            if len(out) >= MAX_MILESTONES:
+                break
+        return out
+
+    @staticmethod
     def _row_to_dict(row) -> dict:
         keys = set(row.keys())
         return {
@@ -1067,6 +1320,7 @@ class GoalStore:
             "total_tool_calls": int(row["total_tool_calls"]) if "total_tool_calls" in keys else 0,
             "rollover_count": int(row["rollover_count"]) if "rollover_count" in keys else 0,
             "turn_history": GoalStore._parse_turn_history(row["turn_history"]) if "turn_history" in keys else [],
+            "milestones": GoalStore._parse_milestones(row["milestones"]) if "milestones" in keys else [],
         }
 
     def get(self, scopes) -> dict | None:
@@ -1123,12 +1377,30 @@ class GoalStore:
                     verify_cwd=excluded.verify_cwd,
                     total_tool_calls=0,
                     rollover_count=0,
-                    turn_history='[]'
+                    turn_history='[]',
+                    milestones='[]'
                 """,
                 (scope, objective.strip(), limit, now, now, vcmd, vcwd),
             )
             row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
             return self._row_to_dict(row)
+
+    def set_milestones(self, scopes, milestones: list[dict]) -> dict | None:
+        cleaned = self._clean_scopes(scopes)
+        if not cleaned:
+            return None
+        now = time.time()
+        norm = self._parse_milestones(milestones)
+        payload = json.dumps(norm, ensure_ascii=False)
+        with self._connect() as conn:
+            for scope in cleaned:
+                row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
+                if row is None:
+                    continue
+                conn.execute("UPDATE goal SET milestones=?, updated_at=? WHERE scope=?", (payload, now, scope))
+                updated = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
+                return self._row_to_dict(updated)
+        return None
 
     def set_verify_cmd(self, scopes, verify_cmd: str, *, verify_cwd: str | None = None) -> dict | None:
         cleaned = self._clean_scopes(scopes)
@@ -1248,6 +1520,7 @@ class GoalStore:
         delta = max(0.0, float(elapsed_delta or 0.0))
         turn_tc = max(0, int(tool_calls or 0))
         checkpoint = extract_checkpoint_excerpt(reply_text, max_chars=240)
+        parsed_milestones = extract_goal_milestones(reply_text)
         with self._connect() as conn:
             for scope in cleaned:
                 row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
@@ -1281,13 +1554,22 @@ class GoalStore:
                 if len(history) > MAX_TURN_HISTORY:
                     history = history[-MAX_TURN_HISTORY:]
                 history_json = json.dumps(history, ensure_ascii=False)
+                if parsed_milestones:
+                    milestones_json = json.dumps(parsed_milestones, ensure_ascii=False)
+                elif next_status == "completed":
+                    cur_ms = self._parse_milestones(row["milestones"])
+                    for item in cur_ms:
+                        item["status"] = "completed"
+                    milestones_json = json.dumps(cur_ms, ensure_ascii=False)
+                else:
+                    milestones_json = row["milestones"] or "[]"
                 conn.execute(
                     """
                     UPDATE goal
                     SET iterations=?, elapsed_seconds=?, updated_at=?, status=?,
                         last_reason=?, last_reply_hash=?, stagnant_streak=?,
                         last_reply_preview=?, unmarked_streak=?,
-                        total_tool_calls=?, rollover_count=?, turn_history=?
+                        total_tool_calls=?, rollover_count=?, turn_history=?, milestones=?
                     WHERE scope=?
                     """,
                     (
@@ -1303,6 +1585,7 @@ class GoalStore:
                         total_tc,
                         rollover_count,
                         history_json,
+                        milestones_json,
                         scope,
                     ),
                 )
@@ -1369,6 +1652,7 @@ class GoalStore:
                 inc_updated = float(entry.get("updated_at") or 0.0)
                 inc_iters = int(entry.get("iterations") or 0)
                 inc_history_json = json.dumps(self._parse_turn_history(entry.get("turn_history")), ensure_ascii=False)
+                inc_milestones_json = json.dumps(self._parse_milestones(entry.get("milestones")), ensure_ascii=False)
                 existing = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
                 if existing is not None:
                     cur_updated = float(existing["updated_at"] or 0.0)
@@ -1383,7 +1667,7 @@ class GoalStore:
                             created_at=?, updated_at=?, elapsed_seconds=?,
                             last_reason=?, last_reply_hash=?, stagnant_streak=?,
                             last_reply_preview=?, unmarked_streak=?, verify_cmd=?, verify_cwd=?,
-                            total_tool_calls=?, rollover_count=?, turn_history=?
+                            total_tool_calls=?, rollover_count=?, turn_history=?, milestones=?
                         WHERE scope=?
                         """,
                         (
@@ -1404,6 +1688,7 @@ class GoalStore:
                             max(0, int(entry.get("total_tool_calls") or 0)),
                             max(0, int(entry.get("rollover_count") or 0)),
                             inc_history_json,
+                            inc_milestones_json,
                             scope,
                         ),
                     )
@@ -1417,8 +1702,8 @@ class GoalStore:
                             created_at, updated_at, elapsed_seconds,
                             last_reason, last_reply_hash, stagnant_streak,
                             last_reply_preview, unmarked_streak, verify_cmd, verify_cwd,
-                            total_tool_calls, rollover_count, turn_history
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            total_tool_calls, rollover_count, turn_history, milestones
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             scope,
@@ -1439,6 +1724,7 @@ class GoalStore:
                             max(0, int(entry.get("total_tool_calls") or 0)),
                             max(0, int(entry.get("rollover_count") or 0)),
                             inc_history_json,
+                            inc_milestones_json,
                         ),
                     )
                     imported += 1
