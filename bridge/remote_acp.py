@@ -411,8 +411,12 @@ def _rewrite_loopback_endpoint(endpoint: str, external_host: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
+_LAST_LOCAL_T3_MCP_SIG = None
+
+
 def expose_t3_mcp(request):
     """Forward T3 Code MCP endpoint metadata on initialize, session/new, session/load, and session/prompt."""
+    global _LAST_LOCAL_T3_MCP_SIG
     if not isinstance(request, dict) or request.get("method") not in {
         "initialize", "session/new", "session/load", "session/prompt",
     }:
@@ -434,15 +438,34 @@ def expose_t3_mcp(request):
             for entry in item.get("env") or []:
                 if isinstance(entry, dict) and isinstance(entry.get("name"), str):
                     env[entry["name"]] = entry.get("value")
-    endpoint = env.get("T3_ACP_MCP_ENDPOINT") or os.environ.get("T3_ACP_MCP_ENDPOINT")
-    if not isinstance(endpoint, str) or not endpoint.strip():
+    raw_endpoint = env.get("T3_ACP_MCP_ENDPOINT") or os.environ.get("T3_ACP_MCP_ENDPOINT")
+    if not isinstance(raw_endpoint, str) or not raw_endpoint.strip():
         return request
-    endpoint = _rewrite_loopback_endpoint(endpoint.strip(), _local_t3_mcp_external_host())
+    raw_endpoint = raw_endpoint.strip()
+    endpoint = _rewrite_loopback_endpoint(raw_endpoint, _local_t3_mcp_external_host())
     config = {"endpoint": endpoint, "source": "remote_meta"}
     auth = env.get("T3_ACP_MCP_AUTHORIZATION") or os.environ.get("T3_ACP_MCP_AUTHORIZATION")
-    if isinstance(auth, str) and auth.strip():
-        config["authorization"] = auth.strip()
     thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    if isinstance(auth, str) and auth.strip():
+        auth_clean = auth.strip()
+        config["authorization"] = auth_clean
+        # Also persist the fresh local T3 MCP token on the origin host so local MCP bridges
+        # (e.g. Cloud Terminal Mesh's t3_mcp_bridge.mjs) don't stall on pre-restart 401 tokens
+        # when acp_pool forwards sessions to another Mac.
+        local_sig = (raw_endpoint, auth_clean, thread_id)
+        if local_sig != _LAST_LOCAL_T3_MCP_SIG:
+            try:
+                acp.save_t3_acp_mcp_context(
+                    override={
+                        "endpoint": raw_endpoint,
+                        "authorization": auth_clean,
+                        "source": "remote_meta_local_sync",
+                    },
+                    thread_id=thread_id or None,
+                )
+                _LAST_LOCAL_T3_MCP_SIG = local_sig
+            except Exception:
+                pass
     if thread_id:
         config["thread_id"] = thread_id
     try:
