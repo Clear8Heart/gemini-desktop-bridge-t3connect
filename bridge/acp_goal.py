@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -18,11 +19,12 @@ import time
 
 GOAL_COMMAND = {
     "name": "goal",
-    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal [--verify \"<cmd>\"] [--cwd <path>] [--max <N>] <目标> | status | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | clear | complete | max <N>）",
-    "input": {"hint": "[--verify \"<cmd>\"] [--cwd <node:/path>] [--max <N>] 目标描述，或 status | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>"},
+    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal [--verify \"<cmd>\"] [--cwd <path>] [--max <N>] <目标> | status | log | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>）",
+    "input": {"hint": "[--verify \"<cmd>\"] [--cwd <node:/path>] [--max <N>] 目标描述，或 status | log | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>"},
 }
 
 MAX_OBJECTIVE_CHARS = 8000
+MAX_TURN_HISTORY = 12
 HARD_MAX_TURNS = 5000
 DEFAULT_MAX_TURNS = max(
     1,
@@ -448,6 +450,8 @@ def parse_goal_command(text: str):
     lower = check_text.lower()
     if lower == "status" and not rest[len(check_text):].strip():
         return ("status", None)
+    if lower in {"history", "log"} and not rest[len(check_text):].strip():
+        return ("history", None)
     if lower == "list" and not rest[len(check_text):].strip():
         return ("list", None)
     if lower == "pause" and not rest[len(check_text):].strip():
@@ -664,10 +668,24 @@ def build_continuation_prompt(
         if steer_note and steer_note.strip()
         else ""
     )
+    history_entries = goal.get("turn_history") if isinstance(goal.get("turn_history"), list) else []
+    recent_progress_block = ""
+    if len(history_entries) >= 2 and (is_resume or budget_rollover or (next_turn % FULL_OBJECTIVE_INTERVAL == 0)):
+        recent_lines = []
+        for entry in history_entries[-4:]:
+            if not isinstance(entry, dict):
+                continue
+            t_no = entry.get("turn", "?")
+            t_out = entry.get("outcome", "continue")
+            t_cp = str(entry.get("checkpoint") or "").strip()
+            if t_cp:
+                recent_lines.append(f"- Turn {t_no} [{t_out}]: {t_cp}")
+        if recent_lines:
+            recent_progress_block = "\n<recent_progress>\n" + "\n".join(recent_lines) + "\n</recent_progress>\n"
     checkpoint_block = (
-        f"\n<previous_checkpoint>\n{last_checkpoint.strip()}\n</previous_checkpoint>\n"
+        f"{recent_progress_block}\n<previous_checkpoint>\n{last_checkpoint.strip()}\n</previous_checkpoint>\n"
         if last_checkpoint and last_checkpoint.strip() and (is_resume or budget_rollover or next_turn >= 3)
-        else ""
+        else recent_progress_block
     )
 
     if budget_rollover:
@@ -869,10 +887,17 @@ def format_goal_status(goal: dict | None) -> str:
         )
     status_label = _GOAL_STATUS_ZH.get(goal["status"], goal["status"])
     elapsed = format_duration(float(goal.get("elapsed_seconds") or 0.0))
+    total_tools = int(goal.get("total_tool_calls") or 0)
+    rollovers = int(goal.get("rollover_count") or 0)
+    telemetry_parts = [f"累计耗时 {elapsed}"]
+    if total_tools > 0:
+        telemetry_parts.append(f"工具调用 {total_tools} 次")
+    if rollovers > 0:
+        telemetry_parts.append(f"自动续杯 {rollovers} 次")
     lines = [
         f"🎯 **当前 Goal 状态**：{status_label}",
         f"- **目标**：{goal['objective']}",
-        f"- **进度**：已完成 {goal['iterations']} / {goal['max_turns']} 轮（累计耗时 {elapsed}）",
+        f"- **进度**：已完成 {goal['iterations']} / {goal['max_turns']} 轮（{' · '.join(telemetry_parts)}）",
     ]
     if goal.get("verify_cmd"):
         vcwd_note = f"（目录：`{goal['verify_cwd']}`）" if goal.get("verify_cwd") else ""
@@ -880,8 +905,39 @@ def format_goal_status(goal: dict | None) -> str:
     if goal.get("last_reason"):
         lines.append(f"- **说明**：{goal['last_reason']}")
     lines.append(
-        "- **可用命令**：`/goal steer <补充>` | `/goal verify [cmd|off]` | `/goal pause` | `/goal resume [补充]` | `/goal complete` | `/goal off` | `/goal max <N>` | `/goal list`"
+        "- **可用命令**：`/goal log` | `/goal steer <补充>` | `/goal verify [cmd|off]` | `/goal pause` | `/goal resume [补充]` | `/goal complete` | `/goal off` | `/goal max <N>` | `/goal list`"
     )
+    return "\n".join(lines)
+
+
+def format_goal_history(goal: dict | None) -> str:
+    if not goal:
+        return "当前会话没有设置 Goal，暂无推进日志。"
+    entries = goal.get("turn_history") if isinstance(goal.get("turn_history"), list) else []
+    if not entries:
+        return f"🎯 当前 Goal 尚无轮次记录（状态：{_GOAL_STATUS_ZH.get(goal.get('status', ''), goal.get('status', ''))}）。"
+    outcome_badges = {
+        "complete": "✅ 完成",
+        "continue": "🔄 推进",
+        "rollover": "⚡ 配额续杯",
+        "verify_fail": "🧪 验收失败",
+        "blocked": "⏸️ 阻塞",
+        "disconnect": "🔌 瞬断重试",
+        "unmarked": "⚠️ 无标记",
+    }
+    lines = [f"📜 **Goal 推进日志**（最近 {len(entries)} 轮 / 共 {goal.get('iterations', 0)} 轮）："]
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        turn_no = item.get("turn", "?")
+        dur = format_duration(float(item.get("elapsed_s") or 0.0))
+        tc = int(item.get("tool_calls") or 0)
+        badge = outcome_badges.get(str(item.get("outcome") or "continue"), str(item.get("outcome") or "continue"))
+        cp = str(item.get("checkpoint") or "").strip() or "（无摘要）"
+        if len(cp) > 160:
+            cp = cp[:159].rstrip() + "…"
+        tc_part = f" · {tc} 次工具" if tc > 0 else ""
+        lines.append(f"- **第 {turn_no} 轮** [{badge}]（{dur}{tc_part}）：{cp}")
     return "\n".join(lines)
 
 
@@ -941,7 +997,10 @@ class GoalStore:
                     last_reply_preview TEXT NOT NULL DEFAULT '',
                     unmarked_streak INTEGER NOT NULL DEFAULT 0,
                     verify_cmd TEXT NOT NULL DEFAULT '',
-                    verify_cwd TEXT NOT NULL DEFAULT ''
+                    verify_cwd TEXT NOT NULL DEFAULT '',
+                    total_tool_calls INTEGER NOT NULL DEFAULT 0,
+                    rollover_count INTEGER NOT NULL DEFAULT 0,
+                    turn_history TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
@@ -954,6 +1013,12 @@ class GoalStore:
                 conn.execute("ALTER TABLE goal ADD COLUMN verify_cmd TEXT NOT NULL DEFAULT ''")
             if "verify_cwd" not in cols:
                 conn.execute("ALTER TABLE goal ADD COLUMN verify_cwd TEXT NOT NULL DEFAULT ''")
+            if "total_tool_calls" not in cols:
+                conn.execute("ALTER TABLE goal ADD COLUMN total_tool_calls INTEGER NOT NULL DEFAULT 0")
+            if "rollover_count" not in cols:
+                conn.execute("ALTER TABLE goal ADD COLUMN rollover_count INTEGER NOT NULL DEFAULT 0")
+            if "turn_history" not in cols:
+                conn.execute("ALTER TABLE goal ADD COLUMN turn_history TEXT NOT NULL DEFAULT '[]'")
             yield conn
             conn.commit()
         finally:
@@ -966,6 +1031,19 @@ class GoalStore:
             if isinstance(s, str) and s.strip() and s.strip() not in out:
                 out.append(s.strip())
         return out
+
+    @staticmethod
+    def _parse_turn_history(raw) -> list[dict]:
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)][-MAX_TURN_HISTORY:]
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [x for x in parsed if isinstance(x, dict)][-MAX_TURN_HISTORY:]
+            except ValueError:
+                pass
+        return []
 
     @staticmethod
     def _row_to_dict(row) -> dict:
@@ -986,6 +1064,9 @@ class GoalStore:
             "unmarked_streak": int(row["unmarked_streak"]) if "unmarked_streak" in keys else 0,
             "verify_cmd": (row["verify_cmd"] or "") if "verify_cmd" in keys else "",
             "verify_cwd": (row["verify_cwd"] or "") if "verify_cwd" in keys else "",
+            "total_tool_calls": int(row["total_tool_calls"]) if "total_tool_calls" in keys else 0,
+            "rollover_count": int(row["rollover_count"]) if "rollover_count" in keys else 0,
+            "turn_history": GoalStore._parse_turn_history(row["turn_history"]) if "turn_history" in keys else [],
         }
 
     def get(self, scopes) -> dict | None:
@@ -1039,7 +1120,10 @@ class GoalStore:
                     last_reply_preview='',
                     unmarked_streak=0,
                     verify_cmd=excluded.verify_cmd,
-                    verify_cwd=excluded.verify_cwd
+                    verify_cwd=excluded.verify_cwd,
+                    total_tool_calls=0,
+                    rollover_count=0,
+                    turn_history='[]'
                 """,
                 (scope, objective.strip(), limit, now, now, vcmd, vcwd),
             )
@@ -1151,6 +1235,9 @@ class GoalStore:
         reason: str = "",
         unmarked: bool = False,
         skip_stagnation: bool = False,
+        tool_calls: int = 0,
+        outcome: str = "continue",
+        is_rollover: bool = False,
     ) -> dict | None:
         cleaned = self._clean_scopes(scopes)
         if not cleaned:
@@ -1158,13 +1245,16 @@ class GoalStore:
         now = time.time()
         rhash = normalize_reply_hash(reply_text)
         preview = normalize_reply_for_similarity(reply_text)
+        delta = max(0.0, float(elapsed_delta or 0.0))
+        turn_tc = max(0, int(tool_calls or 0))
+        checkpoint = extract_checkpoint_excerpt(reply_text, max_chars=240)
         with self._connect() as conn:
             for scope in cleaned:
                 row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
                 if row is None:
                     continue
                 iterations = int(row["iterations"]) + 1
-                elapsed = float(row["elapsed_seconds"]) + max(0.0, float(elapsed_delta or 0.0))
+                elapsed = float(row["elapsed_seconds"]) + delta
                 prev_hash = row["last_reply_hash"] or ""
                 prev_preview = row["last_reply_preview"] or ""
                 if skip_stagnation:
@@ -1177,12 +1267,27 @@ class GoalStore:
                     )
                 unmarked_streak = (int(row["unmarked_streak"]) + 1) if unmarked else 0
                 next_status = status if status is not None else row["status"]
+                total_tc = int(row["total_tool_calls"] or 0) + turn_tc
+                rollover_count = int(row["rollover_count"] or 0) + (1 if is_rollover else 0)
+                history = self._parse_turn_history(row["turn_history"])
+                history.append({
+                    "turn": iterations,
+                    "outcome": str(outcome or "continue").strip() or "continue",
+                    "tool_calls": turn_tc,
+                    "elapsed_s": round(delta, 1),
+                    "checkpoint": checkpoint,
+                    "ts": round(now, 1),
+                })
+                if len(history) > MAX_TURN_HISTORY:
+                    history = history[-MAX_TURN_HISTORY:]
+                history_json = json.dumps(history, ensure_ascii=False)
                 conn.execute(
                     """
                     UPDATE goal
                     SET iterations=?, elapsed_seconds=?, updated_at=?, status=?,
                         last_reason=?, last_reply_hash=?, stagnant_streak=?,
-                        last_reply_preview=?, unmarked_streak=?
+                        last_reply_preview=?, unmarked_streak=?,
+                        total_tool_calls=?, rollover_count=?, turn_history=?
                     WHERE scope=?
                     """,
                     (
@@ -1195,6 +1300,9 @@ class GoalStore:
                         stagnant,
                         preview,
                         unmarked_streak,
+                        total_tc,
+                        rollover_count,
+                        history_json,
                         scope,
                     ),
                 )
@@ -1260,6 +1368,7 @@ class GoalStore:
                     continue
                 inc_updated = float(entry.get("updated_at") or 0.0)
                 inc_iters = int(entry.get("iterations") or 0)
+                inc_history_json = json.dumps(self._parse_turn_history(entry.get("turn_history")), ensure_ascii=False)
                 existing = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
                 if existing is not None:
                     cur_updated = float(existing["updated_at"] or 0.0)
@@ -1273,7 +1382,8 @@ class GoalStore:
                         SET objective=?, status=?, iterations=?, max_turns=?,
                             created_at=?, updated_at=?, elapsed_seconds=?,
                             last_reason=?, last_reply_hash=?, stagnant_streak=?,
-                            last_reply_preview=?, unmarked_streak=?, verify_cmd=?, verify_cwd=?
+                            last_reply_preview=?, unmarked_streak=?, verify_cmd=?, verify_cwd=?,
+                            total_tool_calls=?, rollover_count=?, turn_history=?
                         WHERE scope=?
                         """,
                         (
@@ -1291,6 +1401,9 @@ class GoalStore:
                             int(entry.get("unmarked_streak") or 0),
                             str(entry.get("verify_cmd") or "").strip(),
                             str(entry.get("verify_cwd") or "").strip(),
+                            max(0, int(entry.get("total_tool_calls") or 0)),
+                            max(0, int(entry.get("rollover_count") or 0)),
+                            inc_history_json,
                             scope,
                         ),
                     )
@@ -1303,8 +1416,9 @@ class GoalStore:
                             scope, objective, status, iterations, max_turns,
                             created_at, updated_at, elapsed_seconds,
                             last_reason, last_reply_hash, stagnant_streak,
-                            last_reply_preview, unmarked_streak, verify_cmd, verify_cwd
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            last_reply_preview, unmarked_streak, verify_cmd, verify_cwd,
+                            total_tool_calls, rollover_count, turn_history
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             scope,
@@ -1322,6 +1436,9 @@ class GoalStore:
                             int(entry.get("unmarked_streak") or 0),
                             str(entry.get("verify_cmd") or "").strip(),
                             str(entry.get("verify_cwd") or "").strip(),
+                            max(0, int(entry.get("total_tool_calls") or 0)),
+                            max(0, int(entry.get("rollover_count") or 0)),
+                            inc_history_json,
                         ),
                     )
                     imported += 1

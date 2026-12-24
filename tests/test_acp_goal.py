@@ -932,6 +932,91 @@ class AcpGoalTests(unittest.TestCase):
         final_goal = agent.goal_store.get([binding])
         self.assertEqual(final_goal["status"], "completed")
         self.assertEqual(final_goal["iterations"], 3)
+        self.assertEqual(final_goal["total_tool_calls"], 32)
+        self.assertEqual(final_goal["rollover_count"], 2)
+        self.assertEqual(len(final_goal["turn_history"]), 3)
+        # Rollover thought chunks must use the canonical "🎯 Goal 第 " prefix for pool_router mid-goal sync
+        thought_texts = [
+            f.get("params", {}).get("update", {}).get("content", {}).get("text", "")
+            for f in frames
+            if f.get("method") == "session/update"
+            and f.get("params", {}).get("update", {}).get("sessionUpdate") == "agent_thought_chunk"
+        ]
+        self.assertTrue(any(t.startswith("🎯 Goal 第 1/") and "工具配额" in t for t in thought_texts))
+
+    def test_turn_history_log_command_recent_progress_and_sync(self):
+        self.assertEqual(acp_goal.parse_goal_command("/goal log"), ("history", None))
+        self.assertEqual(acp_goal.parse_goal_command("/goal history"), ("history", None))
+
+        with tempfile.TemporaryDirectory() as td:
+            store = acp_goal.GoalStore(support_dir=Path(td) / "src")
+            store.set_goal("s-hist", "重构鉴权模块并补齐测试")
+            store.record_turn(
+                ["s-hist"],
+                elapsed_delta=12.5,
+                reply_text="已完成：梳理现有 token 校验。\n[GOAL_STATUS: CONTINUE]",
+                tool_calls=6,
+                outcome="continue",
+            )
+            g2 = store.record_turn(
+                ["s-hist"],
+                elapsed_delta=35.0,
+                reply_text="已完成：重写 refresh 逻辑，本轮工具调用次数已满。\n[GOAL_STATUS: CONTINUE]",
+                tool_calls=17,
+                outcome="rollover",
+                is_rollover=True,
+            )
+            self.assertEqual(g2["total_tool_calls"], 23)
+            self.assertEqual(g2["rollover_count"], 1)
+            self.assertEqual(len(g2["turn_history"]), 2)
+
+            # format_goal_status + format_goal_history
+            status_md = acp_goal.format_goal_status(g2)
+            self.assertIn("工具调用 23 次", status_md)
+            self.assertIn("自动续杯 1 次", status_md)
+            hist_md = acp_goal.format_goal_history(g2)
+            self.assertIn("第 1 轮", hist_md)
+            self.assertIn("⚡ 配额续杯", hist_md)
+            self.assertIn("17 次工具", hist_md)
+
+            # build_continuation_prompt injects <recent_progress> on rollover / resume
+            cont = acp_goal.build_continuation_prompt(g2, budget_rollover=True, prev_tool_calls=17)
+            self.assertIn("<recent_progress>", cont)
+            self.assertIn("Turn 1 [continue]", cont)
+            self.assertIn("Turn 2 [rollover]", cont)
+
+            # export_goals / import_goals preserves turn_history + telemetry
+            exported = store.export_goals()
+            mirror = acp_goal.GoalStore(support_dir=Path(td) / "mirror")
+            mirror.import_goals(exported)
+            synced = mirror.get(["s-hist"])
+            self.assertEqual(synced["total_tool_calls"], 23)
+            self.assertEqual(synced["rollover_count"], 1)
+            self.assertEqual(len(synced["turn_history"]), 2)
+
+        # End-to-end /goal log command via Agent
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.goal_store.set_goal(binding, "端到端日志测试")
+        agent.goal_store.record_turn(
+            [binding],
+            elapsed_delta=8.0,
+            reply_text="已完成：初始化脚手架。\n[GOAL_STATUS: CONTINUE]",
+            tool_calls=4,
+            outcome="continue",
+        )
+        agent.prompt("r-log", binding, [{"type": "text", "text": "/goal log"}], threading.Event())
+        chunks = [
+            f.get("params", {}).get("update", {}).get("content", {}).get("text", "")
+            for f in frames
+            if f.get("method") == "session/update"
+            and f.get("params", {}).get("update", {}).get("sessionUpdate") == "agent_message_chunk"
+        ]
+        joined = "".join(chunks)
+        self.assertIn("Goal 推进日志", joined)
+        self.assertIn("第 1 轮", joined)
+        self.assertIn("4 次工具", joined)
 
 
 if __name__ == "__main__":

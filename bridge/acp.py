@@ -2462,6 +2462,8 @@ class Agent(acp_sync.SyncMixin):
     def _handle_goal_control(self, cmd, payload, *, scopes):
         if cmd == "status":
             return acp_goal.format_goal_status(self.goal_store.get(scopes))
+        if cmd == "history":
+            return acp_goal.format_goal_history(self.goal_store.get(scopes))
         if cmd == "list":
             goals = self.goal_store.list_goals(statuses=("active", "paused", "blocked"), limit=30)
             return acp_goal.format_goal_list(goals)
@@ -2547,7 +2549,7 @@ class Agent(acp_sync.SyncMixin):
             goal_parsed = _parse_goal_command(message) if not sync_parsed else None
             handoff_parsed = _parse_handoff_command(message) if not (sync_parsed or goal_parsed) else None
             keep_parsed = _parse_keep_command(message) if (all_text and not (sync_parsed or goal_parsed or handoff_parsed)) else None
-            if goal_parsed and not all_text and goal_parsed[0] in {"status", "list", "pause", "clear", "complete", "max"}:
+            if goal_parsed and not all_text and goal_parsed[0] in {"status", "history", "list", "pause", "clear", "complete", "max", "verify_status"}:
                 goal_parsed = None
             goal_scopes = self._goal_scopes(binding, pending, session, thread)
             if keep_parsed:
@@ -2642,7 +2644,7 @@ class Agent(acp_sync.SyncMixin):
             active_goal = None
             if goal_parsed:
                 gcmd, gpayload = goal_parsed
-                if gcmd in {"status", "list", "pause", "clear", "complete", "max"}:
+                if gcmd in {"status", "history", "list", "pause", "clear", "complete", "max"}:
                     self.text(session, "assistant", self._handle_goal_control(gcmd, gpayload, scopes=goal_scopes))
                     if gcmd in {"pause", "complete", "max"}:
                         refreshed = self.goal_store.get(goal_scopes)
@@ -3010,6 +3012,8 @@ class Agent(acp_sync.SyncMixin):
                 live_steers = self._consume_pending_steers(session)
                 live_steer_text = "\n\n".join(s["text"] for s in live_steers) if live_steers else ""
                 kind, detail = acp_goal.evaluate_turn_reply(raw_reply or "")
+                with self.state_lock:
+                    turn_tool_calls = int(self._last_turn_tool_calls.get(session, 0) or 0)
                 if kind == "complete" and live_steer_text:
                     # Mid-flight user steer overrides model's COMPLETE claim
                     kind = "continue"
@@ -3047,6 +3051,8 @@ class Agent(acp_sync.SyncMixin):
                                 reply_text=raw_reply or "",
                                 reason=fail_reason,
                                 skip_stagnation=not is_host_cfg_err,
+                                tool_calls=turn_tool_calls,
+                                outcome="verify_fail",
                             )
                             if is_host_cfg_err or verify_fail_streak >= 2:
                                 pause_reason = (
@@ -3099,16 +3105,24 @@ class Agent(acp_sync.SyncMixin):
                         reply_text=raw_reply or "",
                         status="completed",
                         reason=detail or "目标已完成并通过验证",
+                        tool_calls=turn_tool_calls,
+                        outcome="complete",
                     )
                     if done:
                         self._emit_goal_plan(session, done, status_override="completed", reason=done.get("last_reason") or "")
                     elapsed_str = acp_goal.format_duration(done["elapsed_seconds"] if done else turn_elapsed)
                     turns_done = done["iterations"] if done else 1
-                    self.text(session, "assistant", f"\n\n🎯 **Goal 已达成**（共 {turns_done} 轮，累计耗时 {elapsed_str}）。")
+                    done_tools = int((done or {}).get("total_tool_calls") or 0)
+                    done_rollovers = int((done or {}).get("rollover_count") or 0)
+                    extra_stats = []
+                    if done_tools > 0:
+                        extra_stats.append(f"工具调用 {done_tools} 次")
+                    if done_rollovers > 0:
+                        extra_stats.append(f"自动续杯 {done_rollovers} 次")
+                    stats_suffix = f" · {' · '.join(extra_stats)}" if extra_stats else ""
+                    self.text(session, "assistant", f"\n\n🎯 **Goal 已达成**（共 {turns_done} 轮，累计耗时 {elapsed_str}{stats_suffix}）。")
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
-                with self.state_lock:
-                    turn_tool_calls = int(self._last_turn_tool_calls.get(session, 0) or 0)
                 if kind == "blocked":
                     if (
                         goal_drive
@@ -3129,6 +3143,8 @@ class Agent(acp_sync.SyncMixin):
                             reply_text=raw_reply or "",
                             status="blocked",
                             reason=reason,
+                            tool_calls=turn_tool_calls,
+                            outcome="blocked",
                         )
                         if blocked:
                             self._emit_goal_plan(session, blocked, status_override="blocked", reason=reason)
@@ -3159,12 +3175,19 @@ class Agent(acp_sync.SyncMixin):
                     tool_disconnect_retries += 1
                 else:
                     tool_disconnect_retries = 0
+                turn_outcome = (
+                    "rollover" if tool_budget_rollover
+                    else ("disconnect" if transient_tool_disconnect else ("unmarked" if kind == "unmarked" else "continue"))
+                )
                 updated_goal = self.goal_store.record_turn(
                     goal_scopes,
                     elapsed_delta=turn_elapsed,
                     reply_text=raw_reply or "",
                     unmarked=(kind == "unmarked" and not transient_tool_disconnect and not tool_budget_rollover),
                     skip_stagnation=transient_tool_disconnect,
+                    tool_calls=turn_tool_calls,
+                    outcome=turn_outcome,
+                    is_rollover=tool_budget_rollover,
                 )
                 if not goal_drive:
                     if updated_goal and updated_goal["status"] == "active":
@@ -3244,7 +3267,7 @@ class Agent(acp_sync.SyncMixin):
                         "sessionUpdate": "agent_thought_chunk",
                         "content": {
                             "type": "text",
-                            "text": f"🔄 Goal 第 {updated_goal['iterations']}/{updated_goal['max_turns']} 轮已触达单轮工具配额{calls_suffix}，正在自动刷新配额续跑下一轮…",
+                            "text": f"🎯 Goal 第 {updated_goal['iterations']}/{updated_goal['max_turns']} 轮已触达单轮工具配额{calls_suffix}，正在自动刷新配额续跑下一轮…",
                         },
                     })
                     self._emit_goal_plan(
