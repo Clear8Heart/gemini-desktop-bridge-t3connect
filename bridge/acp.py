@@ -1573,6 +1573,7 @@ class Agent(acp_sync.SyncMixin):
         self._pending_goal_turn_prefix = {}
         self._active_goal_turn_meta = {}
         self._last_goal_plan_entries = {}
+        self._last_turn_tool_calls = {}
         self._last_session_list_snapshot = None
         self._detached = threading.Event()
 
@@ -2652,6 +2653,21 @@ class Agent(acp_sync.SyncMixin):
                             self._last_goal_plan_entries.pop(session, None)
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
+                if gcmd == "verify_status":
+                    cur_g = self.goal_store.get(goal_scopes)
+                    if not cur_g:
+                        self.text(session, "assistant", "当前会话没有已设置的 Goal。用法：`/goal [--verify \"<cmd>\"] [--cwd <path>] [--max <N>] <目标>`")
+                    elif cur_g.get("verify_cmd"):
+                        vcwd = cur_g.get("verify_cwd") or self.working_directories.get(session) or "(默认)"
+                        self.text(
+                            session,
+                            "assistant",
+                            f"🧪 **当前硬验收配置**：\n- 命令：`{cur_g['verify_cmd']}`\n- 目录：`{vcwd}`\n- 关闭：`/goal verify off`",
+                        )
+                    else:
+                        self.text(session, "assistant", "🧪 当前 Goal 未设置硬验收命令。可用 `/goal verify [--cwd <path>] <验收命令>` 开启。")
+                    self.result(request_id, {"stopReason": "end_turn"})
+                    return
                 if gcmd == "verify":
                     if external_sender:
                         self.text(
@@ -2661,11 +2677,28 @@ class Agent(acp_sync.SyncMixin):
                         )
                         self.result(request_id, {"stopReason": "end_turn"})
                         return
-                    updated_v = self.goal_store.set_verify_cmd(goal_scopes, gpayload or "")
+                    v_opts, v_rem = acp_goal.extract_goal_flags(gpayload or "")
+                    v_cmd = v_opts.get("verify_cmd") or v_rem
+                    v_cwd_override = v_opts.get("verify_cwd") or None
+                    if v_cmd:
+                        check_cwd = v_cwd_override or self.working_directories.get(session) or ""
+                        if check_cwd:
+                            r_host, r_dir = acp_goal.resolve_verify_host_and_cwd(check_cwd)
+                            if not r_dir:
+                                self.text(
+                                    session,
+                                    "assistant",
+                                    f"🛑 **硬验收目录预检失败**：本机及三端节点均未找到目录 `{check_cwd}`。\n"
+                                    "请改用 `/goal verify --cwd <win-mac|lamac|deemac>:/path <验收命令>` 指定有效仓库目录。",
+                                )
+                                self.result(request_id, {"stopReason": "end_turn"})
+                                return
+                    updated_v = self.goal_store.set_verify_cmd(goal_scopes, v_cmd, verify_cwd=v_cwd_override)
                     if not updated_v:
                         self.text(session, "assistant", "当前会话没有已设置的 Goal。请先使用 `/goal [--verify \"<cmd>\"] <目标>` 创建。")
-                    elif gpayload:
-                        self.text(session, "assistant", f"🧪 已为当前 Goal 设置硬验收命令：`{gpayload}`")
+                    elif v_cmd:
+                        cwd_tip = f"（目录：`{v_cwd_override}`）" if v_cwd_override else ""
+                        self.text(session, "assistant", f"🧪 已为当前 Goal 设置硬验收命令：`{v_cmd}`{cwd_tip}")
                     else:
                         self.text(session, "assistant", "🧪 已关闭当前 Goal 的硬验收命令。")
                     self.result(request_id, {"stopReason": "end_turn"})
@@ -2673,26 +2706,47 @@ class Agent(acp_sync.SyncMixin):
                 if gcmd == "set":
                     primary_scope = goal_scopes[0]
                     clean_obj, attach_suffix = acp_goal.split_goal_attachments(gpayload)
-                    verify_cmd, objective_text = acp_goal.extract_verify_flag(clean_obj or gpayload.strip())
-                    if verify_cmd and external_sender:
+                    g_opts, objective_text = acp_goal.extract_goal_flags(clean_obj or gpayload.strip())
+                    verify_cmd = g_opts["verify_cmd"]
+                    verify_cwd = g_opts["verify_cwd"]
+                    max_turns_opt = g_opts["max_turns"]
+                    if (verify_cmd or verify_cwd) and external_sender:
                         self.text(
                             session,
                             "assistant",
-                            "🛡️ 出于安全限制，跨线程/工具代发消息不允许携带 `--verify` 宿主机命令；请去掉 `--verify` 或由用户在会话中直接发起。",
+                            "🛡️ 出于安全限制，跨线程/工具代发消息不允许携带 `--verify`/`--cwd` 宿主机命令参数；请去掉后重试或由用户在会话中直接发起。",
                         )
                         self.result(request_id, {"stopReason": "end_turn"})
                         return
                     if not objective_text:
-                        raise ValueError("用法：`/goal [--verify \"<验收命令>\"] <目标描述>`")
+                        raise ValueError("用法：`/goal [--verify \"<验收命令>\"] [--cwd <path>] [--max <N>] <目标描述>`")
+                    verify_target_label = ""
+                    if verify_cmd:
+                        check_cwd = verify_cwd or self.working_directories.get(session) or ""
+                        if check_cwd:
+                            r_host, r_dir = acp_goal.resolve_verify_host_and_cwd(check_cwd)
+                            if not r_dir:
+                                self.text(
+                                    session,
+                                    "assistant",
+                                    f"🛑 **硬验收目录预检失败（已拦截，未空跑）**：本机及三端节点均未找到目录 `{check_cwd}`。\n"
+                                    "请改用 `--cwd <win-mac|lamac|deemac>:/path` 指定有效目录，或去掉 `--verify` 后重新发起。",
+                                )
+                                self.result(request_id, {"stopReason": "end_turn"})
+                                return
+                            if r_host:
+                                verify_target_label = f" @ {r_host}:{r_dir}"
                     active_goal = self.goal_store.set_goal(
                         primary_scope,
                         objective_text,
+                        max_turns=max_turns_opt,
                         verify_cmd=verify_cmd,
+                        verify_cwd=verify_cwd,
                         old_scopes=goal_scopes,
                     )
                     goal_drive = True
                     message = acp_goal.build_initial_prompt(active_goal, attachment_suffix=attach_suffix)
-                    verify_note = f"（硬验收：`{verify_cmd}`）" if verify_cmd else ""
+                    verify_note = f"（硬验收：`{verify_cmd}`{verify_target_label}）" if verify_cmd else ""
                     self.update(session, {
                         "sessionUpdate": "agent_thought_chunk",
                         "content": {
@@ -2966,7 +3020,7 @@ class Agent(acp_sync.SyncMixin):
                             "sessionUpdate": "agent_thought_chunk",
                             "content": {"type": "text", "text": f"🧪 正在执行硬验收命令：`{verify_cmd}`…"},
                         })
-                        verify_cwd = self.working_directories.get(session)
+                        verify_cwd = (cur_goal_snapshot or {}).get("verify_cwd") or self.working_directories.get(session)
                         v_passed, v_rc, v_out = acp_goal.run_verify_command(verify_cmd, verify_cwd, cancelled=cancelled)
                         if cancelled.is_set():
                             paused_c = self.goal_store.update_status(goal_scopes, "paused", reason="用户已取消（硬验收中止）")
@@ -3053,27 +3107,50 @@ class Agent(acp_sync.SyncMixin):
                     self.text(session, "assistant", f"\n\n🎯 **Goal 已达成**（共 {turns_done} 轮，累计耗时 {elapsed_str}）。")
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
+                with self.state_lock:
+                    turn_tool_calls = int(self._last_turn_tool_calls.get(session, 0) or 0)
                 if kind == "blocked":
-                    reason = detail or "需要人工确认或补充信息"
-                    blocked = self.goal_store.record_turn(
-                        goal_scopes,
-                        elapsed_delta=turn_elapsed,
-                        reply_text=raw_reply or "",
-                        status="blocked",
-                        reason=reason,
+                    if (
+                        goal_drive
+                        and acp_goal.is_tool_budget_exhausted_reply(raw_reply or "")
+                    ):
+                        kind = "unmarked"
+                    elif (
+                        goal_drive
+                        and acp_goal.is_transient_tool_disconnect_reply(raw_reply or "")
+                        and tool_disconnect_retries < acp_goal.TRANSIENT_TOOL_RETRY_LIMIT
+                    ):
+                        kind = "unmarked"
+                    else:
+                        reason = detail or "需要人工确认或补充信息"
+                        blocked = self.goal_store.record_turn(
+                            goal_scopes,
+                            elapsed_delta=turn_elapsed,
+                            reply_text=raw_reply or "",
+                            status="blocked",
+                            reason=reason,
+                        )
+                        if blocked:
+                            self._emit_goal_plan(session, blocked, status_override="blocked", reason=reason)
+                        turns_done = blocked["iterations"] if blocked else 1
+                        self.text(
+                            session,
+                            "assistant",
+                            f"\n\n⏸️ **Goal 已暂停（遇到阻塞）**：{reason}\n已完成 {turns_done} 轮，处理后可发送 `/goal resume` 或 `/goal steer <补充>` 继续。",
+                        )
+                        self.result(request_id, {"stopReason": "end_turn"})
+                        return
+                tool_budget_rollover = (
+                    goal_drive
+                    and kind == "unmarked"
+                    and (
+                        acp_goal.is_tool_budget_exhausted_reply(raw_reply or "")
+                        or turn_tool_calls >= acp_goal.TOOL_BUDGET_HIGH_WATERMARK
                     )
-                    if blocked:
-                        self._emit_goal_plan(session, blocked, status_override="blocked", reason=reason)
-                    turns_done = blocked["iterations"] if blocked else 1
-                    self.text(
-                        session,
-                        "assistant",
-                        f"\n\n⏸️ **Goal 已暂停（遇到阻塞）**：{reason}\n已完成 {turns_done} 轮，处理后可发送 `/goal resume` 或 `/goal steer <补充>` 继续。",
-                    )
-                    self.result(request_id, {"stopReason": "end_turn"})
-                    return
+                )
                 transient_tool_disconnect = (
                     goal_drive
+                    and not tool_budget_rollover
                     and kind == "unmarked"
                     and acp_goal.is_transient_tool_disconnect_reply(raw_reply or "")
                     and tool_disconnect_retries < acp_goal.TRANSIENT_TOOL_RETRY_LIMIT
@@ -3086,7 +3163,7 @@ class Agent(acp_sync.SyncMixin):
                     goal_scopes,
                     elapsed_delta=turn_elapsed,
                     reply_text=raw_reply or "",
-                    unmarked=(kind == "unmarked" and not transient_tool_disconnect),
+                    unmarked=(kind == "unmarked" and not transient_tool_disconnect and not tool_budget_rollover),
                     skip_stagnation=transient_tool_disconnect,
                 )
                 if not goal_drive:
@@ -3161,7 +3238,22 @@ class Agent(acp_sync.SyncMixin):
                         self._emit_goal_plan(session, paused_nobind, status_override="paused")
                     self.result(request_id, {"stopReason": "end_turn"})
                     return
-                if transient_tool_disconnect:
+                if tool_budget_rollover:
+                    calls_suffix = f"（本轮工具调用 {turn_tool_calls} 次）" if turn_tool_calls > 0 else ""
+                    self.update(session, {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": f"🔄 Goal 第 {updated_goal['iterations']}/{updated_goal['max_turns']} 轮已触达单轮工具配额{calls_suffix}，正在自动刷新配额续跑下一轮…",
+                        },
+                    })
+                    self._emit_goal_plan(
+                        session,
+                        updated_goal,
+                        current_turn=int(updated_goal["iterations"]) + 1,
+                        stage_text=f"单轮工具配额已满{calls_suffix}，自动刷新配额续跑",
+                    )
+                elif transient_tool_disconnect:
                     self.update(session, {
                         "sessionUpdate": "agent_thought_chunk",
                         "content": {
@@ -3195,8 +3287,15 @@ class Agent(acp_sync.SyncMixin):
                     updated_goal,
                     is_resume=False,
                     steer_note=live_steer_text,
-                    unmarked_nudge=(kind == "unmarked" and not transient_tool_disconnect and not live_steer_text),
+                    unmarked_nudge=(
+                        kind == "unmarked"
+                        and not transient_tool_disconnect
+                        and not tool_budget_rollover
+                        and not live_steer_text
+                    ),
                     tool_retry_nudge=transient_tool_disconnect,
+                    budget_rollover=tool_budget_rollover,
+                    prev_tool_calls=turn_tool_calls,
                     last_checkpoint=acp_goal.extract_checkpoint_excerpt(raw_reply or ""),
                 )
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
@@ -4452,7 +4551,12 @@ class Agent(acp_sync.SyncMixin):
             raise
         finally:
             if live_progress is not None:
+                with self.state_lock:
+                    self._last_turn_tool_calls[session] = live_progress.tool_call_count
                 live_progress.close_open(status="failed" if cancelled.is_set() else "completed")
+            else:
+                with self.state_lock:
+                    self._last_turn_tool_calls[session] = 0
             if watch_stream is not None:
                 watch_stream.close()
             if registered_watch_conv_id:

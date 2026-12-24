@@ -278,6 +278,13 @@ class LiveProgressTracker:
         self.completed_tool_seqs = set()
         self.latest_title = None
 
+    @property
+    def tool_call_count(self) -> int:
+        total = len(self.completed_tool_seqs)
+        if self.active_tool_seq is not None and self.active_tool_seq not in self.completed_tool_seqs:
+            total += 1
+        return total
+
     def _format_title(self, raw_title):
         if not raw_title:
             return raw_title

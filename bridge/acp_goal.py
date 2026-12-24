@@ -18,8 +18,8 @@ import time
 
 GOAL_COMMAND = {
     "name": "goal",
-    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal [--verify \"<cmd>\"] <目标> | status | list | steer <补充> | verify <cmd|off> | pause | resume [补充] | clear | complete | max <N>）",
-    "input": {"hint": "[--verify \"<cmd>\"] 目标描述，或 status | list | steer <补充> | verify <cmd|off> | pause | resume | clear | complete | max <N>"},
+    "description": "设置持久目标并让 Gemini 跨轮自动推进直至达成（/goal [--verify \"<cmd>\"] [--cwd <path>] [--max <N>] <目标> | status | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | clear | complete | max <N>）",
+    "input": {"hint": "[--verify \"<cmd>\"] [--cwd <node:/path>] [--max <N>] 目标描述，或 status | list | steer <补充> | verify [cmd|off] | pause | resume [补充] | off | complete | max <N>"},
 }
 
 MAX_OBJECTIVE_CHARS = 8000
@@ -32,6 +32,10 @@ STAGNANT_LIMIT = 2
 STAGNANT_SIMILARITY_THRESHOLD = 0.85
 UNMARKED_RETRY_LIMIT = 2
 TRANSIENT_TOOL_RETRY_LIMIT = 2
+TOOL_BUDGET_HIGH_WATERMARK = max(
+    5,
+    int(os.environ.get("GEMINI_BRIDGE_GOAL_TOOL_ROLLOVER_THRESHOLD", "15") or "15"),
+)
 COMPACT_OBJECTIVE_CHARS = 400
 FULL_OBJECTIVE_INTERVAL = 5
 _PREVIEW_MAX_CHARS = 1200
@@ -61,6 +65,19 @@ _TRANSIENT_TOOL_ERROR_RE = re.compile(
     r"|connection\s+(?:refused|reset|closed|timed\s*out)"
     r"|ECONNRESET|ECONNREFUSED|ETIMEDOUT"
     r"|temporarily\s+unavailable"
+    r")"
+)
+_TOOL_BUDGET_EXHAUSTED_RE = re.compile(
+    r"(?i)(?:"
+    r"工具(?:调用|使用)?(?:次数|轮次|步数)?(?:已)?(?:达到|触及|超出|超过)?上限"
+    r"|单轮(?:工具|步数)(?:配额|上限|限制)"
+    r"|(?:达到|触及|超过).{0,10}(?:工具|步数|轮次)(?:调用)?上限"
+    r"|无法继续调用(?:更多)?工具"
+    r"|tool[\s_-]*(?:call|use|invocation)?[\s_-]*(?:limit|budget|cap)\b"
+    r"|(?:reached|hit|exceeded)\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:step|turn|tool[\s_-]*call)s?\s*limit"
+    r"|step[\s_-]*limit\s*(?:reached|exceeded|hit)"
+    r"|out\s+of\s+tool\s+calls"
+    r"|cannot\s+(?:make|invoke|run)\s+(?:any\s+)?more\s+tool\s+calls"
     r")"
 )
 _T3_CONTEXT_BLOCK_RE = re.compile(r'(?ms)\n*<t3_context\b[^>]*>.*?</t3_context>\s*')
@@ -100,6 +117,12 @@ def split_goal_attachments(text: str) -> tuple[str, str]:
 _VERIFY_FLAG_RE = re.compile(
     r"""^\s*--verify(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))\s*([\s\S]*)$"""
 )
+_CWD_FLAG_RE = re.compile(
+    r"""^\s*--cwd(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))\s*([\s\S]*)$"""
+)
+_MAX_FLAG_RE = re.compile(
+    r"""^\s*--max(?:=|\s+)(\d+)\s*([\s\S]*)$"""
+)
 
 
 def extract_verify_flag(text: str) -> tuple[str, str]:
@@ -112,6 +135,35 @@ def extract_verify_flag(text: str) -> tuple[str, str]:
     cmd = (m.group(1) or m.group(2) or m.group(3) or "").strip()
     rem = (m.group(4) or "").strip()
     return (cmd, rem)
+
+
+def extract_goal_flags(text: str) -> tuple[dict, str]:
+    """Extract leading `--verify`, `--cwd`, and `--max` flags in any order from a /goal objective."""
+    opts: dict = {"verify_cmd": "", "verify_cwd": "", "max_turns": None}
+    if not isinstance(text, str):
+        return (opts, "")
+    rem = text.strip()
+    while rem:
+        m_v = _VERIFY_FLAG_RE.match(rem)
+        if m_v:
+            opts["verify_cmd"] = (m_v.group(1) or m_v.group(2) or m_v.group(3) or "").strip()
+            rem = (m_v.group(4) or "").strip()
+            continue
+        m_c = _CWD_FLAG_RE.match(rem)
+        if m_c:
+            opts["verify_cwd"] = (m_c.group(1) or m_c.group(2) or m_c.group(3) or "").strip()
+            rem = (m_c.group(4) or "").strip()
+            continue
+        m_m = _MAX_FLAG_RE.match(rem)
+        if m_m:
+            limit = int(m_m.group(1))
+            if limit < 1 or limit > HARD_MAX_TURNS:
+                raise ValueError(f"--max 仅支持 1 到 {HARD_MAX_TURNS} 之间的整数。")
+            opts["max_turns"] = limit
+            rem = (m_m.group(2) or "").strip()
+            continue
+        break
+    return (opts, rem)
 
 
 def _terminate_process_group(proc: subprocess.Popen, grace_seconds: float = 2.0) -> None:
@@ -413,7 +465,7 @@ def parse_goal_command(text: str):
         if len(note) > MAX_OBJECTIVE_CHARS:
             raise ValueError(f"补充指令过长（{len(note)} 字符，上限 {MAX_OBJECTIVE_CHARS} 字符）。")
         return ("steer", note)
-    if lower == "clear" and not rest[len(check_text):].strip():
+    if lower in {"clear", "off", "stop", "cancel"} and not rest[len(check_text):].strip():
         return ("clear", None)
     if lower in {"complete", "done"} and not rest[len(check_text):].strip():
         return ("complete", None)
@@ -427,7 +479,7 @@ def parse_goal_command(text: str):
     if verify_match:
         vcmd = (verify_match.group(1) or "").strip()
         if not vcmd:
-            raise ValueError("用法：`/goal verify <验收命令>` 或 `/goal verify off`")
+            return ("verify_status", None)
         if vcmd.lower() in {"off", "none", "clear"}:
             return ("verify", "")
         return ("verify", vcmd)
@@ -496,6 +548,13 @@ def is_transient_tool_disconnect_reply(text: str) -> bool:
     return bool(_TRANSIENT_TOOL_ERROR_RE.search(text))
 
 
+def is_tool_budget_exhausted_reply(text: str) -> bool:
+    """Return True when a reply indicates Task Mode hit its per-turn tool-call/step limit."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return bool(_TOOL_BUDGET_EXHAUSTED_RE.search(text))
+
+
 def strip_goal_status_tag(text: str) -> str:
     """Remove machine-readable [GOAL_STATUS: ...] markers (standalone or inline) for clean display."""
     if not isinstance(text, str):
@@ -507,15 +566,22 @@ def strip_goal_status_tag(text: str) -> str:
     return cleaned if cleaned else text.strip()
 
 
+_CHECKPOINT_SIGNAL_RE = re.compile(
+    r"(?i)(?:\[checkpoint\]|已完成|下一步|剩余|待办|阻塞|验证结果|done\s*:|remaining\s*:|next(?:\s+step)?\s*:)"
+)
+
+
 def extract_checkpoint_excerpt(reply_text: str, *, max_chars: int = 360) -> str:
-    """Extract a concise tail excerpt of the previous turn reply to anchor progress across compaction."""
+    """Extract high-signal checkpoint lines (or fallback to tail lines) to anchor progress across compaction."""
     cleaned = strip_goal_status_tag(reply_text or "").strip()
     if not cleaned:
         return ""
-    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip() and not line.strip().startswith("```")]
     if not lines:
         return ""
-    joined = " | ".join(lines[-4:])
+    signal_lines = [line for line in lines if _CHECKPOINT_SIGNAL_RE.search(line)]
+    chosen = signal_lines[-4:] if signal_lines else lines[-4:]
+    joined = " | ".join(chosen)
     if len(joined) > max_chars:
         joined = "…" + joined[-(max_chars - 1):].lstrip()
     return joined
@@ -543,12 +609,14 @@ def build_initial_prompt(goal: dict, *, attachment_suffix: str = "") -> str:
         "</objective>\n\n"
         "Execution & completion-audit rules:\n"
         "1. Work methodically in verifiable checkpoints (observe -> decide -> act -> validate -> review). "
-        "At the end of each non-final turn, state a concise checkpoint (done / remaining / next step) so progress survives context compaction.\n"
-        "2. Do NOT stop prematurely with partial work or a plan-only answer when you can execute the next step directly.\n"
-        "3. Before declaring completion, run a concrete completion audit using observable evidence (files, tests, command outputs, or live checks) proving every requirement in <objective> is satisfied.\n"
-        "4. Stop and ask the user ONLY for a genuine external blocker, missing credentials/info you cannot derive, or an irreversible high-risk decision.\n"
-        "5. End your reply with EXACTLY ONE status marker on its own final line:\n"
-        "   - `[GOAL_STATUS: CONTINUE]` if more work or verification remains (Bridge will automatically send the next turn).\n"
+        "At the end of each non-final turn, state a concise checkpoint (`[CHECKPOINT] 已完成: ... | 剩余: ... | 下一步: ...`) so progress survives context compaction.\n"
+        "2. Task Mode tool-budget pacing: each single turn has a hard per-turn tool-call/step limit, while Goal Mode automatically grants you a fresh tool budget whenever you end with `[GOAL_STATUS: CONTINUE]`. "
+        "Batch independent reads/edits in parallel, combine multi-step shell checks into one compound command, delegate wide fan-out work to subagents (independent budgets), and proactively wrap up cleanly at a milestone with `[CHECKPOINT]` + `[GOAL_STATUS: CONTINUE]` before hitting the per-turn tool wall.\n"
+        "3. Do NOT stop prematurely with a plan-only answer when you can execute the next step directly.\n"
+        "4. Before declaring completion, run a concrete completion audit using observable evidence (files, tests, command outputs, or live checks) proving every requirement in <objective> is satisfied.\n"
+        "5. Stop and ask the user ONLY for a genuine external blocker, missing credentials/info you cannot derive, or an irreversible high-risk decision (do NOT mark `BLOCKED` just for hitting the per-turn tool-call limit—use `CONTINUE` instead).\n"
+        "6. End your reply with EXACTLY ONE status marker on its own final line:\n"
+        "   - `[GOAL_STATUS: CONTINUE]` if more work or verification remains (Bridge will automatically send the next turn with a refreshed tool budget).\n"
         "   - `[GOAL_STATUS: COMPLETE]` ONLY after your completion audit confirms the objective is fully achieved.\n"
         "   - `[GOAL_STATUS: BLOCKED: <concise reason>]` if you cannot proceed without user input.\n"
     )
@@ -563,6 +631,8 @@ def build_continuation_prompt(
     is_resume: bool = False,
     unmarked_nudge: bool = False,
     tool_retry_nudge: bool = False,
+    budget_rollover: bool = False,
+    prev_tool_calls: int = 0,
     steer_note: str = "",
     last_checkpoint: str = "",
     attachment_suffix: str = "",
@@ -596,11 +666,27 @@ def build_continuation_prompt(
     )
     checkpoint_block = (
         f"\n<previous_checkpoint>\n{last_checkpoint.strip()}\n</previous_checkpoint>\n"
-        if last_checkpoint and last_checkpoint.strip() and (is_resume or next_turn >= 3)
+        if last_checkpoint and last_checkpoint.strip() and (is_resume or budget_rollover or next_turn >= 3)
         else ""
     )
 
-    if tool_retry_nudge:
+    if budget_rollover:
+        calls_note = f" ({int(prev_tool_calls)} tool calls observed)" if int(prev_tool_calls or 0) > 0 else ""
+        prompt = (
+            f"{header}\n"
+            f"Your previous turn hit Task Mode's per-turn tool-call/step cap{calls_note}; your tool budget is now refreshed for this new turn.\n"
+            f"{steer_block}\n"
+            "<objective>\n"
+            f"{obj_body}\n"
+            "</objective>\n"
+            f"{checkpoint_block}\n"
+            "Rules for this refreshed turn:\n"
+            "- Pick up immediately from `<previous_checkpoint>`; do NOT re-read or repeat completed steps.\n"
+            "- Batch independent reads/edits in parallel or combine multi-step shell checks into one script to conserve tool calls.\n"
+            "- If substantial work still remains, wrap up cleanly BEFORE hitting the tool cap with `[CHECKPOINT] 已完成: ... | 剩余: ... | 下一步: ...` and `[GOAL_STATUS: CONTINUE]`.\n"
+            "- End with EXACTLY ONE final-line status marker: `[GOAL_STATUS: CONTINUE]`, `[GOAL_STATUS: COMPLETE]`, or `[GOAL_STATUS: BLOCKED: <reason>]`.\n"
+        )
+    elif tool_retry_nudge:
         prompt = (
             f"{header}\n"
             "Your previous turn encountered a transient tool/device connection error or timeout.\n"
@@ -788,10 +874,13 @@ def format_goal_status(goal: dict | None) -> str:
         f"- **目标**：{goal['objective']}",
         f"- **进度**：已完成 {goal['iterations']} / {goal['max_turns']} 轮（累计耗时 {elapsed}）",
     ]
+    if goal.get("verify_cmd"):
+        vcwd_note = f"（目录：`{goal['verify_cwd']}`）" if goal.get("verify_cwd") else ""
+        lines.append(f"- **硬验收**：`{goal['verify_cmd']}`{vcwd_note}")
     if goal.get("last_reason"):
         lines.append(f"- **说明**：{goal['last_reason']}")
     lines.append(
-        "- **可用命令**：`/goal steer <补充>` | `/goal pause` | `/goal resume [补充]` | `/goal complete` | `/goal clear` | `/goal max <N>` | `/goal list`"
+        "- **可用命令**：`/goal steer <补充>` | `/goal verify [cmd|off]` | `/goal pause` | `/goal resume [补充]` | `/goal complete` | `/goal off` | `/goal max <N>` | `/goal list`"
     )
     return "\n".join(lines)
 
@@ -851,7 +940,8 @@ class GoalStore:
                     stagnant_streak INTEGER NOT NULL DEFAULT 0,
                     last_reply_preview TEXT NOT NULL DEFAULT '',
                     unmarked_streak INTEGER NOT NULL DEFAULT 0,
-                    verify_cmd TEXT NOT NULL DEFAULT ''
+                    verify_cmd TEXT NOT NULL DEFAULT '',
+                    verify_cwd TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -862,6 +952,8 @@ class GoalStore:
                 conn.execute("ALTER TABLE goal ADD COLUMN unmarked_streak INTEGER NOT NULL DEFAULT 0")
             if "verify_cmd" not in cols:
                 conn.execute("ALTER TABLE goal ADD COLUMN verify_cmd TEXT NOT NULL DEFAULT ''")
+            if "verify_cwd" not in cols:
+                conn.execute("ALTER TABLE goal ADD COLUMN verify_cwd TEXT NOT NULL DEFAULT ''")
             yield conn
             conn.commit()
         finally:
@@ -893,6 +985,7 @@ class GoalStore:
             "last_reply_preview": (row["last_reply_preview"] or "") if "last_reply_preview" in keys else "",
             "unmarked_streak": int(row["unmarked_streak"]) if "unmarked_streak" in keys else 0,
             "verify_cmd": (row["verify_cmd"] or "") if "verify_cmd" in keys else "",
+            "verify_cwd": (row["verify_cwd"] or "") if "verify_cwd" in keys else "",
         }
 
     def get(self, scopes) -> dict | None:
@@ -906,10 +999,20 @@ class GoalStore:
                     return self._row_to_dict(row)
         return None
 
-    def set_goal(self, scope: str, objective: str, *, max_turns: int | None = None, verify_cmd: str = "", old_scopes=()) -> dict:
+    def set_goal(
+        self,
+        scope: str,
+        objective: str,
+        *,
+        max_turns: int | None = None,
+        verify_cmd: str = "",
+        verify_cwd: str = "",
+        old_scopes=(),
+    ) -> dict:
         now = time.time()
         limit = int(max_turns) if max_turns is not None else DEFAULT_MAX_TURNS
         vcmd = (verify_cmd or "").strip()
+        vcwd = (verify_cwd or "").strip()
         with self._connect() as conn:
             for old in self._clean_scopes(old_scopes):
                 if old != scope:
@@ -920,8 +1023,8 @@ class GoalStore:
                     scope, objective, status, iterations, max_turns,
                     created_at, updated_at, elapsed_seconds,
                     last_reason, last_reply_hash, stagnant_streak,
-                    last_reply_preview, unmarked_streak, verify_cmd
-                ) VALUES (?, ?, 'active', 0, ?, ?, ?, 0.0, '', '', 0, '', 0, ?)
+                    last_reply_preview, unmarked_streak, verify_cmd, verify_cwd
+                ) VALUES (?, ?, 'active', 0, ?, ?, ?, 0.0, '', '', 0, '', 0, ?, ?)
                 ON CONFLICT(scope) DO UPDATE SET
                     objective=excluded.objective,
                     status='active',
@@ -935,14 +1038,15 @@ class GoalStore:
                     stagnant_streak=0,
                     last_reply_preview='',
                     unmarked_streak=0,
-                    verify_cmd=excluded.verify_cmd
+                    verify_cmd=excluded.verify_cmd,
+                    verify_cwd=excluded.verify_cwd
                 """,
-                (scope, objective.strip(), limit, now, now, vcmd),
+                (scope, objective.strip(), limit, now, now, vcmd, vcwd),
             )
             row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
             return self._row_to_dict(row)
 
-    def set_verify_cmd(self, scopes, verify_cmd: str) -> dict | None:
+    def set_verify_cmd(self, scopes, verify_cmd: str, *, verify_cwd: str | None = None) -> dict | None:
         cleaned = self._clean_scopes(scopes)
         if not cleaned:
             return None
@@ -951,7 +1055,18 @@ class GoalStore:
             for scope in cleaned:
                 row = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
                 if row is not None:
-                    conn.execute("UPDATE goal SET verify_cmd=?, updated_at=? WHERE scope=?", (vcmd, time.time(), scope))
+                    if verify_cwd is not None:
+                        conn.execute(
+                            "UPDATE goal SET verify_cmd=?, verify_cwd=?, updated_at=? WHERE scope=?",
+                            (vcmd, (verify_cwd or "").strip(), time.time(), scope),
+                        )
+                    elif not vcmd:
+                        conn.execute(
+                            "UPDATE goal SET verify_cmd='', verify_cwd='', updated_at=? WHERE scope=?",
+                            (time.time(), scope),
+                        )
+                    else:
+                        conn.execute("UPDATE goal SET verify_cmd=?, updated_at=? WHERE scope=?", (vcmd, time.time(), scope))
                     updated = conn.execute("SELECT * FROM goal WHERE scope=?", (scope,)).fetchone()
                     return self._row_to_dict(updated)
         return None
@@ -1158,7 +1273,7 @@ class GoalStore:
                         SET objective=?, status=?, iterations=?, max_turns=?,
                             created_at=?, updated_at=?, elapsed_seconds=?,
                             last_reason=?, last_reply_hash=?, stagnant_streak=?,
-                            last_reply_preview=?, unmarked_streak=?, verify_cmd=?
+                            last_reply_preview=?, unmarked_streak=?, verify_cmd=?, verify_cwd=?
                         WHERE scope=?
                         """,
                         (
@@ -1175,6 +1290,7 @@ class GoalStore:
                             str(entry.get("last_reply_preview") or ""),
                             int(entry.get("unmarked_streak") or 0),
                             str(entry.get("verify_cmd") or "").strip(),
+                            str(entry.get("verify_cwd") or "").strip(),
                             scope,
                         ),
                     )
@@ -1187,8 +1303,8 @@ class GoalStore:
                             scope, objective, status, iterations, max_turns,
                             created_at, updated_at, elapsed_seconds,
                             last_reason, last_reply_hash, stagnant_streak,
-                            last_reply_preview, unmarked_streak, verify_cmd
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            last_reply_preview, unmarked_streak, verify_cmd, verify_cwd
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             scope,
@@ -1205,6 +1321,7 @@ class GoalStore:
                             str(entry.get("last_reply_preview") or ""),
                             int(entry.get("unmarked_streak") or 0),
                             str(entry.get("verify_cmd") or "").strip(),
+                            str(entry.get("verify_cwd") or "").strip(),
                         ),
                     )
                     imported += 1

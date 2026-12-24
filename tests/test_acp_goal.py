@@ -831,6 +831,108 @@ class AcpGoalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             self.assertFalse(acp_goal.is_host_verify_config_error(1, "FAIL src/app.test.ts: expected 1 to be 2", td))
 
+    def test_goal_flags_off_aliases_verify_cwd_and_checkpoint_signal(self):
+        # 1. off/stop/cancel aliases map to clear instead of overwriting objective
+        for alias in ("/goal off", "/goal stop", "/goal cancel", "/goal OFF"):
+            self.assertEqual(acp_goal.parse_goal_command(alias), ("clear", None))
+        # 2. bare /goal verify returns verify_status instead of raising
+        self.assertEqual(acp_goal.parse_goal_command("/goal verify"), ("verify_status", None))
+        # 3. extract_goal_flags handles --max, --cwd, --verify in any order
+        opts, obj = acp_goal.extract_goal_flags(
+            '--max 25 --cwd win-mac:/Users/layuncheng/Workspace/code/zhipilot --verify "pytest -q" 修复回归测试'
+        )
+        self.assertEqual(opts["max_turns"], 25)
+        self.assertEqual(opts["verify_cwd"], "win-mac:/Users/layuncheng/Workspace/code/zhipilot")
+        self.assertEqual(opts["verify_cmd"], "pytest -q")
+        self.assertEqual(obj, "修复回归测试")
+        # 4. GoalStore persists verify_cwd and format_goal_status displays it
+        with tempfile.TemporaryDirectory() as td:
+            store = acp_goal.GoalStore(support_dir=Path(td))
+            g = store.set_goal(
+                "s1",
+                "修复回归测试",
+                max_turns=25,
+                verify_cmd="pytest -q",
+                verify_cwd="win-mac:/repo",
+            )
+            self.assertEqual(g["verify_cwd"], "win-mac:/repo")
+            status_md = acp_goal.format_goal_status(g)
+            self.assertIn("pytest -q", status_md)
+            self.assertIn("win-mac:/repo", status_md)
+            exported = store.export_goals()
+            store2 = acp_goal.GoalStore(support_dir=Path(td) / "mirror")
+            store2.import_goals(exported)
+            self.assertEqual(store2.get(["s1"])["verify_cwd"], "win-mac:/repo")
+        # 5. extract_checkpoint_excerpt prefers high-signal lines over generic tail lines
+        reply = (
+            "已完成：修复了登录校验逻辑。\n"
+            "下一步：补充单元测试并跑全量回归。\n"
+            "```bash\necho ok\n```\n"
+            "好的，下面继续执行。\n"
+            "[GOAL_STATUS: CONTINUE]"
+        )
+        excerpt = acp_goal.extract_checkpoint_excerpt(reply)
+        self.assertIn("已完成：修复了登录校验逻辑", excerpt)
+        self.assertIn("下一步：补充单元测试并跑全量回归", excerpt)
+
+    def test_tool_budget_rollover_and_live_progress_tool_count(self):
+        # 1. Text detection (ZH + EN + negative)
+        self.assertTrue(acp_goal.is_tool_budget_exhausted_reply("本轮已达到工具调用上限，无法继续执行。"))
+        self.assertTrue(acp_goal.is_tool_budget_exhausted_reply("Reached the maximum tool call limit for this turn."))
+        self.assertFalse(acp_goal.is_tool_budget_exhausted_reply("已完成所有单元测试，等待人工确认上线。"))
+
+        # 2. Prompt pacing & budget_rollover continuation
+        g = {"objective": "完成三端重构并验证", "max_turns": 20, "iterations": 1, "elapsed_seconds": 45.0}
+        init_p = acp_goal.build_initial_prompt(g)
+        self.assertIn("tool-budget pacing", init_p)
+        rollover_p = acp_goal.build_continuation_prompt(
+            g,
+            budget_rollover=True,
+            prev_tool_calls=18,
+            last_checkpoint="已完成: 改完核心逻辑 | 下一步: 跑回归测试",
+        )
+        self.assertIn("18 tool calls observed", rollover_p)
+        self.assertIn("your tool budget is now refreshed", rollover_p)
+        self.assertIn("<previous_checkpoint>", rollover_p)
+
+        # 3. LiveProgressTracker.tool_call_count
+        import acp_turn_runner
+        tracker = acp_turn_runner.LiveProgressTracker("t1", lambda _u: None)
+        tracker.consume({"tool": "read_file", "tool_phase": "running", "tool_seq": 1})
+        self.assertEqual(tracker.tool_call_count, 1)
+        tracker.consume({"tool": "read_file", "tool_phase": "completed", "tool_seq": 1, "tool_ok": True})
+        tracker.consume({"tool": "start_process", "tool_phase": "running", "tool_seq": 2})
+        self.assertEqual(tracker.tool_call_count, 2)
+
+        # 4. End-to-end Goal loop rollover on BLOCKED(tool limit) + high tool_call_count
+        binding = self._seed_binding()
+        frames = []
+        agent = acp.Agent(frames.append)
+        sent_prompts = []
+        replies = [
+            ("completed", binding, "已完成：修改了 A 文件。\n[GOAL_STATUS: BLOCKED: 已达到工具调用上限]", 12),
+            ("completed", binding, "已完成：修改了 B 文件，正在准备测试。", 18),
+            ("completed", binding, "全部测试通过。\n[GOAL_STATUS: COMPLETE]", 2),
+        ]
+        idx = {"i": 0}
+
+        def fake_turn(session, parts, message, context, cur_binding, pending, thread, cancelled, **_kw):
+            sent_prompts.append(message)
+            outcome, b, reply, tc = replies[idx["i"]]
+            idx["i"] += 1
+            with agent.state_lock:
+                agent._last_turn_tool_calls[session] = tc
+            return (outcome, b, reply)
+
+        with mock.patch.object(agent, "_execute_prompt_turn", side_effect=fake_turn):
+            agent.prompt("r-roll", binding, [{"type": "text", "text": "/goal 完成重构"}], threading.Event())
+        self.assertEqual(len(sent_prompts), 3)
+        self.assertIn("your tool budget is now refreshed", sent_prompts[1])
+        self.assertIn("18 tool calls observed", sent_prompts[2])
+        final_goal = agent.goal_store.get([binding])
+        self.assertEqual(final_goal["status"], "completed")
+        self.assertEqual(final_goal["iterations"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
