@@ -4,7 +4,6 @@ from pathlib import Path
 import argparse
 import json
 import os
-import secrets
 import subprocess
 import sys
 import tempfile
@@ -12,6 +11,7 @@ import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'bridge'), str(ROOT/'tests')]
+from api_clients import ClientRegistry
 from api_http import make_server
 from api_service import TaskService
 from api_store import Store
@@ -22,10 +22,11 @@ from test_api_service import FakeDesktop
 def probe(pi):
     with tempfile.TemporaryDirectory() as folder:
         home = Path(folder)
-        key = secrets.token_hex(24)
+        registry = ClientRegistry(home/'api'/'clients.sqlite3')
+        _, key = registry.create('Isolated Pi test')
         desktop = FakeDesktop()
         service = TaskService(Store(home/'api'/'turns.db'), desktop, 'lamac')
-        http = make_server(0, service, lambda value: 'probe' if secrets.compare_digest(value,key) else None)
+        http = make_server(0, service, registry.authenticate)
         worker = threading.Thread(target=http.serve_forever,daemon=True)
         worker.start()
         try:
