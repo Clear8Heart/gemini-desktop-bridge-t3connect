@@ -90,6 +90,20 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn(str(release.PYTHON)+'" -I -B -S', text)
                 self.assertTrue(os.access(command, os.X_OK))
 
+    def test_release_archive_preserves_utf8_command_and_executable_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/'distribution'
+            root.mkdir()
+            launcher = root/release.COMMAND
+            builder.write_launcher(launcher, 'deemac')
+            package = Path(tmp)/'release.zip'
+            builder.archive_distribution(root,package)
+            with zipfile.ZipFile(package) as archive:
+                info = archive.getinfo(release.COMMAND)
+                self.assertTrue(info.flag_bits & 0x800)
+                self.assertEqual((info.external_attr >> 16) & 0o777,0o755)
+                self.assertEqual(archive.read(info),launcher.read_bytes())
+
     def test_live_probe_uses_only_packaged_modules_and_selected_policies(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

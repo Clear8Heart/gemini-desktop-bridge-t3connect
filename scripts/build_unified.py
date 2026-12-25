@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import zipfile
 import package_runtime
 import terminal_host
 from release_manifest import (COMMAND, EXCLUDED, EXECUTABLES, HOSTS, INSTALLERS, PYTHON, inventories, sha,
@@ -47,6 +48,16 @@ app="$PWD/Gemini Bridge.app"
 exec "$app/{PYTHON}" -I -B -S "$app/Contents/Resources/install_unified.py" "$app" "$@"
 ''')
     path.chmod(0o755)
+
+
+def archive_distribution(directory, package):
+    # ditto can emit UTF-8 filenames without setting ZIP's UTF-8 flag. Use the
+    # portable writer so Finder and the bundled Python agree on the launcher.
+    with zipfile.ZipFile(package, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as out:
+        for path in sorted(directory.rglob('*')):
+            if path.is_symlink():
+                raise RuntimeError('Unexpected symlink in the signed distribution')
+            out.write(path, path.relative_to(directory).as_posix())
 
 
 def run(*args, **options):
@@ -182,7 +193,7 @@ def main():
         distribution.mkdir()
         app.rename(distribution/app.name)
         write_launcher(distribution/COMMAND,host)
-        run('/usr/bin/ditto','-c','-k',distribution,package)
+        archive_distribution(distribution, package)
         (distribution/app.name).rename(dest)
         (distribution/COMMAND).rename(out/COMMAND)
         pin=write_release(out,package,dest,manifest)
