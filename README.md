@@ -1,6 +1,6 @@
 # Gemini Bridge
 
-[0.3.0 设计与实施计划](docs/0.3/README.md) · [隔离验证记录](docs/0.3/offline-validation.md) · [发布验收清单](docs/0.3/acceptance.md)
+[0.3.0 设计与实施计划](docs/0.3/README.md) · [Alpha 2 运行与设备配对](docs/0.3/alpha2.md) · [发布验收清单](docs/0.3/acceptance.md)
 
 ## 三台生产 Mac 的统一升级
 
