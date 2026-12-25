@@ -22,14 +22,15 @@ from release_manifest import (COMMAND, DESKTOP_ID, EXCLUDED, EXECUTABLES, HOSTS,
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
 TERM = ROOT / 'services/terminal'
-VERSION = '0.3.0-alpha.4'
-BUILD = '30004'
+VERSION = '0.3.0-alpha.5'
+BUILD = '30005'
 TARGET = '13.0'
 
 
 def stage_entrypoints(directory):
-    # macOS env -S expands HOME and preserves spaces in the app and user paths.
-    line = f'#!/usr/bin/env -S "${{HOME}}/Applications/Gemini Bridge.app/{PYTHON}" -E -s -B\n'
+    # Darwin splits literal spaces before env sees the shebang. Inside double
+    # quotes env -S decodes \_ as a literal space after the kernel has split it.
+    line = f'#!/usr/bin/env -S "${{HOME}}/Applications/Gemini\\_Bridge.app/{PYTHON}" -E -s -B\n'
     for name in EXECUTABLES:
         path = directory/name
         text = path.read_text()

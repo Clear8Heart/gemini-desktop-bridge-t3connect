@@ -223,6 +223,20 @@ def task_summary():
                     installer.inspect_live(src)
                 self.assertIn('ModuleNotFoundError', caught.exception.stderr)
 
+    def test_packaged_entrypoint_runs_with_spaces_in_application_and_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)/'Bridge User'
+            python = home/'Applications/Gemini Bridge.app'/release.PYTHON
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            for name in release.EXECUTABLES:
+                (home/name).write_text('#!/usr/bin/python3\nimport sys\nprint(sys.flags.ignore_environment, sys.flags.no_user_site, sys.dont_write_bytecode, sys.argv[1])\n')
+            builder.stage_entrypoints(home)
+            result = subprocess.run([home/'acp.py', 'two words'], env={'HOME': str(home), 'PATH': '/usr/bin:/bin'},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), '1 1 True two words')
+
     def test_inventory_current_sources_are_classified_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
