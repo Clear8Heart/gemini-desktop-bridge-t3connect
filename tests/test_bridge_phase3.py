@@ -167,13 +167,41 @@ class Phase3Tests(unittest.TestCase):
             self.assertEqual(chosen["node_id"], "deemac")
 
     def test_acp_skills_discovers_cloud_skills_repo(self):
-        cmds, skill_map = acp_skills.discover_skill_commands()
-        self.assertGreaterEqual(len(skill_map), 300, f"Expected >=300 skills, got {len(skill_map)}")
-        self.assertIn("systematic-debugging", skill_map)
-        expanded = acp_skills.expand_skill_slash_command("/systematic-debugging inspect crash")
-        self.assertIn("[ACP Skill: /systematic-debugging]", expanded)
-        self.assertIn("SKILL.md", expanded)
-        self.assertIn("inspect crash", expanded)
+        with tempfile.TemporaryDirectory() as tmp:
+            primary_dir = Path(tmp) / "gemini-skills"
+            cloud_dir = Path(tmp) / "cloud-skills-repo"
+            # Seed isolated skill dirs (precedence + frontmatter + reserved-name filtering)
+            for root, name, desc in [
+                (primary_dir, "systematic-debugging", "Primary override debugging skill"),
+                (cloud_dir, "systematic-debugging", "Cloud fallback debugging skill"),
+                (cloud_dir, "code-review", "Structured code review workflow"),
+                (cloud_dir, "sync", "Reserved builtin name should be ignored"),
+            ]:
+                d = root / name
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "SKILL.md").write_text(
+                    f"---\nname: {name}\ndescription: {desc}\n---\n# {name}\n",
+                    encoding="utf-8",
+                )
+            # Invalid entry without frontmatter must be skipped
+            bad_dir = cloud_dir / "broken-skill"
+            bad_dir.mkdir(parents=True, exist_ok=True)
+            (bad_dir / "SKILL.md").write_text("# missing frontmatter\n", encoding="utf-8")
+
+            skill_dirs = (primary_dir, cloud_dir)
+            cmds, skill_map = acp_skills.discover_skill_commands(skill_dirs=skill_dirs)
+            self.assertEqual(set(skill_map.keys()), {"systematic-debugging", "code-review"})
+            self.assertEqual(skill_map["systematic-debugging"], (primary_dir / "systematic-debugging" / "SKILL.md").resolve())
+            self.assertTrue(any(c["name"] == "sync" for c in cmds))
+            self.assertTrue(any(c["name"] == "systematic-debugging" and c["description"] == "Primary override debugging skill" for c in cmds))
+
+            expanded = acp_skills.expand_skill_slash_command(
+                "/systematic-debugging inspect crash",
+                discover_fn=lambda: acp_skills.discover_skill_commands(skill_dirs=skill_dirs),
+            )
+            self.assertIn("[ACP Skill: /systematic-debugging]", expanded)
+            self.assertIn("SKILL.md", expanded)
+            self.assertIn("inspect crash", expanded)
 
 
 if __name__ == "__main__":

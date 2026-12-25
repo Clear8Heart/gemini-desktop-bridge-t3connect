@@ -2202,6 +2202,8 @@ def call(name, args, *, handoff_items=(), cancelled=None, acp_session=None, long
     tool = next((entry for entry in TOOLS if entry["name"] == name), None)
     if not tool:
         raise ValueError("Unknown tool")
+    if args is None:
+        args = {}
     validate(tool, args)
     if name == "gemini_health":
         result = invoke("health", 5)

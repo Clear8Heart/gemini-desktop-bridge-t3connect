@@ -407,18 +407,18 @@ class SyncRedesignTests(unittest.TestCase):
             return {"task_id": args["task_id"], "status": "running", "binding_id": binding}
 
         agent = acp.Agent()
-        fake_lt = mock.MagicMock()
-        fake_lt.parse_tool_calls.return_value = [{"name": "task", "arguments": {"task": "sys.info"}}]
+        # Legacy text-protocol executor (acp.local_tools) has been retired;
+        # leaked ```tool_call blocks are intercepted purely via acp_context.
+        self.assertFalse(hasattr(acp, "local_tools"))
+        self.assertTrue(acp.acp_context.is_leaked_text_tool_call(tool_call_reply))
 
-        with mock.patch.object(acp, "local_tools", fake_lt), \
-             mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
+        with mock.patch.object(server, "read_conversation", return_value=live_snapshot), \
              mock.patch.object(server, "call", side_effect=fake_call), \
              mock.patch.object(server, "get_result", return_value={"status": "completed", "reply": tool_call_reply, "binding_id": binding}), \
              mock.patch.object(acp, "wait_to_poll", return_value=True):
             result = agent.sync(binding, threading.Event())
 
         self.assertIn("已拦截原始 JSON", result)
-        fake_lt.execute_tool.assert_not_called()
 
     # 11. /sync tail [N] [raw]: filters tool messages by default, raw shows all, never advances sync_cursor
     def test_sync_tail_filtering_raw_and_cursor_invariant(self):

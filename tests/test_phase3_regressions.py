@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Phase 3 regression tests for state_machine convergence, unbound reveal, host_adapter, bridge_gate, and rollback."""
 
+import json
 import os
 import subprocess
 import sys
@@ -105,17 +106,20 @@ class Phase3RegressionTests(unittest.TestCase):
             self.assertTrue(adapter.supports_local_watch())
 
     def test_tasks_json_cleanup_and_audit_clean(self):
-        reg = policy_shim.load_registry()
+        reg = json.loads(policy_shim.TASKS_FILE.read_text(encoding="utf-8"))
         self.assertNotIn("apk.miui14", reg.get("targets") or {})
         self.assertNotIn("rom.dtbo", reg.get("targets") or {})
         self.assertNotIn("lab.dd_backup", reg.get("tasks") or {})
         self.assertIn("sh.exec", reg.get("tasks") or {})
         self.assertIn("sys.info", reg.get("tasks") or {})
-        proc = subprocess.run(
-            [sys.executable, str(BRIDGE_DIR / "policy_shim.py"), "--audit"],
-            capture_output=True, text=True, check=True, timeout=10,
-        )
-        self.assertIn("task.task enum 数 = 8", proc.stdout)
+        task_ids, targets = policy_shim._load_registry_summary()
+        self.assertEqual(len(task_ids), 8)
+        self.assertIn("sh.exec", task_ids)
+        self.assertIn("sys.info", task_ids)
+        self.assertEqual(targets, ["selftest.local"])
+        preamble = policy_shim.preamble("/tmp", compact=False)
+        self.assertIn(f"登记任务：{'/'.join(task_ids)}", preamble)
+        self.assertIn("目标：selftest.local", preamble)
 
     def test_install_python_rollback_restores_previous_module(self):
         with tempfile.TemporaryDirectory() as home:

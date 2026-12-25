@@ -62,6 +62,22 @@ class ToolsServerSecurityTests(unittest.TestCase):
         body_part = raw.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in raw else ""
         return code, body_part
 
+    def test_retired_task_dispatch_is_not_exposed(self):
+        self.assertNotIn('task', tools_server.ALLOWED_TOOLS)
+        with mock.patch.object(tools_server, 'execute_local_tool') as execute:
+            result = tools_server.handle({'method':'tools/call', 'params':{'name':'task'}})
+            self.assertTrue(result['isError'])
+            execute.assert_not_called()
+
+    def test_legacy_file_writes_validate_content_before_replacing_file(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {'GEMINI_TOOLS_ALLOWED_ROOTS':folder}):
+            p = Path(folder) / 'test.txt'
+            tools_server.execute_local_tool('write_file', {'path':str(p), 'content_b64':'aGVsbG8'})
+            self.assertEqual(p.read_text(), 'hello')
+            with self.assertRaises(ValueError):
+                tools_server.execute_local_tool('write_file', {'path':str(p), 'content_b64':'!bad!'})
+            self.assertEqual(p.read_text(), 'hello')
+
     def test_refuses_non_loopback_without_opt_in(self):
         with self.assertRaises(ValueError):
             self._build_handler_cls(host="0.0.0.0", token="t", allow_non_local=False)

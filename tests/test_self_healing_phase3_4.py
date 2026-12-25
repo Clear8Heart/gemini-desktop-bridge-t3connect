@@ -158,13 +158,21 @@ class Phase3And4SelfHealingTests(unittest.TestCase):
             )
 
         self.assertEqual(outcome, "completed")
-        self.assertEqual(final_binding, new_binding)
+        # In-place rehome preserves the stable binding_id while repointing it to the fresh conversation
+        self.assertEqual(final_binding, old_binding)
         self.assertEqual(raw_reply, "Recovered in fresh conversation!")
         self.assertEqual(len(submit_calls), 2)
         self.assertEqual(submit_calls[0].get("binding_id"), old_binding)
         self.assertNotIn("binding_id", submit_calls[1])
         self.assertIn("Earlier user context", submit_calls[1]["message"])
         self.assertIn("Continue work", submit_calls[1]["message"])
+
+        with server.read_journal() as db:
+            rehomed = server.binding(db, old_binding)
+            self.assertEqual(rehomed["conversation_id"], "sidebar.conversation.c_new")
+            self.assertEqual(rehomed["title"], "Fresh Chat")
+            with self.assertRaises(ValueError):
+                server.binding(db, new_binding)
 
         entries = acp_errors.read_recent_diagnostics(limit=10, log_path=self.diag_log)
         self.assertTrue(any(e["recovery_action"] == "auto_rebind_new_conversation" for e in entries))

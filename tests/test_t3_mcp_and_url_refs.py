@@ -163,10 +163,13 @@ class TestT3McpContextAndForwarding(unittest.TestCase):
     def test_preamble_guides_t3_code_mcp(self):
         full = policy_shim.preamble("/tmp", compact=False, text_protocol=False)
         compact = policy_shim.preamble("/tmp", compact=True, text_protocol=False)
-        self.assertIn("T3 Code MCP", full)
-        self.assertIn("t3_thread_read", full)
-        self.assertIn("t3_thread_send", full)
-        self.assertIn("T3 Code MCP", compact)
+        self.assertIn("Cloud Terminal MCP", full)
+        self.assertIn("跨线程协作", full)
+        self.assertIn("t3_thread_*", full)
+        self.assertIn("t3_tool_search", full)
+        self.assertIn("Cloud Terminal MCP", compact)
+        self.assertIn("task(sh.exec, base64)", compact)
+        self.assertNotIn("```tool_call", compact)
 
 
 if __name__ == "__main__":

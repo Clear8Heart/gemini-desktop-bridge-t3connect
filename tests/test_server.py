@@ -43,27 +43,28 @@ class ServerTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_dispatch_allows_null_params_and_rejects_non_dict(self):
-        result, error = server.dispatch({"method": "tools/list", "params": None})
-        self.assertIsNone(error)
-        self.assertIn("tools", result)
+        self.assertFalse(hasattr(server, "dispatch"))
+        frames = []
+        agent = acp.Agent(frames.append)
+        agent.dispatch({"id": 1, "method": "session/list", "params": None})
+        self.assertNotIn("error", frames[-1])
+        self.assertIn("sessions", frames[-1]["result"])
 
-        result, error = server.dispatch({"method": "tools/list", "params": ["bad"]})
-        self.assertIsNone(result)
-        self.assertEqual(error["code"], -32602)
+        agent.dispatch({"id": 2, "method": "session/list", "params": ["bad"]})
+        self.assertNotIn("result", frames[-1])
+        self.assertEqual(frames[-1]["error"]["code"], -32602)
+
+        with self.assertRaisesRegex(ValueError, "arguments must be an object"):
+            server.call("gemini_health", ["bad"])
 
     def test_null_health_arguments_and_lock_independence(self):
-        with mock.patch.object(server, "invoke", return_value={"status": "ready"}) as helper:
+        with mock.patch.object(server, "invoke", return_value={"status": "ready", "may_have_submitted": False}) as helper:
             with server.journal():
-                result, error = server.dispatch({
-                    "method": "tools/call", "params": {"name": "gemini_health", "arguments": None}
-                })
-                self.assertIsNone(error)
-                self.assertFalse(result["isError"])
+                result = server.call("gemini_health", None)
+                self.assertEqual(result, {"status": "ready"})
                 helper.assert_called_once_with("health", 5)
-        result, _ = server.dispatch({
-            "method": "tools/call", "params": {"name": "gemini_health", "arguments": []}
-        })
-        self.assertTrue(result["isError"])
+        with self.assertRaisesRegex(ValueError, "arguments must be an object"):
+            server.call("gemini_health", [])
 
     def test_native_binding_keeps_identity_and_history_across_window_changes(self):
         native = "sidebar.conversation.example"
@@ -633,7 +634,8 @@ class ServerTest(unittest.TestCase):
             })
 
         failure = {"status": "attention_required", "code": server.NATIVE_TURN_ERROR, "recovery_tail": "verified-tail"}
-        with mock.patch.object(server, "invoke", side_effect=lambda *_args, **_kwargs: failure.copy()), \
+        with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_ALLOW_APP_RESTART": "1"}), \
+             mock.patch.object(server, "invoke", side_effect=lambda *_args, **_kwargs: failure.copy()), \
              mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as restart:
             self.assertEqual(server.get_result(failed_id)["status"], "attention_required")
             restart.assert_not_called()
@@ -644,7 +646,7 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(server.get_result(failed_id)["native_recovery_attempts"], 1)
             restart.assert_called_once()
             self.assertTrue(restart.call_args.kwargs["marker"].endswith(" recovery 6]"))
-            self.assertIs(restart.call_args.kwargs["restartNativeRecovery"], False)
+            self.assertIs(restart.call_args.kwargs["restartNativeRecovery"], True)
 
     def test_native_recovery_stops_after_five_verified_failures(self):
         task_id = "acp-exhausted"
@@ -1840,9 +1842,15 @@ class ServerTest(unittest.TestCase):
     def test_shared_folder_choices_keep_duplicate_names_distinct(self):
         first = str(self.work_dir / "first" / "shared")
         second = str(self.work_dir / "second" / "shared")
-        listing = {"status": "ready", "folders": [{"name": "shared", "path": path} for path in (first, second)]}
-        with mock.patch.object(server, "invoke", return_value=listing):
-            server.call("gemini_list_shared_folders", {})
+        with server.journal() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO shared_folder(path, name) VALUES (?, ?)",
+                [(first, "shared"), (second, "shared")],
+            )
+            db.commit()
+        with mock.patch.object(server, "invoke", side_effect=AssertionError("must not probe Swift shared-folders")):
+            listed = server.call("gemini_list_shared_folders", {})
+        self.assertEqual(listed, {"status": "ready", "folders": [{"path": first, "name": "shared"}, {"path": second, "name": "shared"}]})
         folders = acp.task_folders()
         self.assertEqual(len(folders), 2)
         agent = acp.Agent()
@@ -1864,10 +1872,12 @@ class ServerTest(unittest.TestCase):
 
     def test_configured_default_never_opens_a_folder_picker(self):
         shared = str(self.work_dir)
-        with mock.patch.object(server, "invoke", return_value={
-            "status": "ready", "folders": [{"name": "project", "path": shared}],
-        }):
-            server.call("gemini_list_shared_folders", {})
+        with server.journal() as db:
+            db.execute("INSERT OR REPLACE INTO shared_folder(path, name) VALUES (?, ?)", (shared, "project"))
+            db.commit()
+        with mock.patch.object(server, "invoke", side_effect=AssertionError("must not probe Swift shared-folders")):
+            listed = server.call("gemini_list_shared_folders", {})
+        self.assertEqual(listed, {"status": "ready", "folders": [{"path": shared, "name": "project"}]})
         self.assertEqual(server.set_default_shared_folder(shared), shared)
         agent = acp.Agent()
         self.assertEqual(len(agent.configuration("one", {})), 1)
@@ -2771,7 +2781,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertEqual(req["action"], "health")
             conn.sendall(b'{"status":"ready","daemon":true}\n')
 
-        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
+        with mock.patch.object(server, "DAEMON_SOCK", sock_path):
             stop, t, _, srv = run_mock_daemon(ok_handler)
             try:
                 with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("should not spawn")):
@@ -2794,7 +2804,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
                 cancel_seen.set()
             conn.sendall(b'{"status":"submission_cancelled","may_have_submitted":false}\n')
 
-        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
+        with mock.patch.object(server, "DAEMON_SOCK", sock_path):
             stop, t, _, srv = run_mock_daemon(cancel_handler)
             try:
                 cancelled = threading.Event()
@@ -2821,7 +2831,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             (folder / "response.json").write_text(json.dumps({"status": "ready", "from_helper": True}))
             return mock.Mock()
 
-        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path), \
+        with mock.patch.object(server, "DAEMON_SOCK", sock_path), \
              mock.patch.object(server, "HELPER", helper):
             stop, t, _, srv = run_mock_daemon(no_kb_handler)
             try:
@@ -2843,7 +2853,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             else:
                 conn.sendall(b'{"status":"running","retried":true}\n')
 
-        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path):
+        with mock.patch.object(server, "DAEMON_SOCK", sock_path):
             stop, t, accepted, srv = run_mock_daemon(restart_once_handler)
             try:
                 with mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("should retry daemon")):
@@ -2861,7 +2871,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             conn.recv(65536)
             conn.sendall(b'{"status":"daemon_restarting","may_have_submitted":false}\n')
 
-        with mock.patch.object(server, "daemon_socket_path", return_value=sock_path), \
+        with mock.patch.object(server, "DAEMON_SOCK", sock_path), \
              mock.patch.object(server, "HELPER", helper):
             stop, t, accepted, srv = run_mock_daemon(restart_always_handler)
             try:
@@ -2881,7 +2891,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             conn.recv(65536)
 
         for action in ("submit", "answer-input", "stop"):
-            with self.subTest(action=action), mock.patch.object(server, "daemon_socket_path", return_value=sock_path), \
+            with self.subTest(action=action), mock.patch.object(server, "DAEMON_SOCK", sock_path), \
                  mock.patch.object(server, "HELPER", helper):
                 stop, t, accepted, srv = run_mock_daemon(eof_handler)
                 try:
@@ -2902,11 +2912,15 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         folder_b = str(self.work_dir / "folder_b")
         Path(folder_a).mkdir()
         Path(folder_b).mkdir()
-        with mock.patch.object(server, "invoke", return_value={
-            "status": "ready",
-            "folders": [{"name": "folder_a", "path": folder_a}, {"name": "folder_b", "path": folder_b}],
-        }):
-            server.call("gemini_list_shared_folders", {})
+        with server.journal() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO shared_folder(path, name) VALUES (?, ?)",
+                [(folder_a, "folder_a"), (folder_b, "folder_b")],
+            )
+            db.commit()
+        with mock.patch.object(server, "invoke", side_effect=AssertionError("must not probe Swift shared-folders")):
+            listed = server.call("gemini_list_shared_folders", {})
+        self.assertEqual(listed, {"status": "ready", "folders": [{"path": folder_a, "name": "folder_a"}, {"path": folder_b, "name": "folder_b"}]})
         server.set_default_shared_folder(folder_a)
         folders = acp.task_folders()
         key_b = next(k for k, (p, _) in folders.items() if p == folder_b)

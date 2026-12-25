@@ -147,16 +147,18 @@ class Phase1RegressionTests(unittest.TestCase):
     def test_preamble_defaults_to_native_mcp_without_tool_call_protocol(self):
         full = policy_shim.preamble("/tmp", compact=False, text_protocol=False)
         compact = policy_shim.preamble("/tmp", compact=True, text_protocol=False)
-        self.assertIn("terminal MCP", full)
-        self.assertIn("内置的 task 工具", full)
+        self.assertIn("Cloud Terminal MCP", full)
+        self.assertIn("task(task='sh.exec'", full)
+        self.assertIn("登记任务：", full)
         self.assertNotIn("```tool_call", full)
-        self.assertIn("terminal MCP", compact)
-        self.assertIn("内置的 task 工具", compact)
+        self.assertIn("Cloud Terminal MCP", compact)
+        self.assertIn("task(sh.exec", compact)
         self.assertNotIn("```tool_call", compact)
 
         fallback = policy_shim.preamble("/tmp", compact=False, text_protocol=True)
         self.assertNotIn("```tool_call", fallback)
-        self.assertIn("terminal MCP", fallback)
+        self.assertIn("Cloud Terminal MCP", fallback)
+        self.assertEqual(fallback, full)
 
     def test_sync_task_normalizes_failure_placeholder_before_acp_delivered_check(self):
         binding = "gemini-" + "d" * 24
