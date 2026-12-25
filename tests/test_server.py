@@ -2147,7 +2147,7 @@ class ServerTest(unittest.TestCase):
              mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=submit_and_cancel) as submit, \
              mock.patch.object(acp.Agent, "ensure_background_watch") as watch:
             acp.Agent(frames.append).prompt(1, session, [{"type": "text", "text": "Inspect"}], cancelled)
-        submit.assert_called_once()
+        self.assertEqual([call.args[0] for call in submit.call_args_list], ["submit", "stop"])
         watch.assert_called_once_with(session)
         self.assertEqual(frames[-1]["result"]["stopReason"], "cancelled")
         task_id = frames[0]["params"]["update"]["toolCallId"]
@@ -3657,6 +3657,26 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertIsNone(server.prepare_submission(db, "task", args, (), "pending")[1])
             self.assertIsNone(server.acp_first_task(db, "pending"))
             self.assertEqual(acp.latest_acp_task(db, "pending", pending=True)["status"], "task_failed")
+        resent = []
+
+        def fake_call(name, call_args, **kwargs):
+            resent.append((name, dict(call_args), kwargs))
+            return {"task_id": call_args["task_id"], "status": "completed", "reply": "resent first reply"}
+
+        with mock.patch.object(server, "call", side_effect=fake_call), \
+             mock.patch.object(server, "invoke") as invoke:
+            reply = acp.Agent().sync_task(None, "acp-first-lost", threading.Event(), pending="pending")
+            self.assertEqual(reply, "resent first reply")
+            self.assertEqual(len(resent), 1)
+            self.assertEqual(resent[0][0], "gemini_submit_task")
+            self.assertEqual(resent[0][1]["message"], "first")
+            self.assertNotEqual(resent[0][1]["task_id"], "acp-first-lost")
+            invoke.assert_not_called()
+        with server.journal() as db:
+            bare = server.read_task(db, "acp-first-lost")
+            bare.pop("prompt_text", None)
+            bare.pop("acp_first_prompt", None)
+            server.save(db, bare)
         with mock.patch.object(server, "invoke") as invoke:
             reply = acp.Agent().sync_task(None, "acp-first-lost", threading.Event(), pending="pending")
             self.assertIn("未能确认首轮消息是否落地", reply)

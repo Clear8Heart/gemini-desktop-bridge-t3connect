@@ -269,13 +269,15 @@ def session_binding(session):
                 if found:
                     return found
         return None
+    if session and session.startswith(NEW_SESSION_PREFIX):
+        raise ValueError("This Gemini ACP session belongs to another T3 Code thread.")
+    if os.environ.get("T3CODE_THREAD_ID", "").strip() and session and session.startswith(ACP_SESSION_PREFIX):
+        is_current_acp_session(session)
     if session and session != PROBE_SESSION and not BINDING_ID.fullmatch(session):
         with server.read_journal() as db:
             found = _conversation_binding_for_acp_session(db, session)
             if found:
                 return found
-    if session and session.startswith(NEW_SESSION_PREFIX):
-        raise ValueError("This Gemini ACP session belongs to another T3 Code thread.")
     return imported_t3_binding() if session == PROBE_SESSION or is_current_acp_session(session) else session
 
 
@@ -2905,10 +2907,14 @@ class Agent(acp_sync.SyncMixin):
                             stage_text=f"正在执行第 {next_turn_num} 轮",
                         )
                 turn_started = time.monotonic()
-                turn_cancelled = threading.Event()
                 with self.state_lock:
+                    # Only dispatch owns a second interrupt channel for steer. Direct
+                    # callers cancel via the supplied event, which must never be cleared.
+                    active = self.active.get(session)
+                    managed = active is not None and active[0] is cancelled
+                    turn_cancelled = threading.Event() if managed else cancelled
                     self.turn_interrupts[session] = turn_cancelled
-                    if cancelled.is_set():
+                    if managed and cancelled.is_set():
                         turn_cancelled.set()
                 try:
                     turn_kwargs = {"goal_mode": bool(goal_drive or active_goal)}
@@ -3352,12 +3358,17 @@ class Agent(acp_sync.SyncMixin):
                     auto_pace_hints=auto_pace_hints,
                 )
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error) as error:
-            self.error(
-                request_id,
-                str(error),
-                bridge_code=getattr(error, "bridge_code", None),
-                task_id=getattr(error, "task_id", ""),
-            )
+            if isinstance(error, BrokenPipeError) or self._detached.is_set():
+                return
+            try:
+                self.error(
+                    request_id,
+                    str(error),
+                    bridge_code=getattr(error, "bridge_code", None),
+                    task_id=getattr(error, "task_id", ""),
+                )
+            except BrokenPipeError:
+                return
 
     @staticmethod
     def _binding_handoff_history(binding, *, max_turns=8, max_chars=5000):
@@ -4590,8 +4601,11 @@ class Agent(acp_sync.SyncMixin):
             )
             return ("completed", binding, raw_reply)
         except (KeyError, TypeError, AttributeError, ValueError, RuntimeError, OSError, sqlite3.Error):
-            if tool:
-                self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
+            if tool and not self._detached.is_set():
+                try:
+                    self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
+                except BrokenPipeError:
+                    pass
             raise
         finally:
             if live_progress is not None:
