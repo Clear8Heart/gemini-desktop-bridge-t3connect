@@ -264,7 +264,7 @@ def ensure_watch_daemon(*, acp_mod):
     acp_script = str(Path(acp_mod.__file__).resolve())
     data = plistlib.dumps({
         "Label": WATCH_LABEL,
-        "ProgramArguments": [sys.executable, acp_script, "--watch-daemon"],
+        "ProgramArguments": [sys.executable, "-B", acp_script, "--watch-daemon"],
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "StandardErrorPath": str(server.SUPPORT / "auto-sync.stderr.log"),

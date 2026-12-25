@@ -339,7 +339,7 @@ class MacOSAXDriver:
                 )
                 try:
                     worker = subprocess.Popen(
-                        [sys.executable, str(self._server_script_path), "--run-helper", str(folder), str(helper)],
+                        [sys.executable, "-B", str(self._server_script_path), "--run-helper", str(folder), str(helper)],
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,

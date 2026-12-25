@@ -259,7 +259,7 @@ def check_remote_drift(host, local_dir):
     )
     try:
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote_acp.remote_interpreter(), "-"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote_acp.remote_interpreter(), "-B", "-"],
             input=script, check=True, capture_output=True, text=True, timeout=15,
         )
         remote = json.loads(proc.stdout)

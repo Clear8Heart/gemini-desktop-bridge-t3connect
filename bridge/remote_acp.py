@@ -270,7 +270,7 @@ def remote_command(options):
             env_id = ""
     if env_id:
         values.append(shlex.quote("T3CODE_ENVIRONMENT_ID=" + env_id))
-    values.extend([remote_interpreter(options.remote_python), shell_path(options.remote_acp)])
+    values.extend([remote_interpreter(options.remote_python), "-B", shell_path(options.remote_acp)])
     for extra in getattr(options, "remote_arg", None) or []:
         values.append(shlex.quote(str(extra)))
     return " ".join(values)
@@ -580,7 +580,7 @@ class RemoteTunnel:
                     file=sys.stderr,
                     flush=True,
                 )
-                cmd = [sys.executable, str(local_path)]
+                cmd = [sys.executable, "-B", str(local_path)]
         if cmd is None:
             if self.host_spec and "," in self.host_spec:
                 self.options.host = self.transport.choose_host(self.options, self.host_spec)

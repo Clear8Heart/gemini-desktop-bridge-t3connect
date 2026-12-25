@@ -160,6 +160,19 @@ class RemoteACPTest(unittest.TestCase):
         expand.assert_called_once_with("Use the referenced thread.", local_terminal=False)
         self.assertEqual(rewritten[0]["text"], text.replace("\n</user_request>", "\n\n> Recent user message\n</user_request>"))
 
+    def test_pool_launches_never_write_bytecode_into_signed_runtime(self):
+        import pool_state
+        import pool_transport
+        local = pool_state.NodeConfig(id='local', hosts=['local'], is_local=True)
+        peer = pool_state.NodeConfig(id='peer', hosts=['peer'], is_local=False)
+        for node in (local, peer):
+            for command in (pool_transport._acp_worker_command(node),
+                            pool_transport._acp_cli_command(node, ['--node-status'])):
+                if node.is_local:
+                    self.assertEqual(command[1:3], ['-B', node.local_acp_path()])
+                else:
+                    self.assertIn(' -B ' + remote_acp.shell_path(node.remote_acp), command[-1])
+
     def test_remote_command_carries_thread_and_clears_local_t3_home(self):
         thread = acp.THREAD_PREFIX + "gemini-" + "2" * 24
         with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": thread}, clear=False):

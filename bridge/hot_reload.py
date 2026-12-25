@@ -88,7 +88,7 @@ def execv_script(script_path: str | Path) -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     script = str(Path(script_path).resolve())
-    os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+    os.execv(sys.executable, [sys.executable, "-B", script, *sys.argv[1:]])
 
 
 class StdinLineReader:
