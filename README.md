@@ -27,7 +27,26 @@ out="$(mktemp -d)"
 
 本机或远程 Antigravity MCP。桥接通过 macOS 辅助功能控制已登录的 Gemini Desktop，可自动启动 Gemini 并等待窗口。默认工作流是在新会话进入「任务」模式，提交一次并轮询结果，文件读写由 Terminal Bridge MCP 完成。普通问答有单独的工具。
 
-## 安装与配置
+## 自定义节点数量
+
+0.3 的节点名单是配置项。默认配置保留 `deemac`、`lamac`、`win-mac`，也可以在停止 API 且没有未结束任务时扩展或缩减。总数包含当前 Mac，多数门槛为 `floor(N/2)+1`，节点离线时门槛不会降低。容量来自每个节点的 `capacity` 和 `max_capacity`，总池上限为配置节点容量之和。
+
+控制台的「节点管理」页显示已登记节点、当前连通数、所需票数和每台容量。成员变更需重新核对全部公钥证书和名单指纹。只修改 `expected_count` 不会虚构节点或降低投票门槛。
+
+```sh
+# 在第一台 Mac 创建身份和总数。N 包含本机
+python3 bridge/api_setup.py --root "$HOME/Library/Application Support/Gemini Desktop Bridge/api-v3" \
+  init my-mac 100.64.0.10 --count 4 --capacity 3
+
+# 在本机停止 API 后，逐台加入其公共证书和独立核对的 SHA-256
+python3 bridge/api_setup.py --root "$HOME/Library/Application Support/Gemini Desktop Bridge/api-v3" \
+  pair lab-2 100.64.0.11 lab-2.pem --fingerprint "$LAB2_CERT_SHA256"
+
+# 所有成员登记完毕后生成配置。该命令不会加载 LaunchAgent
+python3 bridge/api_setup.py --root "$HOME/Library/Application Support/Gemini Desktop Bridge/api-v3" prepare
+```
+
+节点名必须使用 ASCII 字母、数字、下划线、短横线或点，长度 1–48，不能是 `auto` 或含连续点。新的 Mac 必须使用自己的签名证书和自己的 Terminal Host 身份。
 
 1. 安装 Gemini Desktop 并登录。安装 Apple Command Line Tools 或 Xcode，以便使用系统 Swift 编译器和 Python 3。
 2. 在仓库运行 `./script/build_and_run.sh`。

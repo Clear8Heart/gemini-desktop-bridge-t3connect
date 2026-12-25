@@ -9,7 +9,24 @@ struct BridgeTask: Decodable, Identifiable {
         ["waiting":"等待输入", "running":"运行中", "detached":"失联", "pending_sync":"待同步", "completed":"已完成", "task_failed":"失败", "attention_required":"需要处理", "timed_out":"超时"][state] ?? state
     }
 }
-struct Route: Decodable { let host: String; let weight: Int; let standby: Bool }
+struct Route: Decodable {
+    let host: String
+    let weight: Int
+    let standby: Bool
+    let capacity, max_capacity: Int?
+    let ssh: Bool?
+}
+
+struct NodeStatus: Identifiable {
+    let id: String
+    let sample: Node?
+    let role: String?
+    let weight, capacity, maxCapacity: Int?
+    let failure: String?
+    let management: String?
+    let pending: String
+    var slots: String { capacity.map { "\($0) 路" } ?? "未配置" }
+}
 struct Node: Decodable, Identifiable {
     let routing: [Route]?
     let window: String?
@@ -141,7 +158,13 @@ enum Probe {
 @MainActor final class Store: ObservableObject {
     @Published var nodes = [Node]()
     @Published var failures = [String:String]()
-    @Published var consoleData: ConsoleDataBundle?
+    @Published var consoleData: ConsoleDataBundle? {
+        didSet {
+            if oldValue?.scheduling.nodes.map(\.id) != consoleData?.scheduling.nodes.map(\.id) {
+                clusterSnapshot = nil
+            }
+        }
+    }
     @Published var consoleDataError = ""
     @Published var selectedTaskDetail: TaskDetail?
     @Published var taskDetailLoading = false
@@ -165,10 +188,43 @@ enum Probe {
         didSet { UserDefaults.standard.set(peers,forKey:"peers"); if !peers {nodes=Array(nodes.prefix(1));failures=[:]}; refresh() }
     }
     var local: Node? { nodes.first }
+    var localName: String? { local?.host ?? consoleData?.releases.localHost }
+    var configuredHosts: [String] {
+        if let scheduling = consoleData?.scheduling, scheduling.configured {
+            return scheduling.nodes.map(\.id)
+        }
+        if let routes = local?.routing, !routes.isEmpty { return routes.map(\.host) }
+        return consoleData?.scheduling.nodes.map(\.id) ?? []
+    }
+
+    var nodeStatuses: [NodeStatus] {
+        let hosts = Set(configuredHosts).union(nodes.map(\.host)).union(failures.keys)
+        let samples = Dictionary(nodes.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
+        let routes = Dictionary((local?.routing ?? []).map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
+        let plans = Dictionary((consoleData?.scheduling.nodes ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let managed = Dictionary(managedNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return hosts.sorted().map { host in
+            let plan = plans[host], route = routes[host], live = managed[host]
+            let role = plan?.role ?? route.map { $0.standby ? "备用节点" : "常规节点" }
+            let slots = live?.capacity ?? plan?.targetSlots ?? route?.capacity ?? 0
+            var pending = "等待采样"
+            if host != localName {
+                if !peers { pending = "远端采样已关闭" }
+                else if route?.ssh == false { pending = "未配置 SSH 目标" }
+            }
+            let management = clusterSnapshot == nil ? nil : (live == nil ? "未连接或未授权管理" : "管理已连接")
+            return NodeStatus(id: host, sample: samples[host], role: role,
+                              weight: live?.weight ?? plan?.weight ?? route?.weight,
+                              capacity: slots > 0 ? slots : nil,
+                              maxCapacity: live?.max_capacity ?? plan?.maxCapacity ?? route?.max_capacity,
+                              failure: failures[host], management: management, pending: pending)
+        }
+    }
     var onChange: (() -> Void)?
     var healthy: Bool { error.isEmpty && failures.isEmpty && !nodes.isEmpty && nodes.allSatisfy { $0.healthy && $0.release == local?.release } }
     @Published private(set) var api: APIServiceInfo?
-    @Published private(set) var managedNodes = [PairedNode]()
+    @Published private var clusterSnapshot: [PairedNode]?
+    var managedNodes: [PairedNode] { clusterSnapshot ?? [] }
     @Published private(set) var apiChecking = false
     @Published private(set) var managing = false
     @Published private(set) var apiFeedback = ""
@@ -215,6 +271,7 @@ enum Probe {
                 self.needsControlRefresh = false
                 let previousNote = self.api?.note
                 self.api = reply?.ok == true ? reply?.api : nil
+                if self.api?.managementApiAvailable != true { self.clusterSnapshot = nil }
                 if previousNote != self.api?.note { self.apiFeedback = "" }
                 if test {
                     let duration = Int(Date().timeIntervalSince(start) * 1000)
@@ -239,10 +296,11 @@ enum Probe {
                 guard let self = self else { return }
                 let issued = request.action == "create" || request.action == "rotate"
                 if let reply = reply, reply.ok, !issued || reply.token != nil {
-                    if let peers = reply.peers { self.managedNodes = peers.sorted { $0.node < $1.node } }
+                    if let peers = reply.peers { self.clusterSnapshot = peers.sorted { $0.node < $1.node } }
                     self.message = success
                     completion?(reply.token)
                 } else {
+                    if ["cluster", "intake", "quota"].contains(request.action) { self.clusterSnapshot = nil }
                     self.apiError = reply?.error ?? "无法确认操作结果，请刷新核对后再操作。"
                     self.message = self.apiError
                 }

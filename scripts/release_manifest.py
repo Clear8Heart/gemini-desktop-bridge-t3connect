@@ -8,9 +8,15 @@ from pathlib import Path
 import re
 import zipfile
 
-HOSTS = {'deemac': ('arm64', '26CBECF56A8BAB8F2BA25F35E22E9FBAA8CA8904'),
-         'lamac': ('arm64', '6AF8064DEE162F8D917FE2DD0D0F1DC702BDA4EE'),
-         'win-mac': ('x86_64', '9F5D879511021CA3A5EF37E26A06B395C7B2F3F6')}
+BUILTIN_HOSTS = {
+    'deemac': ('arm64', '26CBECF56A8BAB8F2BA25F35E22E9FBAA8CA8904'),
+    'lamac': ('arm64', '6AF8064DEE162F8D917FE2DD0D0F1DC702BDA4EE'),
+    'win-mac': ('x86_64', '9F5D879511021CA3A5EF37E26A06B395C7B2F3F6'),
+}
+# A custom build appends a single-host binding to the installer copy only.
+HOSTS = BUILTIN_HOSTS
+DESKTOP_ID = 'local.gemini.desktop.bridge'
+TERMINAL_ID = 'io.desktopacp.terminal-host'
 LOCAL = ('api_server.py', 'policy_shim.py', 'superagent_slash.py')
 EXCLUDED = (*LOCAL, 'local_tools.py', 'tools_server.py')
 INSTALLERS = ('install_unified.py', 'release_manifest.py', 'release_backup.py')
@@ -66,24 +72,49 @@ def inventories(directory):
     return managed, optional
 
 
-def check_host(meta, host):
-    arch, identity = HOSTS[host]
+def build_hosts(host, arch=None, identity=None):
+    """Resolve explicit build inputs only. Never learn a signer from a release."""
+    if host in BUILTIN_HOSTS:
+        if arch is not None or identity is not None:
+            raise ValueError('Cannot override a built-in host')
+        return BUILTIN_HOSTS
+    if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,47}', host) or '..' in host or
+            host.lower() == 'auto' or host.lower() in BUILTIN_HOSTS):
+        raise ValueError('Invalid or reserved host name')
+    if arch not in ('arm64', 'x86_64') or not re.fullmatch(r'[0-9a-fA-F]{40}', identity or ''):
+        raise ValueError('Custom host requires --arch and a 40-hex-digit --signing-sha1')
+    identity = identity.upper()
+    if any(identity == leaf for _, leaf in BUILTIN_HOSTS.values()):
+        raise ValueError('Cannot reuse a built-in signing identity')
+    return {host: (arch, identity)}
+
+
+def host_identity(host, hosts=None):
+    trusted = HOSTS if hosts is None else hosts
+    if not isinstance(host, str) or host not in trusted:
+        raise RuntimeError('Host not trusted by this installer')
+    return trusted[host]
+
+
+def check_host(meta, host, hosts=None):
+    arch, identity = host_identity(host, hosts)
     daemon = 'local.gemini-desktop-bridge.' + ('native' if host == 'win-mac' else 'allow')
-    if (meta['host'], meta['arch'], meta['signing'], meta['daemon']) != (host, arch, identity, daemon):
+    if tuple(meta.get(key) for key in ('host', 'arch', 'signing', 'daemon')) != (host, arch, identity, daemon):
         raise RuntimeError('Wrong host, architecture, signer or daemon')
 
 
-def signature_requirement(host):
-    return 'identifier "io.desktopacp.bridge-console" and certificate leaf = H"' + HOSTS[host][1] + '"'
+def signature_requirement(host, hosts=None, bundle_id='io.desktopacp.bridge-console'):
+    _, identity = host_identity(host, hosts)
+    return f'identifier "{bundle_id}" and certificate leaf = H"{identity}"'
 
 
-def write_release(out, package, app, meta):
+def write_release(out, package, app, meta, hosts=None):
     """Publish the printed pin independently of the artifacts being verified."""
-    check_host(meta, meta['host'])
+    check_host(meta, meta['host'], hosts)
     receipt = {k: meta[k] for k in ('host', 'arch', 'version', 'build', 'release', 'signing', 'daemon')}
     receipt.update(schema=1, archive=package.name, sha256=sha(package),
                    manifestSha256=sha(app/'Contents/Resources/manifest.json'))
-    check_archive(package, receipt, meta['host'])
+    check_archive(package, receipt, meta['host'], hosts)
     path = out/'release.json'
     path.write_text(json.dumps(receipt, sort_keys=True, indent=2) + '\n')
     (out/'SHA256SUMS.txt').write_text(receipt['sha256'] + '  ' + package.name + '\n' + sha(path) + '  release.json\n')
@@ -107,7 +138,7 @@ def verify_release(path, trusted_sha256, host):
     return receipt
 
 
-def check_archive(archive, receipt, host):
+def check_archive(archive, receipt, host, hosts=None):
     with zipfile.ZipFile(archive) as package:
         names = package.namelist()
         if names.count(ARCHIVE_MANIFEST) != 1 or names.count(COMMAND) != 1:
@@ -116,6 +147,6 @@ def check_archive(archive, receipt, host):
     if hashlib.sha256(manifest).hexdigest() != receipt['manifestSha256']:
         raise RuntimeError('Archived manifest differs from release')
     meta = json.loads(manifest)
-    check_host(meta, host)
+    check_host(meta, host, hosts)
     if any(meta[key] != receipt[key] for key in ('version', 'build', 'release')):
         raise RuntimeError('Mismatched archive version')

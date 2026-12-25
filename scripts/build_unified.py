@@ -15,14 +15,15 @@ import tempfile
 import zipfile
 import package_runtime
 import terminal_host
-from release_manifest import (COMMAND, EXCLUDED, EXECUTABLES, HOSTS, INSTALLERS, PYTHON, inventories, sha,
+from release_manifest import (COMMAND, DESKTOP_ID, EXCLUDED, EXECUTABLES, HOSTS, INSTALLERS, PYTHON,
+                              TERMINAL_ID, build_hosts, check_host, inventories, sha,
                               signature_requirement, write_release)
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
 TERM = ROOT / 'services/terminal'
-VERSION = '0.3.0-alpha.2'
-BUILD = '30002'
+VERSION = '0.3.0-alpha.3'
+BUILD = '30003'
 TARGET = '13.0'
 
 
@@ -38,13 +39,22 @@ def stage_entrypoints(directory):
         path.chmod(0o755)
 
 
-def write_launcher(path, host):
+def stage_installers(directory, host, hosts):
+    for name in INSTALLERS:
+        shutil.copy2(ROOT/'scripts'/name, directory/name)
+    if host not in HOSTS:
+        arch, identity = hosts[host]
+        with (directory/'release_manifest.py').open('a') as script:
+            script.write(f'\nHOSTS = build_hosts({host!r}, {arch!r}, {identity!r})\n')
+
+
+def write_launcher(path, host, hosts=None):
     path.write_text(f'''#!/bin/sh
 set -eu
 cd -P "$(dirname "$0")"
 app="$PWD/Gemini Bridge.app"
 /usr/bin/codesign --verify --deep --strict "$app"
-/usr/bin/codesign --verify -R='{signature_requirement(host)}' "$app"
+/usr/bin/codesign --verify -R='{signature_requirement(host, hosts)}' "$app"
 exec "$app/{PYTHON}" -I -B -S "$app/Contents/Resources/install_unified.py" "$app" "$@"
 ''')
     path.chmod(0o755)
@@ -69,9 +79,15 @@ def requirement(bundle):
     return next(line for line in text.splitlines() if line.startswith('designated =>'))
 
 
+def verify_custom_app(path, host, hosts, bundle_id):
+    run('/usr/bin/codesign', '--verify', '--strict', '-R='+signature_requirement(host, hosts, bundle_id), path)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('host',choices=HOSTS)
+    parser.add_argument('host')
+    parser.add_argument('--arch', choices=('arm64', 'x86_64'), help='Required only for custom hosts')
+    parser.add_argument('--signing-sha1', help='Independently trusted local code signing leaf SHA-1 for a custom host')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--console-only', action='store_true', help='Reuse the installed signed helper and Terminal package after checking sources')
     parser.add_argument('--runtime',type=Path,help='Standalone Node 24 and CPython 3.11 distribution root')
@@ -79,17 +95,32 @@ def main():
     if not args.console_only and not args.runtime:
         parser.error('A full build needs --runtime')
     host=args.host
-    arch,identity=HOSTS[host]
+    try:
+        hosts = build_hosts(host, args.arch, args.signing_sha1)
+    except ValueError as error:
+        parser.error(str(error))
+    custom = host not in HOSTS
+    arch,identity=hosts[host]
     if platform.machine()!=arch: raise SystemExit('Wrong host architecture')
     out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
     previous=HOME/'Applications/Gemini Desktop Bridge.app'
     nested=Path('Contents/Helpers/Gemini Desktop Bridge.app')
     if not previous.exists(): previous=HOME/'Applications/Gemini Bridge.app'/nested
-    dr=requirement(previous)
     original=HOME/'Applications/Gemini Bridge.app'
     installed=original/'Contents/Resources'
+    if custom:
+        verify_custom_app(previous, host, hosts, DESKTOP_ID)
+        if original.exists():
+            run('/usr/bin/codesign', '--verify', '--strict', '--deep', original)
+            run('/usr/bin/codesign', '--verify', '-R='+signature_requirement(host, hosts), original)
+            verify_custom_app(original/terminal_host.NESTED_APP_RELPATH, host, hosts, TERMINAL_ID)
+            check_host(json.loads((installed/'manifest.json').read_text()), host, hosts)
+            if previous != original/nested:
+                raise RuntimeError('Ambiguous Desktop installation')
+    dr=requirement(previous)
     if args.console_only:
-        run('codesign','--verify','--deep','--strict',original)
+        if not custom:
+            run('codesign','--verify','--deep','--strict',original)
         prior=json.loads((installed/'manifest.json').read_text())
         if prior['host']!=host or previous!=original/nested: raise RuntimeError('Incompatible installation')
     if identity.lower() not in dr.lower(): raise SystemExit('Unexpected Desktop signing identity')
@@ -133,8 +164,13 @@ def main():
         modules=[p for p in sorted(source.glob('*.py')) if p.name not in EXCLUDED]
         for file in modules: shutil.copy2(file,resources/'bridge'/file.name)
         shutil.copy2(source/'tasks.json',resources/'bridge/tasks.json')
-        for name in INSTALLERS:
-            shutil.copy2(ROOT/'scripts'/name, resources/name)
+        installer_dir = work/'trusted-installer' if custom else resources
+        if custom:
+            installer_dir.mkdir(mode=0o700)
+        stage_installers(installer_dir, host, hosts)
+        if custom:
+            for name in INSTALLERS:
+                shutil.copy2(installer_dir/name, resources/name)
         shutil.copytree(ROOT/'profiles',resources/'profiles')
         terminal_files=['src/'+f+'.mjs' for f in ['bridge','host','peer_net','ego_mcp_bridge','t3_mcp_bridge','task_guard']]
         terminal_files+=['package.json','package-lock.json','LICENSE','proxy/proxy.mjs']
@@ -150,7 +186,8 @@ def main():
                                            VERSION.split('-')[0], BUILD, TERM))
         files, optional = inventories(resources/'bridge')
         sources={str(p.relative_to(ROOT)):sha(p) for p in [source/'GeminiDesktopBridge.swift',*libs,*sorted((ROOT/'console').glob('*.swift'))]}
-        sources.update({'scripts/'+name:sha(resources/name) for name in INSTALLERS})
+        # Compute the common release ID before including the host-specific binding.
+        sources.update({'scripts/'+name:sha(ROOT/'scripts'/name) for name in INSTALLERS})
         sources.update({'profiles/'+p.name:sha(p) for p in sorted((resources/'profiles').glob('*.json'))})
         sources.update({'services/terminal/'+p:sha(TERM/p) for p in terminal_files})
         sources['bridge/Info.plist']=sha(source/'Info.plist')
@@ -163,8 +200,9 @@ def main():
         overlays=sorted((ROOT/'profiles/overlays').glob('*.patch'))
         sources.update({str(p.relative_to(ROOT)):sha(p) for p in overlays})
         release=hashlib.sha256(json.dumps([VERSION,BUILD,files,optional,sources],sort_keys=True).encode()).hexdigest()[:12]
+        sources.update({'scripts/'+name:sha(resources/name) for name in INSTALLERS})
         for patch in overlays:
-            if not patch.name.startswith(host+'-'): continue
+            if custom or not patch.name.startswith(host+'-'): continue
             name=patch.name[len(host)+1:-len('.patch')]
             if name not in files: raise RuntimeError('Invalid overlay target')
             target=resources/'bridge'/name
@@ -184,19 +222,25 @@ def main():
         (resources/'manifest.json').write_text(json.dumps(manifest,indent=2,sort_keys=True))
         run(*signer,app,timeout=70)
         run('codesign','--verify','--strict','--deep',app)
-        run('/usr/bin/codesign','--verify','-R='+signature_requirement(host),app)
+        run('/usr/bin/codesign','--verify','-R='+signature_requirement(host, hosts),app)
+        if custom:
+            verify_custom_app(helper, host, hosts, DESKTOP_ID)
+            verify_custom_app(app/terminal_host.NESTED_APP_RELPATH, host, hosts, TERMINAL_ID)
         dest=out/app.name
         package=out/f'GeminiBridge-{VERSION}-{host}-{arch}.zip'
-        if any(p.exists() for p in (dest, package, out/COMMAND, out/'release.json', out/'SHA256SUMS.txt')):
+        if (any(p.exists() for p in (dest, package, out/COMMAND, out/'release.json', out/'SHA256SUMS.txt'))
+                or (custom and (out/installer_dir.name).exists())):
             raise SystemExit('Use a fresh --output directory')
         distribution=work/'distribution'
         distribution.mkdir()
         app.rename(distribution/app.name)
-        write_launcher(distribution/COMMAND,host)
+        write_launcher(distribution/COMMAND,host,hosts)
         archive_distribution(distribution, package)
         (distribution/app.name).rename(dest)
         (distribution/COMMAND).rename(out/COMMAND)
-        pin=write_release(out,package,dest,manifest)
+        pin=write_release(out,package,dest,manifest,hosts)
+        if custom:
+            installer_dir.rename(out/installer_dir.name)
         print('VERIFIED',host,release,package,'release.json SHA256',pin,flush=True)
 
 

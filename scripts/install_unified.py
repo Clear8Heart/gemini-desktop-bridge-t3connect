@@ -19,8 +19,9 @@ import time
 # The launcher uses -I -S. Only import siblings of this signed installer.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_backup as backups
-from release_manifest import (EXECUTABLES, HOSTS, INSTALLERS, LOCAL, PYTHON, check_host, inventories,
-                              sha, signature_requirement, tree_hash, verify_release)
+from release_manifest import (BUILTIN_HOSTS, DESKTOP_ID, EXECUTABLES, HOSTS, INSTALLERS, LOCAL, PYTHON,
+                              TERMINAL_ID, check_host, host_identity, inventories, sha, signature_requirement,
+                              tree_hash, verify_release)
 
 HOME = Path.home()
 APPS = HOME/'Applications'
@@ -149,9 +150,17 @@ def dr(path):
     return next(s for s in (result.stdout+result.stderr).splitlines() if s.startswith('designated =>'))
 
 
+def verify_custom_helper(path, host, bundle_id):
+    requirement = signature_requirement(host, bundle_id=bundle_id)
+    run('/usr/bin/codesign', '--verify', '--strict', '-R='+requirement, path, timeout=60)
+
+
 def verify_bundle(app, host):
     verify_app(app)
     run('/usr/bin/codesign', '--verify', '-R='+signature_requirement(host), app, timeout=60)
+    if host not in BUILTIN_HOSTS:
+        verify_custom_helper(app/HELPER, host, DESKTOP_ID)
+        verify_custom_helper(app/HOST_APP, host, TERMINAL_ID)
     resources = app/RES
     meta = json.loads((resources/'manifest.json').read_text())
     check_host(meta, host)
@@ -162,7 +171,7 @@ def verify_bundle(app, host):
             raise RuntimeError('Damaged installer: '+name)
     runtime = meta['runtime']
     receipt = runtime['terminalHost']
-    if (receipt['bundleId'] != 'io.desktopacp.terminal-host' or receipt['arch'] != meta['arch'] or
+    if (receipt['bundleId'] != TERMINAL_ID or receipt['arch'] != meta['arch'] or
             dr(app/HOST_APP) != receipt['designatedRequirement'] or
             meta['signing'].lower() not in receipt['designatedRequirement'].lower() or
             meta['signing'].lower() not in dr(app/HELPER).lower()):
@@ -180,15 +189,29 @@ def verify_bundle(app, host):
 
 def check_source(app, backup=None):
     host = json.loads((app/RES/'manifest.json').read_text())['host']
-    if platform.machine() != HOSTS[host][0]:
+    if platform.machine() != host_identity(host)[0]:
         raise RuntimeError('Wrong host architecture')
     meta = verify_bundle(app, host)
-    old = APP/HELPER if (APP/HELPER).exists() else APPS/OLD[0]
+    previous = APP if (APP/HELPER).exists() else None
+    old = previous/HELPER if previous else APPS/OLD[0]
     if not old.exists() and backup is not None:
         # The previous app may already have moved when an upgrade was interrupted.
         plan, _ = backups.verified(BACKUPS, backup, host, committed=False)
-        old = backup/APP.name/HELPER if APP.name in plan['apps'] else backup/OLD[0]
-    if dr(old) != dr(app/HELPER) or ((APP/HOST_APP).exists() and dr(app/HOST_APP) != dr(APP/HOST_APP)):
+        previous = backup/APP.name if APP.name in plan['apps'] else None
+        old = previous/HELPER if previous else backup/OLD[0]
+    terminal = APP/HOST_APP
+    if host not in BUILTIN_HOSTS:
+        # A matching DR string alone does not prove the installed leaf certificate.
+        if APP.exists() and previous != APP:
+            raise RuntimeError('Incomplete local Bridge installation')
+        verify_custom_helper(old, host, DESKTOP_ID)
+        if previous is not None:
+            verify_app(previous)
+            run('/usr/bin/codesign', '--verify', '-R='+signature_requirement(host), previous, timeout=60)
+            check_host(json.loads((previous/RES/'manifest.json').read_text()), host)
+            terminal = previous/HOST_APP
+            verify_custom_helper(terminal, host, TERMINAL_ID)
+    if dr(old) != dr(app/HELPER) or (terminal.exists() and dr(app/HOST_APP) != dr(terminal)):
         raise RuntimeError('Code signature does not match this host')
     return meta
 

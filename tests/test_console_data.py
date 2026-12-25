@@ -446,6 +446,29 @@ class ManagementTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertNotIn("private-text", json.dumps(result))
 
+    def test_cluster_projects_capacity_without_turns_and_accepts_legacy_peers(self):
+        rows = {
+            'old': dict(node='old', weight=1, capacity=2, draining=False, quota=None),
+            'p-4': dict(node='p-4', weight=4, capacity=5, max_capacity=9, draining=True,
+                        quota={'observed_at': 123}, turns=[{'text': 'private-turn'}]),
+            'bad': dict(node='not-bad'),
+        }
+        with patch.object(console_data, '_control', side_effect=[self.status, rows]):
+            result = self.command(action='cluster')
+        self.assertTrue(result['ok'])
+        self.assertEqual([p['node'] for p in result['peers']], ['old', 'p-4'])
+        self.assertEqual(result['peers'][0], rows['old'])
+        self.assertEqual(result['peers'][1]['max_capacity'], 9)
+        self.assertNotIn('private-turn', json.dumps(result))
+        with patch.object(console_data, '_control', side_effect=[self.status, {}, rows]) as control:
+            request = dict(action='intake', node='p-4', settings={'capacity': 8})
+            self.assertTrue(self.command(**request)['ok'])
+            self.assertEqual(control.call_args_list[1].args, (self.sdir, request))
+        for node in ('auto', '-x', 'name..name'):
+            with patch.object(console_data, '_control', return_value=self.status) as control:
+                self.assertFalse(self.command(action='quota', node=node)['ok'])
+                control.assert_called_once_with(self.sdir, {'action': 'status'})
+
     def test_cli_receives_commands_on_stdin_and_stays_offline(self):
         proc = subprocess.run([sys.executable, "-E", "-s", "-B", str(SCRIPT), "manage"],
                               input=b'{"action":"create","name":"private-name"}', capture_output=True,

@@ -13,20 +13,44 @@ struct PopoverView: View {
         return "等待采样"
     }
 
-    private func slotLimit(for host: String) -> Int {
-        if let sNode = store.consoleData?.scheduling.nodes.first(where: { $0.id == host }) {
-            return sNode.targetSlots
+    private func nodeList(_ statuses: [NodeStatus]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 6) {
+            Text("节点生成槽位").font(.caption).foregroundColor(.secondary)
+            if statuses.isEmpty {
+                Text(store.error.isEmpty ? "正在读取节点快照…" : store.error)
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            ForEach(statuses) { status in
+                let node = status.sample
+                let warning = status.failure != nil || node?.healthy == false
+                HStack(spacing: 8) {
+                    Circle().fill(warning ? Color.orange : (node == nil ? Color.secondary : Color.green))
+                        .frame(width: 7, height: 7)
+                    Text(status.id).font(.callout).fontWeight(.medium)
+                        .lineLimit(1).truncationMode(.middle).help(status.id)
+                    Text(node == nil ? (status.failure ?? status.management ?? status.pending) : (status.role ?? ""))
+                        .font(.caption2).foregroundColor(warning ? .orange : .secondary)
+                    Spacer(minLength: 0)
+                    let used = node.map { $0.tasks.filter { $0.state == "running" || $0.state == "submission_unknown" }.count }
+                    Text("\(used.map(String.init) ?? "—") / \(status.capacity.map(String.init) ?? "—") 槽位")
+                        .font(.caption).monospacedDigit().foregroundColor(.secondary).fixedSize()
+                }
+            }
+            if let groups = store.consoleData?.accounts.groups, !groups.isEmpty {
+                Divider()
+                Text("账号组配额（已去重）").font(.caption).foregroundColor(.secondary)
+                ForEach(groups) { group in
+                    HStack {
+                        Text(group.groupId).font(.caption).fontWeight(.medium).lineLimit(1).help(group.groupId)
+                        let members = group.nodes.joined(separator: ", ")
+                        Text("(\(members))").font(.caption2).foregroundColor(.secondary).lineLimit(1).help(members)
+                        Spacer()
+                        Text(group.hasOfficialData ? "\(group.quota5h) / \(group.quotaWeekly)" : "无官方数据源")
+                            .font(.caption2).foregroundColor(.secondary).fixedSize()
+                    }
+                }
+            }
         }
-        let route = store.nodes.flatMap { $0.routing ?? [] }.first(where: { $0.host == host })
-        return (route?.standby == true) ? 3 : 5
-    }
-
-    private func roleLabel(for host: String) -> String {
-        if let sNode = store.consoleData?.scheduling.nodes.first(where: { $0.id == host }) {
-            return sNode.role
-        }
-        let route = store.nodes.flatMap { $0.routing ?? [] }.first(where: { $0.host == host })
-        return (route?.standby == true) ? "备用节点" : "常规节点"
     }
 
     var body: some View {
@@ -64,56 +88,12 @@ struct PopoverView: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("节点生成槽位").font(.caption).foregroundColor(.secondary)
-                if store.nodes.isEmpty && store.failures.isEmpty {
-                    Text(store.error.isEmpty ? "正在读取节点快照…" : store.error)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                } else {
-                    ForEach(store.nodes) { node in
-                        let used = node.tasks.filter { $0.state == "running" || $0.state == "submission_unknown" }.count
-                        let cap = slotLimit(for: node.host)
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(node.healthy ? Color.green : Color.orange)
-                                .frame(width: 7, height: 7)
-                            Text(node.host).font(.callout).fontWeight(.medium)
-                            Text(roleLabel(for: node.host)).font(.caption2).foregroundColor(.secondary)
-                            Spacer()
-                            Text("\(used) / \(cap) 槽位")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    ForEach(store.failures.keys.sorted(), id: \.self) { host in
-                        HStack(spacing: 8) {
-                            Circle().fill(Color.orange).frame(width: 7, height: 7)
-                            Text(host).font(.callout)
-                            Spacer()
-                            Text(store.failures[host] ?? "未连接").font(.caption).foregroundColor(.orange)
-                        }
-                    }
-                }
+            let statuses = store.nodeStatuses
+            let rows = statuses.count + (store.consoleData?.accounts.groups.count ?? 0)
+            ScrollView {
+                nodeList(statuses).padding(.trailing, 8)
             }
-
-            if let groups = store.consoleData?.accounts.groups, !groups.isEmpty {
-                Divider()
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("账号组配额（已去重）").font(.caption).foregroundColor(.secondary)
-                    ForEach(groups) { g in
-                        HStack {
-                            Text(g.groupId).font(.caption).fontWeight(.medium)
-                            Text("(\(g.nodes.joined(separator: ", ")))").font(.caption2).foregroundColor(.secondary)
-                            Spacer()
-                            Text(g.hasOfficialData ? "\(g.quota5h) / \(g.quotaWeekly)" : "无官方数据源")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-            }
+            .frame(height: min(220, CGFloat(rows) * 24 + 56))
 
             Divider()
 

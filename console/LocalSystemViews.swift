@@ -278,7 +278,7 @@ struct SettingsPageView: View {
 
                 Toggle("登录时启动菜单栏", isOn: Binding(get: { store.login }, set: { _ in store.toggleLogin() }))
                 Toggle("在菜单栏图标旁显示活跃任务数量", isOn: $store.showMenuBarCount)
-                Toggle("通过已有 SSH 配置读取另外两台 Mac 的只读状态", isOn: $store.peers).disabled(store.busy)
+                Toggle("通过已有 SSH 配置读取远端节点的只读状态", isOn: $store.peers).disabled(store.busy)
                 Text("退出菜单栏不会停止后台服务；节点检查只传输状态和任务标识，不传输提示词或密钥。")
                     .font(.caption)
                     .foregroundColor(.secondary)

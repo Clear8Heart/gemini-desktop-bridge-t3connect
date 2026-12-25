@@ -407,6 +407,7 @@ struct PairedNode: Decodable, Identifiable {
     }
     let node: String
     let capacity, weight: Int
+    let max_capacity: Int?
     let draining: Bool
     let quota: Quota?
     var id: String { node }
@@ -533,9 +534,10 @@ struct SchedulingInfo: Decodable {
     let intakePaused: Bool
     let intakeControlAvailable: Bool
     let nodes: [SchedulingNodeInfo]
+    let source: String?
 
     enum CodingKeys: String, CodingKey {
-        case configured, nodes
+        case configured, nodes, source
         case defaultNode = "default_node"
         case preferLocal = "prefer_local"
         case allowFailover = "allow_failover"
@@ -558,8 +560,10 @@ struct SchedulingNodeInfo: Decodable, Identifiable {
     let accountGroup: String
     let defaultModel: String
     let targetSlots: Int
+    let maxCapacity: Int?
 
     enum CodingKeys: String, CodingKey {
+        case maxCapacity = "max_capacity"
         case id, label, role, standby, weight
         case accountGroup = "account_group"
         case defaultModel = "default_model"

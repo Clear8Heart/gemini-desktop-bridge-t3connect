@@ -1,5 +1,6 @@
 """Regression checks for production status, safe migration and service handoff."""
 import contextlib
+import io
 import json
 import os
 import plistlib
@@ -24,7 +25,91 @@ import release_manifest as release
 META = dict(daemon='test', host='deemac', version='0.2.0', release='sample')
 
 
+CUSTOM_HOST = '4-Lab.Node_5'
+CUSTOM_SHA1 = 'a1' * 20
+
+
 class ReleaseTests(unittest.TestCase):
+    def test_custom_host_build_inputs(self):
+        original = release.HOSTS.copy()
+        for name in ('7', CUSTOM_HOST, 'A' * 48):
+            for arch in ('arm64', 'x86_64'):
+                self.assertEqual(release.build_hosts(name, arch, CUSTOM_SHA1),
+                                 {name: (arch, CUSTOM_SHA1.upper())})
+        for bad in ('', '.bad', '_bad', '-bad', 'a..b', 'a/b', 'a b', '节点', 'foo\n',
+                    'A' * 49, 'auto', 'AUTO', 'DeeMac', 'WIN-MAC', 'LaMac'):
+            with self.subTest(host=bad), self.assertRaises(ValueError):
+                release.build_hosts(bad, 'arm64', CUSTOM_SHA1)
+        for arch, identity in ((None, None), ('arm64', None), (None, CUSTOM_SHA1), ('amd64', CUSTOM_SHA1),
+                               ('arm64', 'F' * 39), ('arm64', 'G' * 40), ('arm64', 'F' * 41)):
+            with self.subTest(arch=arch, identity=identity), self.assertRaises(ValueError):
+                release.build_hosts(CUSTOM_HOST, arch, identity)
+        for name, (arch, identity) in original.items():
+            self.assertEqual(release.build_hosts(name), original)
+            with self.assertRaises(ValueError):
+                release.build_hosts(name, arch, CUSTOM_SHA1)
+            with self.assertRaises(ValueError):
+                release.build_hosts(CUSTOM_HOST, arch, identity.lower())
+        self.assertEqual(release.HOSTS, original)
+
+    def test_custom_build_fixture_and_isolated_offline_verifier(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            home = Path(tmp)
+            out = home/'output'
+            term = home/'terminal'
+            dep = term/'node_modules/@wonderwhy-er/desktop-commander/dist/index.js'
+            dep.parent.mkdir(parents=True)
+            dep.touch()
+            for name in ('src/bridge.mjs', 'src/host.mjs', 'src/peer_net.mjs', 'src/ego_mcp_bridge.mjs',
+                         'src/t3_mcp_bridge.mjs', 'src/task_guard.mjs', 'package.json', 'package-lock.json',
+                         'LICENSE', 'proxy/proxy.mjs'):
+                (term/name).parent.mkdir(parents=True, exist_ok=True)
+                (term/name).touch()
+            previous = home/'Applications'/installer.OLD[0]
+            previous.mkdir(parents=True)
+            args = ['builder', CUSTOM_HOST, '--arch', 'arm64', '--signing-sha1', CUSTOM_SHA1,
+                    '--runtime', str(home/'runtime'), '--output', str(out)]
+            stack.enter_context(patch.object(sys, 'argv', args))
+            stack.enter_context(patch.multiple(builder, HOME=home, TERM=term))
+            stack.enter_context(patch.object(builder.platform, 'machine', return_value='arm64'))
+            stack.enter_context(patch.object(builder, 'requirement', return_value='designated => '+CUSTOM_SHA1))
+            stack.enter_context(patch.object(builder.package_runtime, 'package', return_value={}))
+            def fake_run(*cmd, **kwargs):
+                if cmd[0] == '/usr/bin/tar':
+                    cmd[2].touch()
+                elif cmd[0] not in ('codesign', '/usr/bin/codesign', '/usr/bin/swiftc'):
+                    self.fail('Unexpected command: '+cmd[0])
+            run = stack.enter_context(patch.object(builder, 'run', side_effect=fake_run))
+            with patch.object(builder.subprocess, 'check_output', return_value='minos 13.0'), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                builder.main()
+            self.assertEqual(run.call_args_list[0].args[-1], previous)
+            self.assertIn(CUSTOM_SHA1.upper(), run.call_args_list[0].args[-2])
+            self.assertIn(CUSTOM_SHA1.upper(), (out/release.COMMAND).read_text())
+            trusted = out/'trusted-installer'
+            bundled = out/'Gemini Bridge.app'/installer.RES
+            for name in release.INSTALLERS:
+                self.assertEqual((trusted/name).read_bytes(), (bundled/name).read_bytes())
+            index = out/'release.json'
+            pin = printed.getvalue().split()[-1]
+            self.assertEqual(pin, release.sha(index))
+            with self.assertRaisesRegex(RuntimeError, 'not trusted'):
+                release.verify_release(index, pin, CUSTOM_HOST)
+            def offline(host, digest):
+                return subprocess.run([sys.executable, '-I', '-B', '-S', trusted/'install_unified.py',
+                                       '--host', host, '--verify-release', index, '--trusted-sha256', digest],
+                                      text=True, capture_output=True, env={'HOME': str(home)})
+            result = offline(CUSTOM_HOST, pin)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotEqual(offline('deemac', pin).returncode, 0)
+            self.assertNotEqual(offline(CUSTOM_HOST, '0'*64).returncode, 0)
+            receipt = json.loads(index.read_text())
+            for change in (dict(signing='B'*40), dict(arch='x86_64'), dict(daemon='other')):
+                index.write_text(json.dumps(dict(receipt, **change)))
+                result = offline(CUSTOM_HOST, release.sha(index))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Wrong host, architecture, signer or daemon', result.stderr)
+
     def test_prerelease_order_and_stable_downgrade_guard(self):
         versions = ['0.2.2', '0.3.0-alpha.2', '0.3.0-alpha.11', '0.3.0-beta.1', '0.3.0-rc.1', '0.3.0']
         self.assertEqual(sorted(reversed(versions), key=installer.version_key), versions)
@@ -227,7 +312,7 @@ class MigrationFixture(unittest.TestCase):
         for name in ('acp.py', 'acp_pool.py', 'remote_acp.py', 'server.py', 'doctor.py', 'bridge_status.py',
                      'gemini_watchdog.py', 'tasks.json', 'api_runtime.py', 'new_module.py'):
             (bridge/name).write_text('package-'+name)
-        for path in (installer.NODE, installer.HOST_EXE, installer.PYTHON, installer.RES/'terminal.tgz'):
+        for path in (installer.BINARY, installer.NODE, installer.HOST_EXE, installer.PYTHON, installer.RES/'terminal.tgz'):
             (self.src/path).parent.mkdir(parents=True, exist_ok=True)
             (self.src/path).write_text('fake '+str(path))
         for name in release.INSTALLERS:
@@ -322,6 +407,77 @@ class MigrationFixture(unittest.TestCase):
         with patch.object(sys, 'argv', ['installer', '--rollback', str(self.backup())]):
             installer.main()
         self.assertEqual(self.state(), before)
+
+    def custom_host(self):
+        hosts = release.build_hosts(CUSTOM_HOST, 'arm64', CUSTOM_SHA1)
+        self.stack.enter_context(patch.object(release, 'HOSTS', hosts))
+        self.stack.enter_context(patch.object(installer, 'HOSTS', hosts))
+
+    def test_custom_legacy_upgrade_and_rollback(self):
+        self.custom_host()
+        self.round_trip(CUSTOM_HOST, legacy=True)
+
+    def test_custom_archive_cannot_supply_its_own_signer(self):
+        self.custom_host()
+        self.prepare(CUSTOM_HOST, legacy=True)
+        archive = self.home/'custom.zip'
+        manifest = self.src/installer.RES/'manifest.json'
+        manifest.write_text(json.dumps(dict(self.meta, signing='B'*40)))
+        with zipfile.ZipFile(archive, 'w') as package:
+            package.writestr(release.COMMAND, 'fixture')
+            package.write(manifest, release.ARCHIVE_MANIFEST)
+        receipt = dict(self.meta, schema=1, archive=archive.name, sha256=release.sha(archive),
+                       manifestSha256=release.sha(manifest))
+        index = self.home/'release.json'
+        index.write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(RuntimeError, 'signer'):
+            installer.verify_offline(index, release.sha(index), CUSTOM_HOST)
+        self.run.assert_not_called()
+
+    def test_custom_prior_unified_identity_must_match(self):
+        self.custom_host()
+        self.prepare(CUSTOM_HOST)
+        (self.app/installer.HOST_APP).mkdir(parents=True)
+        installed = self.app/installer.RES/'manifest.json'
+        for change in (dict(host='other'), dict(signing='B'*40), dict(arch='x86_64')):
+            installed.write_text(json.dumps(dict(self.meta, **change)))
+            with self.assertRaisesRegex(RuntimeError, 'signer'):
+                installer.check_source(self.src)
+        installed.write_text(json.dumps(self.meta))
+        self.assertEqual(installer.check_source(self.src), self.meta)
+        for path, bundle in ((self.app, 'io.desktopacp.bridge-console'), (self.app/installer.HELPER, release.DESKTOP_ID),
+                             (self.app/installer.HOST_APP, release.TERMINAL_ID)):
+            expected = '-R='+release.signature_requirement(CUSTOM_HOST, bundle_id=bundle)
+            self.assertTrue(any(expected in call.args and call.args[-1] == path for call in self.run.call_args_list))
+        self.inspect.assert_not_called()
+        self.unload.assert_not_called()
+
+    def test_custom_trust_and_local_identity_checked_before_probe(self):
+        self.custom_host()
+        self.prepare(CUSTOM_HOST, legacy=True)
+        old = self.apps/installer.OLD[0]
+        def reject_leaf(*cmd, **kwargs):
+            if cmd[-1] == old and '--verify' in cmd:
+                self.assertIn(CUSTOM_SHA1.upper(), cmd[-2])
+                self.assertIn(release.DESKTOP_ID, cmd[-2])
+                raise subprocess.CalledProcessError(1, cmd)
+            return self.fake_run(*cmd, **kwargs)
+        self.run.side_effect = reject_leaf
+        with self.assertRaises(subprocess.CalledProcessError):
+            installer.install(self.src, True)
+        self.run.side_effect = self.fake_run
+        with patch.object(installer, 'dr', side_effect=lambda p: self.dr+' changed' if p == old else self.dr), \
+                self.assertRaisesRegex(RuntimeError, 'does not match'):
+            installer.install(self.src, True)
+        with patch.object(installer.platform, 'machine', return_value='x86_64'), \
+                self.assertRaisesRegex(RuntimeError, 'architecture'):
+            installer.install(self.src, True)
+        for change in (dict(host='deemac'), dict(host='unregistered'), dict(signing='B'*40)):
+            (self.src/installer.RES/'manifest.json').write_text(json.dumps(dict(self.meta, **change)))
+            with self.assertRaises(RuntimeError):
+                installer.install(self.src, True)
+        self.inspect.assert_not_called()
+        self.unload.assert_not_called()
 
     def test_deemac_upgrade_and_rollback(self):
         self.round_trip('deemac')

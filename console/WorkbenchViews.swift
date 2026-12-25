@@ -5,10 +5,6 @@ struct OverviewPageView: View {
     @ObservedObject var store: Store
     @State private var showOnboarding = false
 
-    private var threeHosts: [String] {
-        store.peers ? ["deemac", "lamac", "win-mac"] : [store.local?.host ?? "本机"]
-    }
-
     private func indicator(_ ok: Bool) -> some View {
         Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
             .foregroundColor(ok ? .green : .orange)
@@ -30,11 +26,12 @@ struct OverviewPageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             if let local = store.local {
+                let statuses = store.nodeStatuses
                 HStack(spacing: 14) {
                     indicator(store.healthy).font(.system(size: 28))
                     VStack(alignment: .leading, spacing: 4) {
                         Text(store.healthy ? "运行正常" : "需要检查").font(.system(size: 20, weight: .semibold))
-                        Text("\(store.nodes.count) / \(threeHosts.count) 台已连接 · 运行中 \(store.runningCount) · 排队 \(store.queuedCount) · 待回答 \(store.waitingCount)")
+                        Text("\(store.nodes.count) / \(statuses.count) 台已采样 · 运行中 \(store.runningCount) · 排队 \(store.queuedCount) · 待回答 \(store.waitingCount)")
                             .foregroundColor(.secondary)
                     }
                     Spacer()
@@ -42,11 +39,12 @@ struct OverviewPageView: View {
                     Button("查看节点") { store.page = .nodes }.buttonStyle(.borderedProminent)
                 }
 
-                ForEach(threeHosts, id: \.self) { host in
-                    if let issue = store.failures[host] {
+                ForEach(statuses) { status in
+                    let host = status.id
+                    if let issue = status.failure {
                         jumpRow(host, issue, .nodes, false)
                     }
-                    if let node = store.nodes.first(where: { $0.host == host }) {
+                    if let node = status.sample {
                         if node.release != local.release {
                             jumpRow(host, "版本不一致", .nodes, false)
                         }
