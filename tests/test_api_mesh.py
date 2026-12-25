@@ -169,6 +169,49 @@ class ClusterTest(unittest.TestCase):
         _,other=self.apps['deemac'].registry.create('other')
         self.assertEqual(self.request('deemac',url,token=other)[0],404)
 
+    def test_paired_admin_changes_capacity_and_quota_never_uses_client_key(self):
+        remote=self.apps['lamac'].mesh
+        before=self.admin('deemac','cluster')
+        self.assertEqual(list(before),['deemac'])
+        remote.managers.add('deemac')
+        self.assertIn('lamac',self.admin('deemac','cluster'))
+        settings={'weight':3,'capacity':1,'draining':False}
+        self.assertEqual(self.admin('deemac','intake',node='lamac',settings=settings),settings)
+        self.assertEqual(remote.local.capacity,1)
+        self.assertEqual(json.loads(remote.settings.read_text()),settings)
+        self.desktops['lamac'].quota=lambda:{'five_hour':{'remaining_percent':0},'weekly':{'remaining_percent':50}}
+        quota=self.admin('deemac','quota',node='lamac')
+        self.assertEqual(quota['five_hour_remaining_pct'],0)
+        self.assertEqual(self.request('deemac','/v1/admin/intake',settings)[0],404)
+        code,obj=self.request('deemac',body={'input':'new task'})
+        self.assertEqual(code,202,obj)
+        self.assertEqual(self.completed('deemac',obj['turn_id'])['node'],'deemac')
+
+    def test_pairing_binds_public_identities_and_never_shares_private_keys(self):
+        from api_setup import initialize, pair, public_id, agent_plist
+        import plistlib
+        root=self.root/'setup'
+        fingerprint=initialize(root,'deemac','127.0.0.1',8765)
+        self.assertEqual(fingerprint,public_id(root/'deemac.pem'))
+        with self.assertRaises(FileExistsError):
+            initialize(root,'deemac','127.0.0.1')
+        source=self.root/'lamac'/'identity.pem'
+        with self.assertRaises(ValueError):
+            pair(root,'lamac','127.0.0.1',8767,source,'wrong')
+        self.assertFalse((root/'lamac.pem').exists())
+        pair(root,'lamac','127.0.0.1',8767,source,public_id(source),True)
+        with self.assertRaises(ValueError):
+            pair(root,'win-mac','127.0.0.1',8768,source,public_id(source))
+        with self.assertRaises(ValueError):
+            pair(root,'win-mac','0.0.0.0',8768,source,public_id(source))
+        cfg=json.loads((root/'config.json').read_text())
+        self.assertFalse(cfg['enabled'])
+        self.assertEqual(cfg['manage_from'],['lamac'])
+        self.assertNotIn('PRIVATE KEY',(root/'lamac.pem').read_text())
+        args=plistlib.loads(agent_plist(root,Path('/tmp/Example.app')))['ProgramArguments']
+        self.assertTrue(args[0].endswith('/Contents/Resources/python/bin/python3'))
+        self.assertIn(str(root/'config.json'),args)
+
     def test_wrong_certificate_fails_before_forwarding(self):
         remote=self.apps['deemac'].mesh.peers['lamac']
         remote.pin=b'incorrect'

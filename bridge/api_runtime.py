@@ -25,10 +25,18 @@ from api_store import Store
 def control_call(mesh, request):
     action = request['action']
     if action=='status':
-        return {'draining':mesh.local.draining,'turns':mesh.local.store.open_turns()}
+        return mesh.admin_state()
+    if action=='cluster':
+        return {name:state for name,state in mesh._collect('admin_status')}
+    if action in ('intake','quota'):
+        target = request.get('node')
+        if target not in MEMBERS:
+            raise ValueError('Unknown management target')
+        if action=='quota':
+            return mesh._call(target,'admin_quota')
+        return mesh._call(target,'admin_intake',settings=request['settings'])
     if action=='drain' and isinstance(request.get('enabled'),bool):
-        mesh.local.draining = request['enabled']
-        return {'draining':mesh.local.draining}
+        return mesh.set_intake({'draining':request['enabled']})
     if action in ('cancel','steer','input'):
         return mesh.control(request['client'],request['turn_id'],action,request['body'])
     raise ValueError('Unsupported operation')
@@ -103,7 +111,8 @@ class Runtime:
         if not all(isinstance(v,str) and v.strip() for v in self.aliases.values()):
             raise ValueError('Invalid client identity')
         self.mesh = Mesh(Voter(name,self.root/'votes.sqlite3'),peers,Store(self.root/'turns.sqlite3'),
-                         desktop,nodes,files=files or FileStore(self.root/'files'),poll=config.get('poll',1))
+                         desktop,nodes,files=files or FileStore(self.root/'files'),poll=config.get('poll',1),
+                         manage_from=config.get('manage_from',[]))
         self.workers = []
         self.servers = []
         try:

@@ -10,10 +10,7 @@ struct NodesPageView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            UnavailableNotice(
-                title: "远端管理与设备配对状态",
-                detail: "当前通过只读探针展示三台 Mac 的负载、窗口状态、模型与版本。暂停接单、调整并发与权重、远端重启服务、协调升级及可信设备配对等待 0.3 受认证对等管理接口接入；远端不会代替用户授予 macOS 隐私权限。"
-            )
+            PairedControls(store: store)
 
             ForEach(hosts, id: \.self) { host in
                 let isLocal = (host == store.local?.host)
@@ -75,14 +72,59 @@ struct SchedulingPageView: View {
                     }
                 }
 
-                UnavailableNotice(
-                    title: "策略在线修改尚未接入",
-                    detail: "并发上限和节点权重只读。接单开关只影响本机 0.3 API 的新请求。"
-                )
+                PairedControls(store: store)
             } else {
                 EmptyOtterView(title: "暂无调度策略数据", subtitle: "点击右上角刷新以读取本机 pool.json 与 pool-state.sqlite3。")
             }
         }
+    }
+}
+
+private struct PairedControls: View {
+    @ObservedObject var store: Store
+    @State private var quotaTarget: String?
+
+    private func set(_ name: String, _ settings: ManagementRequest.Settings) {
+        store.manage(ManagementRequest(node: name, settings: settings, action: "intake"), success: "已更新 \(name) 的接单设置")
+    }
+
+    private func percent(_ value: Double?) -> String {
+        value.map { String(format: "%.0f%%", $0) } ?? "未知"
+    }
+
+    var body: some View {
+        ConsoleCard("API 节点管理", subtitle: "仅列出已授权本机管理的节点。调整容量不会停止进行中的任务。") {
+            HStack {
+                Button("读取已配对节点") { store.manage(ManagementRequest(action: "cluster"), success: "已刷新管理状态") }
+                if !store.canManage { Text(store.managing ? "正在核对…" : "本机管理服务未连接").foregroundColor(.secondary) }
+            }
+            ForEach(store.managedNodes) { node in
+                Divider()
+                HStack {
+                    Text(node.node).fontWeight(.medium)
+                    Spacer()
+                    Menu("权重 \(node.weight)") {
+                        ForEach(1...20, id: \.self) { i in Button(String(i)) { set(node.node, .init(weight: i)) } }
+                    }.fixedSize()
+                    Menu("并发 \(node.capacity)") {
+                        ForEach(1...(node.node == "win-mac" ? 2 : 3), id: \.self) { i in Button(String(i)) { set(node.node, .init(capacity: i)) } }
+                    }.fixedSize()
+                    Button(node.draining ? "恢复接单" : "暂停接单") { set(node.node, .init(draining: !node.draining)) }
+                }
+                HStack {
+                    if let q = node.quota {
+                        Text("5 小时 \(percent(q.five_hour_remaining_pct)) · 每周 \(percent(q.weekly_remaining_pct)) · \(ConsoleFormat.timestamp(Int(q.observed_at)))")
+                    } else { Text("配额尚未采样") }
+                    Spacer()
+                    Button("读取配额…") { quotaTarget = node.node }
+                }.font(.caption).foregroundColor(.secondary)
+            }
+        }
+        .disabled(!store.canManage)
+        .alert("读取原生配额？", isPresented: Binding(get: { quotaTarget != nil }, set: { if !$0 { quotaTarget = nil } }), presenting: quotaTarget) { name in
+            Button("读取") { store.manage(ManagementRequest(node: name, action: "quota"), success: "已读取 \(name) 的配额") }
+            Button("取消", role: .cancel) {}
+        } message: { name in Text("会在 \(name) 上打开 Gemini 设置窗口。请确认桌面空闲。") }
     }
 }
 
@@ -93,6 +135,7 @@ struct AccountsPageView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            PairedControls(store: store)
             if let acc = accounts, !acc.groups.isEmpty {
                 ForEach(acc.groups) { group in
                     ConsoleCard("账号组 · \(group.groupId)", subtitle: "已按账号组去重") {

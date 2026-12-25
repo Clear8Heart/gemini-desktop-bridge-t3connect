@@ -92,7 +92,7 @@ enum Probe {
         guard input.count <= 65536 else {
             return ManagementReply(ok: false, error: "管理请求超过 64 KiB。", token: nil, api: nil)
         }
-        let data = try runPython("console_data.py", arguments: ["manage"], timeoutSeconds: 24, input: input)
+        let data = try runPython("console_data.py", arguments: ["manage"], timeoutSeconds: request.action == "quota" ? 55 : 24, input: input)
         return try JSONDecoder().decode(ManagementReply.self, from: data)
     }
 
@@ -168,6 +168,7 @@ enum Probe {
     var onChange: (() -> Void)?
     var healthy: Bool { error.isEmpty && failures.isEmpty && !nodes.isEmpty && nodes.allSatisfy { $0.healthy && $0.release == local?.release } }
     @Published private(set) var api: APIServiceInfo?
+    @Published private(set) var managedNodes = [PairedNode]()
     @Published private(set) var apiChecking = false
     @Published private(set) var managing = false
     @Published private(set) var apiFeedback = ""
@@ -238,6 +239,7 @@ enum Probe {
                 guard let self = self else { return }
                 let issued = request.action == "create" || request.action == "rotate"
                 if let reply = reply, reply.ok, !issued || reply.token != nil {
+                    if let peers = reply.peers { self.managedNodes = peers.sorted { $0.node < $1.node } }
                     self.message = success
                     completion?(reply.token)
                 } else {

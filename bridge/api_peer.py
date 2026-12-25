@@ -64,7 +64,7 @@ class Remote:
             c.connect()
             if c.sock.getpeercert(binary_form=True) != self.pin:
                 raise OSError('Peer identity mismatch')
-            if op in ('control','submit'):
+            if op in ('control','submit','admin_quota'):
                 c.sock.settimeout(48)
             c.request('POST','/bridge/v1/rpc',raw,{'Content-Type':'application/json'})
             response = c.getresponse()

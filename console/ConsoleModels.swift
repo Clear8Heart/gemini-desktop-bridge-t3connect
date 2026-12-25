@@ -400,7 +400,26 @@ struct NativeTurn: Decodable, Identifiable {
     }
 }
 
+struct PairedNode: Decodable, Identifiable {
+    struct Quota: Decodable {
+        let five_hour_remaining_pct, weekly_remaining_pct: Double?
+        let observed_at: Double
+    }
+    let node: String
+    let capacity, weight: Int
+    let draining: Bool
+    let quota: Quota?
+    var id: String { node }
+}
+
 struct ManagementRequest: Encodable {
+    struct Settings: Encodable {
+        var weight: Int?
+        var capacity: Int?
+        var draining: Bool?
+    }
+    var node: String?
+    var settings: Settings?
     struct Body: Encodable {
         var questionID: String?
         var answers: [String]?
@@ -417,7 +436,7 @@ struct ManagementRequest: Encodable {
     var turnID: String?
     var body: Body?
     enum CodingKeys: String, CodingKey {
-        case action, name, client, enabled, body
+        case action, name, client, enabled, body, node, settings
         case turnID = "turn_id"
     }
 }
@@ -426,6 +445,7 @@ struct ManagementReply: Decodable {
     let ok: Bool
     let error, token: String?
     let api: APIServiceInfo?
+    var peers: [PairedNode]? = nil
 }
 
 struct APIServiceInfo: Decodable {

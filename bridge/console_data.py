@@ -620,7 +620,7 @@ def _control(sdir: Path, request: dict[str, Any]) -> Any:
     if path.parent.is_symlink() or path.is_symlink() or not path.is_socket():
         raise ConsoleError("本机管理套接字不可用。")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(1.5 if request["action"] == "status" else 15)
+        sock.settimeout(1.5 if request['action']=='status' else (45 if request['action']=='quota' else 15))
         sock.connect(str(path))
         sock.sendall(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
         with sock.makefile("rb") as stream:
@@ -634,6 +634,9 @@ def _control(sdir: Path, request: dict[str, Any]) -> Any:
             "question_changed": "问题已更新或已被回答，请核对最新状态。",
             "answer_unconfirmed": "回答结果尚未确认，请先核对原生任务。",
             "steer_unavailable": "当前执行器不支持追加指令。",
+            "management_not_paired": "目标 Mac 尚未授权本机管理。",
+            "active_turns": "目标节点有未结束任务，请在空闲时读取配额。",
+            "quota_unavailable": "未能取得原生配额。",
             "no_quorum": "暂时无法确认任务归属。",
         }
         raise ConsoleError(messages.get(str(code), "操作未获确认，请刷新核对任务状态。"))
@@ -766,7 +769,7 @@ def collect_api_service(sdir: Path, *, include_turns: bool = False) -> dict[str,
 
 def manage(sdir: Path, request: dict[str, Any]) -> dict[str, Any]:
     action = request.get("action")
-    if action not in ("status", "create", "rotate", "revoke", "input", "cancel", "steer", "drain"):
+    if action not in ("status", "create", "rotate", "revoke", "input", "cancel", "steer", "drain", "cluster", "intake", "quota"):
         raise ConsoleError("不支持的管理操作。")
     # Check again for every command. The view may still show an older snapshot.
     api = collect_api_service(sdir, include_turns=True)
@@ -774,6 +777,15 @@ def manage(sdir: Path, request: dict[str, Any]) -> dict[str, Any]:
         return {"api": api}
     if not api["management_api_available"]:
         raise ConsoleError(api["note"])
+    if action in ('cluster','intake','quota'):
+        if action!='cluster':
+            command = {'action':action,'node':request.get('node')}
+            if action=='intake':
+                command['settings']=request.get('settings')
+            _control(sdir,command)
+        rows=_control(sdir,{'action':'cluster'})
+        return {'peers':[{key:row.get(key) for key in ('node','capacity','weight','draining','quota')}
+                         for row in rows.values()]}
     if action in ("create", "rotate", "revoke"):
         from api_clients import ClientRegistry
         if not api["registry_available"]:

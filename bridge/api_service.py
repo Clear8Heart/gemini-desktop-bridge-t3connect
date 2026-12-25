@@ -35,6 +35,9 @@ class NativeDesktop:
     def catalog(self):
         return self.server.read_model_catalog('task')
 
+    def quota(self):
+        return self.server.call('gemini_get_weekly_quota', {'mode':'task'})
+
     def submit(self, args):
         return self.server.call('gemini_submit_task', args)
 
@@ -101,6 +104,7 @@ class TaskService:
         self.store, self.desktop, self.node = store, desktop, node
         self.poll, self.queue_limit = poll, queue_limit
         self._stopping = threading.Event()
+        self._staging = set()
         self._guard = threading.RLock()
         self._owner = os.open(str(store.path)+'.owner', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -108,7 +112,8 @@ class TaskService:
         except OSError:
             os.close(self._owner)
             raise
-        self._executor = ThreadPoolExecutor(max_workers=api_scheduler.DEFAULT_NODE_HARD_CAPS.get(node, 1))
+        self.capacity = api_scheduler.DEFAULT_NODE_HARD_CAPS.get(node,1)
+        self._executor = ThreadPoolExecutor(max_workers=self.capacity)
         try:
             self.reconcile_releases()
             for turn in store.open_turns():
@@ -232,6 +237,27 @@ class TaskService:
             return turn
 
     def _execute(self, turn, request, selected):
+        # Lowering capacity never cancels a native turn. Reserve before staging
+        # so concurrent entry points cannot overbook a newly reduced limit.
+        while not self._stopping.is_set():
+            with self._guard:
+                if self.get(turn['client'],turn['turn_id'])['status'] != 'queued':
+                    return
+                opened = self.store.open_turns()
+                used = sum(t['status'] in ('running','verifying_delivery') for t in opened)
+                if used + len(self._staging)<self.capacity:
+                    self._staging.add(turn['turn_id'])
+                    break
+            self._stopping.wait(0.2)
+        else:
+            return
+        try:
+            self._dispatch(turn,request,selected)
+        finally:
+            with self._guard:
+                self._staging.discard(turn['turn_id'])
+
+    def _dispatch(self, turn, request, selected):
         try:
             if self.files and any(p['type']=='file' for p in request['parts']):
                 request = dict(request, parts=self.files.expand(turn['client'], request['parts'], turn['turn_id']))
@@ -262,6 +288,7 @@ class TaskService:
                     self._change(turn, 'failed', code='dispatch_unconfirmed', http_status=503)
                     return
             turn = self._change(turn, 'running')
+            self._staging.discard(turn['turn_id'])
         try:
             result = self.desktop.submit(args)
             if result.get('status')=='busy':

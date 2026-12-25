@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import base64
+import json
+import os
+import tempfile
+from pathlib import Path
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -53,17 +57,60 @@ class Mesh:
     def draining(self):
         return self.local.draining
 
-    def __init__(self, voter, peers, store, desktop, profiles, *, files=None, poll=1.0):
+    def __init__(self, voter, peers, store, desktop, profiles, *, files=None, poll=1.0, manage_from=()):
         self.name = voter.name
         self.voter = voter
         self.peers = {p.name:p for p in peers}
         if self.name in self.peers or len(self.peers)!=len(peers):
             raise ValueError('Duplicate peer')
-        self.profiles = profiles
+        self.profiles = {n:dict(p) for n,p in profiles.items()}
+        self.managers = set(manage_from) | {self.name}
+        self.settings = store.path.parent/'intake.json'
+        self.quota = None
         self.quorum = Quorum([voter,*peers])
         self.files = MeshFiles(self,files) if files else None
         self.local = TaskService(store,desktop,self.name,quorum=self.quorum,poll=poll,files=self.files)
         self.pool = ThreadPoolExecutor(max_workers=6)
+        initial = json.loads(self.settings.read_text()) if self.settings.is_file() else {}
+        self.set_intake(initial,persist=False)
+
+    def set_intake(self, fields, *, persist=True):
+        if not isinstance(fields,dict) or set(fields)-{'draining','weight','capacity'}:
+            raise ValueError('Unknown intake settings')
+        profile = self.profiles[self.name]
+        with self.local._guard:
+            values = {'weight':profile.get('weight',1),'capacity':profile.get('capacity',self.local.capacity),
+                      'draining':self.local.draining,**fields}
+            if (type(values['capacity']) is not int or not 1<=values['capacity']<=sched.DEFAULT_NODE_HARD_CAPS[self.name]
+                    or type(values['weight']) is not int or not 1<=values['weight']<=20
+                    or type(values['draining']) is not bool):
+                raise ValueError('Invalid node settings')
+            if persist:
+                with tempfile.NamedTemporaryFile('w',dir=self.settings.parent,delete=False) as f:
+                    json.dump(values,f)
+                os.replace(f.name,self.settings)
+            self.local.draining = values['draining']
+            self.local.capacity = values['capacity']
+            profile['weight'],profile['capacity'] = values['weight'],values['capacity']
+            return values
+
+    def admin_state(self):
+        return {'node':self.name,'draining':self.local.draining,'weight':self.profiles[self.name]['weight'],
+                'capacity':self.local.capacity,'quota':self.quota,'turns':self.local.store.open_turns()}
+
+    def sample_quota(self):
+        if self.local.store.open_turns():
+            raise ServiceError(409,'active_turns','Wait for idle before sampling quota.')
+        raw = self.local.desktop.quota()
+        values = {}
+        for field in ('five_hour','weekly'):
+            value = (raw.get(field) or {}).get('remaining_percent')
+            values[field+'_remaining_pct'] = value if type(value) in (int,float) and 0<=value<=100 else None
+        if all(x is None for x in values.values()):
+            raise ServiceError(503,'quota_unavailable','Quota is unavailable.')
+        self.quota = dict(node_id=self.name,account_group=self.profiles[self.name]['account_group'],
+                          observed_at=time.time(),**values)
+        return self.quota
 
     def close(self):
         self.local.close()
@@ -79,6 +126,7 @@ class Mesh:
                 'max_generation_concurrency':profile.get('capacity',sched.DEFAULT_NODE_HARD_CAPS[self.name]),
                 'active_generations':len(opened), 'window_ready':ready, 'healthy':ready,
                 'watchdog_paused':self.local.draining, 'models':models,
+                'quota_reading':self.quota if self.quota and time.time()-self.quota['observed_at'] < 300 else None,
                 'available_models':[m['id'] for m in models if m['id']!='gemini-auto']}
 
     def handle(self, sender, op, params):
@@ -98,6 +146,14 @@ class Mesh:
             return self.voter.confirm(grant)
         if op=='locate':
             return self.voter.locate(params['client'],params['key'],params['session'])
+        if op in ('admin_status','admin_intake','admin_quota'):
+            if sender not in self.managers:
+                raise PeerError(403,'management_not_paired')
+            if op=='admin_intake':
+                return self.set_intake(params['settings'])
+            if op=='admin_quota':
+                return self.sample_quota()
+            return self.admin_state()
         if op=='file' and self.files:
             meta,data = self.files.local.download(params['client'],params['file_id'])
             return {'meta':meta,'data':base64.b64encode(data).decode()}
@@ -162,6 +218,8 @@ class Mesh:
             if summary['node_id']!=name or self.profiles[name]['account_group']!=summary['account_group']:
                 raise ServiceError(409,'profile_mismatch','Peer configuration disagrees with this entry.')
             models = summary.pop('models')
+            if summary.get('quota_reading'):
+                summary['quota_reading'] = sched.QuotaReading(**summary['quota_reading'])
             effort = request.get('effort')
             if effort not in (None,'auto'):
                 summary['available_models'] = [m['id'] for m in models if effort in m.get('efforts',[])]
