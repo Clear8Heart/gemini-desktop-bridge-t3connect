@@ -2380,8 +2380,10 @@ server.run_helper(folder, Path(sys.argv[3]))
         workers = []
 
         def launch_worker(command, **kwargs):
+            self.assertEqual(command[1], '-B')
+            marker = command.index('--run-helper')
             worker = real_popen(
-                [command[0], "-c", worker_code, command[1], command[3], command[4]], **kwargs
+                [command[0], '-B', '-c', worker_code, command[marker - 1], *command[marker + 1:]], **kwargs
             )
             workers.append(worker)
             return worker
@@ -2441,7 +2443,7 @@ server.run_helper(folder, Path(sys.argv[3]))
         for armed in (False, True):
             with self.subTest(armed=armed):
                 def write_exit(command, **kwargs):
-                    folder = Path(command[3])
+                    folder = Path(command[command.index('--run-helper') + 1])
                     if armed:
                         (folder / "armed").touch()
                     (folder / "exit.json").write_text(json.dumps({"returncode": 0, "detail": ""}))
@@ -2867,7 +2869,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
         helper.mkdir()
 
         def fallback_popen(command, **kwargs):
-            folder = Path(command[3])
+            folder = Path(command[command.index('--run-helper') + 1])
             (folder / "response.json").write_text(json.dumps({"status": "ready", "from_helper": True}))
             return mock.Mock()
 
@@ -3087,7 +3089,7 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         def start_helper(command, **kwargs):
-            folder = Path(command[3])
+            folder = Path(command[command.index('--run-helper') + 1])
             t = threading.Thread(
                 target=lambda: server.run_helper(folder, helper),
                 daemon=True,
