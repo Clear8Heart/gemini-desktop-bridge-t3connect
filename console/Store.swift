@@ -21,7 +21,14 @@ struct Node: Decodable, Identifiable {
     var id: String { host }
     var healthy: Bool { issues.isEmpty && desktop && terminal }
     var time: String { DateFormatter.localizedString(from:Date(timeIntervalSince1970:Double(sampled)), dateStyle:.none,timeStyle:.medium) }
-    var endpoint: String { "http://127.0.0.1:\(port)/mcp/terminal" }
+    var endpoint: String {
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = "127.0.0.1"
+        comps.port = port
+        comps.path = "/mcp/terminal"
+        return comps.string ?? "127.0.0.1:\(port)/mcp/terminal"
+    }
     var report: String {
         ["\(host) · \(arch) · v\(version) · \(release)", "\(time) · \(duration) ms", "Desktop PID \(pid) · AX \(ax) · \(rss) MB", "Terminal PID \(worker) · \(terminal ? "connected" : "unavailable") · \(calls) in flight", "\(tasks.count) tasks", issues.isEmpty ? "检查通过" : issues.joined(separator:"\n")].joined(separator:"\n")
     }
@@ -30,22 +37,75 @@ struct Snapshot: Decodable { let nodes: [Node]; let errors: [String:String] }
 
 enum Probe {
     static let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Gemini Desktop Bridge")
-    static func run(_ action: String) throws -> Snapshot {
+
+    private static func resolveScript(_ name: String) -> String {
+        let installed = support.appendingPathComponent(name)
+        if FileManager.default.isReadableFile(atPath: installed.path) {
+            return installed.path
+        }
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("bridge/\(name)"),
+           FileManager.default.isReadableFile(atPath: bundled.path) {
+            return bundled.path
+        }
+        return installed.path
+    }
+
+    private static func runPython(_ scriptName: String, arguments: [String], timeoutSeconds: Double = 35) throws -> Data {
         let p = Process(), pipe = Pipe()
-        p.executableURL = URL(fileURLWithPath:"/usr/bin/python3")
-        p.arguments = ["-B",support.appendingPathComponent("bridge_status.py").path,action]
-        p.standardOutput = pipe; p.standardError = pipe
+        guard let python = Bundle.main.resourceURL?.appendingPathComponent("python/bin/python3"),
+              FileManager.default.isExecutableFile(atPath: python.path) else {
+            throw NSError(domain: "Bridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "缺少内置 Python 运行环境，请检查安装包。"])
+        }
+        p.executableURL = python
+        p.arguments = ["-E", "-s", "-B", resolveScript(scriptName)] + arguments
+        p.standardOutput = pipe
+        p.standardError = pipe
         try p.run()
         let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline:.now()+35,execute:killer)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: killer)
         defer { killer.cancel() }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else {
-            throw NSError(domain:"Bridge",code:Int(p.terminationStatus),userInfo:[NSLocalizedDescriptionKey:String(decoding:data.prefix(200),as:UTF8.self)])
+            throw NSError(
+                domain: "Bridge",
+                code: Int(p.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: String(decoding: data.prefix(240), as: UTF8.self)]
+            )
         }
-        return try JSONDecoder().decode(Snapshot.self,from:data)
+        return data
     }
+
+    static func run(_ action: String) throws -> Snapshot {
+        let data = try runPython("bridge_status.py", arguments: [action], timeoutSeconds: 35)
+        if action == "local" {
+            return Snapshot(nodes: [try JSONDecoder().decode(Node.self, from: data)], errors: [:])
+        }
+        return try JSONDecoder().decode(Snapshot.self, from: data)
+    }
+
+    static func loadConsoleData(range: String = "7d", start: Int? = nil, end: Int? = nil) throws -> ConsoleDataBundle {
+        var args = ["bundle", "--range", range]
+        if range == "custom", let s = start, let e = end {
+            args += ["--start", String(s), "--end", String(e)]
+        }
+        let data = try runPython("console_data.py", arguments: args, timeoutSeconds: 15)
+        return try JSONDecoder().decode(ConsoleDataBundle.self, from: data)
+    }
+
+    static func loadTaskDetail(taskId: String) throws -> TaskDetail {
+        let data = try runPython("console_data.py", arguments: ["task-detail", "--task-id", taskId], timeoutSeconds: 10)
+        return try JSONDecoder().decode(TaskDetail.self, from: data)
+    }
+
+    static func exportUsageCSV(range: String = "7d", start: Int? = nil, end: Int? = nil) throws -> Data {
+        var args = ["usage-csv", "--range", range]
+        if range == "custom", let s = start, let e = end {
+            args += ["--start", String(s), "--end", String(e)]
+        }
+        return try runPython("console_data.py", arguments: args, timeoutSeconds: 15)
+    }
+
     static func tail(_ url: URL) -> String {
         guard let handle = try? FileHandle(forReadingFrom:url) else { return "暂无日志" }
         defer { try? handle.close() }
@@ -61,8 +121,18 @@ enum Probe {
 @MainActor final class Store: ObservableObject {
     @Published var nodes = [Node]()
     @Published var failures = [String:String]()
+    @Published var consoleData: ConsoleDataBundle?
+    @Published var consoleDataError = ""
+    @Published var selectedTaskDetail: TaskDetail?
+    @Published var taskDetailLoading = false
+    @Published var usageRange = "7d"
+    @Published var customUsageStart = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+    @Published var customUsageEnd = Date()
     @Published var interval = max(10, UserDefaults.standard.integer(forKey:"refreshInterval") == 0 ? 20 : UserDefaults.standard.integer(forKey:"refreshInterval")) {
         didSet {UserDefaults.standard.set(interval,forKey:"refreshInterval")}
+    }
+    @Published var showMenuBarCount = UserDefaults.standard.bool(forKey: "showMenuBarCount") {
+        didSet { UserDefaults.standard.set(showMenuBarCount, forKey: "showMenuBarCount"); onChange?() }
     }
     @Published var busy = false
     @Published var error = ""
@@ -77,23 +147,45 @@ enum Probe {
     var local: Node? { nodes.first }
     var onChange: (() -> Void)?
     var healthy: Bool { error.isEmpty && failures.isEmpty && !nodes.isEmpty && nodes.allSatisfy { $0.healthy && $0.release == local?.release } }
+    var liveTasks: [BridgeTask] { nodes.flatMap { $0.tasks } }
+    var runningCount: Int { liveTasks.filter { $0.state == "running" || $0.state == "submission_unknown" }.count }
+    var queuedCount: Int { liveTasks.filter { $0.state == "queued" || $0.state == "pending_sync" }.count }
+    var waitingCount: Int { liveTasks.filter { $0.state == "waiting" }.count }
+    var hasCriticalAlert: Bool {
+        waitingCount > 0 || (!healthy && (!nodes.isEmpty || !error.isEmpty))
+    }
+    var apiLocalAddress: String {
+        if let addr = consoleData?.apiService.localAddress, !addr.isEmpty { return addr }
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = "127.0.0.1"
+        comps.port = 8787
+        return comps.string ?? "127.0.0.1:8787"
+    }
     var logURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GeminiTerminalBridge.log") }
+
     func refresh(_ request: String = "mesh") {
         guard !busy else { return }
         busy = true
-        let action = !peers && request == "mesh" ? "doctor" : request
+        let action = !peers && request == "mesh" ? "local" : request
         let start = Date()
         if request != "mesh" { message = "正在检查…" }
         else { message = "" }
+        let range = usageRange
+        let startTs = Int(customUsageStart.timeIntervalSince1970)
+        let endTs = Int(customUsageEnd.timeIntervalSince1970)
         DispatchQueue.global(qos:.userInitiated).async {
             let result = Result { try Probe.run(action) }
+            let bundleResult = Result { try Probe.loadConsoleData(range: range, start: startTs, end: endTs) }
             DispatchQueue.main.async { [weak self] in
-                guard let self = self else {return}
+                guard let self = self else { return }
                 self.busy = false
                 switch result {
                 case .success(let snapshot):
                     self.error = ""
-                    if action == "mesh" || !self.peers {
+                    if !self.peers {
+                        self.nodes = Array(snapshot.nodes.prefix(1)); self.failures = [:]
+                    } else if action == "mesh" {
                         self.nodes = snapshot.nodes; self.failures = snapshot.errors
                     } else {
                         self.nodes = snapshot.nodes + self.nodes.dropFirst()
@@ -108,18 +200,96 @@ enum Probe {
                     self.error = err.localizedDescription; self.message = ""
                     if request == "mesh" { self.nodes = []; self.failures = [:] }
                 }
+                switch bundleResult {
+                case .success(let bundle):
+                    self.consoleData = bundle
+                    self.consoleDataError = ""
+                case .failure(let err):
+                    self.consoleDataError = err.localizedDescription
+                }
                 self.onChange?()
             }
         }
     }
+
+    func refreshConsoleDataOnly() {
+        let range = usageRange
+        let startTs = Int(customUsageStart.timeIntervalSince1970)
+        let endTs = Int(customUsageEnd.timeIntervalSince1970)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try Probe.loadConsoleData(range: range, start: startTs, end: endTs) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                switch result {
+                case .success(let bundle):
+                    self.consoleData = bundle
+                    self.consoleDataError = ""
+                case .failure(let err):
+                    self.consoleDataError = err.localizedDescription
+                }
+                self.onChange?()
+            }
+        }
+    }
+
+    private var detailRequest = UUID()
+
+    func loadTaskDetail(taskId: String) {
+        let token = UUID()
+        detailRequest = token
+        selectedTaskDetail = nil
+        taskDetailLoading = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try Probe.loadTaskDetail(taskId: taskId) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.detailRequest == token else { return }
+                self.taskDetailLoading = false
+                switch result {
+                case .success(let detail):
+                    self.selectedTaskDetail = detail
+                case .failure(let err):
+                    self.message = "详情读取失败：\(err.localizedDescription)"
+                    self.selectedTaskDetail = nil
+                }
+            }
+        }
+    }
+
+    func exportUsageCSV() {
+        let range = usageRange
+        let startTs = Int(customUsageStart.timeIntervalSince1970)
+        let endTs = Int(customUsageEnd.timeIntervalSince1970)
+        let panel = NSSavePanel()
+        panel.title = "导出用量统计 CSV"
+        panel.nameFieldStringValue = "gemini-bridge-usage-\(range).csv"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { () -> Void in
+                let data = try Probe.exportUsageCSV(range: range, start: startTs, end: endTs)
+                try data.write(to: dest, options: .atomic)
+            }
+            DispatchQueue.main.async { [weak self] in
+                switch result {
+                case .success:
+                    self?.message = "已导出 CSV：\(dest.lastPathComponent)"
+                case .failure(let err):
+                    self?.error = "CSV 导出失败：\(err.localizedDescription)"
+                }
+            }
+        }
+    }
+
     func copy(_ text:String) {
         let board=NSPasteboard.general; board.clearContents()
         message = board.setString(text,forType:.string) ? "已复制" : "复制失败"
     }
+
     func loadLog() {
         let url = logURL
         DispatchQueue.global().async { let s = Probe.tail(url); DispatchQueue.main.async { [weak self] in self?.log = s } }
     }
+
     func editConfig() {
         let url=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude-server-commander/config.json")
         guard FileManager.default.fileExists(atPath:url.path) else {
@@ -128,6 +298,7 @@ enum Probe {
         }
         if !NSWorkspace.shared.open(url) { error = "无法打开配置文件" }
     }
+
     func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled {try SMAppService.mainApp.unregister()} else {try SMAppService.mainApp.register()}
@@ -135,5 +306,22 @@ enum Probe {
             message = SMAppService.mainApp.status == .requiresApproval ? "请在系统设置中批准登录项" : "登录项已更新"
         } catch { self.error = error.localizedDescription }
         onChange?()
+    }
+
+    func resolvedPermissions() -> [PermissionItem] {
+        let base = consoleData?.permissions ?? []
+        return base.map { item in
+            if item.id == "accessibility", let local = local {
+                if local.ax == "ready" || local.ax == "granted" || local.ax == "ok" {
+                    return PermissionItem(id: item.id, name: item.name, status: "已验证", process: item.process, lastError: "", settingsUrl: item.settingsUrl, optional: item.optional)
+                } else if local.ax == "accessibility_required" {
+                    return PermissionItem(id: item.id, name: item.name, status: "未授权", process: item.process, lastError: "桌面助手返回 accessibility_required", settingsUrl: item.settingsUrl, optional: item.optional)
+                }
+            }
+            if item.id == "login_items" && login {
+                return PermissionItem(id: item.id, name: item.name, status: "已验证", process: item.process, lastError: "", settingsUrl: item.settingsUrl, optional: item.optional)
+            }
+            return item
+        }
     }
 }

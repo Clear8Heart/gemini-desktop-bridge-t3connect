@@ -1,0 +1,998 @@
+"""Read-only local data collector and CSV exporter for Gemini Bridge 0.3 Console.
+
+Reads local SQLite databases and config files strictly in read-only mode.
+Never exposes plaintext API keys, raw credentials, or unredacted secrets.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import datetime as dt
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import socket
+import sqlite3
+import sys
+import time
+import urllib.request
+from typing import Any
+
+HOSTS = ("deemac", "lamac", "win-mac")
+TERMINAL_LABEL = "local.gemini-terminal-bridge.host"
+WATCHDOG_LABEL = "local.gemini-desktop-bridge.watchdog"
+
+DEFAULT_RETENTION_RULES = [
+    {"id": "api_metadata", "name": "API 请求元数据", "default_days": 90, "retention_label": "90 天", "scope": "Bridge 自管"},
+    {"id": "usage_summary", "name": "用量汇总", "default_days": 365, "retention_label": "365 天", "scope": "Bridge 自管"},
+    {"id": "runtime_logs", "name": "运行日志", "default_days": 14, "retention_label": "14 天", "scope": "Bridge 自管"},
+    {"id": "error_diagnostics", "name": "错误诊断", "default_days": 30, "retention_label": "30 天", "scope": "Bridge 自管"},
+    {"id": "completed_tasks", "name": "已完成任务记录", "default_days": 90, "retention_label": "90 天", "scope": "Bridge 自管"},
+    {"id": "temp_attachments", "name": "临时输入附件", "default_days": 7, "retention_label": "7 天", "scope": "Bridge 自管"},
+    {"id": "temp_artifacts", "name": "临时生成产物", "default_days": 30, "retention_label": "30 天", "scope": "Bridge 自管"},
+    {"id": "pinned_sessions", "name": "收藏或固定的会话", "default_days": -1, "retention_label": "手动清理", "scope": "独立管理"},
+]
+
+CANONICAL_MODELS = [
+    {"id": "gemini-helium", "label": "Helium", "compat_ids": ["gemini-8b0ee5cabd04d5ba", "gemini-hydrogen-task"]},
+    {"id": "gemini-neon", "label": "Neon", "compat_ids": ["gemini-5fd0a487730c84de", "gemini-neon-task", "gemini-task"]},
+    {"id": "gemini-carbon", "label": "Carbon", "compat_ids": ["gemini-4bb5948c97f86429"]},
+    {"id": "gemini-auto", "label": "Auto（默认 Neon）", "compat_ids": ["auto"]},
+]
+
+CLIENT_COMPAT_SPECS = [
+    {"name": "T3 Code", "verified": False, "status": "待实测登记", "note": "支持 ACP 兼容入口；0.3 原生任务 API 接入状态未在本地登记"},
+    {"name": "Pi", "verified": False, "status": "未验证", "note": "可通过 OpenAI 兼容端点接入，需经实测确认"},
+    {"name": "OpenCode", "verified": False, "status": "未验证", "note": "可通过 OpenAI / Anthropic 兼容端点接入，当前未验证"},
+    {"name": "Codex", "verified": False, "status": "未验证", "note": "可通过 OpenAI Responses / Chat Completions 接入，当前未验证"},
+    {"name": "Claude Code", "verified": False, "status": "未验证", "note": "需 Anthropic Messages 适配，当前未验证"},
+    {"name": "Cherry Studio", "verified": False, "status": "未验证", "note": "可通过 OpenAI 兼容端点接入，当前未验证"},
+]
+
+
+def home_dir() -> Path:
+    return Path.home()
+
+
+def support_dir() -> Path:
+    override = os.environ.get("GEMINI_BRIDGE_SUPPORT_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return home_dir() / "Library" / "Application Support" / "Gemini Desktop Bridge"
+
+
+def read_json_or_plist(path: Path) -> dict[str, Any]:
+    try:
+        if not path.is_file():
+            return {}
+        data = path.read_bytes()
+        obj = plistlib.loads(data) if path.suffix == ".plist" else json.loads(data)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return {}
+
+
+@contextlib.contextmanager
+def open_sqlite_ro(path: Path):
+    if not path.is_file():
+        yield None
+        return
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", timeout=2.0, uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=2000")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except (OSError, ValueError, sqlite3.Error):
+        if conn is not None:
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+        yield None
+        return
+    with contextlib.closing(conn) as db:
+        yield db
+
+
+def table_exists(db: sqlite3.Connection | None, name: str) -> bool:
+    if db is None:
+        return False
+    row = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def mask_secret(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return "未配置"
+    if len(raw) <= 8:
+        return "••••"
+    prefix = raw[:4]
+    suffix = raw[-4:]
+    return f"{prefix}••••{suffix}"
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _estimate_tokens(text: Any) -> int:
+    if not isinstance(text, str) or not text:
+        return 0
+    # Conservative character/byte heuristic; always labeled as estimated.
+    return max(1, (len(text) + 3) // 4)
+
+
+def _infer_client(task_id: str, item: dict[str, Any]) -> str:
+    explicit = str(item.get("client") or item.get("source") or "").strip()
+    if explicit:
+        return explicit
+    if item.get("acp_session") or task_id.startswith("acp-"):
+        return "ACP / T3"
+    if task_id.startswith("api-"):
+        return "HTTP API"
+    return "本地调用"
+
+
+def _normalize_status(item: dict[str, Any]) -> str:
+    status = str(item.get("status") or "unknown")
+    phase = str(item.get("phase") or "")
+    if status == "completed" and item.get("acp_delivered") == 0:
+        return "pending_sync"
+    if phase == "user_input_required" and status not in ("completed", "task_failed", "canceled", "timed_out"):
+        return "waiting"
+    if item.get("acp_track_detached") and status not in ("completed", "task_failed", "canceled", "timed_out"):
+        return "detached"
+    return status
+
+
+def _load_pool_account_map(sdir: Path) -> tuple[str, dict[str, str], dict[str, Any]]:
+    pool_cfg = read_json_or_plist(sdir / "pool.json")
+    manifest = read_json_or_plist(sdir / "bridge-release.json")
+    local_host = str(manifest.get("host") or pool_cfg.get("self_node") or socket.gethostname().split(".")[0])
+    default_account = str(pool_cfg.get("account") or "default")
+    node_accounts: dict[str, str] = {}
+    for row in pool_cfg.get("nodes") or []:
+        if isinstance(row, dict) and row.get("id"):
+            node_accounts[str(row["id"])] = str(row.get("account") or default_account)
+    if local_host and local_host not in node_accounts:
+        node_accounts[local_host] = default_account
+    return local_host, node_accounts, pool_cfg
+
+
+def collect_tasks_and_requests(sdir: Path, limit: int = 200) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    local_host, node_accounts, _ = _load_pool_account_map(sdir)
+    tasks_out: list[dict[str, Any]] = []
+    requests_out: list[dict[str, Any]] = []
+    now = time.time()
+
+    with open_sqlite_ro(sdir / "tasks.sqlite3") as db:
+        if not table_exists(db, "task"):
+            return tasks_out, requests_out
+        conv_titles: dict[str, str] = {}
+        if table_exists(db, "conversation"):
+            for row in db.execute("SELECT id, item FROM conversation").fetchall():
+                try:
+                    cobj = json.loads(row["item"])
+                    if isinstance(cobj, dict):
+                        title = str(cobj.get("title") or "").strip()
+                        if title:
+                            conv_titles[str(row["id"])] = title
+                            if cobj.get("conversation_id"):
+                                conv_titles[str(cobj["conversation_id"])] = title
+                except (TypeError, ValueError):
+                    continue
+
+        rows = db.execute(
+            "SELECT id, item, active FROM task ORDER BY rowid DESC LIMIT ?",
+            (max(1, limit),),
+        ).fetchall()
+        for row in rows:
+            tid = str(row["id"])
+            try:
+                item = json.loads(row["item"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(item, dict):
+                continue
+            status = _normalize_status(item)
+            phase = str(item.get("phase") or "")
+            submitted = _safe_float(item.get("submitted_at") or item.get("created_at"), 0.0)
+            updated = _safe_float(item.get("updated_at") or item.get("completed_at") or submitted, submitted)
+            completed = _safe_float(item.get("completed_at"), 0.0)
+            age = max(0, int(now - submitted)) if submitted > 0 else 0
+            duration = max(0.0, (completed - submitted) if completed > submitted > 0 else ((updated - submitted) if updated > submitted > 0 else 0.0))
+            queue_sec = _safe_float(item.get("queue_sec"), 0.0)
+            ttft_sec = _safe_float(item.get("ttft_sec"), 0.0)
+            node = str(item.get("node") or item.get("host") or local_host)
+            account_group = str(item.get("account_group") or node_accounts.get(node) or "default")
+            model = str(item.get("model") or item.get("requested_model") or "未记录")
+            client = _infer_client(tid, item)
+            conv_id = str(item.get("conversation_id") or "")
+            binding_id = str(item.get("binding_id") or "")
+            title = str(item.get("title") or conv_titles.get(binding_id) or conv_titles.get(conv_id) or "").strip()
+            code = str(item.get("code") or "")
+            prompt_text = str(item.get("prompt_text") or item.get("prompt") or "")
+            reply_text = str(item.get("reply_markdown") or item.get("reply") or "")
+            in_tok = _safe_int(item.get("input_tokens"), 0) or _estimate_tokens(prompt_text)
+            out_tok = _safe_int(item.get("output_tokens"), 0) or _estimate_tokens(reply_text)
+            tok_estimated = not (bool(item.get("input_tokens")) and bool(item.get("output_tokens")))
+
+            tasks_out.append({
+                "id": tid,
+                "status": status,
+                "phase": phase,
+                "model": model,
+                "node": node,
+                "account_group": account_group,
+                "client": client,
+                "title": title,
+                "conversation_id": conv_id,
+                "binding_id": binding_id,
+                "submitted_at": int(submitted),
+                "updated_at": int(updated),
+                "age": age,
+                "duration_sec": round(duration, 2),
+                "has_reply": bool(reply_text.strip()),
+                "has_error": status in ("task_failed", "timed_out", "attention_required") or bool(code),
+                "code": code,
+                "acp_session": str(item.get("acp_session") or ""),
+            })
+            requests_out.append({
+                "id": tid,
+                "ts": int(submitted or updated),
+                "client": client,
+                "protocol": "ACP" if (item.get("acp_session") or tid.startswith("acp-")) else "Task",
+                "model": model,
+                "node": node,
+                "account_group": account_group,
+                "status": status,
+                "queue_sec": round(queue_sec, 2),
+                "ttft_sec": round(ttft_sec, 2),
+                "duration_sec": round(duration, 2),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "tokens_estimated": tok_estimated,
+                "code": code,
+            })
+    return tasks_out, requests_out
+
+
+def collect_task_detail(sdir: Path, task_id: str) -> dict[str, Any]:
+    local_host, node_accounts, _ = _load_pool_account_map(sdir)
+    out: dict[str, Any] = {
+        "found": False,
+        "id": task_id,
+        "status": "unknown",
+        "phase": "",
+        "model": "未记录",
+        "node": local_host,
+        "account_group": node_accounts.get(local_host, "default"),
+        "client": "本地调用",
+        "title": "",
+        "conversation_id": "",
+        "binding_id": "",
+        "submitted_at": 0,
+        "updated_at": 0,
+        "duration_sec": 0.0,
+        "prompt_preview": "",
+        "reply_preview": "",
+        "error_code": "",
+        "error_detail": "",
+        "events": [],
+        "tool_activities": [],
+        "file_changes": [],
+        "artifacts": [],
+        "subtasks": [],
+        "actions_available": {
+            "can_copy_sync": True,
+            "can_answer": False,
+            "can_steer": False,
+            "can_stop": False,
+            "can_resume": False,
+            "note": "0.3 交互控制接口（回答 / 追加 / 停止 / 恢复）尚未接入，当前为只读核对模式",
+        },
+    }
+    with open_sqlite_ro(sdir / "tasks.sqlite3") as db:
+        if db is None or not table_exists(db, "task"):
+            return out
+        row = db.execute("SELECT id, item FROM task WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            return out
+        try:
+            item = json.loads(row["item"])
+        except (TypeError, ValueError):
+            return out
+        if not isinstance(item, dict):
+            return out
+
+        out["found"] = True
+        out["status"] = _normalize_status(item)
+        out["phase"] = str(item.get("phase") or "")
+        out["model"] = str(item.get("model") or item.get("requested_model") or "未记录")
+        node = str(item.get("node") or item.get("host") or local_host)
+        out["node"] = node
+        out["account_group"] = str(item.get("account_group") or node_accounts.get(node) or "default")
+        out["client"] = _infer_client(task_id, item)
+        out["conversation_id"] = str(item.get("conversation_id") or "")
+        out["binding_id"] = str(item.get("binding_id") or "")
+        submitted = _safe_float(item.get("submitted_at") or item.get("created_at"), 0.0)
+        updated = _safe_float(item.get("updated_at") or item.get("completed_at") or submitted, submitted)
+        completed = _safe_float(item.get("completed_at"), 0.0)
+        out["submitted_at"] = int(submitted)
+        out["updated_at"] = int(updated)
+        out["duration_sec"] = round(max(0.0, (completed - submitted) if completed > submitted > 0 else max(0.0, updated - submitted)), 2)
+
+        prompt_raw = str(item.get("prompt_text") or item.get("prompt") or "")
+        reply_raw = str(item.get("reply_markdown") or item.get("reply") or "")
+        out["prompt_preview"] = prompt_raw[:2000] + ("…" if len(prompt_raw) > 2000 else "")
+        out["reply_preview"] = reply_raw[:4000] + ("…" if len(reply_raw) > 4000 else "")
+        out["error_code"] = str(item.get("code") or "")
+        out["error_detail"] = str(item.get("detail") or item.get("error") or "")
+
+        if table_exists(db, "conversation") and (out["binding_id"] or out["conversation_id"]):
+            for crow in db.execute("SELECT id, item FROM conversation").fetchall():
+                try:
+                    cobj = json.loads(crow["item"])
+                    if isinstance(cobj, dict) and (
+                        str(crow["id"]) == out["binding_id"]
+                        or str(cobj.get("conversation_id") or "") == out["conversation_id"]
+                    ):
+                        out["title"] = str(cobj.get("title") or out["title"])
+                        break
+                except (TypeError, ValueError):
+                    continue
+
+        if table_exists(db, "task_events"):
+            ev_rows = db.execute(
+                "SELECT ts, actor, from_status, to_status, phase, code, detail "
+                "FROM task_events WHERE task_id=? ORDER BY id ASC LIMIT 100",
+                (task_id,),
+            ).fetchall()
+            for ev in ev_rows:
+                out["events"].append({
+                    "ts": int(_safe_float(ev["ts"], 0.0)),
+                    "actor": str(ev["actor"] or ""),
+                    "from_status": str(ev["from_status"] or ""),
+                    "to_status": str(ev["to_status"] or ""),
+                    "phase": str(ev["phase"] or ""),
+                    "code": str(ev["code"] or ""),
+                    "detail": str(ev["detail"] or "")[:400],
+                })
+
+        for key, dest in (("tool_activities", "tool_activities"), ("file_changes", "file_changes"), ("artifacts", "artifacts"), ("subtasks", "subtasks")):
+            raw_list = item.get(key)
+            if isinstance(raw_list, list):
+                out[dest] = [str(x) if not isinstance(x, dict) else json.dumps(x, ensure_ascii=False) for x in raw_list[:50]]
+    return out
+
+
+def collect_superagent_runs(sdir: Path) -> list[dict[str, Any]]:
+    candidates = [
+        sdir / "superagent.sqlite3",
+        sdir / "superagent-ledger.sqlite3",
+        sdir / "superagent_orchestrator.sqlite3",
+    ]
+    runs: list[dict[str, Any]] = []
+    seen_runs: set[str] = set()
+    for db_path in candidates:
+        with open_sqlite_ro(db_path) as db:
+            if not table_exists(db, "superagent_runs"):
+                continue
+            r_rows = db.execute(
+                "SELECT run_id, caller_thread_id, repo_path, status, waves_executed, final_head, started_at, finished_at "
+                "FROM superagent_runs ORDER BY started_at DESC LIMIT 30"
+            ).fetchall()
+            for r in r_rows:
+                rid = str(r["run_id"])
+                if rid in seen_runs:
+                    continue
+                seen_runs.add(rid)
+                tasks: list[dict[str, Any]] = []
+                if table_exists(db, "superagent_tasks"):
+                    t_rows = db.execute(
+                        "SELECT task_id, status, attempts, provider, model, mode, duration_sec, merged_commit, error, envelope_json, updated_at "
+                        "FROM superagent_tasks WHERE run_id=? ORDER BY task_id ASC",
+                        (rid,),
+                    ).fetchall()
+                    for t in t_rows:
+                        env_obj: dict[str, Any] = {}
+                        try:
+                            if t["envelope_json"]:
+                                parsed = json.loads(t["envelope_json"])
+                                if isinstance(parsed, dict):
+                                    env_obj = parsed
+                        except (TypeError, ValueError):
+                            pass
+                        tasks.append({
+                            "task_id": str(t["task_id"]),
+                            "role": str(env_obj.get("role") or t["mode"] or "worker"),
+                            "status": str(t["status"]),
+                            "attempts": _safe_int(t["attempts"], 0),
+                            "provider": str(t["provider"] or ""),
+                            "model": str(t["model"] or ""),
+                            "mode": str(t["mode"] or ""),
+                            "node": str(env_obj.get("node") or t["provider"] or "本机"),
+                            "duration_sec": round(_safe_float(t["duration_sec"], 0.0), 2),
+                            "depends_on": [str(x) for x in (env_obj.get("depends_on") or []) if x],
+                            "merged_commit": str(t["merged_commit"] or ""),
+                            "error": str(t["error"] or ""),
+                            "files_changed": [str(x) for x in (env_obj.get("files_changed") or env_obj.get("changed_files") or []) if x],
+                            "artifacts": [str(x) for x in (env_obj.get("artifacts") or []) if x],
+                            "summary": str(env_obj.get("summary") or "")[:300],
+                        })
+                runs.append({
+                    "run_id": rid,
+                    "caller_thread_id": str(r["caller_thread_id"] or ""),
+                    "repo_path": str(r["repo_path"] or ""),
+                    "status": str(r["status"] or "unknown"),
+                    "waves_executed": _safe_int(r["waves_executed"], 0),
+                    "final_head": str(r["final_head"] or ""),
+                    "started_at": int(_safe_float(r["started_at"], 0.0)),
+                    "finished_at": int(_safe_float(r["finished_at"], 0.0)),
+                    "tasks": tasks,
+                })
+    return runs
+
+
+def _resolve_time_window(range_name: str, start_ts: int | None, end_ts: int | None) -> tuple[str, int, int]:
+    now = int(time.time())
+    if range_name == "today":
+        today = dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        return "今天", int(today.timestamp()), now
+    if range_name == "7d":
+        return "近 7 天", now - 7 * 86400, now
+    if range_name == "30d":
+        return "近 30 天", now - 30 * 86400, now
+    if range_name == "custom" and start_ts is not None and end_ts is not None and end_ts >= start_ts:
+        return "自定义范围", int(start_ts), int(end_ts)
+    return "近 7 天", now - 7 * 86400, now
+
+
+def compute_usage(
+    requests: list[dict[str, Any]],
+    superagent_runs: list[dict[str, Any]],
+    range_name: str = "7d",
+    start_ts: int | None = None,
+    end_ts: int | None = None,
+) -> dict[str, Any]:
+    label, win_start, win_end = _resolve_time_window(range_name, start_ts, end_ts)
+    filtered = [r for r in requests if win_start <= int(r.get("ts") or 0) <= win_end]
+
+    def agg(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        total = len(rows)
+        succ = sum(1 for r in rows if r["status"] in ("completed", "pending_sync"))
+        fail = sum(1 for r in rows if r["status"] in ("task_failed", "timed_out", "attention_required", "detached"))
+        canc = sum(1 for r in rows if r["status"] in ("canceled", "cancelled", "released"))
+        running = sum(1 for r in rows if r["status"] in ("running", "submission_unknown"))
+        waiting = sum(1 for r in rows if r["status"] == "waiting")
+        avg_q = round(sum(float(r["queue_sec"]) for r in rows) / total, 2) if total else 0.0
+        avg_t = round(sum(float(r["ttft_sec"]) for r in rows) / total, 2) if total else 0.0
+        avg_d = round(sum(float(r["duration_sec"]) for r in rows) / total, 2) if total else 0.0
+        in_tok = sum(int(r["input_tokens"]) for r in rows)
+        out_tok = sum(int(r["output_tokens"]) for r in rows)
+        est = any(bool(r["tokens_estimated"]) for r in rows) if total else True
+        return {
+            "requests": total,
+            "succeeded": succ,
+            "failed": fail,
+            "canceled": canc,
+            "running": running,
+            "waiting": waiting,
+            "avg_queue_sec": avg_q,
+            "avg_ttft_sec": avg_t,
+            "avg_duration_sec": avg_d,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+            "tokens_estimated": est,
+        }
+
+    def group_by(field: str) -> list[dict[str, Any]]:
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for r in filtered:
+            key = str(r.get(field) or "未记录")
+            buckets.setdefault(key, []).append(r)
+        out = []
+        for k, rows in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            a = agg(rows)
+            out.append({
+                "key": k,
+                "requests": a["requests"],
+                "succeeded": a["succeeded"],
+                "failed": a["failed"],
+                "canceled": a["canceled"],
+                "avg_duration_sec": a["avg_duration_sec"],
+                "total_tokens": a["total_tokens"],
+            })
+        return out
+
+    sa_runs_in_win = [r for r in superagent_runs if win_start <= int(r.get("started_at") or 0) <= win_end]
+    sa_tasks = [t for r in sa_runs_in_win for t in (r.get("tasks") or [])]
+    sa_succ = sum(1 for t in sa_tasks if t.get("status") == "completed")
+    sa_fail = sum(1 for t in sa_tasks if t.get("status") in ("failed", "rejected", "blocked"))
+    sa_dur = round(sum(float(t.get("duration_sec") or 0.0) for t in sa_tasks), 2)
+    sa_rate = round((sa_succ / len(sa_tasks)) * 100.0, 1) if sa_tasks else 0.0
+
+    return {
+        "range_key": range_name,
+        "range_label": label,
+        "start_ts": win_start,
+        "end_ts": win_end,
+        "totals": agg(filtered),
+        "by_model": group_by("model"),
+        "by_node": group_by("node"),
+        "by_client": group_by("client"),
+        "superagent_summary": {
+            "runs": len(sa_runs_in_win),
+            "subtasks": len(sa_tasks),
+            "succeeded": sa_succ,
+            "failed": sa_fail,
+            "success_rate": sa_rate,
+            "total_duration_sec": sa_dur,
+        },
+    }
+
+
+def render_usage_csv(usage: dict[str, Any], requests: list[dict[str, Any]]) -> str:
+    win_start = int(usage["start_ts"])
+    win_end = int(usage["end_ts"])
+    filtered = [r for r in requests if win_start <= int(r.get("ts") or 0) <= win_end]
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "task_id", "timestamp", "client", "protocol", "model", "node", "account_group",
+        "status", "queue_sec", "ttft_sec", "duration_sec",
+        "input_tokens", "output_tokens", "tokens_estimated", "error_code",
+    ])
+    for r in filtered:
+        ts_val = int(r.get("ts") or 0)
+        ts_iso = dt.datetime.fromtimestamp(ts_val).isoformat(timespec="seconds") if ts_val > 0 else ""
+        writer.writerow([
+            r.get("id", ""),
+            ts_iso,
+            r.get("client", ""),
+            r.get("protocol", ""),
+            r.get("model", ""),
+            r.get("node", ""),
+            r.get("account_group", ""),
+            r.get("status", ""),
+            r.get("queue_sec", 0.0),
+            r.get("ttft_sec", 0.0),
+            r.get("duration_sec", 0.0),
+            r.get("input_tokens", 0),
+            r.get("output_tokens", 0),
+            "estimated" if r.get("tokens_estimated", True) else "measured",
+            r.get("code", ""),
+        ])
+    return buf.getvalue()
+
+
+def _probe_local_api(host: str, port: int) -> bool:
+    if host not in ("127.0.0.1", "localhost"):
+        return False
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            f"http://127.0.0.1:{port}/health", timeout=0.5
+        ) as resp:
+            return resp.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def collect_api_service(sdir: Path) -> dict[str, Any]:
+    host = os.environ.get("GEMINI_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = _safe_int(os.environ.get("GEMINI_API_PORT"), 8787)
+    listening = _probe_local_api(host, port)
+    key_file = sdir / "api-key.json"
+    keys: list[dict[str, Any]] = []
+    if key_file.is_file():
+        kdata = read_json_or_plist(key_file)
+        created = _safe_int(kdata.get("created_at"), 0)
+        if kdata.get("api_key"):
+            keys.append({
+                "id": "primary-task-key",
+                "label": "任务密钥 (api_key)",
+                "masked": mask_secret(str(kdata["api_key"])),
+                "scope": "Task 模式",
+                "created_at": created,
+                "status": "已配置（只读展示）",
+            })
+        if kdata.get("chat_only_key"):
+            keys.append({
+                "id": "legacy-chat-key",
+                "label": "旧纯聊天密钥 (chat_only_key)",
+                "masked": mask_secret(str(kdata["chat_only_key"])),
+                "scope": "0.3 任务模式拒绝 (403)",
+                "created_at": created,
+                "status": "历史兼容文件",
+            })
+
+    protocols = [
+        {"name": "OpenAI Chat Completions", "endpoint": "/v1/chat/completions", "status": "本地监听中（M6 接口）" if listening else "未启动 / 未验证", "note": "仅运行 Task 模式，外部可执行 tools 拒绝"},
+        {"name": "OpenAI Responses", "endpoint": "/v1/responses", "status": "未验证", "note": "0.3 协议适配待接入与实测"},
+        {"name": "Anthropic Messages", "endpoint": "/v1/messages", "status": "未验证", "note": "0.3 协议适配待接入与实测"},
+        {"name": "Bridge Native Tasks", "endpoint": "/v1/turns", "status": "未验证", "note": "0.3 持久任务接口待接入与实测"},
+    ]
+
+    return {
+        "local_address": f"http://{host}:{port}",
+        "listening": listening,
+        "tailscale_enabled": False,
+        "tailscale_address": "",
+        "keys": keys,
+        "protocols": protocols,
+        "clients": CLIENT_COMPAT_SPECS,
+        "management_api_available": False,
+        "note": "仅支持 Task 模式，工具统一经 Gemini Desktop 原生 MCP 执行；密钥创建、撤销与轮换等待 0.3 受认证管理接口接入。",
+    }
+
+
+def collect_models(sdir: Path) -> list[dict[str, Any]]:
+    live_rows: list[dict[str, Any]] = []
+    updated_at = 0
+    app_version = ""
+    with open_sqlite_ro(sdir / "tasks.sqlite3") as db:
+        if table_exists(db, "model_catalog"):
+            row = db.execute("SELECT item FROM model_catalog WHERE mode='task'").fetchone()
+            if row:
+                try:
+                    rec = json.loads(row["item"])
+                    if isinstance(rec, dict):
+                        updated_at = _safe_int(rec.get("updated_at"), 0)
+                        app_version = str(rec.get("app_version") or "")
+                        if isinstance(rec.get("models"), list):
+                            live_rows = [m for m in rec["models"] if isinstance(m, dict)]
+                except (TypeError, ValueError):
+                    pass
+
+    out: list[dict[str, Any]] = []
+    for spec in CANONICAL_MODELS:
+        matched = None
+        for m in live_rows:
+            lbl = str(m.get("label") or "").lower()
+            if spec["id"].replace("gemini-", "") in lbl or (spec["id"] == "gemini-helium" and "hydrogen" in lbl):
+                matched = m
+                break
+        efforts = [str(e) for e in (matched.get("efforts") or [])] if matched else []
+        out.append({
+            "id": spec["id"],
+            "label": str(matched.get("label")) if matched and matched.get("label") else spec["label"],
+            "compat_ids": spec["compat_ids"],
+            "available": bool(matched.get("available")) if matched is not None else (spec["id"] == "gemini-auto" and any(bool(m.get("available")) for m in live_rows)),
+            "selected": bool(matched.get("selected")) if matched is not None else False,
+            "efforts": efforts,
+            "updated_at": updated_at,
+            "app_version": app_version,
+            "source": "实时目录" if matched is not None else "契约映射（未采样到实时项）",
+        })
+    return out
+
+
+def collect_scheduling_and_accounts(sdir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    local_host, node_accounts, pool_cfg = _load_pool_account_map(sdir)
+    raw_nodes = pool_cfg.get("nodes") if isinstance(pool_cfg.get("nodes"), list) else []
+    sched_nodes: list[dict[str, Any]] = []
+    grouped: dict[str, list[str]] = {}
+
+    for row in raw_nodes:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        nid = str(row["id"])
+        standby = bool(row.get("spillover_only"))
+        acc = str(row.get("account") or pool_cfg.get("account") or "default")
+        grouped.setdefault(acc, []).append(nid)
+        sched_nodes.append({
+            "id": nid,
+            "label": str(row.get("label") or nid),
+            "role": "备用节点" if standby else "常规节点",
+            "standby": standby,
+            "weight": _safe_int(row.get("weight"), 1),
+            "account_group": acc,
+            "default_model": str(row.get("default_model") or "gemini-auto"),
+            "target_slots": 3 if standby else 5,
+        })
+
+    if not sched_nodes:
+        acc = node_accounts.get(local_host, "default")
+        grouped.setdefault(acc, []).append(local_host)
+        sched_nodes.append({
+            "id": local_host,
+            "label": local_host,
+            "role": "常规节点",
+            "standby": False,
+            "weight": 1,
+            "account_group": acc,
+            "default_model": "gemini-auto",
+            "target_slots": 5,
+        })
+
+    active_leases = 0
+    sticky_count = 0
+    default_node = str(pool_cfg.get("default_node") or "auto")
+    with open_sqlite_ro(sdir / "pool-state.sqlite3") as db:
+        if table_exists(db, "binding_leases"):
+            row = db.execute("SELECT COUNT(*) FROM binding_leases WHERE expires_at > ?", (time.time(),)).fetchone()
+            active_leases = int(row[0]) if row else 0
+        if table_exists(db, "sticky_routes"):
+            row = db.execute("SELECT COUNT(*) FROM sticky_routes").fetchone()
+            sticky_count = int(row[0]) if row else 0
+        if table_exists(db, "pool_settings"):
+            row = db.execute("SELECT value FROM pool_settings WHERE key='default_node'").fetchone()
+            if row and row[0]:
+                default_node = str(row[0])
+
+    scheduling = {
+        "configured": bool(raw_nodes),
+        "default_node": default_node,
+        "prefer_local": bool(pool_cfg.get("prefer_local", False)),
+        "allow_failover": bool(pool_cfg.get("allow_failover", True)),
+        "sync_on_complete": bool(pool_cfg.get("sync_on_complete", True)),
+        "lease_ttl": _safe_float(pool_cfg.get("lease_ttl"), 45.0),
+        "probe_timeout": _safe_float(pool_cfg.get("probe_timeout"), 8.0),
+        "active_leases_count": active_leases,
+        "sticky_routes_count": sticky_count,
+        "intake_paused": False,
+        "intake_control_available": False,
+        "nodes": sched_nodes,
+    }
+
+    groups_out = []
+    for gid, members in sorted(grouped.items()):
+        groups_out.append({
+            "group_id": gid,
+            "nodes": sorted(dict.fromkeys(members)),
+            "quota_5h": "暂无官方数据源",
+            "quota_weekly": "暂无官方数据源",
+            "reset_5h": "未知",
+            "reset_weekly": "未知",
+            "sampled_at": 0,
+            "has_official_data": False,
+        })
+
+    accounts = {
+        "groups": groups_out,
+        "note": "配额按账号组去重展示；当前未接入官方配额数据源，不显示虚构额度或账单。",
+    }
+    return scheduling, accounts
+
+
+def collect_files(sdir: Path) -> dict[str, Any]:
+    shared: list[dict[str, Any]] = []
+    default_folder = ""
+    default_file = sdir / "default-shared-folder"
+    if default_file.is_file():
+        with contextlib.suppress(OSError):
+            default_folder = default_file.read_text(encoding="utf-8").strip()
+
+    with open_sqlite_ro(sdir / "tasks.sqlite3") as db:
+        if table_exists(db, "shared_folder"):
+            for row in db.execute("SELECT path, name FROM shared_folder ORDER BY name COLLATE NOCASE, path").fetchall():
+                p = str(row["path"])
+                shared.append({
+                    "path": p,
+                    "name": str(row["name"]),
+                    "is_default": p == default_folder,
+                })
+
+    managed: list[dict[str, Any]] = []
+    if sdir.is_dir():
+        for entry in sorted(sdir.iterdir(), key=lambda x: x.name):
+            name = entry.name
+            if entry.is_symlink() or name in ("api-key.json", "bridge.sock", "server.lock"):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            category = "数据库" if entry.suffix == ".sqlite3" else ("配置" if entry.suffix == ".json" else ("目录" if entry.is_dir() else "运行文件"))
+            size_b = st.st_size if entry.is_file() else 0
+            managed.append({
+                "category": category,
+                "name": name,
+                "path": str(entry),
+                "size_bytes": int(size_b),
+                "modified_at": int(st.st_mtime),
+            })
+
+    return {
+        "support_dir": str(sdir),
+        "shared_folders": shared,
+        "managed_items": managed[:40],
+        "cleanup_note": "清理策略仅针对 Bridge 自管临时数据，不删除用户项目文件或 Gemini 原生会话。",
+    }
+
+
+def collect_permissions(sdir: Path) -> list[dict[str, Any]]:
+    home = home_dir()
+    agents_dir = home / "Library" / "LaunchAgents"
+    # Reading these paths as the console could trigger consent for the wrong
+    # process. Registration is never evidence of a Terminal Host grant.
+    login_plist = any((agents_dir / f"{lbl}.plist").is_file() for lbl in (WATCHDOG_LABEL, TERMINAL_LABEL))
+
+    return [
+        {
+            "id": "accessibility",
+            "name": "辅助功能",
+            "status": "待验证",
+            "process": "Gemini Desktop Bridge.app",
+            "last_error": "需结合实时桌面助手探针核对",
+            "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "optional": False,
+        },
+        {
+            "id": "input_monitoring",
+            "name": "键盘事件（输入监控）",
+            "status": "待验证",
+            "process": "Gemini Desktop Bridge.app",
+            "last_error": "未取得系统授权证据，不自动触发弹窗",
+            "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+            "optional": False,
+        },
+        {
+            "id": "folder_access",
+            "name": "目录读写",
+            "status": "待验证",
+            "process": "Gemini Terminal Host.app",
+            "last_error": "需由专用终端宿主验证所选目录的读写权限。",
+            "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+            "optional": False,
+        },
+        {
+            "id": "full_disk_access",
+            "name": "完全磁盘访问（可选）",
+            "status": "待验证",
+            "process": "Terminal Host",
+            "last_error": "按需启用，目录授权优先",
+            "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+            "optional": True,
+        },
+        {
+            "id": "automation",
+            "name": "自动化",
+            "status": "待验证",
+            "process": "Gemini Desktop Bridge.app",
+            "last_error": "未取得系统授权证据",
+            "settings_url": "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+            "optional": False,
+        },
+        {
+            "id": "notifications",
+            "name": "通知",
+            "status": "待验证",
+            "process": "Gemini Bridge.app",
+            "last_error": "未取得系统授权证据",
+            "settings_url": "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+            "optional": True,
+        },
+        {
+            "id": "login_items",
+            "name": "登录项",
+            "status": "检测到启动配置" if login_plist else "待验证",
+            "process": "Gemini Bridge.app / LaunchAgents",
+            "last_error": "" if login_plist else "未检测到本机 LaunchAgent 配置，菜单栏登录项由系统管理",
+            "settings_url": "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+            "optional": False,
+        },
+    ]
+
+
+def collect_releases(sdir: Path) -> dict[str, Any]:
+    manifest = read_json_or_plist(sdir / "bridge-release.json")
+    backups_dir = sdir / "unified-backups"
+    backups: list[str] = []
+    if backups_dir.is_dir():
+        backups = sorted([p.name for p in backups_dir.iterdir() if p.is_dir() and (p/'plan.json').is_file()], reverse=True)[:10]
+    return {
+        "local_host": str(manifest.get("host") or socket.gethostname().split(".")[0]),
+        "current_version": str(manifest.get("version") or "未登记"),
+        "current_release": str(manifest.get("release") or "未登记"),
+        "arch": platform.machine(),
+        "available_version": "未配置更新源",
+        "verification": "已读取本机清单" if manifest else "未找到 bridge-release.json",
+        "backups": backups,
+        "upgrade_api_available": False,
+        "pairing_api_available": False,
+        "update_policy": "自动检查、手动安装（串行节点升级，失败恢复并暂停）",
+    }
+
+
+def collect_onboarding(sdir: Path, api_info: dict[str, Any], perms: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    gemini_installed = (Path("/Applications/Gemini.app").exists() or (home_dir() / "Applications/Gemini.app").exists())
+    folder_perm = next((p["status"] for p in perms if p["id"] == "folder_access"), "待验证")
+    return [
+        {"id": "gemini_app", "title": "Gemini Desktop 安装及登录", "status": "已检测到应用（登录态待核对）" if gemini_installed else "待验证"},
+        {"id": "signing_ax", "title": "签名与辅助功能", "status": "待验证"},
+        {"id": "runtime", "title": "内置运行环境", "status": "待验证"},
+        {"id": "folder_access", "title": "终端文件访问", "status": folder_perm},
+        {"id": "mcp", "title": "MCP 连接", "status": "待结合实时节点探针核对"},
+        {"id": "api_service", "title": "API 服务", "status": "已监听" if api_info.get("listening") else "未启动 / 未配置"},
+        {"id": "pairing", "title": "可信设备配对", "status": "未配置（0.3 设备配对接口待接入）"},
+    ]
+
+
+def collect_bundle(range_name: str = "7d", start_ts: int | None = None, end_ts: int | None = None) -> dict[str, Any]:
+    sdir = support_dir()
+    tasks, requests = collect_tasks_and_requests(sdir)
+    sa_runs = collect_superagent_runs(sdir)
+    usage = compute_usage(requests, sa_runs, range_name=range_name, start_ts=start_ts, end_ts=end_ts)
+    api_info = collect_api_service(sdir)
+    models = collect_models(sdir)
+    scheduling, accounts = collect_scheduling_and_accounts(sdir)
+    files = collect_files(sdir)
+    perms = collect_permissions(sdir)
+    releases = collect_releases(sdir)
+    onboarding = collect_onboarding(sdir, api_info, perms)
+
+    return {
+        "schema_version": 1,
+        "generated_at": int(time.time()),
+        "support_dir": str(sdir),
+        "tasks": tasks,
+        "requests": requests[:200],
+        "usage": usage,
+        "superagent_runs": sa_runs,
+        "api_service": api_info,
+        "models": models,
+        "scheduling": scheduling,
+        "accounts": accounts,
+        "files": files,
+        "permissions": perms,
+        "retention": DEFAULT_RETENTION_RULES,
+        "releases": releases,
+        "onboarding": onboarding,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read-only data helper for Gemini Bridge 0.3 Console.")
+    parser.add_argument("action", choices=("bundle", "task-detail", "usage-csv"))
+    parser.add_argument("--task-id", default="")
+    parser.add_argument("--range", dest="range_name", default="7d", choices=("today", "7d", "30d", "custom"))
+    parser.add_argument("--start", type=int, default=None)
+    parser.add_argument("--end", type=int, default=None)
+    args = parser.parse_args(argv)
+
+    sdir = support_dir()
+    if args.action == "bundle":
+        payload = collect_bundle(range_name=args.range_name, start_ts=args.start, end_ts=args.end)
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    if args.action == "task-detail":
+        if not args.task_id.strip():
+            print("Missing --task-id", file=sys.stderr)
+            return 2
+        payload = collect_task_detail(sdir, args.task_id.strip())
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    if args.action == "usage-csv":
+        _, requests = collect_tasks_and_requests(sdir, limit=2000)
+        sa_runs = collect_superagent_runs(sdir)
+        usage = compute_usage(requests, sa_runs, range_name=args.range_name, start_ts=args.start, end_ts=args.end)
+        sys.stdout.write(render_usage_csv(usage, requests))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
