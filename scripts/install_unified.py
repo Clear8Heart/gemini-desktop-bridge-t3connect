@@ -123,6 +123,16 @@ def idle(state):
         raise RuntimeError('Active or unresolved work on '+state['host']+'; retry at idle')
 
 
+def check_restart(state, meta, restart_release):
+    if restart_release is None:
+        idle(state)
+        return
+    if not restart_release or restart_release != meta['release']:
+        raise RuntimeError('Immediate restart requires the exact staged release ID')
+    print('Immediate restart authorized for', state['host'], restart_release,
+          'busy', state['busy'], 'calls', state['calls'], 'task records', len(state['tasks']), flush=True)
+
+
 def workers(state):
     return state['pid'], state['worker']
 
@@ -353,7 +363,7 @@ def app_paths():
     return [APP, *(APPS/name for name in OLD)]
 
 
-def recover(backup, src, meta):
+def recover(backup, src, meta, *, restart_release=None):
     plan, receipt = backups.verified(BACKUPS, backup, meta['host'], committed=False)
     if not receipt.get('started') or receipt.get('restored'):
         raise RuntimeError('This backup has no active transaction')
@@ -383,7 +393,7 @@ def recover(backup, src, meta):
             if tree_hash(stage/name) != digest:
                 raise RuntimeError('Damaged rollback app')
         before = inspect_live(src)
-        idle(before)
+        check_restart(before, meta, restart_release)
         if (not interrupted and not ready(before)) or backups.file_state(paths) != live:
             raise RuntimeError('Installation changed or workers not ready for rollback')
         backups.mark(backup, receipt, restoring=True)
@@ -415,7 +425,7 @@ def recover(backup, src, meta):
     print('Restored and verified', backup)
 
 
-def install(src, check_only):
+def install(src, check_only, *, restart_release=None):
     meta = check_source(src)
     terminal = SUPPORT/'terminal'/meta['terminalArchive'][:16]
     cfg, launcher = configurations(meta, terminal)
@@ -435,7 +445,7 @@ def install(src, check_only):
         return
     if src == APP or APP in src.parents or BACKUPS in src.parents:
         raise RuntimeError('Run upgrade from independent staging')
-    idle(current)
+    check_restart(current, meta, restart_release)
     if not ready(current):
         raise RuntimeError('Existing services must be ready for migration')
     stage_terminal(src, terminal, False)
@@ -467,7 +477,7 @@ def install(src, check_only):
         if backups.file_state(paths) != saved['before'] or layout(meta, cfg) != (paths, links, policies):
             raise RuntimeError('Installation changed during backup')
         latest = inspect_live(src)
-        idle(latest)
+        check_restart(latest, meta, restart_release)
         if not ready(latest) or workers(current) != workers(latest):
             raise RuntimeError('Worker changed during staging')
         backups.mark(backup, receipt, started=True)
@@ -495,7 +505,7 @@ def install(src, check_only):
             run('/usr/bin/pgrep', '-x', 'GeminiBridge')
             backups.commit(backup, meta['host'], paths)
         except BaseException:
-            recover(backup, src, meta)
+            recover(backup, src, meta, restart_release=restart_release)
             raise
     print('Installed', meta['host'], meta['release'], 'daemon', after['pid'], 'MCP', after['worker'])
     try:
@@ -508,6 +518,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('app', type=Path, nargs='?')
     action = parser.add_mutually_exclusive_group()
+    action.add_argument('--restart-now', metavar='RELEASE_ID',
+                        help='Install this exact release immediately. Active requests may be interrupted.')
     action.add_argument('--check', action='store_true')
     action.add_argument('--rollback', type=Path)
     action.add_argument('--verify-release', type=Path, metavar='RELEASE_JSON')
@@ -542,7 +554,7 @@ def main():
             else:
                 recover(backup, src, check_source(src, backup))
         else:
-            install(src, args.check)
+            install(src, args.check, restart_release=args.restart_now)
 
 
 if __name__ == '__main__':

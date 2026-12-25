@@ -527,6 +527,26 @@ class MigrationFixture(unittest.TestCase):
         installer.recover(backup, self.src, self.meta)
         self.assertEqual(self.state(), self.original)
 
+    def test_immediate_restart_is_scoped_to_one_verified_release(self):
+        self.prepare('win-mac')
+        with self.assertRaisesRegex(RuntimeError, 'exact staged release ID'):
+            installer.install(self.src, False, restart_release='other-release')
+        self.unload.assert_not_called()
+        self.assertEqual(self.original, self.state())
+        self.busy_at = self.inspect.call_count + 2
+        installer.install(self.src, False, restart_release=self.meta['release'])
+        self.assertEqual(self.generation, 1)
+        backups.verified(self.backups, self.backup(), self.host)
+
+    def test_immediate_restart_preserves_rollback_on_failed_start(self):
+        self.prepare('deemac')
+        self.busy_at = 3
+        self.fail_start = True
+        with self.assertRaisesRegex(RuntimeError, 'Simulated bootstrap'):
+            installer.install(self.src, False, restart_release=self.meta['release'])
+        self.assertEqual(self.original, self.state())
+        self.assertEqual(self.generation, 2)
+
     def test_busy_during_staging_refuses_stop(self):
         self.prepare()
         self.busy_at = 2
