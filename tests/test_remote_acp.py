@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -300,6 +301,133 @@ class RemoteACPTest(unittest.TestCase):
         self.assertEqual(error["id"], 7)
         self.assertEqual(error["error"]["code"], -32000)
         self.assertIn("sessionId", error["error"]["message"])
+
+    def _startup_exchange(self, outcomes, *, eof=False, extra=(), sequential=False):
+        # Keep client stdin open like T3. The fake SSH process records only synthetic frames.
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / 'frames'
+            launched = []
+            def spawn(*args, **kwargs):
+                outcome = outcomes[len(launched)]
+                launched.append(outcome)
+                return subprocess.Popen([sys.executable, '-B', '-u', '-c', '''
+import json, sys
+path, attempt, outcome = sys.argv[1:]
+for line in sys.stdin:
+    request = json.loads(line)
+    with open(path, 'a') as f:
+        print(json.dumps([attempt, request]), file=f)
+    method = request['method']
+    if outcome == 'drop-' + method:
+        sys.exit(255)
+    if outcome == 'clean-' + method:
+        sys.exit(0)
+    if outcome == 'bad-command':
+        sys.exit(2)
+    reply = {'jsonrpc': '2.0', 'id': request['id']}
+    if outcome == 'reject-' + method:
+        reply['error'] = {'code': -32602, 'message': 'rejected'}
+    elif method == 'initialize':
+        reply['result'] = {'protocolVersion': 1}
+    else:
+        reply['result'] = {'sessionId': 'gemini-' + 'a'*24}
+    print(json.dumps(reply))
+    if outcome == 'after-initialize':
+        sys.exit(255)
+''', str(log), str(len(launched)), outcome], **kwargs)
+
+            initialized = threading.Event()
+            done = threading.Event()
+            class Output(io.BytesIO):
+                def write(self, data):
+                    size = super().write(data)
+                    response_id = json.loads(data).get('id')
+                    if response_id == 0:
+                        initialized.set()
+                    if response_id == 'new':
+                        done.set()
+                    return size
+
+            def client():
+                yield b'{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}\n'
+                if sequential:
+                    initialized.wait(3)
+                for request in extra:
+                    yield (json.dumps(request) + '\n').encode()
+                yield b'{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}\n'
+                if not eof:
+                    done.wait(4)
+
+            output = Output()
+            tunnel = remote_acp.RemoteTunnel(remote_acp.parser().parse_args([]), popen=spawn)
+            with mock.patch.object(sys, 'stdin', client()), mock.patch.object(sys, 'stdout', output), \
+                 mock.patch.object(remote_acp, 'expose_t3_mcp', side_effect=lambda req: req), \
+                 mock.patch.object(remote_acp, 'RECONNECT_BACKOFF_SECONDS', (0.01, 0.02, 0.04)):
+                tunnel.run()
+            frames = [json.loads(line) for line in log.read_text().splitlines()]
+            replies = [json.loads(line) for line in output.getvalue().splitlines()]
+            return launched, frames, replies
+
+    def test_startup_retries_unacknowledged_handshake_then_new(self):
+        outcomes = ['drop-initialize', 'drop-session/new', 'clean-session/new', 'ok']
+        launched, frames, replies = self._startup_exchange(outcomes)
+        self.assertEqual(launched, outcomes)
+        self.assertEqual([r['id'] for r in replies], [0, 'new'])
+        self.assertEqual(replies[0]['result']['protocolVersion'], 1)
+        self.assertTrue(replies[1]['result']['sessionId'])
+        self.assertEqual([r['method'] for _, r in frames], ['initialize'] + ['initialize', 'session/new'] * 3)
+        for _, req in frames:
+            if req['method'] == 'session/new':
+                self.assertEqual(req, {'jsonrpc':'2.0', 'id':'new', 'method':'session/new',
+                                       'params':{'cwd':'/tmp', 'mcpServers':[]}})
+
+    def test_startup_reconnect_with_sequential_client(self):
+        outcomes = ['drop-initialize', 'after-initialize', 'ok']
+        launched, frames, replies = self._startup_exchange(outcomes, sequential=True)
+        self.assertEqual(launched, outcomes)
+        self.assertEqual([r['id'] for r in replies], [0, 'new'])
+        self.assertIn('sessionId', replies[-1]['result'])
+        self.assertEqual([r['method'] for n, r in frames if n == '3'], ['initialize', 'session/new'])
+
+    def test_startup_bad_remote_command_is_not_retried(self):
+        launched, _, replies = self._startup_exchange(['bad-command'])
+        self.assertEqual(len(launched), 1)
+        self.assertCountEqual([r['id'] for r in replies], [0, 'new'])
+        self.assertTrue(all('error' in r for r in replies))
+
+    def test_backoff_is_exponential_with_bounded_jitter(self):
+        with mock.patch.object(remote_acp.random, 'uniform', side_effect=[0.8, 1.0, 1.2]) as jitter:
+            self.assertEqual([remote_acp._backoff(i) for i in range(3)], [0.8, 2.0, 4.8])
+            self.assertEqual(jitter.call_args_list, [mock.call(0.8, 1.2)] * 3)
+
+    def test_startup_retry_budget_survives_repeated_init_success(self):
+        launched, _, replies = self._startup_exchange(['drop-session/new'] * 4)
+        self.assertEqual(len(launched), 4)
+        self.assertEqual([r['id'] for r in replies], [0, 'new'])
+        self.assertEqual(replies[1]['error']['code'], -32000)
+
+    def test_startup_rejection_and_client_eof_do_not_retry(self):
+        launched, _, replies = self._startup_exchange(['reject-session/new'])
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(replies[-1]['error']['code'], -32602)
+        launched, _, _ = self._startup_exchange(['drop-session/new'], eof=True)
+        self.assertEqual(len(launched), 1)
+
+    def test_startup_replay_init_rejection_fails_new_once(self):
+        launched, frames, replies = self._startup_exchange(['drop-session/new', 'reject-initialize'])
+        self.assertEqual(len(launched), 2)
+        self.assertEqual([r['id'] for r in replies], [0, 'new'])
+        self.assertIn('error', replies[1])
+        self.assertEqual([r['method'] for _, r in frames], ['initialize', 'session/new', 'initialize'])
+
+    def test_startup_does_not_replay_other_pending_requests(self):
+        other = {'id': 4, 'method': 'session/list', 'params': {}}
+        launched, frames, replies = self._startup_exchange(['drop-session/list', 'ok'], extra=[other])
+        self.assertEqual(len(launched), 2)
+        self.assertEqual([r['method'] for n, r in frames if n == '2'], ['initialize', 'session/new'])
+        self.assertEqual([r['id'] for r in replies], [0, 4, 'new'])
+        self.assertIn('error', replies[1])
+        self.assertIn('sessionId', replies[2]['result'])
 
     def test_remote_tunnel_reconnects_and_reattaches_inflight_prompt_via_sync(self):
         import time

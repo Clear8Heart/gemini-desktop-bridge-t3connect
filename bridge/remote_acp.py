@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shlex
 import signal
@@ -505,6 +506,19 @@ RECONNECT_WAIT_TIMEOUT_SECONDS = 15.0
 STABLE_CONNECTION_SECONDS = 30.0
 
 
+def _backoff(attempt):
+    base = RECONNECT_BACKOFF_SECONDS[min(attempt, len(RECONNECT_BACKOFF_SECONDS) - 1)]
+    return base * random.uniform(0.8, 1.2)
+
+
+def _close_pipes(child):
+    for name in ("stdin", "stdout", "stderr"):
+        stream = getattr(child, name, None)
+        if stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+
+
 def _send_local_json(payload):
     with STDOUT_LOCK:
         write_line(
@@ -535,7 +549,9 @@ class RemoteTunnel:
         self.cancelled = False
         self.replay = None
         self.disconnected = False
-        self.pending_requests = set()
+        # Map outstanding IDs to handshake frames only. Never retain prompt bodies.
+        self.pending_requests = {}
+        self.awaiting_session = False
         self.reconnects = 0
 
     def _any_remote_host_reachable(self, timeout=2.0):
@@ -620,8 +636,41 @@ class RemoteTunnel:
             if self.inflight_prompt and self.inflight_prompt[1] == params.get("sessionId"):
                 self.cancelled = True
         if method and method != "session/prompt" and "id" in request:
-            self.pending_requests.add(request["id"])
+            startup = method in ("initialize", "session/new")
+            self.pending_requests[request["id"]] = request if startup else None
+            if startup:
+                self.awaiting_session = True
         return request
+
+    def _fail_pending(self, message="SSH disconnected before Gemini acknowledged the request.", *, keep_startup=False):
+        for request_id, request in list(self.pending_requests.items()):
+            if keep_startup and request is not None:
+                continue
+            del self.pending_requests[request_id]
+            send_json_error(request_id, message)
+
+    def _finish_startup_init(self, child, msg):
+        # Keep the stdin reader behind the replay barrier until all writes finish.
+        with self.lock:
+            if self.child is not child or self.stdin_eof:
+                return
+            init_id = self.init_request.get("id")
+            if self.pending_requests.get(init_id) is self.init_request:
+                del self.pending_requests[init_id]
+                _send_local_json({**msg, "id": init_id})
+            if "error" in msg:
+                self.awaiting_session = False
+                self._fail_pending("Gemini reconnect failed at initialize.")
+                child.terminate()
+                return
+            requests = list(self.pending_requests.values())
+        with self._write_lock:
+            for request in requests:
+                write_line(child.stdin, (json.dumps(request, ensure_ascii=False) + "\n").encode())
+        with self.lock:
+            if self.child is child:
+                self.replay = None
+                self.state_changed.notify_all()
 
     def _track_response(self, line_bytes):
         try:
@@ -631,6 +680,13 @@ class RemoteTunnel:
         if not isinstance(msg, dict):
             return True
         msg_id = msg.get("id")
+        reply = "result" in msg or "error" in msg
+        with self.lock:
+            replay = self.replay
+        if replay and replay[2] == "initialize" and replay[3] is None:
+            if reply and msg_id == replay[1]:
+                self._finish_startup_init(replay[0], msg)
+            return False
         with self.lock:
             if self.replay:
                 child, internal_id, stage, session, deadline = self.replay
@@ -648,8 +704,10 @@ class RemoteTunnel:
                         self._reattach(child)
                         self.state_changed.notify_all()
                 return False
-            if "result" in msg or "error" in msg:
-                self.pending_requests.discard(msg_id)
+            if reply:
+                startup = self.pending_requests.pop(msg_id, None)
+                if startup and ("error" in msg or startup["method"] == "session/new"):
+                    self.awaiting_session = False
                 if self.inflight_prompt and msg_id == self.inflight_prompt[0]:
                     self.inflight_prompt = None
             if self.inflight_prompt and msg.get("method") == "session/update":
@@ -663,6 +721,8 @@ class RemoteTunnel:
             result = msg.get("result")
             if isinstance(result, dict) and isinstance(result.get("sessionId"), str):
                 self.active_session_id = result["sessionId"]
+                self.awaiting_session = False
+                self.reconnects = 0
         return True
 
     def _fail_prompt(self, message):
@@ -772,7 +832,7 @@ class RemoteTunnel:
                             if isinstance(request, dict) and request.get("method") in {"session/cancel", "session/close"}:
                                 self._prepare_request(request)
                                 if "id" in request:
-                                    self.pending_requests.discard(request["id"])
+                                    self.pending_requests.pop(request["id"], None)
                                     _send_local_json({"jsonrpc": "2.0", "id": request["id"], "result": {}})
                                 continue
                             deadline = time.monotonic() + RECONNECT_WAIT_TIMEOUT_SECONDS
@@ -812,8 +872,9 @@ class RemoteTunnel:
                         continue
                     raise
         finally:
-            self.stdin_eof = True
             with self.lock:
+                self.stdin_eof = True
+                self.state_changed.notify_all()
                 child = self.child
             if child is not None and child.stdin is not None:
                 with contextlib.suppress(OSError, ValueError):
@@ -870,42 +931,51 @@ class RemoteTunnel:
                     stdin_thread.join(timeout=0.05)
                 lived = time.monotonic() - spawned_at
                 with self.lock:
-                    if lived >= STABLE_CONNECTION_SECONDS:
+                    startup = (self.awaiting_session and self.init_request is not None
+                               and self.active_session_id is None and self.inflight_prompt is None)
+                    # An acknowledged initialize alone must not renew the retry budget.
+                    if not startup and lived >= STABLE_CONNECTION_SECONDS:
                         self.reconnects = 0
                     self.disconnected = True
                     self.replay = None
-                    for request_id in self.pending_requests:
-                        send_json_error(request_id, "SSH disconnected before Gemini acknowledged the request.")
-                    self.pending_requests.clear()
-                    has_inflight = self.inflight_prompt is not None
-                    can_reattach = (
-                        not self.stdin_eof
-                        and self.reconnects < MAX_RECONNECT_ATTEMPTS
-                        and (has_inflight or self.active_session_id is not None)
-                    )
-                    attempt_idx = self.reconnects
-                    if can_reattach:
-                        self.reconnects += 1
-                if not can_reattach:
+                    retry = (not self.stdin_eof and self.reconnects < MAX_RECONNECT_ATTEMPTS
+                             and (self.inflight_prompt is not None or self.active_session_id is not None
+                                  or (startup and (rc in (0, 255) or rc < 0))))
+                    self._fail_pending(keep_startup=retry and startup)
+                if not retry:
                     return rc
-                delay = RECONNECT_BACKOFF_SECONDS[min(attempt_idx, len(RECONNECT_BACKOFF_SECONDS) - 1)]
+                _close_pipes(child)
+                delay = _backoff(self.reconnects)
+                self.reconnects += 1
                 print(
-                    f"[remote_acp] SSH tunnel exited (code={rc}); reconnecting ({attempt_idx + 1}/{MAX_RECONNECT_ATTEMPTS}) in {delay}s...",
+                    f"[remote_acp] SSH tunnel exited (code={rc}); reconnecting ({self.reconnects}/{MAX_RECONNECT_ATTEMPTS}) in {delay:.2f}s...",
                     file=sys.stderr,
                 )
-                time.sleep(delay)
-                if self.stdin_eof:
-                    return rc
+                with self.state_changed:
+                    if self.state_changed.wait_for(lambda: self.stdin_eof, timeout=delay):
+                        return rc
                 try:
                     child = self._spawn()
                     spawned_at = time.monotonic()
-                    self._replay_after_reconnect(child)
-                except OSError as error:
+                    if self.stdin_eof:
+                        return rc
+                    if startup:
+                        with self.lock:
+                            self.disconnected = False
+                            try:
+                                self._internal_request(child, self.init_request, None)
+                            except BrokenPipeError:
+                                # SSH exited before reading initialize. Count the exit normally.
+                                child.terminate()
+                    else:
+                        self._replay_after_reconnect(child)
+                except (OSError, ValueError) as error:
                     print(f"[remote_acp] reconnect failed: {error}", file=sys.stderr)
-                    return rc
+                    return rc or 1
         finally:
             with self.lock:
                 self.exiting = True
+                self._fail_pending()
                 active = self.child
                 if not self.stdin_eof:
                     self._fail_prompt("SSH disconnected. Use /sync to check the original Gemini turn.")
@@ -921,10 +991,7 @@ class RemoteTunnel:
                             active.kill()
                         with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                             active.wait(timeout=1)
-                for stream in (getattr(active, "stdin", None), getattr(active, "stdout", None), getattr(active, "stderr", None)):
-                    if stream is not None:
-                        with contextlib.suppress(OSError, ValueError):
-                            stream.close()
+                _close_pipes(active)
 
 
 def forward_stdin(child):
