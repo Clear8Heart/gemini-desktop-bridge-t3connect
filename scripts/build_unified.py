@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import package_runtime
+import terminal_host
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
@@ -45,7 +47,10 @@ def main():
     parser.add_argument('host',choices=HOSTS)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--console-only', action='store_true', help='Reuse the installed signed helper and Terminal package after checking sources')
+    parser.add_argument('--runtime',type=Path,help='Standalone Node 24 and CPython 3.11 distribution root')
     args=parser.parse_args()
+    if not args.console_only and not args.runtime:
+        parser.error('A full build needs --runtime')
     host=args.host
     arch,identity=HOSTS[host]
     if platform.machine()!=arch: raise SystemExit('Wrong host architecture')
@@ -112,11 +117,16 @@ def main():
         else:
             run('/usr/bin/tar','-czf',archive,'--exclude=.DS_Store','--exclude=node_modules/.cache',*terminal_files,'node_modules',cwd=TERM,
                 env={**os.environ,'COPYFILE_DISABLE':'1'},timeout=150)
+        runtime = (package_runtime.reuse(app, original, prior) if args.console_only else
+                   package_runtime.package(app, args.runtime.resolve(), arch, signer, identity,
+                                           VERSION.split('-')[0], BUILD, TERM))
         files={f.name:sha(f) for f in modules}
         files['tasks.json']=sha(source/'tasks.json')
         sources={str(p.relative_to(ROOT)):sha(p) for p in [source/'GeminiDesktopBridge.swift',*libs,*sorted((ROOT/'console').glob('*.swift')),ROOT/'scripts/install_unified.py']}
         sources.update({'services/terminal/'+p:sha(TERM/p) for p in terminal_files})
         sources['bridge/Info.plist']=sha(source/'Info.plist')
+        sources.update(terminal_host.source_hashes(ROOT))
+        sources['scripts/package_runtime.py']=sha(ROOT/'scripts/package_runtime.py')
         sources['scripts/build_unified.py']=sha(Path(__file__))
         sources.update({str(p.relative_to(ROOT)):sha(p) for p in brand_files})
         # Record private machine policies separately from the common release ID.
@@ -133,10 +143,10 @@ def main():
             files[name]=sha(target)
         manifest=dict(host=host,arch=arch,version=VERSION,build=BUILD,release=release,python=files,source=sources,minimum=TARGET,
                       daemon='local.gemini-desktop-bridge.'+('native' if host=='win-mac' else 'allow'),
-                      signing=identity,terminalArchive=sha(archive))
+                      runtime=runtime,signing=identity,terminalArchive=sha(archive))
         if args.console_only:
             def service_sources(items):
-                return {k:v for k,v in items.items() if k.startswith(('bridge/','src/','services/terminal/','profiles/'))}
+                return {k:v for k,v in items.items() if k.startswith(('bridge/','src/','services/terminal/','profiles/','terminal-host/','scripts/terminal_host.py','scripts/package_runtime.py'))}
             if (service_sources(sources)!=service_sources(prior['source']) or files!=prior['python']
                     or manifest['terminalArchive']!=prior['terminalArchive']):
                 raise RuntimeError('Service changes require a full build')

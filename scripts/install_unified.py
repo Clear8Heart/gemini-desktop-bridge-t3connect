@@ -24,7 +24,10 @@ BACKUPS=SUPPORT/'unified-backups'
 OLD=['Gemini Desktop Bridge.app','Gemini Terminal Bridge.app','Gemini Bridge Console.app']
 TERM='local.gemini-terminal-bridge.host'
 GUI=f'gui/{os.getuid()}'
-NODE=HOME/'.local/bin/node'
+HOST_APP=Path('Contents/Helpers/Gemini Terminal Host.app')
+HOST_EXE=HOST_APP/'Contents/MacOS/GeminiTerminalHost'
+NODE=HOST_APP/'Contents/Helpers/node'
+PYTHON=Path('Contents/Resources/python/bin/python3')
 HELPER=Path('Contents/Helpers/Gemini Desktop Bridge.app')
 BINARY=HELPER/'Contents/MacOS/GeminiDesktopBridge'
 
@@ -86,7 +89,7 @@ sys.path.append(str(Path.home()/'Library/Application Support/Gemini Desktop Brid
 sys.path.insert(0,sys.argv[1]);import bridge_status
 s=bridge_status.snapshot(json.loads(Path(sys.argv[2]).read_text()))
 print(json.dumps({k:s[k] for k in ('host','desktop','pid','terminal','worker','busy','calls','tasks','port','issues')}))'''
-    return json.loads(run('/usr/bin/python3','-B','-c',program,code,manifest,timeout=16).stdout)
+    return json.loads(run(sys.executable,'-I','-B','-c',program,code,manifest,timeout=16).stdout)
 
 
 def idle(state):
@@ -107,8 +110,19 @@ def check_source(app):
         raise RuntimeError('Desktop code signature does not match this host')
     for name,expected in meta['python'].items():
         if sha(resources/'bridge'/name)!=expected: raise RuntimeError('Damaged module '+name)
-    if not NODE.is_file() or sha(resources/'terminal.tgz')!=meta['terminalArchive']:
-        raise RuntimeError('Node or terminal package unavailable')
+    runtime = meta['runtime']
+    receipt = runtime['terminalHost']
+    if (receipt['bundleId'] != 'io.desktopacp.terminal-host' or
+            dr(app/HOST_APP) != receipt['designatedRequirement'] or
+            meta['signing'].lower() not in dr(app/HOST_APP).lower() or
+            ((APP/HOST_APP).exists() and dr(app/HOST_APP) != dr(APP/HOST_APP))):
+        raise RuntimeError('Terminal Host identity mismatch')
+    for file, expected in ((app/NODE, receipt['bundledNodeSha256']),
+                           (app/HOST_EXE, receipt['executableSha256']),
+                           (app/PYTHON, runtime['pythonExecutable']),
+                           (resources/'terminal.tgz', meta['terminalArchive'])):
+        if file.is_symlink() or sha(file) != expected:
+            raise RuntimeError('Damaged runtime component: '+file.name)
     return meta
 
 
@@ -140,7 +154,9 @@ def version_key(version):
         raise ValueError('Invalid release version')
     label, _, number = stage.partition('.')
     labels = ('alpha', 'beta', 'rc', '')
-    if label not in labels or (stage and (not label or not number.isdecimal())):
+    if not label and '-' in version:
+        raise ValueError('Invalid release stage')
+    if label not in labels or (stage and not number.isdecimal()):
         raise ValueError('Invalid release stage')
     return (*map(int, parts), labels.index(label), int(number or 0))
 
@@ -154,7 +170,7 @@ def install(src,check_only):
     cfg={label:plistlib.loads((AGENTS/(label+'.plist')).read_bytes()) for label in labels}
     if any(c['Label']!=label for label,c in cfg.items()):raise RuntimeError('Unexpected service label')
     if not (SUPPORT/'superagent_slash.py').is_file(): raise RuntimeError('Existing host SuperAgent policy required')
-    run('/usr/bin/python3','-B','-c','import sys;sys.path.append(sys.argv[1]);import acp_pool,acp,doctor,server,bridge_status;assert acp.task_models()',SUPPORT,cwd=py)
+    run(src/PYTHON,'-I','-B','-c','import sys;sys.path[:0]=sys.argv[1:];import acp_pool,acp,doctor,server,bridge_status;assert acp.task_models()',py,SUPPORT,cwd=py)
     if check_only:return
     if src==APP:raise RuntimeError('Run upgrade from staging, not the installed app')
     if (not current['desktop'] or not current['terminal']): raise RuntimeError('Existing services must be ready for migration')
@@ -185,11 +201,13 @@ def install(src,check_only):
         with tempfile.TemporaryDirectory(dir=terminal.parent) as tmp:
             tree=Path(tmp)/'terminal';tree.mkdir()
             run('/usr/bin/tar','-xzf',res/'terminal.tgz','-C',tree,timeout=140)
-            run(NODE,'--input-type=module','-e',"import './src/bridge.mjs';import './src/t3_mcp_bridge.mjs';import './src/ego_mcp_bridge.mjs'",cwd=tree,timeout=25)
+            run(src/NODE,'--input-type=module','-e',"import './src/bridge.mjs';import './src/t3_mcp_bridge.mjs';import './src/ego_mcp_bridge.mjs'",cwd=tree,timeout=25)
             tree.rename(terminal)
     cfg[labels[0]]['ProgramArguments']=[str(APP/BINARY),'--daemon']
     term=cfg[TERM]
-    term.update(ProgramArguments=[str(NODE),str(terminal/'src/host.mjs')],WorkingDirectory=str(terminal),KeepAlive=True,RunAtLoad=True,
+    run(src/HOST_EXE,'--verify-layout','--terminal-root',terminal)
+    term.update(ProgramArguments=[str(APP/HOST_EXE),'--terminal-root',str(terminal)],
+                AssociatedBundleIdentifiers=['io.desktopacp.terminal-host'],WorkingDirectory=str(terminal),KeepAlive=True,RunAtLoad=True,
                 StandardOutPath=str(HOME/'Library/Logs/GeminiTerminalBridge.log'),StandardErrorPath=str(HOME/'Library/Logs/GeminiTerminalBridge.log'))
     paths={name:(SUPPORT/name).resolve() if (SUPPORT/name).is_symlink() else SUPPORT/name for name in meta['python']}
     paths['bridge-release.json']=installed

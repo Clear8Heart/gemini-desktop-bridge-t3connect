@@ -8,12 +8,15 @@
 
 在对应主机的图形登录会话下构建，`host` 必须与本机原签名匹配。主仓 `services/terminal` 包含 Terminal 的 macOS 模块、代理、锁文件与测试。Windows、Cloud 与独立安装脚本继续在 Terminal 仓库维护。保留各机现有 SuperAgent 策略、M6 API、TCC 许可和主机配置。0.3.0 Alpha 只用于隔离验收，生产环境继续使用已验证的 0.2.2。
 
+运行环境目录必须与目标架构匹配，包含独立发行版的 `bin/node`、Node 的 `LICENSE`、`bin/python3.11` 及其 `lib/python3.11/` 标准库和许可证。构建器会拒绝依赖外部动态库的运行时。配置 `BRIDGE_RUNTIME_DIR` 后可执行以下构建检查。
+
 ```bash
+: "${BRIDGE_RUNTIME_DIR:?请设置独立运行环境目录}"
 npm ci --prefix services/terminal --omit=dev --ignore-scripts
 npm test --prefix services/terminal
 host=deemac # 也可为 lamac 或 win-mac
 out="$(mktemp -d)"
-/usr/bin/python3 -B scripts/build_unified.py "$host" --output "$out"
+/usr/bin/python3 -B scripts/build_unified.py "$host" --runtime "$BRIDGE_RUNTIME_DIR" --output "$out"
 /usr/bin/python3 -B scripts/install_unified.py "$out/Gemini Bridge.app" --check
 /usr/bin/python3 -B "$HOME/Library/Application Support/Gemini Desktop Bridge/bridge_status.py" doctor
 ```
