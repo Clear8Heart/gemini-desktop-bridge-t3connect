@@ -4,18 +4,43 @@ import SwiftUI
 struct NodesPageView: View {
     @ObservedObject var store: Store
 
-    private var hosts: [String] {
-        store.peers ? ["deemac", "lamac", "win-mac"] : [store.local?.host ?? "本机"]
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let configured = Set(store.configuredHosts)
+        let count = configured.count
+        let statuses = store.nodeStatuses
+        let capacities = statuses.filter { configured.contains($0.id) }.compactMap(\.capacity)
+        LazyVStack(alignment: .leading, spacing: 16) {
+            ConsoleCard("节点配置", subtitle: store.consoleData?.scheduling.sourceLabel) {
+                if count > 0 {
+                    let prefix = store.consoleData?.scheduling.configured == true ? "已配置" : "默认显示"
+                    Text("\(prefix) \(count) 台 · 多数门槛 \(count / 2 + 1) 台")
+                        .font(.title3.weight(.semibold)).monospacedDigit()
+                    if capacities.count == count {
+                        KeyValueRow("节点并发容量合计", "\(capacities.reduce(0, +)) 路（含备用节点）")
+                    } else {
+                        KeyValueRow("容量信息", "\(count - capacities.count) 台未提供容量")
+                    }
+                } else {
+                    Text("暂未读取到节点配置").foregroundColor(.secondary)
+                }
+                Text("多数门槛按完整成员名单计算，节点离线不会降低所需票数。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            MembershipEditor(store: store)
             PairedControls(store: store)
 
-            ForEach(hosts, id: \.self) { host in
-                let isLocal = (host == store.local?.host)
+            ForEach(statuses) { status in
+                let host = status.id
+                let isLocal = host == store.localName
                 ConsoleCard("目标主机 · \(host)\(isLocal ? "（本机）" : "（远端）")") {
-                    if let node = store.nodes.first(where: { $0.host == host }) {
+                    if let role = status.role, let weight = status.weight {
+                        let limit = status.maxCapacity.map { " · 上限 \($0) 路" } ?? ""
+                        KeyValueRow("角色与容量", "\(role) · 权重 \(weight) · 并发 \(status.slots)\(limit)")
+                    }
+                    if let management = status.management {
+                        KeyValueRow("上次管理查询", management)
+                    }
+                    if let node = status.sample {
                         HStack {
                             Image(systemName: (node.healthy && node.release == store.local?.release) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                                 .foregroundColor((node.healthy && node.release == store.local?.release) ? .green : .orange)
@@ -25,9 +50,6 @@ struct NodesPageView: View {
                         }
                         KeyValueRow("Desktop 助手 / 窗口", "\(node.desktop ? "就绪 (PID \(node.pid))" : "无响应") · \(node.window ?? "未检查")")
                         KeyValueRow("Terminal MCP", node.terminal ? "已连接 · \(node.latency) ms · \(node.calls) 进行中" : "未连接")
-                        if let route = store.nodes.flatMap({ $0.routing ?? [] }).first(where: { $0.host == host }) {
-                            KeyValueRow("角色与权重", "\(route.standby ? "备用节点（目标 3 路）" : "常规节点（目标 5 路）") · 权重 \(route.weight)")
-                        }
                         KeyValueRow("可用模型", node.models.isEmpty ? "未采样" : node.models.joined(separator: "  "))
                         KeyValueRow("活跃任务 / 采样时间", "\(node.tasks.count) 项 · \(node.time)")
                         if let localRelease = store.local?.release, node.release != localRelease {
@@ -37,10 +59,20 @@ struct NodesPageView: View {
                             Text("• \(issue)").font(.caption).foregroundColor(.orange)
                         }
                     } else {
-                        Text(store.failures[host] ?? "等待采样或未连接").foregroundColor(.secondary)
+                        Text(status.failure ?? status.pending).foregroundColor(status.failure == nil ? .secondary : .orange)
                     }
                 }
             }
+        }
+    }
+}
+
+private extension SchedulingInfo {
+    var sourceLabel: String {
+        switch source {
+        case "legacy": return "旧版节点列表"
+        case "local": return "仅本机"
+        default: return source ?? (configured ? "pool.json" : "仅本机")
         }
     }
 }
@@ -53,8 +85,8 @@ struct SchedulingPageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if let s = sched {
-                ConsoleCard("全局调度策略（只读，来源 pool.json / pool-state.sqlite3）") {
-                    KeyValueRow("池配置状态", s.configured ? "已加载 pool.json" : "未配置 pool.json（按单机默认展示）")
+                ConsoleCard("调度策略", subtitle: "池策略与租约取自 pool.json 和 pool-state.sqlite3") {
+                    KeyValueRow("节点配置来源", s.sourceLabel)
                     KeyValueRow("默认执行节点", s.defaultNode)
                     KeyValueRow("优先本机 / 允许故障切换", "\(s.preferLocal ? "是" : "否") / \(s.allowFailover ? "是" : "否")")
                     KeyValueRow("完成后自动同步", s.syncOnComplete ? "是" : "否")
@@ -65,16 +97,17 @@ struct SchedulingPageView: View {
 
                 ConsoleCard("节点权重与并发槽位目标") {
                     ForEach(s.nodes) { n in
+                        let slots = n.targetSlots > 0 ? "\(n.targetSlots) 路" : "未配置"
                         KeyValueRow(
                             "\(n.id) · \(n.role)",
-                            "权重 \(n.weight) · 目标 \(n.targetSlots) 路 · 账号组 \(n.accountGroup) · 默认 \(n.defaultModel)"
+                            "权重 \(n.weight) · 并发 \(slots) · 账号组 \(n.accountGroup) · 默认 \(n.defaultModel)"
                         )
                     }
                 }
 
                 PairedControls(store: store)
             } else {
-                EmptyOtterView(title: "暂无调度策略数据", subtitle: "点击右上角刷新以读取本机 pool.json 与 pool-state.sqlite3。")
+                EmptyOtterView(title: "暂无调度策略数据", subtitle: "点击右上角刷新以读取节点配置和本机池状态。")
             }
         }
     }
@@ -101,13 +134,15 @@ private struct PairedControls: View {
             ForEach(store.managedNodes) { node in
                 Divider()
                 HStack {
-                    Text(node.node).fontWeight(.medium)
+                    Text(node.node).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(node.node)
                     Spacer()
                     Menu("权重 \(node.weight)") {
                         ForEach(1...20, id: \.self) { i in Button(String(i)) { set(node.node, .init(weight: i)) } }
                     }.fixedSize()
+                    let plan = store.consoleData?.scheduling.nodes.first { $0.id == node.id }
+                    let ceiling = node.max_capacity ?? plan?.maxCapacity ?? max(node.capacity, plan?.targetSlots ?? 0)
                     Menu("并发 \(node.capacity)") {
-                        ForEach(1...(node.node == "win-mac" ? 2 : 3), id: \.self) { i in Button(String(i)) { set(node.node, .init(capacity: i)) } }
+                        ForEach(1...max(1, ceiling), id: \.self) { i in Button(String(i)) { set(node.node, .init(capacity: i)) } }
                     }.fixedSize()
                     Button(node.draining ? "恢复接单" : "暂停接单") { set(node.node, .init(draining: !node.draining)) }
                 }
@@ -149,7 +184,7 @@ struct AccountsPageView: View {
                 }
                 UnavailableNotice(title: "配额数据说明", detail: acc.note)
             } else {
-                EmptyOtterView(title: "暂无账号组信息", subtitle: "本地尚未配置 pool.json 账号组映射；在无官方配额数据源时不虚构额度。")
+                EmptyOtterView(title: "暂无账号组信息", subtitle: "请在本机节点配置中核对账号组映射。")
             }
         }
     }

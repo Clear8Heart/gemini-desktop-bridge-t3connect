@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import sqlite3
 import subprocess
 import time
@@ -19,7 +20,7 @@ import server
 
 HOME = Path.home()
 SUPPORT = server.SUPPORT
-HOSTS = ('deemac', 'lamac', 'win-mac')
+LEGACY_HOSTS = ('deemac', 'lamac', 'win-mac')
 TERMINAL = 'local.gemini-terminal-bridge.host'
 WATCHDOG = 'local.gemini-desktop-bridge.watchdog'
 
@@ -31,6 +32,66 @@ def config(path):
         return obj if isinstance(obj, dict) else {}
     except (OSError, ValueError, plistlib.InvalidFileException):
         return {}
+
+
+def valid_node(name):
+    return (isinstance(name, str) and name.lower() != 'auto' and '..' not in name
+            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,47}', name) is not None)
+
+
+def pool_target(row):
+    # Match pool_state's default alias, without accepting arbitrary SSH options,
+    # usernames, or addresses supplied by a remote snapshot or an API peer.
+    hosts = row.get('hosts', [row['id']])
+    if isinstance(hosts, str):
+        hosts = hosts.split(',')
+    if row.get('is_local') or not isinstance(hosts, list) or not hosts:
+        return None
+    target = hosts[0]
+    return target if valid_node(target) and target != 'local' else None
+
+
+def topology(manifest):
+    api_path = SUPPORT / 'api-v3/config.json'
+    pool_path = SUPPORT / 'pool.json'
+    api, pool = config(api_path), config(pool_path)
+    members = api.get('nodes')
+    rows = pool.get('nodes')
+    by_id = {row['id']: row for row in rows if isinstance(row, dict) and valid_node(row.get('id'))} \
+        if isinstance(rows, list) else {}
+    pool_local = pool.get('self_node')
+    if not valid_node(pool_local):
+        pool_local = next((name for name, row in by_id.items()
+                           if row.get('is_local') or row.get('hosts') in ('local', ['local'])), None)
+    local = pool_local or manifest.get('host')
+    targets = {name: pool_target(row) for name, row in by_id.items() if name != pool_local}
+    if isinstance(members, dict) and members:
+        if valid_node(api.get('name')):
+            local = api['name']
+        else:
+            targets = {}
+        by_id = {name: dict(row, spillover_only=row.get('role') == 'standby')
+                 for name, row in members.items() if valid_node(name) and isinstance(row, dict)}
+    elif not rows:
+        legacy = local in LEGACY_HOSTS and not api_path.exists() and not pool_path.exists()
+        by_id = {name: {} for name in (LEGACY_HOSTS if legacy else [local]) if valid_node(name)}
+        if legacy:
+            targets = {name: name for name in LEGACY_HOSTS}
+    routing, allowed = [], {}
+    for name, row in by_id.items():
+        target = targets.get(name)
+        if local in by_id and name != local and target and target not in (local, pool_local):
+            allowed[name] = target
+        route = dict(host=name, weight=row.get('weight', 1), standby=bool(row.get('spillover_only')),
+                     ssh=name in allowed)
+        if type(route['weight']) is not int:
+            route['weight'] = 1
+        for key in ('capacity', 'max_capacity'):
+            value = row.get(key, row.get('target_slots') if key == 'capacity' else None)
+            if type(value) is int and value > 0:
+                route[key] = value
+        routing.append(route)
+    return local, routing, allowed
 
 
 def agent(label):
@@ -141,11 +202,9 @@ def snapshot(manifest, full=False):
                 issues.append('版本偏差 · ' + name)
     env = agent(WATCHDOG).get('EnvironmentVariables', {})
     threshold = env.get('GEMINI_WATCHDOG_MACLATOR_RSS_ROTATE_MB' if manifest['host']=='win-mac' else 'GEMINI_WATCHDOG_RSS_ROTATE_MB')
-    routes = config(SUPPORT / 'pool.json').get('nodes', [])
-    routing = [{'host': row['id'], 'weight':int(row.get('weight',1)), 'standby':bool(row.get('spillover_only'))}
-               for row in routes if isinstance(row,dict) and row.get('id') in HOSTS]
+    local, routing, _ = topology(manifest)
     running = any(t['state'] in ('running','submission_unknown') for t in tasks)
-    return dict(host=manifest['host'], arch=platform.machine(), version=manifest['version'], release=manifest['release'],
+    return dict(host=local, arch=platform.machine(), version=manifest['version'], release=manifest['release'],
                 routing=routing, window=window,
                 sampled=int(time.time()), duration=max(1,round((time.monotonic()-start)*1000)),
                 daemon=label, desktop=ping.get('status')=='ready', pid=int(ping.get('pid') or 0),
@@ -155,13 +214,20 @@ def snapshot(manifest, full=False):
                 issues=list(dict.fromkeys(issues)), **terminal)
 
 
-def remote_snapshot(host):
-    if host not in HOSTS:
+def remote_snapshot(host, deadline=None):
+    if not valid_node(host):
+        raise ValueError('Invalid node')
+    _, _, allowed = topology(config(SUPPORT / 'bridge-release.json'))
+    if host not in allowed:
         raise ValueError('Unknown node')
+    timeout = 9 if deadline is None else min(9, deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError('Mesh deadline exceeded')
     from remote_acp import remote_interpreter
     cmd = remote_interpreter() + ' -B "$HOME/Library/Application Support/Gemini Desktop Bridge/bridge_status.py" local'
-    proc = subprocess.run(['/usr/bin/ssh','-T','-oBatchMode=yes','-oConnectTimeout=3',host,cmd],
-                          stdin=subprocess.DEVNULL,capture_output=True,timeout=9,check=True)
+    proc = subprocess.run(['/usr/bin/ssh','-T','-oBatchMode=yes','-oConnectTimeout=3',
+                           '-oStrictHostKeyChecking=yes','--',allowed[host],cmd],
+                          stdin=subprocess.DEVNULL,capture_output=True,timeout=timeout,check=True)
     result = json.loads(proc.stdout)
     if result.get('host') != host: raise ValueError('Wrong node')
     return result
@@ -198,15 +264,20 @@ def main():
         return
     errors = {}
     nodes = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        jobs = {host: pool.submit(remote_snapshot, host) for host in HOSTS if host != manifest['host'] and action == 'mesh'}
+    # Keep the entire mesh within the console's 35 s subprocess budget.
+    deadline = time.monotonic() + 22
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        jobs = {}
+        if action == 'mesh':
+            _, _, allowed = topology(manifest)
+            jobs = {host: pool.submit(remote_snapshot, host, deadline) for host in allowed}
         if action in ('desktop','terminal'):
             nodes.append(restart(manifest, action))
         else:
             nodes.append(snapshot(manifest, full=action=='doctor'))
         for host, job in jobs.items():
             try: nodes.append(job.result())
-            except (OSError, ValueError, subprocess.SubprocessError, AttributeError): errors[host]='未连接或未升级'
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError, AttributeError): errors[host]='未连接或未升级'
     print(json.dumps(dict(nodes=nodes,errors=errors),ensure_ascii=False))
 
 

@@ -16,13 +16,14 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import socket
 import sqlite3
 import sys
 import time
 from typing import Any
 
-HOSTS = ("deemac", "lamac", "win-mac")
+LEGACY_HOSTS = ("deemac", "lamac", "win-mac")
 TERMINAL_LABEL = "local.gemini-terminal-bridge.host"
 WATCHDOG_LABEL = "local.gemini-desktop-bridge.watchdog"
 
@@ -166,18 +167,44 @@ def _normalize_status(item: dict[str, Any]) -> str:
     return status
 
 
+def _valid_node(name: Any) -> bool:
+    return (isinstance(name, str) and name.lower() != "auto" and ".." not in name
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", name) is not None)
+
+
 def _load_pool_account_map(sdir: Path) -> tuple[str, dict[str, str], dict[str, Any]]:
+    # The bundled console runs independently of the installed status probe. Keep
+    # both helpers usable without importing a newer version of the API runtime.
+    api = read_json_or_plist(sdir / "api-v3/config.json")
     pool_cfg = read_json_or_plist(sdir / "pool.json")
     manifest = read_json_or_plist(sdir / "bridge-release.json")
-    local_host = str(manifest.get("host") or pool_cfg.get("self_node") or socket.gethostname().split(".")[0])
-    default_account = str(pool_cfg.get("account") or "default")
-    node_accounts: dict[str, str] = {}
-    for row in pool_cfg.get("nodes") or []:
-        if isinstance(row, dict) and row.get("id"):
-            node_accounts[str(row["id"])] = str(row.get("account") or default_account)
-    if local_host and local_host not in node_accounts:
-        node_accounts[local_host] = default_account
-    return local_host, node_accounts, pool_cfg
+    local_host = str(manifest.get("host") or socket.gethostname().split(".")[0])
+    if _valid_node(pool_cfg.get("self_node")):
+        local_host = pool_cfg["self_node"]
+    members = api.get("nodes")
+    pool_nodes = pool_cfg.get("nodes")
+    if isinstance(members, dict) and members:
+        source = "api-v3/config.json"
+        if _valid_node(api.get("name")):
+            local_host = api["name"]
+        rows = {name: dict(row, id=name, spillover_only=row.get("role") == "standby")
+                for name, row in members.items() if _valid_node(name) and isinstance(row, dict)}
+    elif isinstance(pool_nodes, list) and pool_nodes:
+        source = "pool.json"
+        rows = {row["id"]: row for row in pool_nodes if isinstance(row, dict) and _valid_node(row.get("id"))}
+        if not _valid_node(pool_cfg.get("self_node")):
+            local_host = next((name for name, row in rows.items()
+                               if row.get("is_local") or row.get("hosts") in ("local", ["local"])), local_host)
+    else:
+        legacy = (local_host in LEGACY_HOSTS and not (sdir / "api-v3/config.json").exists()
+                  and not (sdir / "pool.json").exists())
+        source = "legacy" if legacy else "local"
+        rows = {name: {"id": name} for name in (LEGACY_HOSTS if source == "legacy" else [local_host])}
+    default_account = str(pool_cfg.get("account") or "default") if source == "pool.json" else "default"
+    node_accounts = {name: str(row.get("account_group") or row.get("account") or default_account)
+                     for name, row in rows.items()}
+    node_accounts.setdefault(local_host, default_account)
+    return local_host, node_accounts, dict(pool_cfg, nodes=list(rows.values()), source=source)
 
 
 def collect_tasks_and_requests(sdir: Path, limit: int = 200) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -779,13 +806,19 @@ def manage(sdir: Path, request: dict[str, Any]) -> dict[str, Any]:
         raise ConsoleError(api["note"])
     if action in ('cluster','intake','quota'):
         if action!='cluster':
+            if not _valid_node(request.get('node')):
+                raise ConsoleError("节点名称无效。")
             command = {'action':action,'node':request.get('node')}
             if action=='intake':
                 command['settings']=request.get('settings')
             _control(sdir,command)
         rows=_control(sdir,{'action':'cluster'})
-        return {'peers':[{key:row.get(key) for key in ('node','capacity','weight','draining','quota')}
-                         for row in rows.values()]}
+        if not isinstance(rows, dict):
+            raise ConsoleError("无法识别节点管理状态。")
+        # Never forward remote turns or other private fields into the UI.
+        return {'peers': [{key: row[key] for key in ('node', 'capacity', 'max_capacity', 'weight', 'draining', 'quota')
+                           if key in row} for name, row in rows.items()
+                          if _valid_node(name) and isinstance(row, dict) and row.get('node') == name]}
     if action in ("create", "rotate", "revoke"):
         from api_clients import ClientRegistry
         if not api["registry_available"]:
@@ -884,17 +917,15 @@ def collect_models(sdir: Path) -> list[dict[str, Any]]:
 
 
 def collect_scheduling_and_accounts(sdir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    local_host, node_accounts, pool_cfg = _load_pool_account_map(sdir)
-    raw_nodes = pool_cfg.get("nodes") if isinstance(pool_cfg.get("nodes"), list) else []
+    _, node_accounts, pool_cfg = _load_pool_account_map(sdir)
+    raw_nodes = pool_cfg["nodes"]
     sched_nodes: list[dict[str, Any]] = []
     grouped: dict[str, list[str]] = {}
 
     for row in raw_nodes:
-        if not isinstance(row, dict) or not row.get("id"):
-            continue
-        nid = str(row["id"])
+        nid = row["id"]
         standby = bool(row.get("spillover_only"))
-        acc = str(row.get("account") or pool_cfg.get("account") or "default")
+        acc = node_accounts[nid]
         grouped.setdefault(acc, []).append(nid)
         sched_nodes.append({
             "id": nid,
@@ -904,21 +935,9 @@ def collect_scheduling_and_accounts(sdir: Path) -> tuple[dict[str, Any], dict[st
             "weight": _safe_int(row.get("weight"), 1),
             "account_group": acc,
             "default_model": str(row.get("default_model") or "gemini-auto"),
-            "target_slots": 3 if standby else 5,
-        })
-
-    if not sched_nodes:
-        acc = node_accounts.get(local_host, "default")
-        grouped.setdefault(acc, []).append(local_host)
-        sched_nodes.append({
-            "id": local_host,
-            "label": local_host,
-            "role": "常规节点",
-            "standby": False,
-            "weight": 1,
-            "account_group": acc,
-            "default_model": "gemini-auto",
-            "target_slots": 5,
+            # The v1 schema requires an integer. Zero denotes unknown capacity.
+            "target_slots": max(0, _safe_int(row.get("capacity", row.get("target_slots")))),
+            "max_capacity": max(0, _safe_int(row.get("max_capacity"))) or None,
         })
 
     active_leases = 0
@@ -937,7 +956,8 @@ def collect_scheduling_and_accounts(sdir: Path) -> tuple[dict[str, Any], dict[st
                 default_node = str(row[0])
 
     scheduling = {
-        "configured": bool(raw_nodes),
+        "configured": pool_cfg["source"] in ("api-v3/config.json", "pool.json") and bool(raw_nodes),
+        "source": pool_cfg["source"],
         "default_node": default_node,
         "prefer_local": bool(pool_cfg.get("prefer_local", False)),
         "allow_failover": bool(pool_cfg.get("allow_failover", True)),
@@ -1098,7 +1118,7 @@ def collect_releases(sdir: Path) -> dict[str, Any]:
     if backups_dir.is_dir():
         backups = sorted([p.name for p in backups_dir.iterdir() if p.is_dir() and (p/'plan.json').is_file()], reverse=True)[:10]
     return {
-        "local_host": str(manifest.get("host") or socket.gethostname().split(".")[0]),
+        "local_host": _load_pool_account_map(sdir)[0],
         "current_version": str(manifest.get("version") or "未登记"),
         "current_release": str(manifest.get("release") or "未登记"),
         "arch": platform.machine(),
@@ -1121,7 +1141,7 @@ def collect_onboarding(sdir: Path, api_info: dict[str, Any], perms: list[dict[st
         {"id": "folder_access", "title": "终端文件访问", "status": folder_perm},
         {"id": "mcp", "title": "MCP 连接", "status": "待结合实时节点探针核对"},
         {"id": "api_service", "title": "API 服务", "status": api_info["note"]},
-        {"id": "pairing", "title": "可信设备配对", "status": "未配置（0.3 设备配对接口待接入）"},
+        {"id": "pairing", "title": "可信设备配对", "status": "在节点管理页核对配对配置和管理授权"},
     ]
 
 
