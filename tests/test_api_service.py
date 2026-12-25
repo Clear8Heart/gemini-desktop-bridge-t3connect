@@ -145,6 +145,55 @@ class ServiceTests(unittest.TestCase):
         self.await_status(tid,'completed')
         self.assertEqual(len(self.desktop.requests),1)
 
+    def test_two_entry_points_agree_before_one_submission(self):
+        from api_grants import Voter, Quorum
+        votes = [Voter(name,self.root/f'{name}.sqlite') for name in ('deemac','lamac','win-mac')]
+        peer = TaskService(Store(self.root/'other.sqlite'),self.desktop,'win-mac',poll=0.02,quorum=Quorum(votes))
+        self.addCleanup(peer.close)
+        self.service.quorum = Quorum(votes)
+        self.desktop.outcome = {'status':'running'}
+        session = {'session_id':'alpha','parts':[{'type':'text','text':'run'}]}
+        with ThreadPoolExecutor(2) as pool:
+            first, second = list(pool.map(lambda s:s.submit('alice','key',session),[self.service,peer]))
+        for _ in range(200):
+            states = [s.get('alice',turn['turn_id']) for s,turn in [(self.service,first),(peer,second)]]
+            if any(t['status']=='failed' for t in states) and self.desktop.requests:
+                break
+            time.sleep(0.01)
+        self.assertEqual(len(self.desktop.requests),1)
+        self.assertEqual(sorted(t['status'] for t in states),['failed','running'])
+        blocked = next(t for t in states if t['status']=='failed')
+        self.assertEqual(blocked['code'],'owned_elsewhere')
+        self.assertEqual(blocked['original_turn_id'],self.desktop.requests[0]['task_id'])
+        self.desktop.finished.set()
+
+    def test_lost_quorum_during_completion_replays_only_the_release(self):
+        from api_grants import Voter, Quorum
+        peers = [Voter(name,self.root/f'{name}.sqlite') for name in ('deemac','lamac','win-mac')]
+        self.service.quorum = Quorum(peers)
+        self.desktop.outcome = {'status':'running'}
+        tid = self.request(body={'input':'test', 'session_id':'held'},key='one')[1]['turn_id']
+        turn = self.await_status(tid,'running')
+        self.service.quorum = Quorum(peers[:1])
+        self.desktop.finished.set()
+        self.await_status(tid,'completed')
+        self.service.close()
+        self.assertEqual([r['turn_id'] for r in self.store.releases()],[tid])
+        restored = Quorum(peers)
+        self.assertTrue(restored.confirm(self.store.grant(turn)))
+        reopened = TaskService(self.store,self.desktop,'lamac',quorum=restored)
+        self.addCleanup(reopened.close)
+        self.assertFalse(restored.confirm(self.store.grant(turn)))
+        self.assertEqual(self.store.releases(),[])
+        self.assertEqual(len(self.desktop.requests),1)
+
+    def test_no_quorum_never_calls_desktop(self):
+        from api_grants import Voter, Quorum
+        self.service.quorum = Quorum([Voter('deemac',self.root/'single.sqlite')])
+        tid = self.request(body={'input':'do not dispatch'},key='no-quorum')[1]['turn_id']
+        self.assertEqual(self.await_status(tid,'failed')['code'],'no_quorum')
+        self.assertEqual(self.desktop.requests,[])
+
     def test_cancel_is_idempotent_and_failure_is_not_success(self):
         self.desktop.outcome={'status':'running'}
         tid = self.request(body={'input':'long'})[1]['turn_id']

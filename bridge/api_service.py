@@ -16,6 +16,7 @@ import threading
 import acp_context
 import api_scheduler
 import model_identity
+from api_grants import ConflictingTurn, NoQuorum
 from api_store import TERMINAL_STATUSES
 
 
@@ -73,7 +74,10 @@ def native_request(turn, normalized, selected, root):
 
 
 class TaskService:
-    def __init__(self, store, desktop, node, *, poll=1.0, queue_limit=32):
+    def __init__(self, store, desktop, node, *, poll=1.0, queue_limit=32, quorum=None):
+        if isinstance(desktop, NativeDesktop) and quorum is None:
+            raise ValueError('A native executor requires a quorum provider')
+        self.quorum = quorum
         self.store, self.desktop, self.node = store, desktop, node
         self.poll, self.queue_limit = poll, queue_limit
         self._stopping = threading.Event()
@@ -86,6 +90,7 @@ class TaskService:
             raise
         self._executor = ThreadPoolExecutor(max_workers=api_scheduler.DEFAULT_NODE_HARD_CAPS.get(node, 1))
         try:
+            self.reconcile_releases()
             for turn in store.open_turns():
                 if turn['node'] != node:
                     raise RuntimeError('Ledger contains work for a different node')
@@ -124,7 +129,22 @@ class TaskService:
         return self.store.events(client, turn_id, after)
 
     def _change(self, turn, status, **fields):
-        return self.store.update(turn['client'], turn['turn_id'], {turn['status']}, status, **fields)
+        release = self.quorum is not None and status in TERMINAL_STATUSES and turn['status'] != 'queued'
+        changed = self.store.update(turn['client'], turn['turn_id'], {turn['status']}, status,
+                                    release_pending=release, **fields)
+        if release:
+            self.reconcile_releases()
+        return changed
+
+    def reconcile_releases(self):
+        if self.quorum is None:
+            return
+        for item in self.store.releases():
+            try:
+                self.quorum.finish(self.store.grant(item),item['status'])
+            except NoQuorum:
+                continue
+            self.store.released(item['turn_id'])
 
     def submit(self, client, key, normalized):
         raw = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -180,6 +200,23 @@ class TaskService:
         with self._guard:
             if self._stopping.is_set() or self.get(turn['client'],turn['turn_id'])['status'] != 'queued':
                 return
+            if self.quorum is not None:
+                claim = self.store.grant(turn)
+                try:
+                    granted = self.quorum.acquire(claim)
+                except NoQuorum:
+                    self._change(turn, 'failed', code='no_quorum', http_status=503)
+                    return
+                except ConflictingTurn:
+                    self._change(turn, 'failed', code='turn_conflict', http_status=409)
+                    return
+                if granted != claim:
+                    self._change(turn, 'failed', code='owned_elsewhere', http_status=409,
+                                 original_turn_id=granted.turn_id, execution_node=granted.owner)
+                    return
+                if not self.quorum.start(claim):
+                    self._change(turn, 'failed', code='dispatch_unconfirmed', http_status=503)
+                    return
             turn = self._change(turn, 'running')
         try:
             result = self.desktop.submit(args)
@@ -231,6 +268,9 @@ class TaskService:
     def control(self, client, turn_id, action, body):
         with self._guard:
             turn = self.get(client,turn_id)
+            if self.quorum is not None and turn['status'] not in TERMINAL_STATUSES | {'queued'}:
+                if not self.quorum.confirm(self.store.grant(turn)):
+                    raise ServiceError(503,'no_quorum','Cannot confirm execution ownership.')
             if action=='cancel':
                 if turn['status'] in TERMINAL_STATUSES:
                     return turn

@@ -43,6 +43,7 @@ _SCHEMA_SQL = (
     "continue_from_task_id TEXT, fields_json TEXT NOT NULL DEFAULT '{}', "
     "last_seq INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
     "UNIQUE (client, idempotency_key))",
+    "CREATE TABLE IF NOT EXISTS pending_release(turn_id TEXT PRIMARY KEY REFERENCES turns(turn_id))",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_open_session "
     "ON turns(client, session_id) WHERE session_id IS NOT NULL AND is_open = 1",
     "CREATE INDEX IF NOT EXISTS idx_turns_session_history "
@@ -272,6 +273,17 @@ class Store:
 
         return self._tx(op, write=True)
 
+    def grant(self, turn):
+        from api_grants import Grant
+        def read(conn):
+            row = conn.execute('SELECT client,session_id,idempotency_key,fingerprint,turn_id,node FROM turns '
+                               'WHERE client=? AND turn_id=?', (turn['client'],turn['turn_id'])).fetchone()
+            if not row:
+                raise KeyError(turn['turn_id'])
+            key = 'key:'+row[2] if row[2] else 'turn:'+row[4]
+            return Grant(row[0],row[1],key,row[3],row[4],row[5])
+        return self._tx(read)
+
     def lookup(self, client, key, fingerprint):
         """Find a retry even when the current model directory or capacity changed."""
         def op(conn):
@@ -307,7 +319,7 @@ class Store:
         return self._tx(op)
 
     def update(
-        self, client: str, turn_id: str, expected: Iterable[str], status: str, **fields: Any,
+        self, client: str, turn_id: str, expected: Iterable[str], status: str, *, release_pending=False, **fields: Any,
     ) -> Dict[str, Any]:
         exp, st = _normalize_expected(expected), _require_status(status)
         clean, ev_json = _validate_fields(fields)
@@ -348,6 +360,8 @@ class Store:
                 "INSERT INTO turn_events (turn_id, seq, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
                 (turn_id, seq, st, ev_json, now),
             )
+            if release_pending and st in TERMINAL_STATUSES:
+                conn.execute('INSERT INTO pending_release VALUES(?)',(turn_id,))
             return _build_turn(turn_id, client, row["session_id"], new_model, new_node, st, row["continue_from_task_id"], extra)
 
         return self._tx(op, write=True)
@@ -368,6 +382,15 @@ class Store:
             return [_row_to_event(r) for r in rows]
 
         return self._tx(op)
+
+    def releases(self):
+        return self._tx(lambda db: [dict(row) for row in db.execute(
+            'SELECT client, turn_id, status FROM turns JOIN pending_release USING(turn_id)')])
+
+    def released(self, turn_id):
+        def remove(db):
+            db.execute('DELETE FROM pending_release WHERE turn_id=?',(turn_id,))
+        self._tx(remove, write=True)
 
     def open_turns(self) -> List[Dict[str, Any]]:
         def op(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
