@@ -158,7 +158,8 @@ def snapshot(manifest, full=False):
 def remote_snapshot(host):
     if host not in HOSTS:
         raise ValueError('Unknown node')
-    cmd = '/usr/bin/python3 -B "$HOME/Library/Application Support/Gemini Desktop Bridge/bridge_status.py" local'
+    from remote_acp import remote_interpreter
+    cmd = remote_interpreter() + ' -B "$HOME/Library/Application Support/Gemini Desktop Bridge/bridge_status.py" local'
     proc = subprocess.run(['/usr/bin/ssh','-T','-oBatchMode=yes','-oConnectTimeout=3',host,cmd],
                           stdin=subprocess.DEVNULL,capture_output=True,timeout=9,check=True)
     result = json.loads(proc.stdout)

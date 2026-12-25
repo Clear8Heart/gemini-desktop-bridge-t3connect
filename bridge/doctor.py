@@ -18,6 +18,7 @@ import time
 import acp
 import acp_errors
 import acp_goal
+import remote_acp
 import bridge_gate
 import server
 import state_machine
@@ -258,7 +259,7 @@ def check_remote_drift(host, local_dir):
     )
     try:
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, "python3", "-"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote_acp.remote_interpreter(), "-"],
             input=script, check=True, capture_output=True, text=True, timeout=15,
         )
         remote = json.loads(proc.stdout)

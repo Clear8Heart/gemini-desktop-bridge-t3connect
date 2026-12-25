@@ -1,7 +1,13 @@
 """Regression checks for production status, safe migration and service handoff."""
+import contextlib
 import json
+import os
+import plistlib
+import types
 from pathlib import Path
 import sqlite3
+import subprocess
+import zipfile
 import sys
 import tempfile
 import unittest
@@ -11,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'bridge'), str(ROOT / 'scripts')]
 import bridge_status as status
 import install_unified as installer
+import build_unified as builder
+import release_backup as backups
+import release_manifest as release
 
 META = dict(daemon='test', host='deemac', version='0.2.0', release='sample')
 
@@ -24,7 +33,8 @@ class ReleaseTests(unittest.TestCase):
                 installer.version_key(bad)
 
     def test_busy_work_blocks_migration(self):
-        for field in ('busy', 'calls', 'running', 'submission_unknown'):
+        for field in ('busy', 'calls', 'running', 'submission_unknown', 'waiting', 'detached',
+                      'user_input_required', 'attention_required', 'pending_sync', 'queued', 'future_state'):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 installer.idle(dict(host='test', busy=field == 'busy', calls=int(field == 'calls'), tasks=[dict(state=field)]))
 
@@ -64,24 +74,377 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(snap['window'],'window_not_ready')
         self.assertTrue(any('window_not_ready' in issue for issue in snap['issues']))
 
-    def test_rollback_restores_runtime_and_preexisting_links(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp); apps=root/'Applications';apps.mkdir()
-            app=apps/'Gemini Bridge.app';app.mkdir()
-            backup=root/'backup';files=backup/'files';files.mkdir(parents=True)
-            original=backup/installer.OLD[0];original.mkdir()
-            (original/'marker').write_text('old')
-            src=root/'mod.py';src.write_text('new')
-            link=root/'acp.py';link.symlink_to(src)
-            (files/'acp.py').write_text('old')
-            new=root/'new.py';new.write_text('installed')
-            plan=dict(labels=['a','b'],had_app=False,console_running=False,files={'acp.py':str(src),'new.py':str(new)})
-            (backup/'plan.json').write_text(json.dumps(plan))
-            with patch.multiple(installer,APP=app,APPS=apps), patch.object(installer,'load') as load, patch.object(installer,'unload'), patch.object(installer,'stop_ui'):
-                installer.recover(backup)
-            self.assertEqual(load.call_count,2)
-            self.assertTrue(link.is_symlink())
-            self.assertEqual(link.read_text(),'old')
-            self.assertFalse(new.exists())
-            self.assertEqual((apps/installer.OLD[0]/'marker').read_text(),'old')
-            self.assertFalse(app.exists())
+    def test_phase_overrides_terminal_status(self):
+        with self.assertRaises(RuntimeError):
+            installer.idle(dict(host='test', busy=False, calls=0,
+                                tasks=[dict(state='completed', phase='user_input_required')]))
+
+    def test_launcher_checks_host_then_executes_private_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for host, (_, identity) in release.HOSTS.items():
+                command = Path(tmp)/builder.COMMAND
+                builder.write_launcher(command, host)
+                text = command.read_text()
+                self.assertNotIn('/usr/bin/python', text)
+                self.assertLess(text.index(identity), text.index('exec "$app/'))
+                self.assertIn(str(release.PYTHON)+'" -I -B -S', text)
+                self.assertTrue(os.access(command, os.X_OK))
+
+    def test_live_probe_uses_only_packaged_modules_and_selected_policies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root/'staging'
+            code = src/installer.RES/'bridge'
+            support = root/'support'
+            support.mkdir()
+            code.mkdir(parents=True)
+            (src/installer.RES/'manifest.json').write_text('{}')
+            for name in ('policy_shim.py', 'superagent_slash.py'):
+                (support/name).write_text('')
+            (support/'acp_pool.py').write_text('raise RuntimeError("stale fallback")')
+            for name in ('acp.py', 'acp_pool.py', 'server.py', 'doctor.py'):
+                (code/name).write_text('')
+            (code/'bridge_status.py').write_text('''
+def snapshot(meta):
+    return dict(host='deemac', desktop=True, pid=1, terminal=True, worker=2,
+                busy=False, calls=0, tasks=[], port=0, issues=[])
+def task_summary():
+    return [{'state':'completed'}]*60+[{'state':'waiting'}], []
+''')
+            def run_fixture(exe, *args, **kwargs):
+                self.assertEqual(exe, src/installer.PYTHON)
+                self.assertEqual(args[:3], ('-I', '-B', '-S'))
+                return subprocess.run([sys.executable, *args], capture_output=True, text=True, check=True,
+                                      env={'HOME': str(root), 'PYTHONPATH': str(support)}, **kwargs)
+            with patch.object(installer, 'SUPPORT', support), patch.object(installer, 'run', side_effect=run_fixture):
+                with self.assertRaisesRegex(RuntimeError, 'unresolved'):
+                    installer.idle(installer.inspect_live(src))
+                (code/'acp_pool.py').unlink()
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    installer.inspect_live(src)
+                self.assertIn('ModuleNotFoundError', caught.exception.stderr)
+
+    def test_inventory_current_sources_are_classified_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in (ROOT/'bridge').iterdir():
+                if path.suffix == '.py' and path.name not in release.EXCLUDED:
+                    (root/path.name).write_bytes(path.read_bytes())
+            (root/'tasks.json').write_text('{}')
+            builder.stage_entrypoints(root)
+            for name in release.EXECUTABLES:
+                staged = (root/name).read_text()
+                self.assertIn(str(release.PYTHON), staged.splitlines()[0])
+                compile(staged, name, 'exec')
+            managed, optional = release.inventories(root)
+            self.assertTrue({'console_data.py', 'chatstore.py', 'tasks.json'} <= managed.keys())
+            self.assertTrue('api_service.py' in optional)
+            self.assertFalse(set(release.LOCAL) & (managed.keys() | optional.keys()))
+            self.assertEqual(set(p.name for p in root.iterdir()), managed.keys() | optional.keys())
+            (root/'api_server.py').touch()
+            with self.assertRaises(RuntimeError):
+                release.inventories(root)
+
+
+class MigrationFixture(unittest.TestCase):
+    """Real filesystem transactions. No subprocess, launchd, signer or account access."""
+
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.home = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.apps = self.home/'Applications'
+        self.app = self.apps/'Gemini Bridge.app'
+        self.support = self.home/'Library/Application Support/Gemini Desktop Bridge'
+        self.agents = self.home/'Library/LaunchAgents'
+        self.backups = self.support/'unified-backups'
+        self.native = self.home/'src/gemini-desktop-bridge-native/bridge'
+        self.src = self.home/'USB mount/Gemini Bridge.app'
+        for directory in (self.apps, self.agents, self.support):
+            directory.mkdir(parents=True)
+        self.stack.enter_context(patch.multiple(installer, HOME=self.home, APPS=self.apps, APP=self.app,
+                                                SUPPORT=self.support, AGENTS=self.agents, BACKUPS=self.backups))
+        self.run = self.stack.enter_context(patch.object(installer, 'run', side_effect=self.fake_run))
+        self.stack.enter_context(patch.object(installer, 'stop_ui'))
+        self.stack.enter_context(patch.object(installer, 'loaded', return_value=True))
+        self.unload = self.stack.enter_context(patch.object(installer, 'unload'))
+        self.load = self.stack.enter_context(patch.object(installer, 'load', side_effect=self.started))
+        self.inspect = self.stack.enter_context(patch.object(installer, 'inspect_live', side_effect=self.snapshot))
+        self.stack.enter_context(patch.object(installer.time, 'sleep'))
+        self.generation = 0
+        self.busy_at = None
+        self.fail_start = False
+
+    def fake_run(self, *cmd, **kwargs):
+        if cmd[0] == '/usr/bin/tar':
+            (cmd[-1]/'entry').write_text('packaged terminal')
+        elif cmd[0] == '/usr/bin/codesign':
+            return types.SimpleNamespace(stdout=self.dr, stderr='')
+        elif cmd[0] not in ('/usr/bin/pgrep', '/usr/bin/open', self.src/installer.NODE,
+                             self.src/installer.HOST_EXE):
+            self.fail('Unexpected process: '+str(cmd[0]))
+        return types.SimpleNamespace(returncode=0, stdout='')
+
+    def snapshot(self, src):
+        if src != self.src:
+            self.assertIn(self.apps, src.parents)
+            self.assertNotEqual(src, self.app)
+            self.assertEqual(json.loads((src/installer.RES/'manifest.json').read_text()), self.meta)
+        tasks = [dict(state='waiting')] if self.inspect.call_count == self.busy_at else []
+        return dict(host=self.host, busy=False, tasks=tasks, calls=0, desktop=True, terminal=True,
+                    pid=100+self.generation, worker=200+self.generation)
+
+    def started(self, label):
+        if label == installer.TERM:
+            self.generation += 1
+            if self.fail_start:
+                self.fail_start = False
+                raise RuntimeError('Simulated bootstrap failure')
+
+    def prepare(self, host='deemac', legacy=False):
+        self.host = host
+        arch, identity = release.HOSTS[host]
+        self.stack.enter_context(patch.object(installer.platform, 'machine', return_value=arch))
+        self.dr = 'designated => '+identity
+        self.daemon = 'local.gemini-desktop-bridge.'+('native' if host == 'win-mac' else 'allow')
+        res = self.src/installer.RES
+        bridge = res/'bridge'
+        bridge.mkdir(parents=True)
+        for name in ('acp.py', 'acp_pool.py', 'remote_acp.py', 'server.py', 'doctor.py', 'bridge_status.py',
+                     'gemini_watchdog.py', 'tasks.json', 'api_runtime.py', 'new_module.py'):
+            (bridge/name).write_text('package-'+name)
+        for path in (installer.NODE, installer.HOST_EXE, installer.PYTHON, installer.RES/'terminal.tgz'):
+            (self.src/path).parent.mkdir(parents=True, exist_ok=True)
+            (self.src/path).write_text('fake '+str(path))
+        for name in release.INSTALLERS:
+            (res/name).write_text('installer')
+        receipt = dict(bundleId='io.desktopacp.terminal-host', arch=arch, designatedRequirement=self.dr,
+                       bundledNodeSha256=release.sha(self.src/installer.NODE),
+                       executableSha256=release.sha(self.src/installer.HOST_EXE))
+        runtime = dict(terminalHost=receipt, pythonTree=release.tree_hash(res/'python'),
+                       pythonExecutable=release.sha(self.src/installer.PYTHON))
+        python, optional = release.inventories(bridge)
+        self.meta = dict(host=host, arch=arch, version='0.3.0-alpha.1', build='30001', release='new',
+                         daemon=self.daemon, signing=identity, runtime=runtime, python=python, bundledApi=optional,
+                         source={'scripts/'+name:release.sha(res/name) for name in release.INSTALLERS},
+                         terminalArchive=release.sha(res/'terminal.tgz'))
+        (res/'manifest.json').write_text(json.dumps(self.meta))
+        if legacy:
+            old = self.apps/installer.OLD[0]
+            old.mkdir()
+        else:
+            old = self.app
+            (old/installer.HELPER).mkdir(parents=True)
+            (old/installer.RES).mkdir()
+            previous = json.dumps(dict(host=host, version='0.2.2', release='old'))
+            (old/installer.RES/'manifest.json').write_text(previous)
+            (self.support/'bridge-release.json').write_text(previous)
+        (old/'marker').write_text('old app')
+        for name in (*release.LOCAL, 'acp.py', 'server.py'):
+            path = self.support/name
+            if host == 'win-mac' and name != 'server.py':
+                self.native.mkdir(exist_ok=True, parents=True)
+                path.symlink_to(self.native/name)
+            path.write_text('original-'+name)
+        if host == 'win-mac':
+            (self.native/'server.py').write_text('native-copy')
+        for label, args in ((self.daemon, ['old-daemon']), (installer.TERM, ['old-node']),
+                            (installer.WATCHDOG, ['old-python', 'gemini_watchdog.py']),
+                            (installer.WATCH, ['old-python', 'acp.py', '--watch-daemon'])):
+            config = dict(Label=label, ProgramArguments=args, Program=args[0],
+                          EnvironmentVariables={'LOCAL_POLICY':'preserve', 'GTB_COMMANDER_PATH':'old-src'})
+            (self.agents/(label+'.plist')).write_bytes(plistlib.dumps(config))
+        self.original = self.state()
+
+    def state(self):
+        return {str(p.relative_to(self.home)): (os.readlink(p) if p.is_symlink() else None,
+                                               p.read_bytes(), p.stat().st_mode)
+                for directory in (self.apps, self.native, self.support, self.agents)
+                for p in directory.rglob('*') if p.is_file() and self.backups not in p.parents
+                and self.support/'terminal' not in p.parents}
+
+    def backup(self):
+        return next(p for p in self.backups.iterdir() if not p.name.startswith('.'))
+
+    def round_trip(self, host, legacy=False):
+        self.prepare(host, legacy)
+        installer.install(self.src, False)
+        backup = self.backup()
+        digest = release.tree_hash(backup)
+        for name in release.LOCAL:
+            self.assertEqual((self.support/name).read_text(), 'original-'+name)
+        self.assertFalse((self.support/'api_runtime.py').exists())
+        self.assertEqual((self.support/'new_module.py').read_text(), 'package-new_module.py')
+        if host == 'win-mac':
+            self.assertTrue((self.support/'acp.py').is_symlink())
+            self.assertEqual((self.native/'server.py').read_text(), 'package-server.py')
+        for label in (installer.WATCHDOG, installer.WATCH):
+            config = plistlib.loads((self.agents/(label+'.plist')).read_bytes())
+            self.assertEqual(config['ProgramArguments'][0], str(self.app/installer.PYTHON))
+            self.assertNotIn('Program', config)
+            self.assertEqual(config['EnvironmentVariables']['LOCAL_POLICY'], 'preserve')
+        installer.install(self.src, False)
+        self.assertEqual(self.generation, 1)
+        (self.support/'live.sqlite').write_bytes(b'new user data')
+        installer.recover(backup, self.src, self.meta)
+        self.assertEqual(self.generation, 2)
+        restored = self.state()
+        self.assertEqual(restored.pop(str((self.support/'live.sqlite').relative_to(self.home)))[1], b'new user data')
+        self.assertEqual(restored, self.original)
+        self.assertEqual(release.tree_hash(backup), digest)
+        with self.assertRaises(RuntimeError):
+            installer.recover(backup, self.src, self.meta)
+        self.assertEqual(self.generation, 2)
+
+    def test_check_then_original_rollback_cli_uses_independent_probe(self):
+        self.prepare()
+        with patch.object(sys, 'argv', ['installer', str(self.src), '--check']):
+            installer.main()
+        self.assertFalse(self.backups.exists())
+        self.assertFalse((self.support/'terminal').exists())
+        self.unload.assert_not_called()
+        before = self.state()
+        installer.install(self.src, False)
+        with patch.object(sys, 'argv', ['installer', '--rollback', str(self.backup())]):
+            installer.main()
+        self.assertEqual(self.state(), before)
+
+    def test_deemac_upgrade_and_rollback(self):
+        self.round_trip('deemac')
+
+    def test_lamac_legacy_upgrade_and_rollback(self):
+        self.round_trip('lamac', legacy=True)
+
+    def test_win_mac_native_links_and_mirror(self):
+        self.round_trip('win-mac')
+
+    def test_failed_upgrade_auto_restores_and_checks_health(self):
+        self.prepare('win-mac')
+        self.fail_start = True
+        with self.assertRaisesRegex(RuntimeError, 'Simulated bootstrap'):
+            installer.install(self.src, False)
+        self.assertEqual(self.original, self.state())
+        self.assertEqual(self.generation, 2)
+        self.assertGreaterEqual(self.inspect.call_count, 4)
+        with self.assertRaises(RuntimeError):
+            backups.verified(self.backups, self.backup(), self.host)
+
+    def test_partial_switch_can_resume_only_after_pending_work_clears(self):
+        self.prepare('win-mac')
+        original = installer.atomic
+        def interrupt(src, dst):
+            if dst.name == 'server.py':
+                raise OSError('interrupted write')
+            original(src, dst)
+        # A new pending task prevents the first automatic rollback. The verified
+        # receipt must still support a manual retry without a running new daemon.
+        self.busy_at = 3
+        with patch.object(installer, 'atomic', side_effect=interrupt), self.assertRaisesRegex(RuntimeError, 'unresolved'):
+            installer.install(self.src, False)
+        self.assertNotEqual(self.state(), self.original)
+        installer.recover(self.backup(), self.src, self.meta)
+        self.assertEqual(self.state(), self.original)
+        self.assertEqual(self.generation, 1)
+
+    def test_rollback_health_failure_is_not_reported_as_restored(self):
+        self.prepare()
+        installer.install(self.src, False)
+        backup = self.backup()
+        with patch.object(installer, 'wait_ready', side_effect=RuntimeError('no healthy workers')):
+            with self.assertRaisesRegex(RuntimeError, 'no healthy workers'):
+                installer.recover(backup, self.src, self.meta)
+        self.assertTrue(backups.verified(self.backups, backup, self.host)[1]['restoring'])
+        installer.recover(backup, self.src, self.meta)
+        self.assertEqual(self.state(), self.original)
+
+    def test_busy_during_staging_refuses_stop(self):
+        self.prepare()
+        self.busy_at = 2
+        with self.assertRaisesRegex(RuntimeError, 'unresolved'):
+            installer.install(self.src, False)
+        self.unload.assert_not_called()
+        self.assertEqual(self.original, self.state())
+
+    def test_tamper_and_post_upgrade_change_refuse_rollback(self):
+        self.prepare()
+        installer.install(self.src, False)
+        self.unload.reset_mock()
+        backup = self.backup()
+        self.busy_at = self.inspect.call_count+1
+        with self.assertRaisesRegex(RuntimeError, 'unresolved'):
+            installer.recover(backup, self.src, self.meta)
+        path = self.support/'acp.py'
+        original = path.read_bytes()
+        path.write_text('user change')
+        with self.assertRaisesRegex(RuntimeError, 'active installation'):
+            installer.recover(backup, self.src, self.meta)
+        path.write_bytes(original)
+        (backup/'files/acp.py').write_text('corrupt')
+        with self.assertRaisesRegex(RuntimeError, 'Unverified'):
+            installer.recover(backup, self.src, self.meta)
+        self.unload.assert_not_called()
+
+    def test_offline_verification_binds_host_zip_and_app(self):
+        self.prepare()
+        package = self.home/'archive.zip'
+        with zipfile.ZipFile(package, 'w') as archive:
+            archive.writestr(release.COMMAND, 'fixture')
+            archive.write(self.src/installer.RES/'manifest.json', release.ARCHIVE_MANIFEST)
+        pin = release.write_release(self.home, package, self.src, self.meta)
+        index = self.home/'release.json'
+        installer.verify_offline(index, pin, self.host, self.src)
+        with self.assertRaises(RuntimeError):
+            installer.verify_offline(index, pin, 'lamac')
+        with self.assertRaises(RuntimeError):
+            installer.verify_offline(index, '0'*64, self.host)
+        (self.src/installer.RES/'bridge/extra.py').touch()
+        with self.assertRaises(RuntimeError):
+            installer.verify_offline(index, pin, self.host, self.src)
+        package.write_text('substitution')
+        with self.assertRaises(RuntimeError):
+            installer.verify_offline(index, pin, self.host)
+        index.write_text(index.read_text()+' ')
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            installer.verify_offline(index, pin, self.host)
+        self.inspect.assert_not_called()
+        self.unload.assert_not_called()
+
+    def test_wrong_host_inside_archive_cannot_be_published(self):
+        self.prepare()
+        package = self.home/'wrong.zip'
+        with zipfile.ZipFile(package, 'w') as archive:
+            archive.writestr(release.COMMAND, 'fixture')
+            archive.writestr(release.ARCHIVE_MANIFEST, json.dumps(dict(self.meta, host='lamac')))
+        with self.assertRaisesRegex(RuntimeError, 'Archived manifest'):
+            release.write_release(self.home, package, self.src, self.meta)
+        self.assertFalse((self.home/'release.json').exists())
+
+    def test_damaged_cache_or_runtime_refuses_switch(self):
+        self.prepare()
+        cache = self.support/'terminal'/self.meta['terminalArchive'][:16]
+        cache.mkdir(parents=True)
+        (cache/'entry').write_text('unexpected')
+        with self.assertRaisesRegex(RuntimeError, 'Terminal runtime'):
+            installer.install(self.src, False)
+        (self.src/installer.RES/'python/library.py').touch()
+        with self.assertRaisesRegex(RuntimeError, 'Python library'):
+            installer.install(self.src, False)
+        self.unload.assert_not_called()
+
+    def test_retention_is_per_host_and_only_committed_intact_backups_count(self):
+        self.prepare()
+        def save(host, committed=True):
+            path = backups.snapshot(self.backups, [], {}, dict(host=host, after={}), self.fail)
+            if committed:
+                backups.commit(path, host, {})
+            return path
+        valid = [save('deemac') for _ in range(5)]
+        other = save('lamac')
+        incomplete = save('deemac', False)
+        damaged = save('deemac')
+        (damaged/'unexpected').touch()
+        unknown = self.backups/'unrelated'
+        unknown.mkdir()
+        backups.retain_three(self.backups, 'deemac')
+        self.assertEqual([p for p in valid if p.exists()], valid[-3:])
+        self.assertTrue(all(p.exists() for p in (other, incomplete, damaged, unknown)))

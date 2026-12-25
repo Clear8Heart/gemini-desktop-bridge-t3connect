@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import terminal_host as host
+from release_manifest import tree_hash
 
 PYTHON = Path('Contents/Resources/python')
 
@@ -37,7 +38,8 @@ def package(app, source, arch, signer, identity, version, build, terminal):
     if not (lib/'LICENSE.txt').is_file():
         raise FileNotFoundError('Python license missing')
     shutil.copyfile(source/'LICENSE', app/'Contents/Resources/Node-LICENSE.txt')
-    check = ('import json,sys,sqlite3,ssl,ctypes,hashlib,fcntl,urllib.request,platform,plistlib,zipfile;'
+    check = ('import json,sys,sqlite3,ssl,ctypes,hashlib,fcntl,urllib.request,platform,plistlib,zipfile,'
+             'lzma,bz2,asyncio,concurrent.futures,http.server,socketserver,multiprocessing,resource,termios;'
              'assert sys.version_info[:2] == (3,11);print(json.dumps([sys.prefix,sys.exec_prefix,platform.python_version()]))')
     values = json.loads(subprocess.check_output([interpreter, '-I', '-B', '-S', '-c', check],
                                                 text=True, env={'PATH':'/usr/bin:/bin'}, timeout=15))
@@ -52,11 +54,14 @@ def package(app, source, arch, signer, identity, version, build, terminal):
     if not node_version.startswith('v24.'):
         raise RuntimeError('Expected Node 24')
     return dict(terminalHost=artifact.to_manifest_dict(), nodeVersion=node_version,
-                pythonVersion=values[2], pythonExecutable=host.sha256_file(interpreter))
+                pythonVersion=values[2], pythonExecutable=host.sha256_file(interpreter),
+                pythonTree=tree_hash(dest))
 
 
 def reuse(app, installed, previous):
     runtime = previous['runtime']
+    if runtime.get('pythonTree') != tree_hash(installed/PYTHON):
+        raise RuntimeError('A verified Python runtime requires a full build')
     for rel in (host.NESTED_APP_RELPATH, PYTHON):
         shutil.copytree(installed/rel, app/rel, symlinks=True)
     license_path = Path('Contents/Resources/Node-LICENSE.txt')

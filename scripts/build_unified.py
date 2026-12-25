@@ -14,27 +14,43 @@ import subprocess
 import tempfile
 import package_runtime
 import terminal_host
+from release_manifest import (COMMAND, EXCLUDED, EXECUTABLES, HOSTS, INSTALLERS, PYTHON, inventories, sha,
+                              signature_requirement, write_release)
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
 TERM = ROOT / 'services/terminal'
-VERSION = '0.3.0-alpha.1'
-BUILD = '30001'
+VERSION = '0.3.0-alpha.2'
+BUILD = '30002'
 TARGET = '13.0'
-HOSTS = {'deemac':('arm64','26CBECF56A8BAB8F2BA25F35E22E9FBAA8CA8904'),
-         'lamac':('arm64','6AF8064DEE162F8D917FE2DD0D0F1DC702BDA4EE'),
-         'win-mac':('x86_64','9F5D879511021CA3A5EF37E26A06B395C7B2F3F6')}
+
+
+def stage_entrypoints(directory):
+    # macOS env -S expands HOME and preserves spaces in the app and user paths.
+    line = f'#!/usr/bin/env -S "${{HOME}}/Applications/Gemini Bridge.app/{PYTHON}" -E -s -B\n'
+    for name in EXECUTABLES:
+        path = directory/name
+        text = path.read_text()
+        if text.startswith('#!'):
+            text = text.split('\n', 1)[1]
+        path.write_text(line + text)
+        path.chmod(0o755)
+
+
+def write_launcher(path, host):
+    path.write_text(f'''#!/bin/sh
+set -eu
+cd -P "$(dirname "$0")"
+app="$PWD/Gemini Bridge.app"
+/usr/bin/codesign --verify --deep --strict "$app"
+/usr/bin/codesign --verify -R='{signature_requirement(host)}' "$app"
+exec "$app/{PYTHON}" -I -B -S "$app/Contents/Resources/install_unified.py" "$app" "$@"
+''')
+    path.chmod(0o755)
 
 
 def run(*args, **options):
     subprocess.run([str(a) for a in args],check=True,**options)
-
-
-def sha(path):
-    digest=hashlib.sha256()
-    with path.open('rb') as f:
-        for block in iter(lambda:f.read(1024*1024), b''): digest.update(block)
-    return digest.hexdigest()
 
 
 def requirement(bundle):
@@ -103,10 +119,11 @@ def main():
         (app/'Contents/Info.plist').write_bytes(plistlib.dumps(info))
         # Keep Python entry points at their T3 paths. The signed app carries the canonical copies.
         # UI Loop policy is deployed by its own project and must remain host-local.
-        modules=[p for p in sorted(source.glob('*.py')) if p.name not in ('local_tools.py','tools_server.py','superagent_slash.py')]
+        modules=[p for p in sorted(source.glob('*.py')) if p.name not in EXCLUDED]
         for file in modules: shutil.copy2(file,resources/'bridge'/file.name)
         shutil.copy2(source/'tasks.json',resources/'bridge/tasks.json')
-        shutil.copy2(ROOT/'scripts/install_unified.py',resources/'install_unified.py')
+        for name in INSTALLERS:
+            shutil.copy2(ROOT/'scripts'/name, resources/name)
         shutil.copytree(ROOT/'profiles',resources/'profiles')
         terminal_files=['src/'+f+'.mjs' for f in ['bridge','host','peer_net','ego_mcp_bridge','t3_mcp_bridge','task_guard']]
         terminal_files+=['package.json','package-lock.json','LICENSE','proxy/proxy.mjs']
@@ -120,9 +137,10 @@ def main():
         runtime = (package_runtime.reuse(app, original, prior) if args.console_only else
                    package_runtime.package(app, args.runtime.resolve(), arch, signer, identity,
                                            VERSION.split('-')[0], BUILD, TERM))
-        files={f.name:sha(f) for f in modules}
-        files['tasks.json']=sha(source/'tasks.json')
-        sources={str(p.relative_to(ROOT)):sha(p) for p in [source/'GeminiDesktopBridge.swift',*libs,*sorted((ROOT/'console').glob('*.swift')),ROOT/'scripts/install_unified.py']}
+        files, optional = inventories(resources/'bridge')
+        sources={str(p.relative_to(ROOT)):sha(p) for p in [source/'GeminiDesktopBridge.swift',*libs,*sorted((ROOT/'console').glob('*.swift'))]}
+        sources.update({'scripts/'+name:sha(resources/name) for name in INSTALLERS})
+        sources.update({'profiles/'+p.name:sha(p) for p in sorted((resources/'profiles').glob('*.json'))})
         sources.update({'services/terminal/'+p:sha(TERM/p) for p in terminal_files})
         sources['bridge/Info.plist']=sha(source/'Info.plist')
         sources.update(terminal_host.source_hashes(ROOT))
@@ -133,33 +151,42 @@ def main():
         # Rebuilds must preserve win-mac's watchdog policy.
         overlays=sorted((ROOT/'profiles/overlays').glob('*.patch'))
         sources.update({str(p.relative_to(ROOT)):sha(p) for p in overlays})
-        release=hashlib.sha256(json.dumps([files,sources],sort_keys=True).encode()).hexdigest()[:12]
+        release=hashlib.sha256(json.dumps([VERSION,BUILD,files,optional,sources],sort_keys=True).encode()).hexdigest()[:12]
         for patch in overlays:
             if not patch.name.startswith(host+'-'): continue
             name=patch.name[len(host)+1:-len('.patch')]
+            if name not in files: raise RuntimeError('Invalid overlay target')
             target=resources/'bridge'/name
             run('/usr/bin/patch','--batch','-F0',target,patch)
             compile(target.read_text(),name,'exec')
-            files[name]=sha(target)
-        manifest=dict(host=host,arch=arch,version=VERSION,build=BUILD,release=release,python=files,source=sources,minimum=TARGET,
+        stage_entrypoints(resources/'bridge')
+        files, optional = inventories(resources/'bridge')
+        manifest=dict(host=host,arch=arch,version=VERSION,build=BUILD,release=release,python=files,bundledApi=optional,source=sources,minimum=TARGET,
                       daemon='local.gemini-desktop-bridge.'+('native' if host=='win-mac' else 'allow'),
                       runtime=runtime,signing=identity,terminalArchive=sha(archive))
         if args.console_only:
             def service_sources(items):
                 return {k:v for k,v in items.items() if k.startswith(('bridge/','src/','services/terminal/','profiles/','terminal-host/','scripts/terminal_host.py','scripts/package_runtime.py'))}
-            if (service_sources(sources)!=service_sources(prior['source']) or files!=prior['python']
+            if (service_sources(sources)!=service_sources(prior['source']) or files!=prior['python'] or optional!=prior.get('bundledApi')
                     or manifest['terminalArchive']!=prior['terminalArchive']):
                 raise RuntimeError('Service changes require a full build')
         (resources/'manifest.json').write_text(json.dumps(manifest,indent=2,sort_keys=True))
         run(*signer,app,timeout=70)
         run('codesign','--verify','--strict','--deep',app)
+        run('/usr/bin/codesign','--verify','-R='+signature_requirement(host),app)
         dest=out/app.name
-        if dest.exists(): raise SystemExit('Use a fresh --output directory')
-        app.rename(dest)
         package=out/f'GeminiBridge-{VERSION}-{host}-{arch}.zip'
-        run('/usr/bin/ditto','-c','-k','--keepParent',dest,package)
-        (out/'SHA256SUMS.txt').write_text(sha(package)+'  '+package.name+'\n')
-        print('VERIFIED',host,release,package,flush=True)
+        if any(p.exists() for p in (dest, package, out/COMMAND, out/'release.json', out/'SHA256SUMS.txt')):
+            raise SystemExit('Use a fresh --output directory')
+        distribution=work/'distribution'
+        distribution.mkdir()
+        app.rename(distribution/app.name)
+        write_launcher(distribution/COMMAND,host)
+        run('/usr/bin/ditto','-c','-k',distribution,package)
+        (distribution/app.name).rename(dest)
+        (distribution/COMMAND).rename(out/COMMAND)
+        pin=write_release(out,package,dest,manifest)
+        print('VERIFIED',host,release,package,'release.json SHA256',pin,flush=True)
 
 
 if __name__=='__main__': main()

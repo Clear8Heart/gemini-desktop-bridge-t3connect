@@ -65,11 +65,11 @@ def _ssh_exec_args(node: NodeConfig, remote_cmd: str, *, connect_timeout: int = 
 
 def _acp_cli_command(node: NodeConfig, cli_args: list[str], *, connect_timeout: int = 5) -> list[str]:
     if node.is_local:
-        return [node.remote_python, node.local_acp_path(), *cli_args]
+        return [remote_acp.local_interpreter(node.remote_python), node.local_acp_path(), *cli_args]
     parts = [
         "/usr/bin/env",
         "PYTHONUNBUFFERED=1",
-        remote_acp.shell_path(node.remote_python),
+        remote_acp.remote_interpreter(node.remote_python),
         remote_acp.shell_path(node.remote_acp),
         *(remote_acp.shlex.quote(arg) for arg in cli_args),
     ]
@@ -78,7 +78,7 @@ def _acp_cli_command(node: NodeConfig, cli_args: list[str], *, connect_timeout: 
 
 def _acp_worker_command(node: NodeConfig) -> list[str]:
     if node.is_local:
-        return [node.remote_python, node.local_acp_path()]
+        return [remote_acp.local_interpreter(node.remote_python), node.local_acp_path()]
     host_spec = ",".join(node.hosts)
     opts = argparse.Namespace(
         host=host_spec,
@@ -450,7 +450,7 @@ def push_sticky_to_peer(
     parts = [
         "/usr/bin/env",
         "PYTHONUNBUFFERED=1",
-        remote_acp.shell_path(peer.remote_python),
+        remote_acp.remote_interpreter(peer.remote_python),
         remote_acp.shell_path(pool_script),
         *(remote_acp.shlex.quote(arg) for arg in cli),
     ]

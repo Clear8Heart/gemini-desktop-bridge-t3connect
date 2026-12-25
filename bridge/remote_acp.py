@@ -228,6 +228,24 @@ def shell_path(value):
     return shlex.quote(value)
 
 
+BUNDLED_PYTHON = 'Applications/Gemini Bridge.app/Contents/Resources/python/bin/python3'
+
+
+def local_interpreter(value):
+    bundled = Path.home()/BUNDLED_PYTHON
+    if value == DEFAULT_REMOTE_PYTHON and bundled.is_file():
+        return str(bundled)
+    return str(Path(value).expanduser())
+
+
+def remote_interpreter(value=DEFAULT_REMOTE_PYTHON):
+    # Probe on the destination. During a rolling upgrade a peer may still run 0.2.
+    if value != DEFAULT_REMOTE_PYTHON:
+        return shell_path(value)
+    return ('"$(p="$HOME/' + BUNDLED_PYTHON + '"; if [ -x "$p" ]; then printf %s "$p"; '
+            'else printf %s /usr/bin/python3; fi)"')
+
+
 def remote_command(options):
     values = [
         "/usr/bin/env",
@@ -251,7 +269,7 @@ def remote_command(options):
             env_id = ""
     if env_id:
         values.append(shlex.quote("T3CODE_ENVIRONMENT_ID=" + env_id))
-    values.extend([shell_path(options.remote_python), shell_path(options.remote_acp)])
+    values.extend([remote_interpreter(options.remote_python), shell_path(options.remote_acp)])
     for extra in getattr(options, "remote_arg", None) or []:
         values.append(shlex.quote(str(extra)))
     return " ".join(values)
