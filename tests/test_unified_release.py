@@ -16,6 +16,13 @@ META = dict(daemon='test', host='deemac', version='0.2.0', release='sample')
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_prerelease_order_and_stable_downgrade_guard(self):
+        versions = ['0.2.2', '0.3.0-alpha.2', '0.3.0-alpha.11', '0.3.0-beta.1', '0.3.0-rc.1', '0.3.0']
+        self.assertEqual(sorted(reversed(versions), key=installer.version_key), versions)
+        for bad in ('', '0.3', '0.x.0', '0.3.0-nightly', '0.3.0-beta.a'):
+            with self.assertRaises(ValueError):
+                installer.version_key(bad)
+
     def test_busy_work_blocks_migration(self):
         for field in ('busy', 'calls', 'running', 'submission_unknown'):
             with self.subTest(field=field), self.assertRaises(RuntimeError):

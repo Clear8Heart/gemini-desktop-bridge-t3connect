@@ -219,11 +219,18 @@ test('host.mjs: loads host-config.json (port, tokenFile, mirrorEndpointDirs) and
     const epAlt = await waitForEndpoint(join(altDir, 'endpoint.json'))
     assert.notEqual(epAlt.port, freePort)
     assert.equal(epAlt.token, fixedToken)
-
-    // Stopping child2 must NOT delete child1's mirrored endpoint.json (PID-safe)
+    // The same config publishes to both mirrors. Wait for the new owner to
+    // finish publishing before directly testing its shutdown cleanup.
+    for (const path of [primaryDir, mirrorDir]) {
+      const published = await waitForEndpoint(join(path, 'endpoint.json'), epPrimary.pid)
+      assert.equal(published.pid, epAlt.pid)
+    }
     await stopChild(child2)
     child2 = null
-    // Wait briefly and verify child1 cleanly removes both primary and mirror on stop
+    for (const path of [primaryDir, mirrorDir, altDir]) {
+      await assert.rejects(readFile(join(path, 'endpoint.json'), 'utf8'), { code: 'ENOENT' })
+    }
+    assert.equal((await rawRequest(freePort, 'GET', '/health')).status, 200)
     await stopChild(child1)
     child1 = null
     await assert.rejects(readFile(join(primaryDir, 'endpoint.json'), 'utf8'))

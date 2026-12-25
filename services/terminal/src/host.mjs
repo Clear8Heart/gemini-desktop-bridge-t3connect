@@ -257,11 +257,6 @@ async function writeEndpointFile(dir, payload) {
 
 const port = http.address().port
 const payload = JSON.stringify({ port, token, pid: process.pid })
-for (const dir of ALL_ENDPOINT_DIRS) {
-  await writeEndpointFile(dir, payload)
-}
-console.error(`[gemini-terminal-bridge] listening on 127.0.0.1:${port}`)
-
 let stopping = false
 let peerHttp = null
 let peerRetryTimer = null
@@ -305,12 +300,13 @@ async function startPeerListener() {
   }
 }
 
-void startPeerListener()
-warmBridge()
-
+// A client can stop the process as soon as it observes endpoint.json. Install
+// signal handlers before publication and drain pending writes before cleanup.
+let publishing
 async function stop() {
   if (stopping) return
   stopping = true
+  await publishing?.catch(() => {})
   if (peerRetryTimer) clearTimeout(peerRetryTimer)
   for (const dir of ALL_ENDPOINT_DIRS) {
     const endpointFile = join(dir, 'endpoint.json')
@@ -329,3 +325,16 @@ async function stop() {
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)
 if (IS_WIN) process.on('SIGBREAK', stop)
+
+publishing = (async () => {
+  for (const dir of ALL_ENDPOINT_DIRS) {
+    if (stopping) break
+    await writeEndpointFile(dir, payload)
+  }
+})()
+await publishing
+if (!stopping) {
+  console.error(`[gemini-terminal-bridge] listening on 127.0.0.1:${port}`)
+  void startPeerListener()
+  warmBridge()
+}

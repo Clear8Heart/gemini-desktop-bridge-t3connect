@@ -132,6 +132,19 @@ def recover(backup):
     print('Restored',backup)
 
 
+def version_key(version):
+    """Order supported release stages before the corresponding stable build."""
+    main, _, stage = version.partition('-')
+    parts = main.split('.')
+    if len(parts) != 3 or not all(x.isdecimal() for x in parts):
+        raise ValueError('Invalid release version')
+    label, _, number = stage.partition('.')
+    labels = ('alpha', 'beta', 'rc', '')
+    if label not in labels or (stage and (not label or not number.isdecimal())):
+        raise ValueError('Invalid release stage')
+    return (*map(int, parts), labels.index(label), int(number or 0))
+
+
 def install(src,check_only):
     meta=check_source(src)
     res=src/'Contents/Resources'; py=res/'bridge'; manifest=res/'manifest.json'
@@ -147,7 +160,7 @@ def install(src,check_only):
     if (not current['desktop'] or not current['terminal']): raise RuntimeError('Existing services must be ready for migration')
     if (SUPPORT/'bridge-release.json').exists():
         prior=json.loads((SUPPORT/'bridge-release.json').read_text())
-        if prior['host']!=meta['host'] or tuple(map(int,prior['version'].split('.'))) > tuple(map(int,meta['version'].split('.'))):
+        if prior['host']!=meta['host'] or version_key(prior['version']) > version_key(meta['version']):
             raise RuntimeError('Wrong host or older release. Use the matching rollback backup.')
         if prior['release']==meta['release'] and all((SUPPORT/k).is_file() and sha(SUPPORT/k)==v for k,v in meta['python'].items()):
             run('/usr/bin/codesign','--verify','--strict','--deep',APP,timeout=60)

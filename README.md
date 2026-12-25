@@ -1,17 +1,20 @@
 # Gemini Bridge
 
+[0.3.0 设计与实施计划](docs/0.3/README.md) · [验收记录](docs/0.3/acceptance.md)
+
 ## 三台生产 Mac 的统一升级
 
 `Gemini Bridge.app` 是唯一的菜单栏入口。它内含采用原签名的桌面助手、ACP 模块和 Terminal MCP。版本 0.2.0 支持已有 Bridge 配置的 macOS 13 及以上主机。`deemac` 和 `lamac` 使用 arm64，`win-mac` 使用 x86_64 与 maclator。生产升级使用统一安装包中的 `安装 Gemini Bridge.command`。只检查签名和依赖时附加 `--check`。不要把 App 直接拖进应用程序目录，升级程序还需迁移两个 launchd 服务并保留 T3 路径。
 
-在对应主机的图形登录会话下构建和安装，`host` 必须与本机原签名匹配。Terminal 源码和依赖读取 `~/src/gemini-terminal-bridge`，保留各机现有 SuperAgent 策略、M6 API、TCC 许可和主机配置。
+在对应主机的图形登录会话下构建，`host` 必须与本机原签名匹配。主仓 `services/terminal` 包含 Terminal 的 macOS 模块、代理、锁文件与测试。Windows、Cloud 与独立安装脚本继续在 Terminal 仓库维护。保留各机现有 SuperAgent 策略、M6 API、TCC 许可和主机配置。0.3.0 Alpha 只用于隔离验收，生产环境继续使用已验证的 0.2.2。
 
 ```bash
+npm ci --prefix services/terminal --omit=dev --ignore-scripts
+npm test --prefix services/terminal
 host=deemac # 也可为 lamac 或 win-mac
 out="$(mktemp -d)"
 /usr/bin/python3 -B scripts/build_unified.py "$host" --output "$out"
 /usr/bin/python3 -B scripts/install_unified.py "$out/Gemini Bridge.app" --check
-/usr/bin/python3 -B scripts/install_unified.py "$out/Gemini Bridge.app"
 /usr/bin/python3 -B "$HOME/Library/Application Support/Gemini Desktop Bridge/bridge_status.py" doctor
 ```
 

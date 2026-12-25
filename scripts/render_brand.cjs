@@ -1,5 +1,5 @@
 // Export reproducible macOS assets with the Terminal workspace's existing sharp dependency.
-const sharp = require('sharp');
+const sharp = require(require.resolve('sharp', {paths:[require('node:path').resolve(__dirname,'../services/terminal')]}));
 const fs = require('node:fs');
 const path = require('node:path');
 const {execFileSync} = require('node:child_process');
