@@ -63,7 +63,7 @@ struct SchedulingPageView: View {
                     KeyValueRow("完成后自动同步", s.syncOnComplete ? "是" : "否")
                     KeyValueRow("租约 TTL / 探针超时", "\(ConsoleFormat.seconds(s.leaseTtl)) / \(ConsoleFormat.seconds(s.probeTimeout))")
                     KeyValueRow("活跃绑定租约 / 粘性路由", "\(s.activeLeasesCount) 条 / \(s.stickyRoutesCount) 条")
-                    KeyValueRow("接单状态", s.intakeControlAvailable ? (s.intakePaused ? "已暂停接单" : "正常接单") : "未配置接单控制接口")
+                    IntakeControl(store: store)
                 }
 
                 ConsoleCard("节点权重与并发槽位目标") {
@@ -77,7 +77,7 @@ struct SchedulingPageView: View {
 
                 UnavailableNotice(
                     title: "策略在线修改尚未接入",
-                    detail: "并发上限、节点权重与暂停接单的在线修改等待 0.3 受认证调度管理接口接入，当前仅只读展示本地配置。"
+                    detail: "并发上限和节点权重只读。接单开关只影响本机 0.3 API 的新请求。"
                 )
             } else {
                 EmptyOtterView(title: "暂无调度策略数据", subtitle: "点击右上角刷新以读取本机 pool.json 与 pool-state.sqlite3。")

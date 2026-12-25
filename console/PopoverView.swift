@@ -138,11 +138,7 @@ struct PopoverView: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("暂停接单").font(.caption).foregroundColor(.secondary)
-                    Spacer()
-                    Text("未配置控制接口").font(.caption2).foregroundColor(.secondary)
-                }
+                IntakeControl(store: store)
                 HStack {
                     Text("停止后台服务").font(.caption).foregroundColor(.secondary)
                     Spacer()

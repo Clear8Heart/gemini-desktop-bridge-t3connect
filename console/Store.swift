@@ -39,6 +39,10 @@ enum Probe {
     static let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Gemini Desktop Bridge")
 
     private static func resolveScript(_ name: String) -> String {
+        if name == "console_data.py", let bundled = Bundle.main.resourceURL?.appendingPathComponent("bridge/console_data.py") {
+            // Keep the private IPC contract paired with this version of the app.
+            return bundled.path
+        }
         let installed = support.appendingPathComponent(name)
         if FileManager.default.isReadableFile(atPath: installed.path) {
             return installed.path
@@ -50,7 +54,7 @@ enum Probe {
         return installed.path
     }
 
-    private static func runPython(_ scriptName: String, arguments: [String], timeoutSeconds: Double = 35) throws -> Data {
+    private static func runPython(_ scriptName: String, arguments: [String], timeoutSeconds: Double = 35, input: Data? = nil) throws -> Data {
         let p = Process(), pipe = Pipe()
         guard let python = Bundle.main.resourceURL?.appendingPathComponent("python/bin/python3"),
               FileManager.default.isExecutableFile(atPath: python.path) else {
@@ -58,22 +62,38 @@ enum Probe {
         }
         p.executableURL = python
         p.arguments = ["-E", "-s", "-B", resolveScript(scriptName)] + arguments
+        let stdinPipe = input == nil ? nil : Pipe()
+        p.standardInput = stdinPipe
         p.standardOutput = pipe
-        p.standardError = pipe
+        // Management output contains private data. Never fold it into diagnostics.
+        if input == nil { p.standardError = pipe } else { p.standardError = FileHandle.nullDevice }
         try p.run()
         let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: killer)
         defer { killer.cancel() }
+        if let input = input, let writer = stdinPipe?.fileHandleForWriting {
+            defer { try? writer.close() }
+            try writer.write(contentsOf: input)
+        }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else {
             throw NSError(
                 domain: "Bridge",
                 code: Int(p.terminationStatus),
-                userInfo: [NSLocalizedDescriptionKey: String(decoding: data.prefix(240), as: UTF8.self)]
+                userInfo: [NSLocalizedDescriptionKey: input == nil ? String(decoding: data.prefix(240), as: UTF8.self) : "管理命令未完成"]
             )
         }
         return data
+    }
+
+    static func manage(_ request: ManagementRequest) throws -> ManagementReply {
+        let input = try JSONEncoder().encode(request)
+        guard input.count <= 65536 else {
+            return ManagementReply(ok: false, error: "管理请求超过 64 KiB。", token: nil, api: nil)
+        }
+        let data = try runPython("console_data.py", arguments: ["manage"], timeoutSeconds: 24, input: input)
+        return try JSONDecoder().decode(ManagementReply.self, from: data)
     }
 
     static func run(_ action: String) throws -> Snapshot {
@@ -147,7 +167,22 @@ enum Probe {
     var local: Node? { nodes.first }
     var onChange: (() -> Void)?
     var healthy: Bool { error.isEmpty && failures.isEmpty && !nodes.isEmpty && nodes.allSatisfy { $0.healthy && $0.release == local?.release } }
-    var liveTasks: [BridgeTask] { nodes.flatMap { $0.tasks } }
+    @Published private(set) var api: APIServiceInfo?
+    @Published private(set) var apiChecking = false
+    @Published private(set) var managing = false
+    @Published private(set) var apiFeedback = ""
+    @Published private(set) var apiError = ""
+    private var checkID = UUID()
+    private var needsControlRefresh = false
+    var canManage: Bool { api?.listening == true && api?.managementApiAvailable == true && !managing && !needsControlRefresh }
+    var nativeTurns: [NativeTurn] { api?.turns ?? [] }
+    var liveTasks: [BridgeTask] {
+        let ids = Set(nativeTurns.map(\.id))
+        let native = nativeTurns.filter(\.active).map {
+            BridgeTask(id: $0.id, state: $0.displayState, phase: $0.status, age: 0)
+        }
+        return native + nodes.flatMap { $0.tasks }.filter { !ids.contains($0.id) }
+    }
     var runningCount: Int { liveTasks.filter { $0.state == "running" || $0.state == "submission_unknown" }.count }
     var queuedCount: Int { liveTasks.filter { $0.state == "queued" || $0.state == "pending_sync" }.count }
     var waitingCount: Int { liveTasks.filter { $0.state == "waiting" }.count }
@@ -155,7 +190,7 @@ enum Probe {
         waitingCount > 0 || (!healthy && (!nodes.isEmpty || !error.isEmpty))
     }
     var apiLocalAddress: String {
-        if let addr = consoleData?.apiService.localAddress, !addr.isEmpty { return addr }
+        if let addr = api?.localAddress ?? consoleData?.apiService.localAddress, !addr.isEmpty { return addr }
         var comps = URLComponents()
         comps.scheme = "http"
         comps.host = "127.0.0.1"
@@ -164,7 +199,61 @@ enum Probe {
     }
     var logURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GeminiTerminalBridge.log") }
 
+    func checkAPI(test: Bool = false) {
+        guard !apiChecking, !managing else { return }
+        apiChecking = true
+        if test { apiFeedback = ""; apiError = "" }
+        let id = UUID()
+        checkID = id
+        let start = Date()
+        DispatchQueue.global(qos: .utility).async {
+            let reply = try? Probe.manage(ManagementRequest(action: "status"))
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.checkID == id else { return }
+                self.apiChecking = false
+                self.needsControlRefresh = false
+                let previousNote = self.api?.note
+                self.api = reply?.ok == true ? reply?.api : nil
+                if previousNote != self.api?.note { self.apiFeedback = "" }
+                if test {
+                    let duration = Int(Date().timeIntervalSince(start) * 1000)
+                    self.apiFeedback = "连接测试 · \(self.api?.note ?? "无法读取状态") · \(duration) ms"
+                }
+                self.onChange?()
+            }
+        }
+    }
+
+    func manage(_ request: ManagementRequest, success: String,
+                completion: (@MainActor @Sendable (String?) -> Void)? = nil) {
+        guard canManage else { return }
+        checkID = UUID()
+        apiChecking = false
+        managing = true
+        apiError = ""
+        apiFeedback = ""
+        DispatchQueue.global(qos: .userInitiated).async {
+            let reply = try? Probe.manage(request)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let issued = request.action == "create" || request.action == "rotate"
+                if let reply = reply, reply.ok, !issued || reply.token != nil {
+                    self.message = success
+                    completion?(reply.token)
+                } else {
+                    self.apiError = reply?.error ?? "无法确认操作结果，请刷新核对后再操作。"
+                    self.message = self.apiError
+                }
+                // Keep controls disabled until a fresh snapshot arrives. Never replay a command.
+                self.needsControlRefresh = true
+                self.managing = false
+                self.checkAPI()
+            }
+        }
+    }
+
     func refresh(_ request: String = "mesh") {
+        checkAPI()
         guard !busy else { return }
         busy = true
         let action = !peers && request == "mesh" ? "local" : request
@@ -278,6 +367,31 @@ enum Probe {
                 }
             }
         }
+    }
+
+    private var secretChangeCount: Int?
+
+    func copySecret(_ token: String) -> Bool {
+        let board = NSPasteboard.general
+        let item = NSPasteboardItem()
+        item.setString("", forType: .init("org.nspasteboard.ConcealedType"))
+        item.setString("", forType: .init("org.nspasteboard.TransientType"))
+        item.setString(token, forType: .string)
+        board.clearContents()
+        guard board.writeObjects([item]) else { message = "复制失败"; return false }
+        let count = board.changeCount
+        secretChangeCount = count
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            if self?.secretChangeCount == count { self?.clearCopiedSecret() }
+        }
+        return true
+    }
+
+    func clearCopiedSecret() {
+        guard let count = secretChangeCount else { return }
+        secretChangeCount = nil
+        let board = NSPasteboard.general
+        if board.changeCount == count { board.clearContents() }
     }
 
     func copy(_ text:String) {

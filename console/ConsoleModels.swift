@@ -374,6 +374,60 @@ struct SuperAgentTaskItem: Decodable, Identifiable {
     }
 }
 
+struct NativeQuestion: Decodable, Identifiable {
+    let id, text: String
+    let options: [String]
+    let multiple, custom, skip: Bool
+}
+
+struct NativeTurn: Decodable, Identifiable {
+    let turnID, client, status: String
+    let sessionID, model, node, text, code: String?
+    let question: NativeQuestion?
+    var id: String { turnID }
+    var active: Bool { ["queued", "running", "needs_input", "verifying_delivery"].contains(status) }
+    var displayState: String {
+        switch status {
+        case "needs_input": return "waiting"
+        case "verifying_delivery": return "submission_unknown"
+        default: return status
+        }
+    }
+    enum CodingKeys: String, CodingKey {
+        case client, status, model, node, text, code, question
+        case turnID = "turn_id"
+        case sessionID = "session_id"
+    }
+}
+
+struct ManagementRequest: Encodable {
+    struct Body: Encodable {
+        var questionID: String?
+        var answers: [String]?
+        var text: String?
+        enum CodingKeys: String, CodingKey {
+            case questionID = "question_id"
+            case answers, text
+        }
+    }
+    let action: String
+    var name: String?
+    var client: String?
+    var enabled: Bool?
+    var turnID: String?
+    var body: Body?
+    enum CodingKeys: String, CodingKey {
+        case action, name, client, enabled, body
+        case turnID = "turn_id"
+    }
+}
+
+struct ManagementReply: Decodable {
+    let ok: Bool
+    let error, token: String?
+    let api: APIServiceInfo?
+}
+
 struct APIServiceInfo: Decodable {
     let localAddress: String
     let listening: Bool
@@ -382,11 +436,13 @@ struct APIServiceInfo: Decodable {
     let keys: [APIKeyMeta]
     let protocols: [ProtocolStatus]
     let clients: [ClientCompatItem]
-    let managementApiAvailable: Bool
+    let managementApiAvailable, registryAvailable, draining: Bool
+    let turns: [NativeTurn]
     let note: String
 
     enum CodingKeys: String, CodingKey {
-        case listening, keys, protocols, clients, note
+        case listening, keys, protocols, clients, note, draining, turns
+        case registryAvailable = "registry_available"
         case localAddress = "local_address"
         case tailscaleEnabled = "tailscale_enabled"
         case tailscaleAddress = "tailscale_address"
@@ -402,8 +458,9 @@ struct APIKeyMeta: Decodable, Identifiable {
     let createdAt: Int
     let status: String
 
+    let revoked: Bool?
     enum CodingKeys: String, CodingKey {
-        case id, label, masked, scope, status
+        case id, label, masked, scope, status, revoked
         case createdAt = "created_at"
     }
 }
@@ -624,6 +681,9 @@ struct OnboardingStep: Decodable, Identifiable {
 enum ConsoleFormat {
     static func taskStatusLabel(_ status: String) -> String {
         [
+            "needs_input": "等待输入",
+            "verifying_delivery": "核对提交结果",
+            "failed": "失败",
             "waiting": "等待输入",
             "running": "运行中",
             "queued": "排队中",

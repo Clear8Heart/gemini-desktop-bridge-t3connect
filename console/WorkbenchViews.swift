@@ -61,7 +61,7 @@ struct OverviewPageView: View {
                     Divider()
                     jumpRow("Terminal MCP", local.terminal ? ":\(local.port) · \(local.latency) ms" : "未就绪", .terminal, local.terminal)
                     Divider()
-                    jumpRow("API 服务", (store.consoleData?.apiService.listening == true) ? store.apiLocalAddress : "未启动 / 未配置", .apiService, store.consoleData?.apiService.listening == true)
+                    jumpRow("API 服务", store.api?.note ?? "等待采样", .apiService, store.api?.managementApiAvailable == true)
                     Divider()
                     jumpRow("守护任务", local.issues.contains("守护任务未加载") ? "未加载" : "已加载", .diagnostics, !local.issues.contains("守护任务未加载"))
                 }
@@ -111,9 +111,9 @@ struct TaskCenterPageView: View {
 
     private var allTasks: [TaskSummaryItem] {
         var merged = store.consoleData?.tasks ?? []
-        let knownIds = Set(merged.map { $0.id })
+        var knownIds = Set(merged.map { $0.id })
         for node in store.nodes {
-            for t in node.tasks where !knownIds.contains(t.id) {
+            for t in node.tasks where knownIds.insert(t.id).inserted {
                 merged.insert(
                     TaskSummaryItem(
                         id: t.id,
@@ -139,8 +139,24 @@ struct TaskCenterPageView: View {
                 )
             }
         }
-        return merged
+        let ids = Set(store.nativeTurns.map(\.id))
+        let native = store.nativeTurns.map { turn -> TaskSummaryItem in
+            let prior = merged.first { $0.id == turn.id }
+            return TaskSummaryItem(
+                id: turn.id, status: turn.status, phase: turn.status,
+                model: turn.model ?? prior?.model ?? "未记录", node: turn.node ?? prior?.node ?? "本机",
+                accountGroup: prior?.accountGroup ?? "未记录", client: turn.client,
+                title: prior?.title ?? "", conversationId: turn.sessionID ?? "", bindingId: "",
+                submittedAt: prior?.submittedAt ?? 0, updatedAt: prior?.updatedAt ?? 0,
+                age: prior?.age ?? 0, durationSec: prior?.durationSec ?? 0,
+                hasReply: !(turn.text ?? "").isEmpty, hasError: turn.status == "failed",
+                code: turn.code ?? "", acpSession: ""
+            )
+        }
+        return native + merged.filter { !ids.contains($0.id) }
     }
+
+    private var selectedTurn: NativeTurn? { store.nativeTurns.first { $0.id == selectedTaskId } }
 
     private func options(for keyPath: KeyPath<TaskSummaryItem, String>) -> [String] {
         ["全部"] + Array(Set(allTasks.map { $0[keyPath: keyPath] }.filter { !$0.isEmpty })).sorted()
@@ -167,13 +183,18 @@ struct TaskCenterPageView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if !store.apiError.isEmpty { Text(store.apiError).foregroundColor(.orange) }
+            if store.api?.managementApiAvailable != true {
+                Text(store.api?.note ?? "本机管理状态不可用，任务仅供查看。")
+                    .font(.caption).foregroundColor(.secondary)
+            }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     TextField("搜索任务 ID / 标题 / 模型…", text: $searchText)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 260)
                     Picker("状态", selection: $filterStatus) {
-                        ForEach(["全部", "运行中", "等待输入", "排队中", "待同步", "失联", "已完成", "失败", "超时"], id: \.self) { Text($0) }
+                        ForEach(["全部", "运行中", "等待输入", "排队中", "核对提交结果", "待同步", "失联", "已完成", "失败", "超时", "已取消"], id: \.self) { Text($0) }
                     }.frame(width: 130)
                     Picker("时间", selection: $filterTime) {
                         ForEach(["全部", "24 小时", "7 天"], id: \.self) { Text($0) }
@@ -216,8 +237,14 @@ struct TaskCenterPageView: View {
                     Divider()
 
                     ScrollView {
-                        taskDetailPane
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 14) {
+                            if let turn = selectedTurn {
+                                NativeTurnPanel(store: store, turn: turn).id(turn.id)
+                            }
+                            if selectedTurn == nil || store.selectedTaskDetail?.found == true {
+                                taskDetailPane
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxWidth: .infinity, minHeight: 420)
                 }
@@ -254,7 +281,7 @@ struct TaskCenterPageView: View {
                     Text("·").foregroundColor(.secondary)
                     Text(task.model).font(.caption2).foregroundColor(.secondary)
                     Spacer()
-                    Text(ConsoleFormat.age(task.age)).font(.caption2).foregroundColor(.secondary).monospacedDigit()
+                    Text(task.submittedAt > 0 ? ConsoleFormat.age(task.age) : "时间未知").font(.caption2).foregroundColor(.secondary).monospacedDigit()
                 }
             }
             .padding(10)
@@ -299,10 +326,9 @@ struct TaskCenterPageView: View {
                     }
                 }
 
-                UnavailableNotice(
-                    title: "交互操作状态（续接 / 回答 / 追加 / 停止 / 恢复）",
-                    detail: detail.actionsAvailable.note
-                )
+                if selectedTurn == nil {
+                    UnavailableNotice(title: "历史记录 · 仅供核对", detail: detail.actionsAvailable.note)
+                }
 
                 if !detail.errorCode.isEmpty || !detail.errorDetail.isEmpty {
                     ConsoleCard("错误信息") {
@@ -364,6 +390,102 @@ struct TaskCenterPageView: View {
                 subtitle: "列表仅加载摘要，选中后按需从本机只读数据库读取会话、时间线、文件变更与产物。"
             )
         }
+    }
+}
+
+private struct NativeTurnPanel: View {
+    @ObservedObject var store: Store
+    let turn: NativeTurn
+    @State private var instruction = ""
+    @State private var confirmingStop = false
+
+    var body: some View {
+        ConsoleCard("原生任务 · \(turn.node ?? "本机")", subtitle: ConsoleFormat.taskStatusLabel(turn.status)) {
+            Text(verbatim: turn.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            KeyValueRow("客户端", turn.client)
+            if let session = turn.sessionID { KeyValueRow("会话", session) }
+            if let model = turn.model { KeyValueRow("模型", model) }
+            if let code = turn.code, !code.isEmpty { KeyValueRow("状态码", code) }
+            if let text = turn.text, !text.isEmpty { Text(verbatim: text).textSelection(.enabled) }
+            if turn.status == "needs_input", let question = turn.question {
+                QuestionForm(store: store, turn: turn, question: question).id(question.id)
+            }
+            if turn.status == "running" {
+                HStack {
+                    TextField("追加指令", text: $instruction, axis: .vertical).lineLimit(1...4)
+                    Button("追加") {
+                        let body = ManagementRequest.Body(text: instruction)
+                        let request = ManagementRequest(action: "steer", client: turn.client, turnID: turn.id, body: body)
+                        store.manage(request, success: "已提交追加指令") { _ in instruction = "" }
+                    }.disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            if turn.active {
+                HStack {
+                    if confirmingStop {
+                        Text("确认停止此任务？").foregroundColor(.orange)
+                        Button("返回") { confirmingStop = false }
+                        Button("确认停止", role: .destructive) {
+                            confirmingStop = false
+                            let request = ManagementRequest(action: "cancel", client: turn.client, turnID: turn.id, body: .init())
+                            store.manage(request, success: "已提交停止请求，请核对任务状态")
+                        }
+                    } else {
+                        Button("停止任务", role: .destructive) { confirmingStop = true }
+                    }
+                }
+            }
+        }
+        .disabled(!store.canManage)
+        .onChange(of: turn.status) { _ in confirmingStop = false }
+    }
+}
+
+private struct QuestionForm: View {
+    @ObservedObject var store: Store
+    let turn: NativeTurn
+    let question: NativeQuestion
+    @State private var selected = Set<String>()
+    @State private var custom = ""
+
+    private var answers: [String] {
+        let text = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? question.options.filter { selected.contains($0) } : [text]
+    }
+
+    var body: some View {
+        Divider()
+        Text(verbatim: question.text).fontWeight(.medium).textSelection(.enabled)
+        if !question.options.isEmpty {
+            Text(question.multiple ? "可多选" : "请选择一项").font(.caption).foregroundColor(.secondary)
+            ForEach(question.options, id: \.self) { option in
+                Toggle(option, isOn: Binding(
+                    get: { selected.contains(option) },
+                    set: { value in
+                        if value {
+                            custom = ""
+                            if !question.multiple { selected.removeAll() }
+                            selected.insert(option)
+                        } else { selected.remove(option) }
+                    }
+                )).toggleStyle(.checkbox)
+            }
+        }
+        if question.custom {
+            TextField("自定义回答", text: $custom, axis: .vertical).lineLimit(1...5)
+                .onChange(of: custom) { if !$0.isEmpty { selected.removeAll() } }
+        }
+        HStack {
+            Button("提交回答") { submit(answers) }.buttonStyle(.borderedProminent)
+                .disabled(answers.isEmpty || answers.contains("__skip__"))
+            if question.skip { Button("跳过") { submit(["__skip__"]) } }
+        }
+    }
+
+    private func submit(_ values: [String]) {
+        let body = ManagementRequest.Body(questionID: question.id, answers: values)
+        let request = ManagementRequest(action: "input", client: turn.client, turnID: turn.id, body: body)
+        store.manage(request, success: "已提交回答") { _ in selected.removeAll(); custom = "" }
     }
 }
 

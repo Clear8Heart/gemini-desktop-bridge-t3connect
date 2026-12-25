@@ -5,18 +5,19 @@ struct APIServicePageView: View {
     @ObservedObject var store: Store
     @State private var selectedSnippet = "curl"
 
-    private var api: APIServiceInfo? { store.consoleData?.apiService }
+    private var api: APIServiceInfo? { store.api }
     private var baseURL: String { store.apiLocalAddress }
 
     private var snippetText: String {
         switch selectedSnippet {
         case "Python":
             return """
+            import os
             from openai import OpenAI
 
             client = OpenAI(
                 base_url="\(baseURL)/v1",
-                api_key="<YOUR_TASK_KEY>",
+                api_key=os.environ["GEMINI_BRIDGE_KEY"],
             )
             resp = client.chat.completions.create(
                 model="gemini-neon",
@@ -29,7 +30,7 @@ struct APIServicePageView: View {
             const res = await fetch("\(baseURL)/v1/chat/completions", {
               method: "POST",
               headers: {
-                "Authorization": "Bearer <YOUR_TASK_KEY>",
+                "Authorization": `Bearer ${process.env.GEMINI_BRIDGE_KEY}`,
                 "Content-Type": "application/json",
               },
               body: JSON.stringify({
@@ -42,9 +43,10 @@ struct APIServicePageView: View {
         default:
             return """
             curl -sS "\(baseURL)/v1/chat/completions" \\
-              -H "Authorization: Bearer <YOUR_TASK_KEY>" \\
-              -H "Content-Type: application/json" \\
-              -d '{"model":"gemini-neon","messages":[{"role":"user","content":"检查当前项目测试状态"}]}'
+              --config - -H "Content-Type: application/json" \\
+              -d '{"model":"gemini-neon","messages":[{"role":"user","content":"检查当前项目测试状态"}]}' <<EOF
+            header = "Authorization: Bearer ${GEMINI_BRIDGE_KEY}"
+            EOF
             """
         }
     }
@@ -53,14 +55,22 @@ struct APIServicePageView: View {
         VStack(alignment: .leading, spacing: 16) {
             ConsoleCard("服务端点与模式约束") {
                 KeyValueRow("本机回环地址", baseURL)
-                KeyValueRow("本机监听状态", (api?.listening == true) ? "运行中（/health 正常）" : "未启动 / 未监听")
+                KeyValueRow("本机监听状态", api?.note ?? (store.apiChecking ? "正在检查…" : "状态不可用"))
+                IntakeControl(store: store)
                 KeyValueRow("Tailscale 私网地址", (api?.tailscaleEnabled == true && !(api?.tailscaleAddress.isEmpty ?? true)) ? (api?.tailscaleAddress ?? "") : "未启用")
                 KeyValueRow("执行模式", "仅支持 Task 模式 · 工具经 Gemini Desktop 原生 MCP 执行")
                 HStack {
+                    Button("测试连接") { store.checkAPI(test: true) }
+                        .disabled(store.apiChecking || store.managing)
                     Button("复制本机地址") { store.copy(baseURL) }
                     Spacer()
+                    Text("仅检查 /health 和本机管理连接，不调用模型").font(.caption).foregroundColor(.secondary)
                 }
+                if !store.apiFeedback.isEmpty { Text(store.apiFeedback).font(.callout) }
+                if !store.apiError.isEmpty { Text(store.apiError).foregroundColor(.orange) }
             }
+
+            ClientKeysView(store: store)
 
             ConsoleCard("协议适配验证状态") {
                 ForEach(api?.protocols ?? []) { proto in
@@ -76,27 +86,6 @@ struct APIServicePageView: View {
                 }
             }
 
-            ConsoleCard("客户端密钥（脱敏只读）") {
-                if let keys = api?.keys, !keys.isEmpty {
-                    ForEach(keys) { key in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(key.label).fontWeight(.medium)
-                                Text("\(key.masked) · \(key.scope)").font(.system(.caption, design: .monospaced)).foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            StatusPill(text: key.status, tone: .neutral)
-                        }
-                    }
-                } else {
-                    Text("尚未在本机支持目录检测到 api-key.json。").foregroundColor(.secondary)
-                }
-                UnavailableNotice(
-                    title: "密钥创建、撤销、轮换与连接测试",
-                    detail: api?.note ?? "等待 0.3 受认证管理接口接入，当前仅以脱敏方式展示本地密钥文件状态。"
-                )
-            }
-
             ConsoleCard("客户端接入兼容性") {
                 ForEach(api?.clients ?? []) { client in
                     HStack {
@@ -110,7 +99,7 @@ struct APIServicePageView: View {
                 }
             }
 
-            ConsoleCard("调用示例（替换 <YOUR_TASK_KEY> 后使用）") {
+            ConsoleCard("调用示例", subtitle: "从环境变量 GEMINI_BRIDGE_KEY 读取 Task 密钥") {
                 HStack {
                     Picker("语言", selection: $selectedSnippet) {
                         ForEach(["curl", "Python", "JavaScript"], id: \.self) { Text($0) }
@@ -126,6 +115,127 @@ struct APIServicePageView: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
             }
         }
+    }
+}
+
+struct IntakeControl: View {
+    @ObservedObject var store: Store
+
+    var body: some View {
+        let paused = store.api?.draining == true
+        let available = store.api?.managementApiAvailable == true
+        HStack {
+            Text("本机 API").foregroundColor(.secondary)
+            Text(available ? (paused ? "已暂停接单" : "接单中") : "管理不可用")
+            Spacer()
+            Button(paused ? "恢复接单" : "暂停接单") {
+                store.manage(ManagementRequest(action: "drain", enabled: !paused), success: "已提交本机接单设置")
+            }
+            .controlSize(.small).disabled(!store.canManage)
+            .help("仅影响本机 0.3 API 新请求，已接收的任务继续运行")
+        }.font(.callout)
+    }
+}
+
+private struct ClientKeysView: View {
+    @ObservedObject var store: Store
+    @State private var name = ""
+    @State private var pending: APIKeyMeta?
+    @State private var rotating = false
+    @State private var secret: String?
+    @State private var issuance = UUID()
+    @State private var copied = false
+
+    private var enabled: Bool { store.canManage && store.api?.registryAvailable == true && secret == nil }
+
+    var body: some View {
+        ConsoleCard("客户端密钥", subtitle: "所有客户端共用 Task 能力策略") {
+            if let token = secret {
+                Text("密钥仅显示这一次。请保存后关闭，离开此页也会清除显示。")
+                    .fontWeight(.medium)
+                Text(verbatim: token).font(.system(.body, design: .monospaced)).privacySensitive()
+                HStack {
+                    Button(copied ? "再次复制" : "复制密钥") { copied = store.copySecret(token) }
+                        .buttonStyle(.borderedProminent)
+                    Button("关闭") { clearSecret() }
+                    Text("复制后保留 60 秒，退出时提前清除。")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+            } else {
+                HStack {
+                    TextField("客户端名称，例如 Pi", text: $name).textFieldStyle(.roundedBorder)
+                    Button("创建密钥") { issue(ManagementRequest(action: "create", name: name)) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.unicodeScalars.count > 80)
+                }.disabled(!enabled || pending != nil)
+            }
+            if let keys = store.api?.keys, !keys.isEmpty {
+                ForEach(keys) { key in
+                    Divider()
+                    keyRow(key)
+                }
+            } else {
+                Text(store.api?.registryAvailable == true ? "还没有客户端密钥。" : "连接本机 0.3 管理服务后可管理密钥。")
+                    .foregroundColor(.secondary)
+            }
+        }
+        .onDisappear { clearSecret() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if (note.object as? NSWindow)?.identifier?.rawValue == "GeminiBridgeMain" { clearSecret() }
+        }
+        .onChange(of: store.api?.keys.map { $0.id + $0.masked + $0.status }) { _ in pending = nil }
+    }
+
+    @ViewBuilder private func keyRow(_ key: APIKeyMeta) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: key.label).fontWeight(.medium)
+                Text("\(key.masked) · \(key.scope) · \(ConsoleFormat.timestamp(key.createdAt))")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Spacer()
+            StatusPill(text: key.status, tone: key.revoked == false ? .ok : .neutral)
+            if key.revoked == false {
+                Button("轮换") { rotating = true; pending = key }.disabled(!enabled || pending != nil)
+                Button("撤销", role: .destructive) { rotating = false; pending = key }.disabled(!enabled || pending != nil)
+            }
+        }
+        if pending?.id == key.id {
+            HStack {
+                Text(rotating ? "轮换后旧密钥立即失效。" : "撤销后该客户端将无法使用此密钥，操作不可撤回。")
+                    .foregroundColor(.orange)
+                Spacer()
+                Button("取消") { pending = nil }
+                Button(rotating ? "确认轮换" : "确认撤销", role: .destructive) {
+                    pending = nil
+                    if rotating {
+                        issue(ManagementRequest(action: "rotate", client: key.id))
+                    } else {
+                        store.manage(ManagementRequest(action: "revoke", client: key.id), success: "已撤销客户端密钥")
+                    }
+                }.disabled(!enabled)
+            }
+        }
+    }
+
+    private func issue(_ request: ManagementRequest) {
+        let id = UUID()
+        issuance = id
+        store.manage(request, success: "新密钥已签发") { token in
+            guard issuance == id else {
+                store.message = "新密钥已签发，显示已关闭。如未保存请轮换。"
+                return
+            }
+            secret = token
+            name = ""
+        }
+    }
+
+    private func clearSecret() {
+        issuance = UUID()
+        secret = nil
+        copied = false
+        pending = nil
     }
 }
 

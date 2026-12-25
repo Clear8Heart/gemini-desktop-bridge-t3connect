@@ -46,12 +46,19 @@ import SwiftUI
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let store = self?.store else { return }
+                if self?.window?.isVisible == true || self?.popover?.isShown == true {
+                    store.checkAPI()
+                }
                 if Int(Date().timeIntervalSince1970) - (store.local?.sampled ?? 0) >= store.interval {
                     store.refresh()
                 }
             }
         }
-        if CommandLine.arguments.contains("--show") { openWindow() }
+        if ProcessInfo.processInfo.arguments.contains("--show") { openWindow() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.clearCopiedSecret()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -94,6 +101,7 @@ import SwiftUI
         if pop.isShown {
             pop.performClose(nil)
         } else {
+            store.checkAPI()
             pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -132,10 +140,12 @@ import SwiftUI
             w.isReleasedWhenClosed = false
             w.setContentSize(NSSize(width: 1100, height: 700))
             w.minSize = NSSize(width: 920, height: 600)
+            w.identifier = NSUserInterfaceItemIdentifier("GeminiBridgeMain")
             w.setFrameAutosaveName("GeminiBridgeMain")
             w.center()
             window = w
         }
+        store.checkAPI()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

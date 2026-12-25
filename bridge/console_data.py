@@ -1,7 +1,7 @@
-"""Read-only local data collector and CSV exporter for Gemini Bridge 0.3 Console.
+"""Local data collector, CSV exporter and private IPC helper for the 0.3 Console.
 
-Reads local SQLite databases and config files strictly in read-only mode.
-Never exposes plaintext API keys, raw credentials, or unredacted secrets.
+Snapshots are read-only. Only the explicit manage command accepts mutations.
+New client secrets are returned once, over the requesting process's stdout pipe.
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import argparse
 import contextlib
 import csv
 import datetime as dt
+import http.client
 import io
 import json
 import os
@@ -19,7 +20,6 @@ import socket
 import sqlite3
 import sys
 import time
-import urllib.request
 from typing import Any
 
 HOSTS = ("deemac", "lamac", "win-mac")
@@ -310,7 +310,7 @@ def collect_task_detail(sdir: Path, task_id: str) -> dict[str, Any]:
             "can_steer": False,
             "can_stop": False,
             "can_resume": False,
-            "note": "0.3 交互控制接口（回答 / 追加 / 停止 / 恢复）尚未接入，当前为只读核对模式",
+            "note": "此记录仅供核对。仅本机 0.3 管理服务返回的活跃任务支持交互。",
         },
     }
     with open_sqlite_ro(sdir / "tasks.sqlite3") as db:
@@ -588,22 +588,106 @@ def render_usage_csv(usage: dict[str, Any], requests: list[dict[str, Any]]) -> s
     return buf.getvalue()
 
 
-def _probe_local_api(host: str, port: int) -> bool:
-    if host not in ("127.0.0.1", "localhost"):
-        return False
+def _probe_local_api(host: str, port: int) -> str:
+    if host not in ("127.0.0.1", "localhost") or not 1 <= port <= 65535:
+        return "offline"
+    # Never use a proxy, follow redirects, or send a credential to this endpoint.
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
-            f"http://127.0.0.1:{port}/health", timeout=0.5
-        ) as resp:
-            return resp.status == 200
-    except (OSError, ValueError):
-        return False
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=0.8)) as conn:
+            conn.request("GET", "/health")
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    return "unknown"
+                data = json.loads(response.read(4096))
+        if isinstance(data, dict) and data.get("status") == "ok":
+            if data.get("service") == "gemini-bridge" and data.get("version") == "0.3.0":
+                return "0.3.0"
+            if data.get("service") == "gemini-desktop-api":
+                return "M6"
+        return "unknown"
+    except (OSError, http.client.HTTPException):
+        return "offline"
+    except (ValueError, RecursionError):
+        return "unknown"
 
 
-def collect_api_service(sdir: Path) -> dict[str, Any]:
-    host = os.environ.get("GEMINI_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    port = _safe_int(os.environ.get("GEMINI_API_PORT"), 8787)
-    listening = _probe_local_api(host, port)
+class ConsoleError(Exception):
+    """Only fixed, safe messages can cross the console error boundary."""
+
+
+def _control(sdir: Path, request: dict[str, Any]) -> Any:
+    path = sdir / "api-v3" / "control.sock"
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_socket():
+        raise ConsoleError("本机管理套接字不可用。")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1.5 if request["action"] == "status" else 15)
+        sock.connect(str(path))
+        sock.sendall(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
+        with sock.makefile("rb") as stream:
+            line = stream.readline(8 * 1024 * 1024)
+    if not line.endswith(b"\n"):
+        raise ConsoleError("管理服务响应不完整，请刷新核对。")
+    reply = json.loads(line.decode("utf-8"))
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        code = reply.get("error") if isinstance(reply, dict) else None
+        messages = {
+            "question_changed": "问题已更新或已被回答，请核对最新状态。",
+            "answer_unconfirmed": "回答结果尚未确认，请先核对原生任务。",
+            "steer_unavailable": "当前执行器不支持追加指令。",
+            "no_quorum": "暂时无法确认任务归属。",
+        }
+        raise ConsoleError(messages.get(str(code), "操作未获确认，请刷新核对任务状态。"))
+    if "result" not in reply:
+        raise ConsoleError("管理服务响应不完整，请刷新核对。")
+    return reply["result"]
+
+
+def _live_status(sdir: Path) -> dict[str, Any]:
+    status = _control(sdir, {"action": "status"})
+    if (not isinstance(status, dict) or type(status.get("draining")) is not bool
+            or not isinstance(status.get("turns"), list)):
+        raise ConsoleError("无法识别管理服务状态。")
+    turns = []
+    seen = set()
+    for item in status["turns"]:
+        if (not isinstance(item, dict)
+                or not all(isinstance(item.get(k), str) and item[k] for k in ("turn_id", "client", "status"))
+                or item["turn_id"] in seen
+                or any(item.get(k) is not None and not isinstance(item[k], str)
+                       for k in ("session_id", "model", "node", "text", "code"))):
+            raise ConsoleError("无法识别任务状态。")
+        seen.add(item["turn_id"])
+        turn = {k: item.get(k) for k in ("turn_id", "client", "session_id", "model", "node", "status", "text", "code")}
+        question = item.get("question")
+        if question is not None:
+            if (not isinstance(question, dict) or not isinstance(question.get("id"), str) or not question["id"]
+                    or not isinstance(question.get("text"), str) or not isinstance(question.get("options"), list)
+                    or not all(isinstance(opt, str) for opt in question["options"])
+                    or not all(isinstance(question.get(k), bool) for k in ("multiple", "custom", "skip"))):
+                raise ConsoleError("无法识别待答问题。")
+            turn["question"] = {k: question[k] for k in ("id", "text", "options", "multiple", "custom", "skip")}
+        turns.append(turn)
+    return {"draining": status["draining"], "turns": turns}
+
+
+def _client_keys(sdir: Path) -> list[dict[str, Any]]:
+    db_path = sdir / "api-v3" / "clients.sqlite3"
+    if db_path.is_symlink() or db_path.parent.is_symlink():
+        raise ConsoleError("无法读取客户端登记表。")
+    if not db_path.exists():
+        return []
+    # ClientRegistry initializes its schema on construction. Passive refreshes must
+    # not create a database or change permissions, even with a stopped service.
+    with open_sqlite_ro(db_path) as db:
+        if not table_exists(db, "clients"):
+            raise ConsoleError("无法读取客户端登记表。")
+        rows = db.execute("SELECT id,name,suffix,issued,revoked FROM clients ORDER BY issued,id")
+        return [{"id": row["id"], "label": row["name"], "masked": "••••" + row["suffix"][-4:],
+                 "scope": "Task 模式", "created_at": int(row["issued"]), "revoked": row["revoked"] is not None,
+                 "status": "已撤销" if row["revoked"] is not None else "有效"} for row in rows]
+
+
+def _legacy_keys(sdir: Path) -> list[dict[str, Any]]:
     key_file = sdir / "api-key.json"
     keys: list[dict[str, Any]] = []
     if key_file.is_file():
@@ -628,24 +712,122 @@ def collect_api_service(sdir: Path) -> dict[str, Any]:
                 "status": "历史兼容文件",
             })
 
+    return keys
+
+
+def collect_api_service(sdir: Path, *, include_turns: bool = False) -> dict[str, Any]:
+    host = os.environ.get("GEMINI_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        port = int(os.environ.get("GEMINI_API_PORT", "8787"))
+    except ValueError:
+        port = 0
+    version = _probe_local_api(host, port)
+    listening = version == "0.3.0"
+    control = None
+    if listening:
+        with contextlib.suppress(ConsoleError, OSError, ValueError, RecursionError):
+            control = _live_status(sdir)
+    note = {
+        "0.3.0": "0.3.0 运行中" if control else "0.3.0 已监听，管理套接字不可用",
+        "M6": "检测到旧版 M6，已禁用 0.3 管理操作",
+        "unknown": "端点身份或版本不匹配，已禁用管理操作",
+        "offline": "未连接到本机 0.3 服务",
+    }[version]
+    try:
+        keys = _client_keys(sdir)
+        if not listening and not keys:
+            keys = _legacy_keys(sdir)
+        registry_available = control is not None
+    except (ConsoleError, sqlite3.Error, OSError, TypeError, ValueError):
+        keys, registry_available = [], False
+        note += " · 客户端登记表不可用"
     protocols = [
-        {"name": "OpenAI Chat Completions", "endpoint": "/v1/chat/completions", "status": "本地监听中（M6 接口）" if listening else "未启动 / 未验证", "note": "仅运行 Task 模式，外部可执行 tools 拒绝"},
-        {"name": "OpenAI Responses", "endpoint": "/v1/responses", "status": "未验证", "note": "0.3 协议适配待接入与实测"},
-        {"name": "Anthropic Messages", "endpoint": "/v1/messages", "status": "未验证", "note": "0.3 协议适配待接入与实测"},
-        {"name": "Bridge Native Tasks", "endpoint": "/v1/turns", "status": "未验证", "note": "0.3 持久任务接口待接入与实测"},
+        {"name": "OpenAI Chat Completions", "endpoint": "/v1/chat/completions", "status": "未验证", "note": "仅支持 Task 模式"},
+        {"name": "OpenAI Responses", "endpoint": "/v1/responses", "status": "未验证", "note": "需客户端实测"},
+        {"name": "Anthropic Messages", "endpoint": "/v1/messages", "status": "未验证", "note": "需客户端实测"},
+        {"name": "Bridge Native Tasks", "endpoint": "/v1/turns", "status": "未验证", "note": "原生任务接口"},
     ]
 
     return {
-        "local_address": f"http://{host}:{port}",
+        "local_address": f"http://127.0.0.1:{port}",
         "listening": listening,
         "tailscale_enabled": False,
         "tailscale_address": "",
         "keys": keys,
         "protocols": protocols,
         "clients": CLIENT_COMPAT_SPECS,
-        "management_api_available": False,
-        "note": "仅支持 Task 模式，工具统一经 Gemini Desktop 原生 MCP 执行；密钥创建、撤销与轮换等待 0.3 受认证管理接口接入。",
+        "management_api_available": control is not None,
+        "registry_available": registry_available,
+        "draining": control["draining"] if control else False,
+        "turns": control["turns"] if include_turns and control else [],
+        "note": note,
     }
+
+
+def manage(sdir: Path, request: dict[str, Any]) -> dict[str, Any]:
+    action = request.get("action")
+    if action not in ("status", "create", "rotate", "revoke", "input", "cancel", "steer", "drain"):
+        raise ConsoleError("不支持的管理操作。")
+    # Check again for every command. The view may still show an older snapshot.
+    api = collect_api_service(sdir, include_turns=True)
+    if action == "status":
+        return {"api": api}
+    if not api["management_api_available"]:
+        raise ConsoleError(api["note"])
+    if action in ("create", "rotate", "revoke"):
+        from api_clients import ClientRegistry
+        if not api["registry_available"]:
+            raise ConsoleError("客户端登记表不可用。")
+        client = request.get("client")
+        name = request.get("name")
+        if action == "create":
+            if not isinstance(name, str) or not name.strip() or len(name) > 80 or not name.isprintable():
+                raise ConsoleError("请输入 1 至 80 个可打印字符作为客户端名称。")
+        elif not any(row["id"] == client and not row["revoked"] for row in api["keys"]):
+            raise ConsoleError("该客户端不存在或已撤销。")
+        registry = ClientRegistry(sdir / "api-v3" / "clients.sqlite3")
+        if action == "create":
+            _, token = registry.create(name)
+            return {"token": token}
+        if action == "rotate":
+            return {"token": registry.rotate(client)}
+        registry.revoke(client)
+        return {}
+    if action == "drain":
+        if type(request.get("enabled")) is not bool:
+            raise ConsoleError("接单设置无效。")
+        _control(sdir, {"action": action, "enabled": request["enabled"]})
+        return {}
+    turn = next((t for t in api["turns"] if t["turn_id"] == request.get("turn_id")
+                 and t["client"] == request.get("client")), None)
+    if not turn or turn["status"] not in ("queued", "running", "needs_input", "verifying_delivery"):
+        raise ConsoleError("任务已结束或状态已变化，请刷新核对。")
+    body = request.get("body")
+    if not isinstance(body, dict):
+        raise ConsoleError("任务操作参数无效。")
+    if action == "input":
+        question = turn.get("question") or {}
+        if (turn["status"] != "needs_input" or not question.get("id") or question["id"] != body.get("question_id")):
+            raise ConsoleError("问题已更新或已被回答，请核对最新状态。")
+        answers = body.get("answers")
+        if (not isinstance(answers, list) or not answers
+                or not all(isinstance(value, str) and value.strip() for value in answers)
+                or len(set(answers)) != len(answers) or (len(answers) > 1 and not question["multiple"])):
+            raise ConsoleError("回答格式或选项数量无效。")
+        if "__skip__" in answers:
+            if not question["skip"] or len(answers) != 1:
+                raise ConsoleError("此问题不能跳过。")
+        elif not (question["custom"] and len(answers) == 1) and not all(a in question["options"] for a in answers):
+            raise ConsoleError("请从当前问题的选项中选择。")
+        payload = {"question_id": question["id"], "answers": answers}
+    elif action == "steer":
+        if turn["status"] != "running" or not isinstance(body.get("text"), str) or not body["text"].strip():
+            raise ConsoleError("仅可向运行中的任务追加非空指令。")
+        payload = {"text": body["text"]}
+    else:
+        payload = {}
+    _control(sdir, {"action": action, "turn_id": turn["turn_id"], "client": turn["client"], "body": payload})
+    return {}
 
 
 def collect_models(sdir: Path) -> list[dict[str, Any]]:
@@ -926,7 +1108,7 @@ def collect_onboarding(sdir: Path, api_info: dict[str, Any], perms: list[dict[st
         {"id": "runtime", "title": "内置运行环境", "status": "待验证"},
         {"id": "folder_access", "title": "终端文件访问", "status": folder_perm},
         {"id": "mcp", "title": "MCP 连接", "status": "待结合实时节点探针核对"},
-        {"id": "api_service", "title": "API 服务", "status": "已监听" if api_info.get("listening") else "未启动 / 未配置"},
+        {"id": "api_service", "title": "API 服务", "status": api_info["note"]},
         {"id": "pairing", "title": "可信设备配对", "status": "未配置（0.3 设备配对接口待接入）"},
     ]
 
@@ -939,6 +1121,8 @@ def collect_bundle(range_name: str = "7d", start_ts: int | None = None, end_ts: 
     api_info = collect_api_service(sdir)
     models = collect_models(sdir)
     scheduling, accounts = collect_scheduling_and_accounts(sdir)
+    scheduling["intake_control_available"] = api_info["management_api_available"]
+    scheduling["intake_paused"] = api_info["draining"]
     files = collect_files(sdir)
     perms = collect_permissions(sdir)
     releases = collect_releases(sdir)
@@ -965,8 +1149,8 @@ def collect_bundle(range_name: str = "7d", start_ts: int | None = None, end_ts: 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Read-only data helper for Gemini Bridge 0.3 Console.")
-    parser.add_argument("action", choices=("bundle", "task-detail", "usage-csv"))
+    parser = argparse.ArgumentParser(description="Local data helper for Gemini Bridge 0.3 Console.")
+    parser.add_argument("action", choices=("bundle", "task-detail", "usage-csv", "manage"))
     parser.add_argument("--task-id", default="")
     parser.add_argument("--range", dest="range_name", default="7d", choices=("today", "7d", "30d", "custom"))
     parser.add_argument("--start", type=int, default=None)
@@ -974,6 +1158,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     sdir = support_dir()
+    if args.action == "manage":
+        try:
+            raw = sys.stdin.buffer.read(65537)
+            request = json.loads(raw) if len(raw) <= 65536 else None
+            if not isinstance(request, dict):
+                raise ConsoleError("管理请求无效或过长。")
+            payload = {"ok": True, **manage(sdir, request)}
+        except ConsoleError as exc:
+            payload = {"ok": False, "error": str(exc)}
+        except Exception:
+            # Never echo exception text, input, task content or credentials.
+            payload = {"ok": False, "error": "无法确认操作结果，请刷新核对后再操作。"}
+        print(json.dumps(payload))
+        return 0
     if args.action == "bundle":
         payload = collect_bundle(range_name=args.range_name, start_ts=args.start, end_ts=args.end)
         print(json.dumps(payload, ensure_ascii=False))
