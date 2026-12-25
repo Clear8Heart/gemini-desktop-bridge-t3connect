@@ -56,10 +56,10 @@ def _options(source):
     return opts
 
 
-def _plan(body, jid):
+def _plan(body, jid, parallel_limit):
     if not isinstance(body, dict) or body.keys() - _OPTIONS - {'tasks', 'max_parallel', 'goal', 'max_rounds'}:
         raise ValueError('Unsupported job request or option.')
-    parallel = _number(body.get('max_parallel', 3), DEFAULT_TOTAL_POOL_CAP, 'max_parallel')
+    parallel = _number(body.get('max_parallel', min(3, parallel_limit)), parallel_limit, 'max_parallel')
     defaults = _options(body)
     base = api_formats.normalize('/v1/turns', dict(defaults, input='validate defaults'))
     pinned = base['environment']
@@ -194,6 +194,7 @@ def _record(job, task, turn, client):
 class Jobs:
     def __init__(self, root: Path, service):
         self._service = service
+        self.parallel_limit = getattr(service, 'parallel_limit', DEFAULT_TOTAL_POOL_CAP)
         self._guard = threading.Lock()
         self._wake = threading.Event()
         self._closed = False
@@ -247,7 +248,7 @@ class Jobs:
                         raise JobError(409, 'idempotency_conflict', 'Retry key refers to another job.')
                     return _public(json.loads(old[1]))
             jid = 'job_' + secrets.token_hex(16)
-            job = _plan(body, jid)
+            job = _plan(body, jid, self.parallel_limit)
             if self._db.execute('SELECT COUNT(*) FROM jobs WHERE done=0').fetchone()[0] >= 32:
                 raise JobError(429, 'queue_full', 'Retry after an active job finishes.')
             with self._db:
@@ -317,7 +318,7 @@ class Jobs:
                     if sum(map(_active, job['tasks'])) >= job['max_parallel']:
                         break
                     used = self._db.execute('SELECT SUM(active) FROM jobs WHERE done=0').fetchone()[0]
-                    if used >= DEFAULT_TOTAL_POOL_CAP:
+                    if used >= self.parallel_limit:
                         break
                     by_id = {t['id']: t for t in job['tasks']}
                     deps = [by_id[d] for d in task['depends_on']]

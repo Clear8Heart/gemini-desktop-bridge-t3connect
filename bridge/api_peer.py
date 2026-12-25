@@ -10,7 +10,8 @@ from pathlib import Path
 import ssl
 import threading
 
-from api_grants import Grant, MEMBERS, ConflictingTurn
+from api_grants import Grant, ConflictingTurn
+from api_membership import node_name
 
 
 MAX_PACKET = 24 * 1024 * 1024
@@ -48,10 +49,9 @@ class PeerError(RuntimeError):
 
 
 class Remote:
-    def __init__(self, name, address, port, context, pin, timeout=3):
-        if name not in MEMBERS:
-            raise ValueError('Invalid peer name')
-        self.name = name
+    def __init__(self, name, address, port, context, pin, roster, timeout=3):
+        self.name = node_name(name)
+        self.roster = roster
         self.address, self.port = peer_address(address), port
         self.context, self.pin, self.timeout = context, pin, timeout
 
@@ -66,12 +66,14 @@ class Remote:
                 raise OSError('Peer identity mismatch')
             if op in ('control','submit','admin_quota'):
                 c.sock.settimeout(48)
-            c.request('POST','/bridge/v1/rpc',raw,{'Content-Type':'application/json'})
+            c.request('POST','/bridge/v2/rpc',raw,{'Content-Type':'application/json','X-Bridge-Roster':self.roster})
             response = c.getresponse()
             data = response.read(MAX_PACKET+1)
             if len(data)>MAX_PACKET:
                 raise OSError('Peer response exceeds size limit')
             body = json.loads(data)
+            if response.status == 412:
+                raise OSError('Peer membership mismatch')
             if response.status == 404:
                 raise KeyError('Unknown resource')
             if response.status == 409 and body.get('code')=='conflicting_turn':
@@ -101,7 +103,8 @@ class PeerServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
 
-    def __init__(self, address, port, context, pins, handler):
+    def __init__(self, address, port, context, pins, handler, roster):
+        self.roster = roster
         self.context = context
         self.pins = pins
         self.handler = handler
@@ -134,7 +137,9 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        if self.path != '/bridge/v1/rpc' or self.headers.get('Transfer-Encoding'):
+        if self.headers.get('X-Bridge-Roster') != self.server.roster:
+            return self.reply(412,{'code':'membership_mismatch'})
+        if self.path != '/bridge/v2/rpc' or self.headers.get('Transfer-Encoding'):
             return self.reply(400,{'code':'invalid_envelope'})
         try:
             length = int(self.headers.get('Content-Length','0'))

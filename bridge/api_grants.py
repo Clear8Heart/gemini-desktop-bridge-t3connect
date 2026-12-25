@@ -1,4 +1,4 @@
-"""Durable execution grants for the fixed three-Mac pool (ADR 0013).
+"""Durable execution grants for a configured Bridge membership (ADR 0013).
 
 This module contains no network transport. Each authenticated node owns one
 voter. An acquired grant is only a routing decision. The executor must win a
@@ -16,8 +16,7 @@ import sqlite3
 import threading
 
 
-MEMBERS = frozenset(('deemac','lamac','win-mac'))
-MAJORITY = len(MEMBERS)//2 + 1
+from api_membership import LEGACY_MEMBERS, majority, membership, node_name
 
 
 class NoQuorum(RuntimeError):
@@ -38,8 +37,7 @@ class Grant:
     owner: str
 
     def __post_init__(self):
-        if self.owner not in MEMBERS:
-            raise ValueError('Unknown execution node')
+        node_name(self.owner)
         for field in (self.client, self.key, self.fingerprint, self.turn_id):
             if not isinstance(field,str) or not field.strip():
                 raise ValueError('A grant requires a client, key, fingerprint and turn ID')
@@ -50,9 +48,7 @@ class Grant:
 class Voter:
     """One durable vote per retry key and at most one open turn per session."""
     def __init__(self, name, path):
-        if name not in MEMBERS:
-            raise ValueError('Unknown voting node')
-        self.name = name
+        self.name = node_name(name)
         self.path = path
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         os.close(fd)
@@ -133,14 +129,18 @@ class Voter:
 
 class Quorum:
     """Only count distinct, configured voters. The threshold never shrinks."""
-    def __init__(self, voters):
+    def __init__(self, voters, *, members=LEGACY_MEMBERS):
+        # Legacy callers can supply just the reachable subset of the original pool.
+        # The runtime always passes the complete configured membership explicitly.
+        self.members = membership(members)
+        self.required = majority(len(self.members))
         self.peers = {p.name:p for p in voters}
-        if len(self.peers)!=len(voters) or not set(self.peers).issubset(MEMBERS):
+        if len(self.peers)!=len(voters) or not set(self.peers).issubset(self.members):
             raise ValueError('Peer list contains an unknown or duplicate member')
         self._dispatch_lock = threading.Lock()
 
     def _votes(self, operation, *args):
-        if len(self.peers)<MAJORITY:
+        if len(self.peers)<self.required or args[0].owner not in self.members:
             return
         for name in sorted(self.peers):
             try:
@@ -151,8 +151,10 @@ class Quorum:
     def acquire(self, grant):
         counts = Counter()
         conflicts = 0
-        if len(self.peers) < MAJORITY:
-            raise NoQuorum('Two nodes must agree on the execution grant')
+        if grant.owner not in self.members:
+            raise ConflictingTurn('Unknown execution node')
+        if len(self.peers) < self.required:
+            raise NoQuorum(f'Execution requires {self.required} of {len(self.members)} configured nodes')
         for name in sorted(self.peers):
             try:
                 voted = self.peers[name].vote(grant)
@@ -163,22 +165,22 @@ class Quorum:
             else:
                 counts[voted] += 1
         for candidate, votes in counts.items():
-            if votes >= MAJORITY:
+            if votes >= self.required:
                 return candidate
         if conflicts:
             raise ConflictingTurn('Resolve the previous turn before submitting again')
         raise NoQuorum('No majority on turn ownership')
 
     def confirm(self, grant):
-        return sum(self._votes('confirm',grant))>=MAJORITY
+        return sum(self._votes('confirm',grant))>=self.required
 
     def start(self, grant):
         # Each invocation uses a new nonce. After a crash the previous nonce
         # cannot be reused to obtain a second permission to send.
         with self._dispatch_lock:
             nonce = secrets.token_hex(16)
-            return sum(self._votes('start',grant,nonce))>=MAJORITY
+            return sum(self._votes('start',grant,nonce))>=self.required
 
     def finish(self, grant, outcome):
-        if sum(self._votes('finish',grant,outcome))<MAJORITY:
+        if sum(self._votes('finish',grant,outcome))<self.required:
             raise NoQuorum('Cannot release this task without majority confirmation')

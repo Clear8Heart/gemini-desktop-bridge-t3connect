@@ -14,7 +14,8 @@ import threading
 from api_clients import ClientRegistry
 from api_files import FileStore
 from api_jobs import Jobs
-from api_grants import Voter, MEMBERS
+from api_grants import Voter
+from api_membership import profiles_for, roster_id
 from api_http import make_server
 from api_mesh import Mesh
 from api_peer import PeerServer, Remote, certificate, tls_context
@@ -30,7 +31,7 @@ def control_call(mesh, request):
         return {name:state for name,state in mesh._collect('admin_status')}
     if action in ('intake','quota'):
         target = request.get('node')
-        if target not in MEMBERS:
+        if target not in mesh.profiles:
             raise ValueError('Unknown management target')
         if action=='quota':
             return mesh._call(target,'admin_quota')
@@ -88,23 +89,22 @@ class Runtime:
         self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
         if self.root.is_symlink() or self.root.stat().st_mode & 0o077 or self.root.stat().st_uid!=os.geteuid():
             raise ValueError('Private data directory required')
-        nodes = config['nodes']
+        nodes = profiles_for(config)
         name = config['name']
-        if set(nodes)!=MEMBERS or name not in nodes:
-            raise ValueError('Three distinct Bridge nodes are required')
         local = nodes[name]
         cert = self.root/local['certificate']
         key = self.root/config['private_key']
         if key.is_symlink() or key.stat().st_mode & 0o077:
             raise ValueError('Private key must be owner-only')
         pins = {certificate(self.root/v['certificate']):k for k,v in nodes.items()}
-        if len(pins)!=len(MEMBERS):
+        if len(pins)!=len(nodes):
             raise ValueError('Each paired Mac needs its own certificate')
+        roster = roster_id(pins)
         pins.pop(certificate(cert))
         trusted = [self.root/nodes[n]['certificate'] for n in pins.values()]
         incoming = tls_context(cert,key,trusted,server=True)
         outgoing = tls_context(cert,key,trusted,server=False)
-        peers = [Remote(n,nodes[n]['address'],nodes[n]['port'],outgoing,pin,
+        peers = [Remote(n,nodes[n]['address'],nodes[n]['port'],outgoing,pin,roster,
                         timeout=config.get('peer_timeout',3)) for pin,n in pins.items()]
         self.registry = ClientRegistry(self.root/'clients.sqlite3')
         self.aliases = config.get('client_identities',{})
@@ -116,8 +116,10 @@ class Runtime:
         self.workers = []
         self.servers = []
         try:
-            self.peer = PeerServer(local['address'],local['port'],incoming,pins,self.mesh.handle)
-            self.servers.append(self.peer)
+            self.peer = None
+            if peers:
+                self.peer = PeerServer(local['address'],local['port'],incoming,pins,self.mesh.handle,roster)
+                self.servers.append(self.peer)
             self.http = make_server(config.get('port',8787),self.mesh,self.authenticate,poll_interval=0.25)
             self.servers.append(self.http)
             self.control = ControlSocket(self.root/'control.sock',self.mesh)
@@ -155,10 +157,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config',type=Path,required=True)
     options = parser.parse_args()
-    config = json.loads(options.config.read_text())
+    from api_setup import configuration_lock
+    with configuration_lock(options.config.resolve().parent):
+        run_config(parser,options.config.resolve())
+
+
+def run_config(parser,path):
+    config = json.loads(path.read_text())
     if not config.get('enabled') is True:
         parser.error('API must be explicitly enabled on this node')
-    root = options.config.resolve().parent
+    root = path.parent
     installed = json.loads((root.parent/'bridge-release.json').read_text())
     if installed['host']!=config['name'] or not installed.get('runtime'):
         parser.error('Host or runtime does not match this installation')

@@ -4,7 +4,7 @@ This module implements stateless/in-memory scheduling decisions per docs/schedul
 and ADR 0011 without network I/O, disk I/O, or distributed consensus:
 - Dynamic placement scoped strictly to new API entrypoints (`entry_source == "api"`).
 - Account-group quota deduplication and threshold tiers (>=30%, 10-30%, <10%, 0%, unknown).
-- Hard concurrency caps: primary 3 (lamac) + 2 (win-mac) = 5, standby 3 (deemac) -> max 8;
+- Cluster limits derived from per-node profiles, including standby capacity;
   native window operations serialized at 1 per node; SuperAgent subtasks counted in caps.
 - Dynamic capacity degradation under memory, CPU, window latency, and error/watchdog pressure.
 - Strict explicit pinned-node enforcement (`model@node` or `pinned_node`).
@@ -138,6 +138,14 @@ class SchedulerPolicy:
     aging_step: float = 25.0
     max_aging_bonus: float = 350.0
     queue_full_retry_after_s: int = 15
+
+
+def policy_for_profiles(profiles):
+    """Capacity follows configured members, even when only a subset responds."""
+    caps = {name: row['max_capacity'] for name,row in profiles.items()}
+    return SchedulerPolicy(node_hard_caps=caps,
+                           primary_pool_hard_cap=sum(caps[k] for k,p in profiles.items() if p['role']==ROLE_PRIMARY),
+                           total_pool_hard_cap=sum(caps.values()))
 
 
 @dataclass(frozen=True)

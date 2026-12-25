@@ -17,6 +17,7 @@ import acp_context
 import api_scheduler
 import model_identity
 from api_grants import ConflictingTurn, NoQuorum
+from api_membership import turn_prefix
 from api_store import TERMINAL_STATUSES
 
 
@@ -95,7 +96,8 @@ def request_fingerprint(normalized):
 
 
 class TaskService:
-    def __init__(self, store, desktop, node, *, poll=1.0, queue_limit=32, quorum=None, files=None):
+    def __init__(self, store, desktop, node, *, poll=1.0, queue_limit=32, quorum=None, files=None,
+                 max_capacity=None, capacity=None):
         self.files = files
         self.draining = False
         if isinstance(desktop, NativeDesktop) and quorum is None:
@@ -112,8 +114,9 @@ class TaskService:
         except OSError:
             os.close(self._owner)
             raise
-        self.capacity = api_scheduler.DEFAULT_NODE_HARD_CAPS.get(node,1)
-        self._executor = ThreadPoolExecutor(max_workers=self.capacity)
+        self.max_capacity = max_capacity or api_scheduler.DEFAULT_NODE_HARD_CAPS.get(node,3)
+        self.capacity = capacity or self.max_capacity
+        self._executor = ThreadPoolExecutor(max_workers=self.max_capacity)
         try:
             self.reconcile_releases()
             for turn in store.open_turns():
@@ -154,7 +157,7 @@ class TaskService:
 
     def _change(self, turn, status, **fields):
         release = self.quorum is not None and status in TERMINAL_STATUSES and (
-            turn['status'] != 'queued' or turn['turn_id'].startswith('turn_'+self.node+'_'))
+            turn['status'] != 'queued' or turn['turn_id'].startswith(turn_prefix(self.node)))
         changed = self.store.update(turn['client'], turn['turn_id'], {turn['status']}, status,
                                     release_pending=release, **fields)
         if release:

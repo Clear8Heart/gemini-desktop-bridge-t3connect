@@ -13,7 +13,8 @@ import secrets
 import time
 
 import api_scheduler as sched
-from api_grants import Grant, MEMBERS, MAJORITY, Quorum, NoQuorum, ConflictingTurn
+from api_grants import Grant, Quorum, NoQuorum, ConflictingTurn
+from api_membership import turn_prefix
 from api_peer import PeerError
 from api_service import TaskService, ServiceError, request_fingerprint
 
@@ -67,9 +68,13 @@ class Mesh:
         self.managers = set(manage_from) | {self.name}
         self.settings = store.path.parent/'intake.json'
         self.quota = None
-        self.quorum = Quorum([voter,*peers])
+        self.quorum = Quorum([voter,*peers],members=self.profiles)
+        self.policy = sched.policy_for_profiles(self.profiles)
+        self.parallel_limit = self.policy.total_pool_hard_cap
         self.files = MeshFiles(self,files) if files else None
-        self.local = TaskService(store,desktop,self.name,quorum=self.quorum,poll=poll,files=self.files)
+        self.local = TaskService(store,desktop,self.name,quorum=self.quorum,poll=poll,files=self.files,
+                                 max_capacity=self.policy.node_hard_caps[self.name],
+                                 capacity=self.profiles[self.name]['capacity'])
         self.pool = ThreadPoolExecutor(max_workers=6)
         initial = json.loads(self.settings.read_text()) if self.settings.is_file() else {}
         self.set_intake(initial,persist=False)
@@ -81,7 +86,7 @@ class Mesh:
         with self.local._guard:
             values = {'weight':profile.get('weight',1),'capacity':profile.get('capacity',self.local.capacity),
                       'draining':self.local.draining,**fields}
-            if (type(values['capacity']) is not int or not 1<=values['capacity']<=sched.DEFAULT_NODE_HARD_CAPS[self.name]
+            if (type(values['capacity']) is not int or not 1<=values['capacity']<=self.local.max_capacity
                     or type(values['weight']) is not int or not 1<=values['weight']<=20
                     or type(values['draining']) is not bool):
                 raise ValueError('Invalid node settings')
@@ -96,7 +101,9 @@ class Mesh:
 
     def admin_state(self):
         return {'node':self.name,'draining':self.local.draining,'weight':self.profiles[self.name]['weight'],
-                'capacity':self.local.capacity,'quota':self.quota,'turns':self.local.store.open_turns()}
+                'capacity':self.local.capacity,'max_capacity':self.local.max_capacity,
+                'members':sorted(self.profiles),'required':self.quorum.required,
+                'quota':self.quota,'turns':self.local.store.open_turns()}
 
     def sample_quota(self):
         if self.local.store.open_turns():
@@ -123,7 +130,7 @@ class Mesh:
         ready = self.local.ready()['ready']
         return {'node_id':self.name, 'account_group':profile['account_group'],
                 'role':profile['role'], 'weight':profile.get('weight',1),
-                'max_generation_concurrency':profile.get('capacity',sched.DEFAULT_NODE_HARD_CAPS[self.name]),
+                'max_generation_concurrency':self.local.capacity,
                 'active_generations':len(opened), 'window_ready':ready, 'healthy':ready,
                 'watchdog_paused':self.local.draining, 'models':models,
                 'quota_reading':self.quota if self.quota and time.time()-self.quota['observed_at'] < 300 else None,
@@ -135,6 +142,8 @@ class Mesh:
             raise PeerError(403,'unpaired_device')
         if op in ('vote','start','finish','confirm'):
             grant = Grant(**params['grant'])
+            if grant.owner not in self.profiles:
+                raise ConflictingTurn('Node outside the configured membership')
             if op in ('start','finish') and sender!=grant.owner:
                 raise PeerError(403,'not_execution_node')
             if op=='vote':
@@ -193,8 +202,9 @@ class Mesh:
 
     def ready(self):
         snapshots = list(self._collect('snapshot'))
-        return {'ready':len(snapshots)>=MAJORITY and any(s['healthy'] for _,s in snapshots),
-                'node':self.name,'reachable':len(snapshots)}
+        return {'ready':len(snapshots)>=self.quorum.required and any(s['healthy'] for _,s in snapshots),
+                'node':self.name,'reachable':len(snapshots),'configured':len(self.profiles),
+                'required':self.quorum.required,'capacity':self.parallel_limit}
 
     def models(self, client):
         models = {}
@@ -208,7 +218,7 @@ class Mesh:
         pin = request.get('environment')
         if pin=='auto':
             pin = None
-        if pin and pin not in MEMBERS:
+        if pin and pin not in self.profiles:
             raise ValueError('Unknown execution node')
         if pin and bound and pin!=bound:
             raise ServiceError(409,'session_pinned','Explicit handoff is required to change nodes.')
@@ -231,7 +241,7 @@ class Mesh:
                 model=request.get('model') or 'gemini-auto', session_id=request.get('session_id'),
                 task_kind=sched.TASK_SESSION_FOLLOWUP if bound else sched.TASK_USER_NEW,
                 prompt_hint=text,context_chars=len(text),attachment_count=sum(p['type']!='text' for p in request['parts']))
-        decision = sched.schedule_request(req,nodes,now=time.time())
+        decision = sched.schedule_request(req,nodes,now=time.time(),policy=self.policy)
         if decision.action==sched.ACTION_DISPATCH:
             return decision.selected_node
         if decision.action==sched.ACTION_QUEUE:
@@ -252,8 +262,8 @@ class Mesh:
             raise ValueError('Invalid key or session ID')
         fingerprint = request_fingerprint(normalized)
         votes = list(self._collect('locate',client=client,key='key:'+key,session=sid))
-        if len(votes)<MAJORITY:
-            raise ServiceError(503,'no_quorum','At least two trusted Bridge nodes must be reachable.')
+        if len(votes)<self.quorum.required:
+            raise ServiceError(503,'no_quorum',f'Need {self.quorum.required} of {len(self.profiles)} configured nodes.')
         retries = Counter(tuple(v['retry']) for _,v in votes if v['retry'])
         homes = {v['bound'] for _,v in votes if v['bound']}
         if len(homes)>1:
@@ -262,7 +272,7 @@ class Mesh:
             (prior,tid,owner),count = retries.most_common(1)[0]
             if prior!=fingerprint:
                 raise ServiceError(409,'idempotency_conflict','Retry key already used for different content.')
-            if count>=MAJORITY:
+            if count>=self.quorum.required:
                 try:
                     return self.get(client,tid)
                 except KeyError:
@@ -271,7 +281,7 @@ class Mesh:
                     pass
         else:
             owner = self._placement(normalized,next(iter(homes),None))
-            tid = 'turn_'+owner+'_'+secrets.token_hex(12)
+            tid = turn_prefix(owner)+secrets.token_hex(12)
         claim = Grant(client,sid,'key:'+key,fingerprint,tid,owner)
         try:
             granted = self.quorum.acquire(claim)
@@ -282,9 +292,11 @@ class Mesh:
         return self._call(granted.owner,'submit',grant=asdict(granted),key=key,request=normalized)
 
     def _owner(self,tid):
-        for name in MEMBERS:
-            if tid.startswith('turn_'+name+'_'):
-                return name
+        prefix, _, suffix = tid.rpartition('_')
+        if len(suffix)==24:
+            for name in self.profiles:
+                if prefix+'_' == turn_prefix(name):
+                    return name
         return self.name
 
     def get(self,client,turn_id):

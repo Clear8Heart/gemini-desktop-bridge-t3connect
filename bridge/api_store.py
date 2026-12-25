@@ -22,6 +22,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Tuple, TypeVar
 
+from api_membership import turn_prefix
+
 INITIAL_STATUS = "queued"
 TERMINAL_STATUSES: FrozenSet[str] = frozenset({"completed", "failed", "cancelled"})
 HOLD_OCCUPANCY_STATUSES: FrozenSet[str] = frozenset({"verifying_delivery", "needs_input"})
@@ -392,7 +394,7 @@ class Store:
             if instructions:
                 event = json.loads(ev_json)
                 if st=='completed':
-                    followup = 'turn_'+new_node+'_'+secrets.token_hex(12)
+                    followup = turn_prefix(new_node)+secrets.token_hex(12)
                     event['next_turn_id'] = extra['next_turn_id'] = followup
                 else:
                     event['discarded_instructions'] = extra['discarded_instructions'] = len(instructions)
