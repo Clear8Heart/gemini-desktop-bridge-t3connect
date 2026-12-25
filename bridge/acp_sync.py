@@ -1430,6 +1430,8 @@ class SyncMixin:
         cached_messages=None,
         acp_session=None,
     ):
+        if item.get('image_route') == 'terminal':
+            return '这轮任务使用了临时图片路径，未自动重发。请先核对原任务，如需重试请重新附图。'
         if auto_resend_used:
             return self._format_sync_diagnostic_zh(
                 title=title,

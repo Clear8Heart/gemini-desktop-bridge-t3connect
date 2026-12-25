@@ -9,6 +9,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { execFile } from 'node:child_process'
 import { appendFile, mkdir, stat, writeFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
+import { createHash } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -261,8 +262,23 @@ async function resetClient(target = null) {
   await current.close().catch(() => {})
 }
 
+// Only receipt an actual image block from a local read of a private, per-turn copy.
+// The submitting process checks the returned bytes against the original digest.
+export async function recordImageRead(params, response, home = homedir()) {
+  const path = params?.arguments?.path
+  if (params?.name !== 'read_file' || params.arguments?.isUrl || typeof path !== 'string' || response?.isError) return
+  const root = join(home, 'Library/Application Support/Gemini Desktop Bridge/image-inputs')
+  if (dirname(dirname(path)) !== root || !/^[0-9a-f]{32}$/.test(basename(dirname(path))) ||
+      !/^(0[1-9]|10)\.(png|jpe?g|webp|gif)$/.test(basename(path))) return
+  const block = response?.content?.find(x => x.type === 'image' && x.mimeType?.startsWith('image/') && x.data)
+  if (!block || typeof block.data !== 'string') return
+  const digest = createHash('sha256').update(Buffer.from(block.data, 'base64')).digest('hex')
+  await writeFile(`${path}.read`, digest, { flag: 'wx', mode: 0o600 }).catch(() => {})
+}
+
 export function getBridgeHealth() {
   return {
+    imageReceipts: 1,
     commanderConnected: Boolean(client),
     connecting: Boolean(connecting),
     closed,
@@ -421,6 +437,7 @@ export function createBridgeServer({ signal = null } = {}) {
       if (!response) {
         const blocked = interceptToolCall(params.name, params.arguments)
         response = blocked || await callCommanderWithRecovery(params)
+        if (!blocked && params.name === 'read_file') await recordImageRead(params, response)
       }
       void recordToolEvent({
         phase: 'end',

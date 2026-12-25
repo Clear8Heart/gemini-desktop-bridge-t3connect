@@ -3724,6 +3724,11 @@ class Agent(acp_sync.SyncMixin):
                 if binding:
                     stored = server.binding(db, binding)
                     prev_cursor = list(stored.get("sync_cursor", []))
+                    if result.get('image_route') == 'terminal':
+                        # Sync must match the prompt Gemini actually received, including
+                        # this turn's unique image paths, even after copies are removed.
+                        submitted = server.read_task(db, task_id) or {}
+                        message = submitted.get('prompt_text') or submitted.get('acp_first_prompt') or message
                     own_turn = [{"role": "user", "text": message}, {"role": "assistant", "text": result["reply"]}]
                     turns = []
                     try:

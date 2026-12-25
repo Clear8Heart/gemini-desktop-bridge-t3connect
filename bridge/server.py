@@ -20,6 +20,7 @@ import time
 
 import bridge_gate
 import daemon_client
+import image_transport
 import journal_store
 import model_driver
 try:
@@ -93,8 +94,7 @@ NATIVE_IMAGE_EXTENSIONS = frozenset({
 
 
 def split_bridge_and_native_files(files):
-    """Split image files (uploaded natively so Gemini receives vision pixels; MCP read_file drops image blocks)
-    from non-image files (read via terminal.read_file without NSOpenPanel)."""
+    """Separate images for per-turn routing from documents read via Terminal."""
     native_images = []
     bridge_files = []
     for path in files or ():
@@ -137,7 +137,7 @@ ID = {"type": "string", "description": "Unique caller-provided ID. Reuse it for 
 MESSAGE = {"type": "string", "description": "Message or task for the signed-in Gemini Desktop app."}
 FILES = {
     "type": "array",
-    "description": "Absolute paths of user-selected files on the Gemini host. Read via Terminal Bridge without uploading.",
+    "description": "Absolute paths of user-selected files on the Gemini host. Images follow the local image strategy.",
     "items": {"type": "string"},
     "maxItems": 10,
     "uniqueItems": True,
@@ -729,6 +729,7 @@ def owned_reply_media_urls(item):
 def save(db, item):
     normalize_task_anchor(item)
     normalize_failed_reply(item)
+    image_transport.finalize(SUPPORT, item)
     native_id = item.pop("new_conversation_id", None)
     if native_id and item.get("acp_session") and not item.get("binding_id"):
         created = remember_conversation(db, {
@@ -913,7 +914,7 @@ def expose(item):
         if owned:
             item["media"] = owned
     return {key: val for key, val in item.items() if key not in {
-        "fingerprint", "files_via_bridge", "marker", "window_title", "expires_at", "conversation_id", "prompt_text", "prior_matches",
+        "image_batch", "fingerprint", "files_via_bridge", "marker", "window_title", "expires_at", "conversation_id", "prompt_text", "prior_matches",
         "cached_prior_matches", "acp_delivered", "next_sidebar_lookup", "previous_prompt_id", "previous_prompt_text",
         "previous_reply_hash", "handoff_items", "turn_observed", "conversation_updated", "delivery_check_started",
         *CONVERGENCE_TRACKING_KEYS, "last_liveness_at",
@@ -1297,6 +1298,12 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
         "expires_at": time.time() + args.get("timeout_seconds", 300),
         "submitted_at": time.time(),
     }
+    if native_images and mode == 'task':
+        message, batch, reason = image_transport.route(SUPPORT, native_images, model, message, MAX_MESSAGE_CHARS)
+        item.update(image_route='terminal' if batch else 'native', image_reason=reason, image_count=len(native_images))
+        if batch:
+            item['image_batch'] = batch
+            native_images = []
     if model is not None:
         item["model"] = model
     if effort is not None:
@@ -2061,6 +2068,10 @@ def recover_bound_turn(task_id, binding_id, owns_turn, *, cancelled=None, retry_
             if any(not Path(path).is_file() for path in files):
                 raise ValueError("An attachment from the interrupted T3 turn is no longer available.")
             native_images, _ = split_bridge_and_native_files(files)
+            if item.get('image_route') == 'terminal':
+                if not (image_transport.folder(SUPPORT, item['image_batch'])).is_dir():
+                    raise ValueError('The original Terminal image batch is no longer available.')
+                native_images = []
             request = {
                 "mode": item["mode"], "conversationID": item["conversation_id"], "message": recovery_prompt(item),
                 "conversationTitle": native["title"],

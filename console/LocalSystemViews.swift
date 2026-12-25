@@ -255,6 +255,76 @@ struct DiagnosticsPageView: View {
     }
 }
 
+private struct ImageTransportSettings: View {
+    let node: Node
+    @State private var mode = "auto"
+    @State private var model = ""
+    @State private var checking = false
+    @State private var confirm = false
+    @State private var message = ""
+    private let file = Probe.support.appendingPathComponent("image-mode")
+
+    private var explanation: String {
+        switch mode {
+        case "native": return "每张图片都通过 Gemini 的附件窗口上传。"
+        case "terminal": return "只按路径读取，适用于已验证的模型。无读取回执时报告失败，不自动重发。"
+        default: return "单图直接上传。多图在本机模型通过视觉验证后优先用 Terminal，条件不满足时改用原生上传。"
+        }
+    }
+
+    var body: some View {
+        ConsoleCard("图片传输 · \(node.host)") {
+            Picker("本机任务", selection: Binding(get: { mode }, set: { value in
+                do {
+                    try value.write(to: file, atomically: true, encoding: .utf8)
+                    mode = value
+                    message = ""
+                } catch { message = "无法保存本机图片策略，原设置仍然有效。" }
+            })) {
+                Text("自动").tag("auto")
+                Text("原生上传").tag("native")
+                Text("Terminal 读取").tag("terminal")
+            }.pickerStyle(.segmented)
+            Text(explanation).font(.caption).foregroundColor(.secondary)
+            Divider()
+            if !node.models.isEmpty {
+                HStack {
+                    Picker("验证模型", selection: $model) {
+                        ForEach(node.models, id: \.self) { Text($0).tag($0) }
+                    }.frame(maxWidth: 300).disabled(checking)
+                    Button(checking ? "验证中…" : "验证视觉读取") { confirm = true }
+                        .disabled(checking || !node.models.contains(model) || node.busy || node.calls > 0 || !node.terminal)
+                }
+            }
+            let verified = node.verifiedImageModels ?? []
+            Text(verified.isEmpty ? "本机暂无已验证模型" : "已验证：" + verified.joined(separator: "、"))
+                .font(.caption).foregroundColor(.secondary)
+            if !message.isEmpty { Text(message).font(.callout) }
+        }
+        .onAppear {
+            if let raw = try? String(contentsOf: file, encoding: .utf8) {
+                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                mode = ["auto", "native", "terminal"].contains(value) ? value : "native"
+            }
+            model = node.models.first ?? ""
+        }
+        .alert("在本机发起一次 Gemini 测试？", isPresented: $confirm) {
+            Button("取消", role: .cancel) {}
+            Button("验证") {
+                let selected = model
+                checking = true
+                message = "正在检查两张随机色条图。"
+                Task { @MainActor in
+                    message = await Task.detached { Probe.checkImages(model: selected) }.value
+                    checking = false
+                }
+            }
+        } message: {
+            Text("使用 \(model) 读取两张自动生成的图片，会占用 Gemini 窗口和一次任务额度。不会读取你的图片。")
+        }
+    }
+}
+
 struct SettingsPageView: View {
     @ObservedObject var store: Store
     @Binding var appearance: String
@@ -283,6 +353,8 @@ struct SettingsPageView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
+
+            if let local = store.local { ImageTransportSettings(node: local) }
 
             ConsoleCard("数据保留策略（Q40 默认规则，只读展示）") {
                 ForEach(store.consoleData?.retention ?? []) { rule in

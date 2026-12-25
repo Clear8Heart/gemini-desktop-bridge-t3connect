@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ('test_api_clients', 'test_api_formats', 'test_api_http', 'test_api_store', 'test_api_scheduler',
          'test_api_grants', 'test_api_service', 'test_api_mesh', 'test_api_membership', 'test_api_jobs', 'test_api_files',
-         'test_console_data', 'test_dynamic_status', 'test_terminal_host',
+         'test_image_transport', 'test_console_data', 'test_dynamic_status', 'test_terminal_host',
          'test_unified_release', 'test_snapshot_bridge')
 
 

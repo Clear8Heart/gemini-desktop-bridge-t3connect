@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import image_transport
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,8 @@ def snapshot(manifest, full=False):
                 busy=bool(running or ping.get('ui_busy') or ping.get('queued') or server.submission_pending()),
                 ax=ping.get('allow') or 'unknown', rss=int(proc.get('rss_mb') or 0), threshold=int(float(threshold or 0)),
                 port=port, token=token, tasks=tasks[:60], events=events, models=models,
+                verifiedImageModels=[label for label in models if image_transport.verified(
+                    SUPPORT, image_transport.version_key(SUPPORT, label))],
                 issues=list(dict.fromkeys(issues)), **terminal)
 
 

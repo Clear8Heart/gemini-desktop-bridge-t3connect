@@ -35,6 +35,7 @@ struct Node: Decodable, Identifiable {
     let busy, desktop, terminal: Bool
     let tasks, events: [BridgeTask]
     let models, issues: [String]
+    let verifiedImageModels: [String]?
     var id: String { host }
     var healthy: Bool { issues.isEmpty && desktop && terminal }
     var time: String { DateFormatter.localizedString(from:Date(timeIntervalSince1970:Double(sampled)), dateStyle:.none,timeStyle:.medium) }
@@ -102,6 +103,18 @@ enum Probe {
             )
         }
         return data
+    }
+
+    static func checkImages(model: String) -> String {
+        struct Result: Decodable { let verified: Bool; let reads: Int; let status: String }
+        do {
+            let data = try runPython("image_transport.py", arguments: ["--check", model], timeoutSeconds: 365, input: Data())
+            let result = try JSONDecoder().decode(Result.self, from: data)
+            if result.verified { return "\(model) 已读对两张测试图，验证有效期为 7 天。" }
+            return "未通过视觉验证，收到 \(result.reads)/2 张读取回执（\(result.status)）。自动模式保留原生上传。"
+        } catch {
+            return "未能验证。请确认本机 Gemini 窗口和 Terminal 已就绪，并在节点空闲时重试。"
+        }
     }
 
     static func manage(_ request: ManagementRequest) throws -> ManagementReply {
