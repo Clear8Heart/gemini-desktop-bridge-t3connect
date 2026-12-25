@@ -283,6 +283,18 @@ final class BridgeDaemon {
         return otherSessionWaiting ? 20.0 : 28.0
     }
 
+    /// Each extra attachment requires a separate open-panel round trip. Under
+    /// maclator a single image can already consume most of a 45-second slice.
+    static func submitSliceSeconds(usesNativeLauncher: Bool, otherSessionWaiting: Bool,
+                                   fileCount: Int) -> TimeInterval {
+        guard fileCount > 0 else {
+            if usesNativeLauncher { return otherSessionWaiting ? 18 : 25 }
+            return otherSessionWaiting ? 12 : 18
+        }
+        let extra = TimeInterval(min(fileCount, 10) - 1)
+        return usesNativeLauncher ? 75 + 16 * extra : 45 + 8 * extra
+    }
+
     /// Per-snapshot execution slice budget: snapshots traverse the visible transcript AX rows
     /// (unlike queries which can stop at the latest turn), so long conversations under maclator
     /// need wider slices than 14s to finish reading after a turn settles.
@@ -2339,15 +2351,11 @@ final class BridgeDaemon {
                 sameAsLastActive: sameAsLastActive
             )
         case "submit":
-            if (effectiveRequest.files ?? []).isEmpty {
-                if usesNativeLauncher {
-                    maxSliceSeconds = otherSessionWaiting ? 18.0 : 25.0
-                } else {
-                    maxSliceSeconds = otherSessionWaiting ? 12.0 : 18.0
-                }
-            } else {
-                maxSliceSeconds = 45.0
-            }
+            maxSliceSeconds = Self.submitSliceSeconds(
+                usesNativeLauncher: usesNativeLauncher,
+                otherSessionWaiting: otherSessionWaiting,
+                fileCount: effectiveRequest.files?.count ?? 0
+            )
         default:
             maxSliceSeconds = nil
         }

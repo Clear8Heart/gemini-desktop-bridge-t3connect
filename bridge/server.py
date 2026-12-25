@@ -1437,12 +1437,20 @@ def submit_to_window(mode, args, handoff_items, cancelled, acp_session=None):
             item, request = prepare_submission(db, mode, args, handoff_items, acp_session)
         if request is None:
             return item
-        budget = BOUND_SUBMIT_SECONDS if request.get("conversationID") else 120
+        # A fresh multi-image turn opens the native picker once per file. Allow
+        # the daemon's per-file slice plus queue time, within the default task TTL.
+        budget = 240 if len(request.get("files") or ()) > 1 else 120
+        if request.get("conversationID"):
+            budget = BOUND_SUBMIT_SECONDS
         result = invoke_with_foreground_recovery(
             "submit", budget, cancelled=cancelled, **request,
         )
-        result.pop("retry_safe", None)
+        retry_safe = result.pop("retry_safe", None)
         submitted = result.pop("may_have_submitted", None)
+        if submitted is False and request.get("files"):
+            # Not sent does not mean the composer was untouched. Preserve the
+            # native receipt for ACP's outer retry loop, including journal reads.
+            result["retry_safe"] = retry_safe is True
         if submitted is not None:
             result["code"] = result["status"]
             result["status"] = "submission_unknown" if submitted else "not_submitted"

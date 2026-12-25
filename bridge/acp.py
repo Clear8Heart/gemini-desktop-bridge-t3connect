@@ -3850,6 +3850,11 @@ class Agent(acp_sync.SyncMixin):
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
                                               "title": _with_goal_badge("Waiting for the Gemini Desktop window")})
                         continue
+                    # Reopening the picker after a partial upload can duplicate chips
+                    # or replace the original timeout with file_not_attached.
+                    if (args.get("files") and result.get("status") == "not_submitted"
+                            and result.get("retry_safe") is not True):
+                        break
                     if (
                         binding
                         and result.get("status") == "not_submitted"

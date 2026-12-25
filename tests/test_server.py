@@ -2036,6 +2036,46 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(invoke.call_count, expected_attempts)
                 self.assertEqual(launch.call_count, expected_attempts - 1)
 
+    def test_new_image_batch_budget_covers_maclator_picker_round_trips(self):
+        images = [self.work_dir / f'case-{i}.png' for i in range(6)]
+        for image in images:
+            image.write_bytes(b'fixture')
+        for count, budget in [(0, 120), (1, 120), (6, 240)]:
+            with self.subTest(count=count), mock.patch.object(server, 'wait_for_mcp_registration_ready'), \
+                 mock.patch.object(server, 'invoke_with_foreground_recovery', return_value={
+                     'status': 'ui_deadline', 'may_have_submitted': False, 'retry_safe': False,
+                 }) as submit:
+                result = server.submit_to_window('task', dict(task_id=f'batch-{count}', message='inspect',
+                                                 files=[str(p) for p in images[:count]]), (), None)
+                self.assertEqual(submit.call_args.args, ('submit', budget))
+                self.assertEqual(result['status'], 'not_submitted')
+                if count:
+                    self.assertIs(result['retry_safe'], False)
+
+    def test_acp_image_retry_requires_untouched_composer(self):
+        image = self.work_dir / 'case-0.png'
+        image.write_bytes(b'fixture')
+        for code, safe, attempts in [('ui_deadline', False, 1), ('composer_not_ready', False, 1),
+                                     ('ui_deadline', None, 1), ('ui_deadline', True, 2)]:
+            with self.subTest(code=code, safe=safe):
+                agent = acp.Agent(lambda _: None)
+                def prepare(*values, **kwargs):
+                    args = dict(task_id=values[7], message='inspect', files=[str(image)])
+                    return args, 'inspect', (), False, None, False
+                first = dict(status=code, may_have_submitted=False, detail='initial failure')
+                if safe is not None:
+                    first['retry_safe'] = safe
+                second = dict(status='file_not_attached', may_have_submitted=False, detail='second attempt')
+                cancelled = threading.Event()
+                with mock.patch.object(agent, '_prepare_turn_payload', side_effect=prepare), \
+                     mock.patch.object(server, 'wait_for_mcp_registration_ready'), \
+                     mock.patch.object(server, 'invoke_with_foreground_recovery', side_effect=[first, second]) as submit, \
+                     mock.patch.object(cancelled, 'wait', return_value=False), \
+                     self.assertRaises(acp.ACPBridgeError) as caught:
+                    agent._execute_prompt_turn('session', [], 'inspect', '', None, 'pending', 'thread', cancelled)
+                self.assertEqual(submit.call_count, attempts)
+                self.assertEqual(caught.exception.bridge_code, code if attempts == 1 else 'file_not_attached')
+
     def test_attachment_recovery_only_replays_an_unchanged_composer(self):
         for status in ("model_menu_missing", "gemini_not_frontmost", "attachment_menu_missing"):
             for untouched in (True, False):

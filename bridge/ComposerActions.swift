@@ -387,13 +387,17 @@ extension Gemini {
         let normalizedPath = url.resolvingSymlinksInPath().path
         let names = displayNames(for: normalizedPath)
         var targetNames = names
-        func attachmentCount(in items: [AXUIElement]) -> Int {
-            items.filter { element in
-                ["AXImage", "AXStaticText", "AXBusyIndicator"].contains(label(element, "AXRole")) &&
-                    !Set(labels(element) + [label(element, "AXHelp")]).isDisjoint(with: targetNames)
-            }.count
+        func attachmentLabels(in items: [AXUIElement]) -> [Set<String>] {
+            items.compactMap { element in
+                guard ["AXImage", "AXStaticText", "AXBusyIndicator"].contains(label(element, "AXRole")) else {
+                    return nil
+                }
+                return Set(labels(element) + [label(element, "AXHelp")])
+            }
         }
-        let initialAttachmentCount = attachmentCount(in: items(skipRows: true))
+        // The picker may rename a temporary copy to avoid a filename collision.
+        // Compare both snapshots against the name actually selected.
+        let before = attachmentLabels(in: items(skipRows: true))
         let (menu, file) = try openAttachmentMenu()
         guard let originalWindows = attr(root, "AXWindows") as? [AXUIElement],
               !originalWindows.contains(where: { label($0, "AXIdentifier") == "open-panel" }) else {
@@ -519,11 +523,12 @@ extension Gemini {
             throw BridgeError("file_picker_missing", "Gemini's file picker changed before opening the attachment.")
         }
         try press(choose, verifyEffect: true, beforeAction: beforeAttach)
-        _ = try waitFor("file_not_attached", "Gemini did not show the attachment in the composer: \(targetNames[0])", seconds: 8) {
+        _ = try waitFor("file_not_attached", "Gemini did not show the attachment in the composer: \(targetNames[0])",
+                        seconds: usesNativeLauncher ? 16 : 8) {
             guard self.openPanel() == nil else { return nil as Bool? }
             let current = self.items(skipRows: true)
             return self.composer(current) != nil &&
-                attachmentCount(in: current) > initialAttachmentCount ? true : nil
+                attachmentAppeared(names: targetNames, before: before, after: attachmentLabels(in: current)) ? true : nil
         } as Bool
         return targetNames[0]
     }

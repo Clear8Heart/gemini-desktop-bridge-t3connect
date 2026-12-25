@@ -107,7 +107,9 @@ T3 创建的会话重连时先加载已验证的绑定和历史。SSH 断线后�
 
 已绑定的续聊点击发送后先进入 `submission_unknown`，阶段为 `verifying_delivery`。Bridge 根据发送前的消息位置或重复次数，在原会话核对本轮提问。仅看到侧栏“进行中”时会继续等待。窗口读取超时或被抢占不会计入消息缺失次数。多次查找均未找到本轮时会报告 `submission_unconfirmed`。此时 `/sync` 或 `/sync <task_id>` 会回查最新一轮，只有确认提问和回复对应时才取回结果。回查不会重新发送消息，也不会用旧回复填补空缺。
 
-`files` 接受最多 10 个 Gemini 主机上的普通文件绝对路径。任务和聊天都将路径交给 Terminal Bridge 的 `read_file`，包括图片和文档。目录和写入操作使用 `list_directory`、`start_search`、`write_file`。旧参数 `directory` 和 `shared_folder` 只提供路径上下文。提交和恢复均不调用原生附件框，也不会在工具不可用时回退到上传。普通聊天没有 MCP 工具时，请使用任务模式。
+`files` 接受最多 10 个 Gemini 主机上的普通文件绝对路径。支持的图片通过 Gemini 原生附件框逐张上传，其他文件通过 Terminal Bridge 的 `read_file` 读取。目录和写入操作使用 `list_directory`、`start_search`、`write_file`。旧参数 `directory` 和 `shared_folder` 只提供路径上下文。普通聊天没有 MCP 工具时，请使用任务模式。
+
+在 maclator 上，带图提交的窗口操作上限为首张 75 秒，每增加一张加 16 秒，仍受请求总时限约束。原生助手操作过附件或草稿后，即使尚未点击发送，ACP 也不会自动重跑整轮提交。若提示上传超时，先核对 Gemini 输入框里是否还有上次的附件，再决定是否重试。
 
 示例：
 

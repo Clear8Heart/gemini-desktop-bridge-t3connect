@@ -53,4 +53,21 @@ precondition(!isAttachmentUploadWarning(
     role: "AXImage", value: "warning", help: uploaded, target: uploaded
 ))
 
+func submitBudget(_ count: Int, maclator: Bool = true, waiting: Bool = false) -> TimeInterval {
+    BridgeDaemon.submitSliceSeconds(usesNativeLauncher: maclator, otherSessionWaiting: waiting, fileCount: count)
+}
+precondition(submitBudget(0) == 25 && submitBudget(0, waiting: true) == 18)
+precondition(submitBudget(0, maclator: false) == 18 && submitBudget(0, maclator: false, waiting: true) == 12)
+precondition(submitBudget(1, maclator: false) == 45 && submitBudget(1) == 75)
+precondition(submitBudget(6, waiting: true) == 155 && submitBudget(10) < 240)
+precondition(submitBudget(11) == submitBudget(10))
+precondition(submitBudget(6, maclator: false) > submitBudget(1, maclator: false))
+
+let original: Set<String> = ["case-0.png", "case-0"]
+let copied: Set<String> = ["case-0-1.png"]
+precondition(attachmentAppeared(names: ["case-0-1.png"], before: [original], after: [original, copied]))
+precondition(!attachmentAppeared(names: ["case-0-1.png"], before: [copied], after: [original, copied]))
+precondition(!attachmentAppeared(names: ["case-0.png", "case-0"], before: [original], after: [original]))
+precondition(attachmentAppeared(names: ["case-0.png", "case-0"], before: [], after: [["case-0"]]))
+
 print("Attachment upload state parsing passed")

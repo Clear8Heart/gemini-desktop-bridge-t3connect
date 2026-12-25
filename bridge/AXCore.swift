@@ -297,6 +297,13 @@ func label(_ item: AXUIElement, _ key: String = "AXTitle") -> String {
     attr(item, key) as? String ?? ""
 }
 
+func attachmentAppeared(names: [String], before: [Set<String>], after: [Set<String>]) -> Bool {
+    func count(_ items: [Set<String>]) -> Int {
+        items.filter { !$0.isDisjoint(with: names) }.count
+    }
+    return count(after) > count(before)
+}
+
 func isAttachmentUploadRetry(role: String, description: String, help: String, target: String) -> Bool {
     let description = description.lowercased()
     return role == "AXButton" && help == target &&
