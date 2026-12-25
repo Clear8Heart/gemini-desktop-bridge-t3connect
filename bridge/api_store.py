@@ -44,6 +44,9 @@ _SCHEMA_SQL = (
     "last_seq INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL, updated_at REAL NOT NULL, "
     "UNIQUE (client, idempotency_key))",
     "CREATE TABLE IF NOT EXISTS pending_release(turn_id TEXT PRIMARY KEY REFERENCES turns(turn_id))",
+    "CREATE TABLE IF NOT EXISTS queued_inputs(turn_id TEXT PRIMARY KEY REFERENCES turns(turn_id) ON DELETE CASCADE, payload TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS instructions(parent TEXT REFERENCES turns(turn_id) ON DELETE CASCADE, "
+    "message_id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(parent, message_id))",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_open_session "
     "ON turns(client, session_id) WHERE session_id IS NOT NULL AND is_open = 1",
     "CREATE INDEX IF NOT EXISTS idx_turns_session_history "
@@ -226,6 +229,7 @@ class Store:
     def create(
         self, client: str, key: Optional[str], fingerprint: str,
         session_id: Optional[str], model: Optional[str] = None, node: Optional[str] = None,
+        *, proposed_id=None, queued_input=None,
     ) -> Tuple[Dict[str, Any], bool]:
         cid, ikey = _require_token(client, "client"), _optional_token(key, "key")
         fp, sid = _require_token(fingerprint, "fingerprint"), _optional_token(session_id, "session_id")
@@ -254,7 +258,9 @@ class Store:
                 ).fetchone()
                 if prev is not None:
                     cont = prev["turn_id"]
-            tid, now = f"turn_{secrets.token_hex(12)}", time.time()
+            tid, now = proposed_id or f"turn_{secrets.token_hex(12)}", time.time()
+            if not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', tid):
+                raise ValueError('Invalid proposed turn ID')
             try:
                 conn.execute(
                     "INSERT INTO turns (turn_id, client, idempotency_key, fingerprint, session_id, "
@@ -269,9 +275,38 @@ class Store:
                 )
             except sqlite3.IntegrityError as exc:
                 raise ValueError(f"Turn creation conflict: {exc}") from exc
+            if queued_input is not None:
+                conn.execute('INSERT INTO queued_inputs VALUES(?,?)',(tid,json.dumps(queued_input,ensure_ascii=False)))
             return _build_turn(tid, cid, sid, mdl, nde, INITIAL_STATUS, cont, {}), True
 
         return self._tx(op, write=True)
+
+    def queued_input(self, tid):
+        def read(db):
+            row = db.execute('SELECT payload FROM queued_inputs WHERE turn_id=?',(tid,)).fetchone()
+            return json.loads(row[0]) if row else None
+        return self._tx(read)
+
+    def steer(self, client, tid, text, message_id):
+        def add(db):
+            row=db.execute('SELECT status,last_seq FROM turns WHERE client=? AND turn_id=?',(client,tid)).fetchone()
+            if not row:
+                raise KeyError(tid)
+            previous=db.execute('SELECT body FROM instructions WHERE parent=? AND message_id=?',(tid,message_id)).fetchone()
+            if previous:
+                if previous[0]!=text:
+                    raise ValueError('Instruction ID already used')
+                return
+            if row['status'] not in ('running','queued','needs_input'):
+                raise ValueError('No active turn for this instruction')
+            if db.execute('SELECT COUNT(*) FROM instructions WHERE parent=?',(tid,)).fetchone()[0]>=16:
+                raise ValueError('Instruction queue full')
+            db.execute('INSERT INTO instructions VALUES(?,?,?)',(tid,message_id,text))
+            seq=row['last_seq']+1
+            db.execute('UPDATE turns SET last_seq=? WHERE turn_id=?',(seq,tid))
+            db.execute('INSERT INTO turn_events VALUES(?,?,?,?,?)',(tid,seq,row['status'],
+                       json.dumps({'type':'turn.steer_queued','message_id':message_id}),time.time()))
+        self._tx(add,write=True)
 
     def grant(self, turn):
         from api_grants import Grant
@@ -348,6 +383,22 @@ class Store:
             for k, v in clean.items():
                 if k not in ("model", "node"):
                     extra[k] = v
+            if cur_st=='queued' and st!='queued':
+                conn.execute('DELETE FROM queued_inputs WHERE turn_id=?',(turn_id,))
+            instructions = []
+            if st in TERMINAL_STATUSES:
+                instructions = conn.execute('SELECT body FROM instructions WHERE parent=? ORDER BY rowid',(turn_id,)).fetchall()
+                conn.execute('DELETE FROM instructions WHERE parent=?',(turn_id,))
+            if instructions:
+                event = json.loads(ev_json)
+                if st=='completed':
+                    followup = 'turn_'+new_node+'_'+secrets.token_hex(12)
+                    event['next_turn_id'] = extra['next_turn_id'] = followup
+                else:
+                    event['discarded_instructions'] = extra['discarded_instructions'] = len(instructions)
+                event_json = json.dumps(event,ensure_ascii=False)
+            else:
+                event_json = ev_json
             is_open, seq, now = (0 if st in TERMINAL_STATUSES else 1), int(row["last_seq"]) + 1, time.time()
             cur = conn.execute(
                 "UPDATE turns SET model = ?, node = ?, status = ?, is_open = ?, fields_json = ?, last_seq = ?, updated_at = ? "
@@ -358,8 +409,16 @@ class Store:
                 raise ValueError(f"Concurrent conflict on {turn_id!r}.")
             conn.execute(
                 "INSERT INTO turn_events (turn_id, seq, status, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (turn_id, seq, st, ev_json, now),
+                (turn_id, seq, st, event_json, now),
             )
+            if instructions and st=='completed':
+                payload = {'session_id':row['session_id'],'model':new_model,'environment':new_node,
+                           'parts':[{'type':'text','text':'\n\n'.join(x[0] for x in instructions)}]}
+                conn.execute('''INSERT INTO turns(turn_id,client,session_id,model,node,continue_from_task_id,
+                             fingerprint,status,is_open,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'queued',1,?,?)''',
+                             (followup,client,row['session_id'],new_model,new_node,turn_id,'steer:'+turn_id,now,now))
+                conn.execute('INSERT INTO queued_inputs VALUES(?,?)',(followup,json.dumps(payload,ensure_ascii=False)))
+                conn.execute('INSERT INTO turn_events VALUES(?,1,?,?,?)',(followup,'queued',json.dumps({'parent':turn_id}),now))
             if release_pending and st in TERMINAL_STATUSES:
                 conn.execute('INSERT INTO pending_release VALUES(?)',(turn_id,))
             return _build_turn(turn_id, client, row["session_id"], new_model, new_node, st, row["continue_from_task_id"], extra)

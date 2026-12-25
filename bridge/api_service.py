@@ -47,6 +47,19 @@ class NativeDesktop:
     def answer(self, tid, question, answers):
         return self.server.answer_task_input(tid, question['text'], question['options'], answers, cancelled=None)
 
+    def artifacts(self, tid, result):
+        # Use only native media that server.expose tied to this task's marker.
+        root = self.server.SUPPORT/'outputs'/tid
+        for entry in result.get('media') or []:
+            path = root/entry['name']
+            if (path.parent != root or root.is_symlink() or path.is_symlink() or
+                    str(path)!=entry.get('path') or entry.get('bytes',0)>10*1024*1024):
+                continue
+            with path.open('rb') as stream:
+                data = stream.read(10*1024*1024+1)
+            if hashlib.sha256(data).hexdigest()==entry.get('digest') and len(data)==entry.get('bytes'):
+                yield path.name,entry['mime_type'],data
+
     def ready(self):
         return self.server.call('gemini_health', {}).get('status') == 'ready'
 
@@ -58,8 +71,8 @@ def catalog(rows):
 
 def native_request(turn, normalized, selected, root):
     parts = normalized['parts']
-    if any(block['type'] not in ('text', 'image') for block in parts):
-        raise ValueError('Only embedded images and text are supported')
+    if any(block['type'] not in ('text','image','resource') for block in parts):
+        raise ValueError('Only embedded resources and text are supported')
     message = '\n'.join(p['text'] for p in parts if p['type'] == 'text')
     args = {'task_id': turn['turn_id'], 'message': message or '请查看随附图片。', 'model': selected['label']}
     effort = normalized.get('effort')
@@ -73,8 +86,15 @@ def native_request(turn, normalized, selected, root):
     return args
 
 
+def request_fingerprint(normalized):
+    raw = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 class TaskService:
-    def __init__(self, store, desktop, node, *, poll=1.0, queue_limit=32, quorum=None):
+    def __init__(self, store, desktop, node, *, poll=1.0, queue_limit=32, quorum=None, files=None):
+        self.files = files
+        self.draining = False
         if isinstance(desktop, NativeDesktop) and quorum is None:
             raise ValueError('A native executor requires a quorum provider')
         self.quorum = quorum
@@ -95,8 +115,7 @@ class TaskService:
                 if turn['node'] != node:
                     raise RuntimeError('Ledger contains work for a different node')
                 if turn['status'] == 'queued':
-                    # No native call can precede the committed running transition.
-                    self._change(turn, 'failed', code='interrupted_before_submit')
+                    self._resume_queue(turn)
                 elif turn['status'] != 'needs_input':
                     self._executor.submit(self._observe, turn)
         except Exception:
@@ -112,7 +131,7 @@ class TaskService:
         os.close(self._owner)
 
     def ready(self):
-        return {'ready': not self._stopping.is_set() and self.desktop.ready(), 'node': self.node}
+        return {'ready': not self.draining and not self._stopping.is_set() and self.desktop.ready(), 'node': self.node}
 
     def models(self, client):
         rows = catalog(self.desktop.catalog())
@@ -129,12 +148,28 @@ class TaskService:
         return self.store.events(client, turn_id, after)
 
     def _change(self, turn, status, **fields):
-        release = self.quorum is not None and status in TERMINAL_STATUSES and turn['status'] != 'queued'
+        release = self.quorum is not None and status in TERMINAL_STATUSES and (
+            turn['status'] != 'queued' or turn['turn_id'].startswith('turn_'+self.node+'_'))
         changed = self.store.update(turn['client'], turn['turn_id'], {turn['status']}, status,
                                     release_pending=release, **fields)
         if release:
             self.reconcile_releases()
+        if self.files and status in TERMINAL_STATUSES:
+            self.files.release(turn['client'],turn['turn_id'])
+        if changed.get('next_turn_id') and not self._stopping.is_set():
+            self._resume_queue(self.get(changed['client'],changed['next_turn_id']))
         return changed
+
+    def _resume_queue(self,turn):
+        payload = self.store.queued_input(turn['turn_id'])
+        if payload is None:
+            self._change(turn,'failed',code='interrupted_before_submit')
+            return
+        selected = catalog(self.desktop.catalog()).get(turn['model'])
+        if selected is None:
+            self._change(turn,'failed',code='model_unavailable')
+            return
+        self._executor.submit(self._execute, turn, payload, selected)
 
     def reconcile_releases(self):
         if self.quorum is None:
@@ -146,9 +181,12 @@ class TaskService:
                 continue
             self.store.released(item['turn_id'])
 
-    def submit(self, client, key, normalized):
-        raw = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-        fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+    def submit(self, client, key, normalized, *, reservation=None):
+        fingerprint = request_fingerprint(normalized)
+        if reservation and (self.quorum is None or reservation.owner!=self.node or
+                            reservation.client!=client or reservation.key!='key:'+key or
+                            reservation.fingerprint!=fingerprint or reservation.session!=normalized.get('session_id')):
+            raise ServiceError(409,'invalid_reservation','The execution grant does not match the request.')
         sid = normalized.get('session_id')
         with self._guard:
             if self._stopping.is_set():
@@ -160,6 +198,8 @@ class TaskService:
                     raise ServiceError(409,'idempotency_conflict','This retry key refers to a different request.') from exc
                 if existing is not None:
                     return existing
+            if self.draining:
+                raise ServiceError(503, 'draining', 'This node is draining.')
             if normalized.get('environment') not in (None, 'auto', self.node):
                 raise ServiceError(503, 'node_unavailable', 'The pinned node is unavailable here.')
             if len(self.store.open_turns()) >= self.queue_limit:
@@ -171,7 +211,7 @@ class TaskService:
             previous = self.store.latest(client, sid) if sid else None
             text = '\n'.join(p['text'] for p in normalized['parts'] if p['type']=='text')
             images = sum(p['type']=='image' for p in normalized['parts'])
-            if images > 10:
+            if sum(p['type']!='text' for p in normalized['parts']) > 10:
                 raise ValueError('At most ten attachments are supported')
             model, _ = api_scheduler.select_auto_model(asked, list(available),
                 session_model=previous and previous['model'], prompt_hint=text,
@@ -182,7 +222,9 @@ class TaskService:
             if normalized.get('effort') not in (None, 'auto', *(v['value'] for v in selected.get('efforts', []))):
                 raise ValueError('This model does not support the requested reasoning effort')
             try:
-                turn, created = self.store.create(client, key, fingerprint, sid, model, self.node)
+                turn, created = self.store.create(client, key, fingerprint, sid, model, self.node,
+                                                  proposed_id=reservation.turn_id if reservation else None,
+                                                  queued_input=normalized)
             except ValueError as exc:
                 raise ServiceError(409,'turn_conflict','A turn is active or the retry key is already in use.') from exc
             if created:
@@ -191,8 +233,10 @@ class TaskService:
 
     def _execute(self, turn, request, selected):
         try:
+            if self.files and any(p['type']=='file' for p in request['parts']):
+                request = dict(request, parts=self.files.expand(turn['client'], request['parts'], turn['turn_id']))
             args = native_request(turn, request, selected, self.store.path.parent/'attachments')
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, ServiceError):
             with self._guard:
                 if self.get(turn['client'],turn['turn_id'])['status'] == 'queued':
                     self._change(turn,'failed',code='attachment_invalid')
@@ -220,6 +264,8 @@ class TaskService:
             turn = self._change(turn, 'running')
         try:
             result = self.desktop.submit(args)
+            if result.get('status')=='busy':
+                result = {'status':'not_submitted','code':'desktop_busy'}
         except Exception:
             result = {'status':'submission_unknown'}
         self._observe(turn, result)
@@ -248,11 +294,20 @@ class TaskService:
         status = result.get('status')
         if status == 'completed':
             text = result.get('reply_markdown') or result.get('reply')
-            if isinstance(text, str) and text.strip():
-                return self._change(turn,'completed',text=text,question=None)
+            artifacts = []
+            if self.files and result.get('media') and hasattr(self.desktop,'artifacts'):
+                try:
+                    for name,mime,data in self.desktop.artifacts(turn['turn_id'],result):
+                        artifacts.append(self.files.publish(turn['client'],turn['turn_id'],name,mime,data))
+                except (OSError,KeyError,TypeError,ValueError):
+                    return self._change(turn,'failed',code='artifact_unavailable',question=None)
+            if isinstance(text,str) and text.strip() or artifacts:
+                return self._change(turn,'completed',text=text or '',question=None,artifacts=artifacts)
         if result.get('code') in ('gemini_turn_stopped','stopped_before_binding','submission_cancelled'):
             return self._change(turn,'cancelled',question=None)
-        if status in ('not_submitted','task_failed','busy'):
+        if status == 'busy':
+            return turn
+        if status in ('not_submitted','task_failed'):
             return self._change(turn,'failed',code=result.get('code') or status,question=None)
         if status == 'attention_required' and result.get('phase') == 'user_input_required':
             question = {'id':secrets.token_hex(12),'text':result.get('input_question',''),
@@ -281,8 +336,18 @@ class TaskService:
                 if turn['status']=='needs_input' and updated['status'] in ('running','verifying_delivery'):
                     self._executor.submit(self._observe,updated)
                 return updated
+            if action=='steer':
+                text = body.get('text')
+                mid = body.get('message_id') or secrets.token_hex(12)
+                if not isinstance(text,str) or not text.strip() or len(text)>32768 or not isinstance(mid,str) or len(mid)>128:
+                    raise ValueError('An instruction of 1–32768 characters is required')
+                try:
+                    self.store.steer(client,turn_id,text.strip(),mid)
+                except ValueError as exc:
+                    raise ServiceError(409,'steer_conflict',str(exc)) from exc
+                return dict(turn,steering='queued_for_next_turn',message_id=mid)
             if action!='input':
-                raise ServiceError(501,'steer_unavailable','This executor does not support steering yet.')
+                raise ValueError('Unknown task operation')
             card = turn.get('question')
             if turn['status']!='needs_input' or not card or card['id']!=body.get('question_id'):
                 raise ServiceError(409,'question_changed','Refresh the pending question.')

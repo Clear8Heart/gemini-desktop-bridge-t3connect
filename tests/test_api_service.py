@@ -194,6 +194,33 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.await_status(tid,'failed')['code'],'no_quorum')
         self.assertEqual(self.desktop.requests,[])
 
+    def test_queued_steer_runs_once_in_original_session_after_completion(self):
+        self.desktop.outcome = {'status':'running'}
+        tid = self.request(body={'input':'first','session_id':'chain'})[1]['turn_id']
+        self.await_status(tid,'running')
+        for _ in range(2):
+            code, turn = self.request('/v1/turns/'+tid+'/steer',{'text':'second','message_id':'m1'})
+            self.assertEqual((code,turn['steering']),(200,'queued_for_next_turn'))
+        self.assertEqual(len(self.desktop.requests),1)
+        self.desktop.finished.set()
+        original = self.await_status(tid,'completed')
+        next_turn = self.await_status(original['next_turn_id'],'completed')
+        self.assertEqual(next_turn['session_id'],'chain')
+        self.assertEqual(self.desktop.requests[1]['continue_from_task_id'],tid)
+        self.assertEqual(self.desktop.requests[1]['message'],'second')
+        self.assertEqual(len(self.desktop.requests),2)
+        self.assertNotIn('second',json.dumps(self.store.events('alice',tid)))
+
+    def test_cancel_discards_queued_steer(self):
+        self.desktop.outcome = {'status':'running'}
+        tid = self.request(body={'input':'test'})[1]['turn_id']
+        self.await_status(tid,'running')
+        self.service.control('alice',tid,'steer',{'text':'do not send'})
+        result = self.service.control('alice',tid,'cancel',{})
+        self.assertEqual(result['discarded_instructions'],1)
+        self.assertEqual(len(self.desktop.requests),1)
+        self.assertEqual(self.store.open_turns(),[])
+
     def test_cancel_is_idempotent_and_failure_is_not_success(self):
         self.desktop.outcome={'status':'running'}
         tid = self.request(body={'input':'long'})[1]['turn_id']

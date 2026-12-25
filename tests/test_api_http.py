@@ -186,7 +186,7 @@ class ApiHttpTest(unittest.TestCase):
     def test_health_no_auth_and_ready_and_models_require_auth(self) -> None:
         status, _, raw = self._request("GET", "/health")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(raw), {"status": "ok"})
+        self.assertEqual(json.loads(raw), {"status": "ok", "service":"gemini-bridge", "version":"0.3.0"})
         self.assertEqual(self.service.ready_calls, 0)
 
         status, _, _ = self._request("GET", "/ready")

@@ -222,6 +222,8 @@ def _parse_session_id(body: dict[str, Any], path: str) -> str | None:
 
 
 def _validate_unsupported_options(body: dict[str, Any], path: str) -> None:
+    if any(key in body for key in ('path', 'file_path', 'files', 'attachments')):
+        raise ValueError('Use file_id references in content blocks or parts.')
     if "stream" in body and body["stream"] is not None:
         if not isinstance(body["stream"], bool):
             raise ValueError("stream must be a boolean.")
@@ -337,6 +339,26 @@ def _parse_data_url_image(url: Any) -> dict[str, str]:
     return _make_image_part(match.group("mime"), match.group("data"))
 
 
+def _file_part(block: dict[str, Any]) -> dict[str, str]:
+    source = block
+    expected = {'type', 'file_id'}
+    if block.get('type') == 'document':
+        source = block.get('source')
+        if (set(block) != {'type', 'source'} or not isinstance(source, dict)
+                or source.get('type') != 'file'):
+            raise ValueError('Document requires a file source.')
+    elif 'file' in block:
+        source = block['file']
+        expected = {'file_id'}
+        if block.get('type') != 'file' or set(block) != {'type', 'file'} or not isinstance(source, dict):
+            raise ValueError('Invalid file reference.')
+    file_id = source.get('file_id')
+    if (set(source) != expected or not isinstance(file_id, str)
+            or not re.fullmatch(r'file_[A-Za-z0-9_-]{1,128}', file_id)):
+        raise ValueError('A file reference requires only an uploaded file_id.')
+    return {'type': 'file', 'file_id': file_id}
+
+
 def _parse_chat_content(content: Any, *, allow_extended: bool = False) -> tuple[str, list[dict[str, str]]]:
     if isinstance(content, str):
         return content, []
@@ -356,6 +378,8 @@ def _parse_chat_content(content: Any, *, allow_extended: bool = False) -> tuple[
                 raise ValueError(f"Content block {btype!r} requires a string text field.")
             if text:
                 texts.append(text)
+        elif btype == 'file' or (allow_extended and btype == 'input_file'):
+            images.append(_file_part(block))
         elif btype == "image_url":
             raw_img = block.get("image_url")
             if isinstance(raw_img, dict):
@@ -402,6 +426,8 @@ def _parse_responses_content(content: Any) -> tuple[str, list[dict[str, str]]]:
                 raise ValueError(f"Content block {btype!r} requires a string text field.")
             if text:
                 texts.append(text)
+        elif btype == 'input_file':
+            images.append(_file_part(block))
         elif btype == "input_image":
             if block.get("file_id") is not None and block.get("image_url") is None:
                 raise ValueError("input_image file_id references are not supported; provide a base64 data URL.")
@@ -443,6 +469,8 @@ def _parse_anthropic_content(content: Any) -> tuple[str, list[dict[str, str]]]:
                 raise ValueError("Anthropic text block requires a string text field.")
             if text:
                 texts.append(text)
+        elif btype == 'document':
+            images.append(_file_part(block))
         elif btype == "image":
             images.append(_parse_anthropic_image_source(block.get("source")))
         else:
@@ -502,7 +530,8 @@ def _assemble_parts(
             if text:
                 blocks.append(f"[{label}]\n{text}")
             elif imgs:
-                blocks.append(f"[{label}]\n[Image attached]")
+                label_type = 'File' if any(p['type'] == 'file' for p in imgs) else 'Image'
+                blocks.append(f"[{label}]\n[{label_type} attached]")
             all_images.extend(imgs)
 
     parts = []
@@ -636,6 +665,8 @@ def _normalize_acp_parts(raw_parts: Any) -> list[dict[str, Any]]:
                 raise ValueError("ACP text part requires a string text field.")
             if text.strip():
                 result.append({"type": "text", "text": text})
+        elif ptype == 'file':
+            result.append(_file_part(part))
         elif ptype == "image":
             if "mimeType" in part and "data" in part:
                 result.append(_make_image_part(part["mimeType"], part["data"]))

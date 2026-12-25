@@ -81,6 +81,16 @@ class Voter:
                          'WHERE client=? AND key=?',(grant.client,grant.key)).fetchone()
         return (Grant(*row[:6]),row[6],row[7]) if row else (None,None,None)
 
+    def locate(self, client, key, session):
+        """Read routing metadata only. A missing replica cannot prove a task was unsent."""
+        with self._tx() as db:
+            retry = db.execute('SELECT fingerprint,turn_id,owner FROM grants WHERE client=? AND key=?',
+                               (client,key)).fetchone()
+            binding = db.execute("SELECT owner FROM grants WHERE client=? AND session=? "
+                                 "AND outcome='completed' ORDER BY rowid DESC LIMIT 1",
+                                 (client,session)).fetchone() if session else None
+            return {'retry':list(retry) if retry else None, 'bound':binding[0] if binding else None}
+
     def vote(self, grant):
         with self._tx() as db:
             current, _, _ = self._read(db,grant)

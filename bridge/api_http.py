@@ -12,7 +12,7 @@ import json
 import re
 import time
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 if __package__:
     from . import api_formats
@@ -32,6 +32,7 @@ _STANDARD_PATHS = frozenset({
     "/v1/responses",
     "/v1/messages",
 })
+_FILE_RE = re.compile(r"/v1/files/([^/]+)")
 _TURN_RE = re.compile(r"^/v1/turns/([^/]+)$")
 _TURN_EVENTS_RE = re.compile(r"^/v1/turns/([^/]+)/events$")
 _TURN_ACTION_RE = re.compile(r"^/v1/turns/([^/]+)/(cancel|input|steer)$")
@@ -512,6 +513,37 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._write_sse(api_formats.error_event("/v1/turns", turn_id, code, msg))
                 return
 
+    def _handle_files(self, path: str, method: str, client: str, file_id: str | None) -> None:
+        if method != ('GET' if file_id else 'POST'):
+            self._send_error_json(path, 405, 'method_not_allowed', 'Method not allowed.')
+            return
+        files = getattr(self.server.service, 'files', None)
+        if files is None:
+            self._send_error_json(path, 503, 'files_unavailable', 'File storage is unavailable.')
+            return
+        try:
+            if file_id is None:
+                body = self._read_json_body(path)
+                if body is not None:
+                    self._send_json(201, files.upload(client, body))
+                return
+            meta, data = files.download(client, file_id)
+        except Exception as exc:
+            self._send_error_json(path, *_map_exception(exc))
+            return
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', meta['mime_type'])
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(meta['filename'], safe=''))
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass
+
     def _dispatch(self, method: str) -> None:
         parts = urlsplit(self.path)
         path = parts.path
@@ -524,7 +556,7 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             if method != "GET":
                 self._send_error_json(path, 405, "method_not_allowed", "Method not allowed.")
                 return
-            self._send_json(200, {"status": "ok"})
+            self._send_json(200, {"status": "ok", "service":"gemini-bridge", "version":"0.3.0"})
             return
 
         client = self._authenticate(path)
@@ -558,6 +590,40 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"object": "list", "data": models})
             return
 
+        match = _FILE_RE.fullmatch(path)
+        if path == '/v1/files' or match:
+            self._handle_files(path, method, client, unquote(match.group(1)) if match else None)
+            return
+
+        job = re.fullmatch(r'/v1/superagent(?:/(job_[0-9a-f]{32})(?:/(events|cancel))?)?',path)
+        if job:
+            jobs = getattr(self.server.service, 'jobs', None)
+            if jobs is None:
+                return self._send_error_json(path,503,'jobs_unavailable','Job scheduler unavailable.')
+            jid, operation = job.groups()
+            try:
+                if not jid and method=='POST':
+                    body = self._read_json_body(path)
+                    if body is None:
+                        return
+                    if getattr(self.server.service,'draining',False):
+                        return self._send_error_json(path,503,'draining','This entry is draining.')
+                    return self._send_json(202,jobs.submit(client,self._idempotency_key(),body))
+                if jid and not operation and method=='GET':
+                    return self._send_json(200,jobs.get(client,jid))
+                if operation=='events' and method=='GET':
+                    after = int(parse_qs(query).get('after',['0'])[0])
+                    if after<0:
+                        raise ValueError('Invalid cursor')
+                    return self._send_json(200,{'events':jobs.events(client,jid,after)})
+                if operation=='cancel' and method=='POST':
+                    if self._read_json_body(path,allow_empty=True) is not None:
+                        self._send_json(200,jobs.cancel(client,jid))
+                    return
+                self._send_error_json(path,405,'method_not_allowed','Method not allowed.')
+            except Exception as exc:
+                self._send_error_json(path,*_map_exception(exc))
+            return
         if path in _STANDARD_PATHS:
             if method != "POST":
                 self._send_error_json(path, 405, "method_not_allowed", "Method not allowed.")
