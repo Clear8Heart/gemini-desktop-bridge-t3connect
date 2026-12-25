@@ -7,7 +7,11 @@ profiles_dir="$(cd "$(dirname "$0")/.." && pwd)/profiles"
 support="$HOME/Library/Application Support/Gemini Desktop Bridge"
 target="$support"
 native="$HOME/src/gemini-desktop-bridge-native/bridge"
-files=(state_machine.py model_driver.py bridge_gate.py daemon_client.py journal_store.py model_identity.py chatstore.py acp_goal.py superagent_memguard.py superagent_contract.py superagent_worktree.py superagent_orchestrator.py superagent_gc.py superagent_slash.py acp_skills.py acp_errors.py acp_context.py acp_watch.py acp_sync.py t3_adapter.py server.py hot_reload.py acp_turn_runner.py acp_t3_bridge.py pool_router.py pool_failover.py acp.py pool_state.py pool_transport.py acp_pool.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json)
+if [[ -e "$support/bridge-release.json" && "${1:-}" != "--rollback" ]]; then
+  echo 'Unified installation detected. Deploy the signed application and its matching runtime together.' >&2
+  exit 2
+fi
+files=(state_machine.py model_driver.py bridge_gate.py daemon_client.py journal_store.py model_identity.py chatstore.py delivery_receipts.py pool_config_sync.py bridge_status.py acp_goal.py superagent_memguard.py superagent_contract.py superagent_worktree.py superagent_orchestrator.py superagent_gc.py superagent_slash.py acp_skills.py acp_errors.py acp_context.py acp_watch.py acp_sync.py t3_adapter.py server.py hot_reload.py acp_turn_runner.py acp_t3_bridge.py pool_router.py pool_failover.py acp.py pool_state.py pool_transport.py acp_pool.py remote_acp.py doctor.py api_server.py gemini_watchdog.py policy_shim.py tasks.json)
 
 if [[ "${1:-}" == "--rollback" ]]; then
   backup_dir="${2:-}"

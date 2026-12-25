@@ -1233,7 +1233,7 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH, *, reason="
     subprocess.run(["/usr/bin/open", "-g", "-a", app_path], check=False, timeout=10)
 
 
-BRIDGE_DAEMON_BINARY = Path.home() / "Applications/Gemini Desktop Bridge.app/Contents/MacOS/GeminiDesktopBridge"
+BRIDGE_DAEMON_BINARY = server.HELPER / "Contents/MacOS/GeminiDesktopBridge"
 BRIDGE_DAEMON_LABELS = (
     "local.gemini-desktop-bridge.native",
     "local.gemini-desktop-bridge.allow",

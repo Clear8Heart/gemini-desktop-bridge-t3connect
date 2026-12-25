@@ -1052,6 +1052,7 @@ class ACPPoolTargetEnvironmentTest(unittest.TestCase):
 
             # 3. _ensure_worker_session_state replays model and _prepare_request_for_node attaches cwd
             fake_worker = mock.MagicMock()
+            fake_worker.call_sync.return_value = {"jsonrpc": "2.0", "id": 1, "result": {}}
             router._ensure_worker_session_state("lamac", sid, fake_worker)
             fake_worker.call_sync.assert_called_once_with(
                 "session/set_model", {"sessionId": bid, "modelId": "gem-1"}, timeout=5.0

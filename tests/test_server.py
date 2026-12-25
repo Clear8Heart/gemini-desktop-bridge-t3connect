@@ -544,9 +544,9 @@ class ServerTest(unittest.TestCase):
         def submit(*args, **request):
             self.assertNotIn("sharedFolder", request)
             path, = (self.support / "acp-attachments").glob("*/0/screen.png")
-            self.assertEqual(request["files"], [])
+            self.assertEqual(request["files"], [str(path.resolve())])
             self.assertEqual(path.read_bytes(), b"\x89PNG")
-            self.assertIn(str(path), request["message"])
+            self.assertNotIn("terminal.read_file", request["message"])
             self.assertIn("T3 client only", request["message"])
             return {"status": "completed", "reply": "Done", "new_conversation_id": "sidebar.conversation.image"}
 
@@ -1620,11 +1620,11 @@ class ServerTest(unittest.TestCase):
 
         def helper(*_args, **request):
             self.assertNotIn("sharedFolder", request)
-            self.assertEqual(request["files"], [])
+            self.assertEqual(request["files"], [str(image.resolve()), str(outside.resolve())])
             self.assertIsNone(request["directory"])
             self.assertIn("terminal.read_file", request["message"])
-            self.assertIn(str(outside.resolve()), request["message"])
-            self.assertIn(str(image.resolve()), request["message"])
+            self.assertNotIn(str(outside.resolve()), request["message"])
+            self.assertNotIn(str(image.resolve()), request["message"])
             self.assertNotIn("Read the attached t3-code-handoff.md", request["message"])
             self.assertIn("Inspect both images", request["message"])
             handoff, = (self.support / "acp-attachments").glob("*/t3-code-handoff.md")
@@ -2232,10 +2232,11 @@ class ServerTest(unittest.TestCase):
         with mock.patch.object(server, "invoke_with_foreground_recovery", return_value={"status": "running"}) as helper:
             server.call("gemini_submit_task", args)
         sent = helper.call_args.kwargs
-        self.assertEqual(sent["files"], [])
+        self.assertEqual(sent["files"], [str(image.resolve())])
         self.assertIsNone(sent["directory"])
         self.assertNotIn("sharedFolder", sent)
-        self.assertIn(json.dumps(str(image.resolve()), ensure_ascii=False), sent["message"])
+        self.assertNotIn(json.dumps(str(image.resolve()), ensure_ascii=False), sent["message"])
+        self.assertIn(json.dumps(str(self.file_b.resolve()), ensure_ascii=False), sent["message"])
         with server.read_journal() as db:
             self.assertEqual(server.recovery_prompt(server.read_task(db, "bound-files")), sent["message"])
         with mock.patch.object(server, "invoke", return_value={"status": "completed", "reply": "done"}) as query:
@@ -2364,26 +2365,24 @@ server.run_helper(folder, Path(sys.argv[3]))
         self.assertFalse(folder.exists())
         self.assertEqual(server.call("gemini_submit_chat", args)["status"], "submission_unknown")
 
+    @staticmethod
+    def swift_libraries(project):
+        return [project / line.strip() for line in (project / 'scripts/swift_sources.txt').read_text().splitlines()
+                if line.strip() and not line.startswith('#')]
+
+    def run_swift_fixture(self, project, fixture):
+        main = Path(self.tmp.name) / 'main.swift'
+        exe = main.with_suffix('.test')
+        main.write_text((project / 'bridge/GeminiDesktopBridge.swift').read_text() + '\n' + fixture)
+        subprocess.run(['/usr/bin/swiftc', '-D', 'BRIDGE_PARSER_TEST', '-warnings-as-errors', main,
+                        *self.swift_libraries(project), '-lsqlite3', '-o', exe], check=True, timeout=120)
+        subprocess.run([exe], check=True, timeout=30)
+
     def test_swift_accessibility_parsers(self):
         project = Path(__file__).resolve().parents[1]
-        core_files = (
-            "bridge/HostProfile.swift",
-            "bridge/AXCore.swift",
-            "bridge/GeminiDesktopBridge.swift",
-            "bridge/SidebarNavigator.swift",
-            "bridge/ComposerActions.swift",
-            "bridge/ReplyExtractor.swift",
-            "bridge/BridgeDaemon.swift",
-        )
-        source = "\n".join((project / name).read_text(encoding="utf-8") for name in core_files)
-        allow = (project / "bridge/AutomaticConfirmation.swift").read_text(encoding="utf-8")
-        for name in ("quota", "sidebar", "markdown", "allow", "attachments"):
+        for name in ('quota', 'sidebar', 'markdown', 'allow', 'attachments', 'taskinput'):
             with self.subTest(parser=name):
-                fixture = (project / "tests" / name / "main.swift").read_text(encoding="utf-8")
-                subprocess.run(
-                    ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
-                    input=source + "\n" + allow + "\n" + fixture, text=True, check=True, timeout=30,
-                )
+                self.run_swift_fixture(project, (project / 'tests' / name / 'main.swift').read_text())
 
     def test_helper_exit_without_response_is_not_timeout(self):
         helper = Path(self.tmp.name) / "fake.app"
@@ -2596,38 +2595,13 @@ server.run_helper(folder, Path(sys.argv[3]))
             [
                 "/usr/bin/swiftc", "-typecheck", "-warnings-as-errors",
                 str(main_swift),
-                str(project / "bridge/HostProfile.swift"),
-                str(project / "bridge/AXCore.swift"),
-                str(project / "bridge/SidebarNavigator.swift"),
-                str(project / "bridge/ComposerActions.swift"),
-                str(project / "bridge/ReplyExtractor.swift"),
-                str(project / "bridge/ConfirmationRules.swift"),
-                str(project / "bridge/AutomaticConfirmation.swift"),
-                str(project / "bridge/ConversationDeletion.swift"),
-                str(project / "bridge/BridgeDaemon.swift"),
-                str(project / "bridge/DiagnosticObserver.swift"),
-                str(project / "bridge/WatchHub.swift"),
+                *self.swift_libraries(project),
             ],
             check=True, timeout=60,
         )
 
     def test_swift_daemon_preserves_buffered_cancel_and_keyboard_fallback(self):
         project = Path(__file__).resolve().parents[1]
-        swift_files = (
-            "bridge/HostProfile.swift",
-            "bridge/AXCore.swift",
-            "bridge/GeminiDesktopBridge.swift",
-            "bridge/SidebarNavigator.swift",
-            "bridge/ComposerActions.swift",
-            "bridge/ReplyExtractor.swift",
-            "bridge/ConfirmationRules.swift",
-            "bridge/AutomaticConfirmation.swift",
-            "bridge/ConversationDeletion.swift",
-            "bridge/BridgeDaemon.swift",
-            "bridge/DiagnosticObserver.swift",
-            "bridge/WatchHub.swift",
-        )
-        source = "\n".join((project / name).read_text(encoding="utf-8") for name in swift_files)
         harness = r'''
 extension BridgeDaemon {
     func testReadLine(from fd: Int32) -> (line: Data, remainder: Data)? {
@@ -2755,13 +2729,7 @@ schedule.scanned(actionable: false, madeProgress: false)
 precondition(!schedule.reservesWindow)
 print("daemon_buffer_cancel_and_keyboard_fallback_ok")
 '''
-        subprocess.run(
-            ["/usr/bin/swift", "-D", "BRIDGE_PARSER_TEST", "-"],
-            input=source + "\n" + harness,
-            text=True,
-            check=True,
-            timeout=60,
-        )
+        self.run_swift_fixture(project, harness)
 
     def test_invoke_daemon_roundtrip_cancel_fallback_and_restart(self):
         self.support.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4490,6 +4458,62 @@ print("daemon_buffer_cancel_and_keyboard_fallback_ok")
             self.assertEqual(rows, [("t-wal-clean",)])
             with self.assertRaises(sqlite3.OperationalError):
                 db.execute("DELETE FROM task WHERE id=?", ("t-wal-clean",))
+
+    def test_image_attachments_upload_natively_while_non_images_use_terminal_read_file(self):
+        img_a = self.work_dir / "proto-1.png"
+        img_b = self.work_dir / "proto-2.WEBP"
+        doc = self.work_dir / "notes.md"
+        img_a.write_bytes(b"\x89PNG\r\n\x1a\n")
+        img_b.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+        doc.write_text("# Notes\n", encoding="utf-8")
+
+        # 1) Direct server submit: images go in request["files"], non-images go in terminal.read_file
+        with mock.patch.object(
+            server,
+            "invoke_with_foreground_recovery",
+            return_value={"status": "completed", "reply": "ok"},
+        ) as mocked:
+            result = server.call(
+                "gemini_submit_task",
+                {
+                    "task_id": "native-img-split",
+                    "message": "inspect prototype components",
+                    "files": [str(img_a), str(doc), str(img_b)],
+                },
+            )
+        self.assertEqual(result["status"], "completed")
+        sent = mocked.call_args.kwargs
+        self.assertEqual(sent["files"], [str(img_a.resolve()), str(img_b.resolve())])
+        self.assertIn("terminal.read_file", sent["message"])
+        self.assertIn(str(doc.resolve()), sent["message"])
+        self.assertNotIn(str(img_a.resolve()), sent["message"])
+        self.assertNotIn(str(img_b.resolve()), sent["message"])
+
+        # 2) Image-only ACP turn: images upload natively via request["files"] and are NOT sent to terminal.read_file
+        frames = []
+        captured = {}
+
+        def fake_submit(*_args, **request):
+            captured.update(request)
+            return {"status": "completed", "reply": "seen"}
+
+        with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "img-proto"}), \
+             mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=fake_submit):
+            agent = acp.Agent(frames.append)
+            session = acp.t3_session_id()
+            agent.working_directories[session] = str(self.work_dir)
+            agent.prompt(
+                2,
+                session,
+                [
+                    {"type": "text", "text": "原型中的这两个组件 我怎么看不到"},
+                    {"type": "resource", "resource": {"name": "proto-1.png", "blob": "iVBORw=="}},
+                ],
+                threading.Event(),
+            )
+        self.assertEqual(len(captured.get("files") or []), 1)
+        self.assertTrue(captured["files"][0].endswith("proto-1.png"))
+        self.assertNotIn("terminal.read_file", captured["message"])
 
 
 if __name__ == "__main__":

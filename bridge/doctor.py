@@ -29,6 +29,9 @@ TRACKED_FILES = (
     "daemon_client.py",
     "journal_store.py",
     "model_identity.py",
+    "pool_config_sync.py",
+    "delivery_receipts.py",
+    "bridge_status.py",
     "acp_goal.py",
     "acp_skills.py",
     "acp_errors.py",
@@ -447,6 +450,8 @@ def classify_health(report, *, probe_ui=False, remote_host=None):
     if len((report.get("tasks") or {}).get("orphaned_tasks") or []) > 0:
         degraded_reasons.append("orphaned_tasks")
     ping = report.get("daemon_ping") or {}
+    if ping.get("ok") is False:
+        unhealthy_reasons.append("daemon_ping_failed")
     if float(ping.get("ax_backoff_s") or 0.0) > 0.0:
         degraded_reasons.append("ax_backoff_active")
     sh = report.get("self_healing") or {}

@@ -45,7 +45,7 @@ class Phase4SteerAndVerifyTests(unittest.TestCase):
             first_started = threading.Event()
             release_first = threading.Event()
 
-            def fake_prompt(req_id, session, parts, cancelled, *, steer_hint=False):
+            def fake_prompt(req_id, session, parts, cancelled, *, steer_hint=False, keep_session_hint=False):
                 first_started.set()
                 release_first.wait(timeout=5)
                 agent.result(req_id, {"stopReason": "end_turn"})

@@ -187,6 +187,35 @@ def bootstrap_synced_uuids(
     return bootstrapped
 
 
+def max_synced_index(synced_uuids: dict | None) -> int:
+    """Return the highest ChatStore turn index recorded in synced_uuids, or -1 if none."""
+    if not isinstance(synced_uuids, dict) or not synced_uuids:
+        return -1
+    return max(
+        (int(v.get("index", -1)) for v in synced_uuids.values() if isinstance(v, dict)),
+        default=-1,
+    )
+
+
+def split_unsynced_turns(conv_item: dict, turns: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split unsynced turns into (historical_holes_below_watermark, frontier_turns_at_or_after_watermark)."""
+    if not turns:
+        return [], []
+    synced = bootstrap_synced_uuids(conv_item, turns)
+    max_idx = max_synced_index(synced)
+    missing = compute_unsynced_turns({**conv_item, "synced_uuids": synced}, turns)
+    if max_idx < 0:
+        return [], missing
+    historical_holes: list[dict] = []
+    frontier: list[dict] = []
+    for turn in missing:
+        if int(turn.get("index", 0)) < max_idx:
+            historical_holes.append(turn)
+        else:
+            frontier.append(turn)
+    return historical_holes, frontier
+
+
 def compute_unsynced_turns(conv_item: dict, turns: list[dict]) -> list[dict]:
     """Return turns missing from synced_uuids or the tail assistant turn whose opt+bytes grew."""
     if not turns:

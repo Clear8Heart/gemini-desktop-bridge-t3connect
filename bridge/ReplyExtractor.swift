@@ -1258,14 +1258,21 @@ extension Gemini {
         let choices: [(text: String, button: AXUIElement)] = selectedItems.map { ($0.text, $0.button) }
         var question = ""
         if headings.count == 1, let heading = headings.first {
-            if useNumbered {
-                let suffix = ", " + choices.map {
-                    $0.text.split(separator: ",", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
-                }.joined(separator: ", ")
-                question = heading.hasSuffix(suffix) ? String(heading.dropLast(suffix.count)) : heading
-            } else {
-                question = heading
+            let optionLabels = choices.map { choice -> String in
+                if useNumbered, let tail = choice.text.split(separator: ",", maxSplits: 1).dropFirst().first {
+                    return tail.trimmingCharacters(in: .whitespaces)
+                }
+                return choice.text.trimmingCharacters(in: .whitespaces)
             }
+            var trimmed = heading
+            for sep in [", ", "，"] {
+                let suffix = sep + optionLabels.joined(separator: sep)
+                if trimmed.hasSuffix(suffix) {
+                    trimmed = String(trimmed.dropLast(suffix.count))
+                    break
+                }
+            }
+            question = trimmed
         }
         if question.isEmpty {
             question = headings.first ?? questionTexts.first ?? ""
@@ -1358,16 +1365,35 @@ extension Gemini {
     }
 
     func inputChoiceSelected(_ choice: AXUIElement) -> Bool? {
-        if let selected = attr(choice, "AXSelected") as? Bool { return selected }
-        if let num = attr(choice, "AXValue") as? NSNumber {
-            if num.intValue == 1 { return true }
-            if num.intValue == 0 { return false }
+        let role = label(choice, "AXRole")
+        let valueNumber = (attr(choice, "AXValue") as? NSNumber)?.intValue
+        let valueString = label(choice, "AXValue")
+        let selectedState = attr(choice, "AXSelected") as? Bool
+        return parseInputChoiceSelection(
+            role: role,
+            valueNumber: valueNumber,
+            valueString: valueString,
+            selected: selectedState
+        )
+    }
+
+    private func taskInputCardSnapshot(_ card: TaskInputCard) -> TaskInputCardSnapshot {
+        let choices = card.choices.map { choice in
+            TaskInputChoiceSnapshot(
+                text: choice.text,
+                enabled: (attr(choice.button, "AXEnabled") as? Bool) == true,
+                selected: inputChoiceSelected(choice.button)
+            )
         }
-        switch label(choice, "AXValue").lowercased() {
-        case "已选中", "选中", "selected", "1", "true": return true
-        case "未选中", "not selected", "unselected", "0", "false": return false
-        default: return nil
-        }
+        let submitEnabled = card.submit.map { (attr($0, "AXEnabled") as? Bool) == true } ?? false
+        let nextEnabled = card.nextButton.map { (attr($0, "AXEnabled") as? Bool) == true } ?? false
+        return TaskInputCardSnapshot(
+            question: card.question,
+            choices: choices,
+            multiSelect: card.multiSelect,
+            submitEnabled: submitEnabled,
+            nextEnabled: nextEnabled
+        )
     }
 
     func answerTaskInput() throws -> [String: Any] {
@@ -1386,6 +1412,80 @@ extension Gemini {
                   isSelected(id, in: main, target: selected) else { throw changed }
             return card
         }
+        func refreshedVerifiedCard() throws -> TaskInputCard {
+            var refreshError: Error?
+            let card: TaskInputCard? = try waitFor("ui_deadline", "Gemini's question card was temporarily unavailable while updating selections.", seconds: 1.5) { () -> TaskInputCard?? in
+                do {
+                    try self.yieldToSubmission()
+                } catch {
+                    refreshError = error
+                    return .some(nil)
+                }
+                guard let selected = self.selectedConversation(main),
+                      label(selected, "AXIdentifier") == id,
+                      self.isSelected(id, in: main, target: selected) else { return nil }
+                let status = SidebarTaskStatus(description: label(selected, "AXDescription"))
+                if status == .running || status.hasResult {
+                    refreshError = changed
+                    return .some(nil)
+                }
+                let currentCard: TaskInputCard?
+                do {
+                    currentCard = try self.taskInputCard(in: main)
+                } catch {
+                    refreshError = error
+                    return .some(nil)
+                }
+                guard let currentCard = currentCard else { return nil }
+                if currentCard.question != question || currentCard.options != options {
+                    refreshError = changed
+                    return .some(nil)
+                }
+                return .some(currentCard)
+            }
+            if let refreshError = refreshError { throw refreshError }
+            guard let card = card else { throw changed }
+            return card
+        }
+        func confirmTaskInputTransition(seconds: TimeInterval = 5) throws {
+            var consecutiveMissingCard = 0
+            var yieldError: Error?
+            let _: Bool = try waitFor("ui_deadline", "Gemini did not advance or submit the question.", seconds: seconds) { () -> Bool? in
+                do {
+                    try self.yieldToSubmission()
+                } catch {
+                    yieldError = error
+                    return true
+                }
+                guard let current = self.selectedConversation(main),
+                      self.isSelected(id, in: main, target: current) else { return nil }
+                let status = SidebarTaskStatus(description: label(current, "AXDescription"))
+                let currentCard: TaskInputCard?
+                do {
+                    currentCard = try self.taskInputCard(in: main)
+                } catch {
+                    yieldError = error
+                    return true
+                }
+                let snapshot: TaskInputCardSnapshot?
+                if let currentCard = currentCard {
+                    consecutiveMissingCard = 0
+                    snapshot = self.taskInputCardSnapshot(currentCard)
+                } else {
+                    consecutiveMissingCard += 1
+                    snapshot = nil
+                }
+                let ack = evaluateTaskInputCommitAck(
+                    sidebarStatus: status,
+                    currentCard: snapshot,
+                    expectedQuestion: question,
+                    expectedOptions: options,
+                    consecutiveMissingCard: consecutiveMissingCard
+                )
+                return ack == .confirmed ? true : nil
+            }
+            if let yieldError = yieldError { throw yieldError }
+        }
         let card = try verifiedCard()
         if answers.count == 1 && answers[0] == "__skip__" {
             guard let skipButton = card.skipButton,
@@ -1394,6 +1494,7 @@ extension Gemini {
                 guard self.isSelected(id, in: main) else { throw changed }
                 try self.yieldToSubmission()
             }
+            try confirmTaskInputTransition()
             return ["status": "input_skipped"]
         }
         let isCustomTextAnswer = card.isTextMode
@@ -1403,14 +1504,62 @@ extension Gemini {
             _ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanTrue)
             let setResult = AXUIElementSetAttributeValue(field, "AXValue" as CFString, text as CFTypeRef)
             guard setResult == .success else { throw changed }
+            var consecutiveMissingCard = 0
+            var yieldError: Error?
+            let ack: TaskInputChoiceAck = try waitFor("ui_deadline", "Gemini did not enable confirmation after entering text.", seconds: 5) { () -> TaskInputChoiceAck? in
+                do {
+                    try self.yieldToSubmission()
+                } catch {
+                    yieldError = error
+                    return .advancedOrSubmitted
+                }
+                guard let current = self.selectedConversation(main),
+                      self.isSelected(id, in: main, target: current) else { return nil }
+                let status = SidebarTaskStatus(description: label(current, "AXDescription"))
+                let currentCard: TaskInputCard?
+                do {
+                    currentCard = try self.taskInputCard(in: main)
+                } catch {
+                    yieldError = error
+                    return .advancedOrSubmitted
+                }
+                let snapshot: TaskInputCardSnapshot?
+                if let currentCard = currentCard {
+                    consecutiveMissingCard = 0
+                    snapshot = self.taskInputCardSnapshot(currentCard)
+                } else {
+                    consecutiveMissingCard += 1
+                    snapshot = nil
+                }
+                let state = evaluateTaskInputTextAck(
+                    sidebarStatus: status,
+                    currentCard: snapshot,
+                    expectedQuestion: question,
+                    expectedOptions: options,
+                    consecutiveMissingCard: consecutiveMissingCard
+                )
+                return state == .waiting ? nil : state
+            }
+            if let yieldError = yieldError { throw yieldError }
+            if ack == .advancedOrSubmitted { return ["status": "input_selected"] }
             let updated = try verifiedCard()
-            guard let submitButton = updated.submit ?? updated.nextButton,
-                  (attr(submitButton, "AXEnabled") as? Bool) == true else { throw changed }
-            try press(submitButton) {
+            let pressedSubmit: Bool
+            let commitButton: AXUIElement
+            if let submitButton = updated.submit, (attr(submitButton, "AXEnabled") as? Bool) == true {
+                commitButton = submitButton
+                pressedSubmit = true
+            } else if let nextButton = updated.nextButton, (attr(nextButton, "AXEnabled") as? Bool) == true {
+                commitButton = nextButton
+                pressedSubmit = false
+            } else {
+                throw BridgeError("ui_deadline", "Gemini confirmation button is not enabled yet.")
+            }
+            try press(commitButton) {
                 guard self.isSelected(id, in: main) else { throw changed }
                 try self.yieldToSubmission()
             }
-            return ["status": updated.submit != nil ? "input_submitted" : "input_selected"]
+            try confirmTaskInputTransition()
+            return ["status": pressedSubmit ? "input_submitted" : "input_selected"]
         }
         var targetChoices: [(text: String, button: AXUIElement)] = []
         for answer in answers {
@@ -1418,35 +1567,57 @@ extension Gemini {
                   (attr(choice.button, "AXEnabled") as? Bool) == true else { throw changed }
             targetChoices.append(choice)
         }
-        if card.multiSelect {
-            let answerSet = Set(answers)
-            for other in card.choices where !answerSet.contains(other.text) {
-                if inputChoiceSelected(other.button) == true,
-                   (attr(other.button, "AXEnabled") as? Bool) == true {
-                    try press(other.button) {
-                        guard self.isSelected(id, in: main) else { throw changed }
-                        try self.yieldToSubmission()
-                    }
-                }
-            }
-        }
         let tracksSelectionState = targetChoices.allSatisfy { inputChoiceSelected($0.button) != nil }
-        for choice in targetChoices {
-            if inputChoiceSelected(choice.button) != true {
+        var workingCard = card
+        var pressedAny = false
+        var pressedDeselects = Set<String>()
+        var pressedSelects = Set<String>()
+        while true {
+            let plannedAction = nextTaskInputChoiceAction(
+                card: taskInputCardSnapshot(workingCard),
+                answers: answers,
+                pressedDeselects: pressedDeselects,
+                pressedSelects: pressedSelects
+            )
+            guard let plannedAction = plannedAction else { break }
+            let activeAction: TaskInputChoiceAction
+            if pressedAny {
+                workingCard = try refreshedVerifiedCard()
+                guard let refreshedAction = nextTaskInputChoiceAction(
+                    card: taskInputCardSnapshot(workingCard),
+                    answers: answers,
+                    pressedDeselects: pressedDeselects,
+                    pressedSelects: pressedSelects
+                ) else { break }
+                activeAction = refreshedAction
+            } else {
+                activeAction = plannedAction
+            }
+            switch activeAction {
+            case .deselect(let text):
+                guard let choice = workingCard.choices.first(where: { $0.text == text }),
+                      (attr(choice.button, "AXEnabled") as? Bool) == true else { throw changed }
                 try press(choice.button) {
                     guard self.isSelected(id, in: main) else { throw changed }
                     try self.yieldToSubmission()
                 }
+                pressedDeselects.insert(text)
+                pressedAny = true
+            case .select(let text):
+                guard let choice = workingCard.choices.first(where: { $0.text == text }),
+                      (attr(choice.button, "AXEnabled") as? Bool) == true else { throw changed }
+                try press(choice.button) {
+                    guard self.isSelected(id, in: main) else { throw changed }
+                    try self.yieldToSubmission()
+                }
+                pressedSelects.insert(text)
+                pressedAny = true
             }
-        }
-        enum ChoiceAck {
-            case advancedOrSubmitted
-            case selectedOnSameCard
         }
         var consecutiveMissingCard = 0
         var yieldError: Error?
-        let ack: ChoiceAck = try waitFor("task_input_not_ready", "Gemini's question did not acknowledge the option.",
-                                         seconds: 5) { () -> ChoiceAck? in
+        let ack: TaskInputChoiceAck = try waitFor("ui_deadline", "Gemini's question did not acknowledge the option or enable confirmation.",
+                                                  seconds: 5) { () -> TaskInputChoiceAck? in
             do {
                 try self.yieldToSubmission()
             } catch {
@@ -1456,10 +1627,6 @@ extension Gemini {
             guard let current = self.selectedConversation(main),
                   self.isSelected(id, in: main, target: current) else { return nil }
             let status = SidebarTaskStatus(description: label(current, "AXDescription"))
-            if status == .running || status.hasResult { return .advancedOrSubmitted }
-            let allSelected = tracksSelectionState
-                ? targetChoices.allSatisfy { self.inputChoiceSelected($0.button) == true }
-                : false
             let currentCard: TaskInputCard?
             do {
                 currentCard = try self.taskInputCard(in: main)
@@ -1467,49 +1634,55 @@ extension Gemini {
                 yieldError = error
                 return .advancedOrSubmitted
             }
-            if let currentCard {
+            let snapshot: TaskInputCardSnapshot?
+            if let currentCard = currentCard {
                 consecutiveMissingCard = 0
-                if currentCard.question != question || currentCard.options != options {
-                    return .advancedOrSubmitted
-                }
-                if allSelected { return .selectedOnSameCard }
-                if !tracksSelectionState {
-                    let submitReady = currentCard.submit.map { (attr($0, "AXEnabled") as? Bool) == true } ?? false
-                    let nextReady = currentCard.nextButton.map { (attr($0, "AXEnabled") as? Bool) == true } ?? false
-                    if submitReady || nextReady { return .selectedOnSameCard }
-                }
-                return nil
+                snapshot = self.taskInputCardSnapshot(currentCard)
+            } else {
+                consecutiveMissingCard += 1
+                snapshot = nil
             }
-            consecutiveMissingCard += 1
-            if allSelected || consecutiveMissingCard >= 2 {
-                return .advancedOrSubmitted
-            }
-            return nil
+            let state = evaluateTaskInputChoiceAck(
+                sidebarStatus: status,
+                currentCard: snapshot,
+                expectedQuestion: question,
+                expectedOptions: options,
+                answers: answers,
+                tracksSelectionState: tracksSelectionState,
+                deselectedChoices: pressedDeselects,
+                consecutiveMissingCard: consecutiveMissingCard
+            )
+            return state == .waiting ? nil : state
         }
-        if let yieldError { throw yieldError }
+        if let yieldError = yieldError { throw yieldError }
         if ack == .advancedOrSubmitted { return ["status": "input_selected"] }
         let updated = try verifiedCard()
-        if tracksSelectionState {
-            for answer in answers {
-                guard let selected = updated.choices.first(where: { $0.text == answer }),
-                      inputChoiceSelected(selected.button) == true else { throw changed }
-            }
+        let updatedSnapshot = taskInputCardSnapshot(updated)
+        guard taskInputSelectionMatches(
+            card: updatedSnapshot,
+            answers: answers,
+            tracksSelectionState: tracksSelectionState,
+            deselectedChoices: pressedDeselects
+        ) else {
+            throw BridgeError("ui_deadline", "Gemini selection state did not match the requested answers before confirmation.")
         }
+        let pressedSubmit: Bool
+        let commitButton: AXUIElement
         if let submitButton = updated.submit, (attr(submitButton, "AXEnabled") as? Bool) == true {
-            try press(submitButton) {
-                guard self.isSelected(id, in: main) else { throw changed }
-                try self.yieldToSubmission()
-            }
-            return ["status": "input_submitted"]
+            commitButton = submitButton
+            pressedSubmit = true
+        } else if let nextButton = updated.nextButton, (attr(nextButton, "AXEnabled") as? Bool) == true {
+            commitButton = nextButton
+            pressedSubmit = false
+        } else {
+            throw BridgeError("ui_deadline", "Gemini confirmation button is not enabled yet.")
         }
-        if let nextButton = updated.nextButton, (attr(nextButton, "AXEnabled") as? Bool) == true {
-            try press(nextButton) {
-                guard self.isSelected(id, in: main) else { throw changed }
-                try self.yieldToSubmission()
-            }
-            return ["status": "input_selected"]
+        try press(commitButton) {
+            guard self.isSelected(id, in: main) else { throw changed }
+            try self.yieldToSubmission()
         }
-        return ["status": "input_selected"]
+        try confirmTaskInputTransition()
+        return ["status": pressedSubmit ? "input_submitted" : "input_selected"]
     }
 
     func stop() throws -> [String: Any] {
@@ -1697,4 +1870,194 @@ extension Gemini {
         try yieldToSubmission()
         return ["status": "conversation_not_found", "detail": "The task is not visible in Gemini. Open its original task conversation and query the same task ID."]
     }
+}
+
+func parseInputChoiceSelection(
+    role: String,
+    valueNumber: Int?,
+    valueString: String,
+    selected: Bool?
+) -> Bool? {
+    let valueState: Bool? = {
+        if let num = valueNumber {
+            if num == 1 { return true }
+            if num == 0 { return false }
+        }
+        switch valueString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "已选中", "选中", "selected", "1", "true": return true
+        case "未选中", "not selected", "unselected", "0", "false": return false
+        default: return nil
+        }
+    }()
+    if role == "AXCheckBox" || role == "AXRadioButton" {
+        return valueState ?? selected
+    }
+    if let selected = selected, selected { return true }
+    if let valueState = valueState { return valueState }
+    return selected
+}
+
+struct TaskInputChoiceSnapshot: Equatable {
+    let text: String
+    let enabled: Bool
+    let selected: Bool?
+}
+
+struct TaskInputCardSnapshot: Equatable {
+    let question: String
+    let choices: [TaskInputChoiceSnapshot]
+    let multiSelect: Bool
+    let submitEnabled: Bool
+    let nextEnabled: Bool
+
+    var options: [String] { choices.map(\.text) }
+}
+
+enum TaskInputChoiceAction: Equatable {
+    case deselect(String)
+    case select(String)
+}
+
+enum TaskInputChoiceAck: Equatable {
+    case waiting
+    case advancedOrSubmitted
+    case readyToSubmit
+    case readyToAdvance
+}
+
+enum TaskInputCommitAck: Equatable {
+    case waiting
+    case confirmed
+}
+
+func nextTaskInputChoiceAction(
+    card: TaskInputCardSnapshot,
+    answers: [String],
+    pressedDeselects: Set<String> = [],
+    pressedSelects: Set<String> = []
+) -> TaskInputChoiceAction? {
+    let answerSet = Set(answers)
+    if card.multiSelect {
+        for choice in card.choices where !answerSet.contains(choice.text) {
+            if choice.selected == true, !pressedDeselects.contains(choice.text) {
+                return .deselect(choice.text)
+            }
+        }
+    }
+    for answer in answers {
+        guard let choice = card.choices.first(where: { $0.text == answer }) else { continue }
+        if choice.selected == true { continue }
+        if !pressedSelects.contains(answer) {
+            return .select(answer)
+        }
+    }
+    return nil
+}
+
+func taskInputSelectionMatches(
+    card: TaskInputCardSnapshot,
+    answers: [String],
+    tracksSelectionState: Bool,
+    deselectedChoices: Set<String> = []
+) -> Bool {
+    let answerSet = Set(answers)
+    if tracksSelectionState {
+        let allTargetsSelected = answers.allSatisfy { answer in
+            card.choices.first(where: { $0.text == answer })?.selected == true
+        }
+        guard allTargetsSelected else { return false }
+    }
+    if card.multiSelect {
+        for choice in card.choices where !answerSet.contains(choice.text) {
+            if choice.selected == true { return false }
+            if deselectedChoices.contains(choice.text) && choice.selected != false {
+                return false
+            }
+        }
+    } else if tracksSelectionState {
+        for choice in card.choices where !answerSet.contains(choice.text) {
+            if choice.selected == true { return false }
+        }
+    }
+    return true
+}
+
+func evaluateTaskInputChoiceAck(
+    sidebarStatus: SidebarTaskStatus,
+    currentCard: TaskInputCardSnapshot?,
+    expectedQuestion: String,
+    expectedOptions: [String],
+    answers: [String],
+    tracksSelectionState: Bool,
+    deselectedChoices: Set<String> = [],
+    consecutiveMissingCard: Int
+) -> TaskInputChoiceAck {
+    if sidebarStatus == .running || sidebarStatus.hasResult {
+        return .advancedOrSubmitted
+    }
+    guard let currentCard = currentCard else {
+        return consecutiveMissingCard >= 2 ? .advancedOrSubmitted : .waiting
+    }
+    if currentCard.question != expectedQuestion || currentCard.options != expectedOptions {
+        return .advancedOrSubmitted
+    }
+    guard taskInputSelectionMatches(
+        card: currentCard,
+        answers: answers,
+        tracksSelectionState: tracksSelectionState,
+        deselectedChoices: deselectedChoices
+    ) else {
+        return .waiting
+    }
+    if currentCard.submitEnabled {
+        return .readyToSubmit
+    }
+    if currentCard.nextEnabled {
+        return .readyToAdvance
+    }
+    return .waiting
+}
+
+func evaluateTaskInputTextAck(
+    sidebarStatus: SidebarTaskStatus,
+    currentCard: TaskInputCardSnapshot?,
+    expectedQuestion: String,
+    expectedOptions: [String],
+    consecutiveMissingCard: Int
+) -> TaskInputChoiceAck {
+    if sidebarStatus == .running || sidebarStatus.hasResult {
+        return .advancedOrSubmitted
+    }
+    guard let currentCard = currentCard else {
+        return consecutiveMissingCard >= 2 ? .advancedOrSubmitted : .waiting
+    }
+    if currentCard.question != expectedQuestion || currentCard.options != expectedOptions {
+        return .advancedOrSubmitted
+    }
+    if currentCard.submitEnabled {
+        return .readyToSubmit
+    }
+    if currentCard.nextEnabled {
+        return .readyToAdvance
+    }
+    return .waiting
+}
+
+func evaluateTaskInputCommitAck(
+    sidebarStatus: SidebarTaskStatus,
+    currentCard: TaskInputCardSnapshot?,
+    expectedQuestion: String,
+    expectedOptions: [String],
+    consecutiveMissingCard: Int
+) -> TaskInputCommitAck {
+    if sidebarStatus == .running || sidebarStatus.hasResult {
+        return .confirmed
+    }
+    guard let currentCard = currentCard else {
+        return consecutiveMissingCard >= 2 ? .confirmed : .waiting
+    }
+    if currentCard.question != expectedQuestion || currentCard.options != expectedOptions {
+        return .confirmed
+    }
+    return .waiting
 }

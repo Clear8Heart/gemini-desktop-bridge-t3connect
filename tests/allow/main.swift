@@ -48,7 +48,7 @@ precondition(!rules.needsAttention("“标题里写了需要注意”，进行�
 let confirmation = AutomaticConfirmation(support: URL(fileURLWithPath: NSTemporaryDirectory()))
 let offscreenFailure = SidebarEntry(id: "failure", status: .failed, selected: false, title: "Demo", description: "“Demo”，失败")
 let selectedFailure = SidebarEntry(id: "failure", status: .failed, selected: true, title: "Demo", description: "“Demo”，失败")
-precondition(confirmation.hasActionableAttention(in: ["failure": offscreenFailure]))
+precondition(confirmation.hasActionableAttention(in: ["failure": offscreenFailure]) == !HostRuntimeProfile.current.swiftBudgets.confirmationTrackedOnly)
 precondition(confirmation.hasActionableAttention(in: ["failure": selectedFailure]))
 precondition(rules.action(title: rules.allow, description: "", identifier: "", enabled: true) == "允许")
 precondition(rules.action(title: "不" + rules.allow, description: "", identifier: "", enabled: true) == nil)

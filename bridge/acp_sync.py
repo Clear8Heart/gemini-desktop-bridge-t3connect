@@ -13,6 +13,7 @@ import time
 import uuid
 
 import chatstore
+import delivery_receipts
 
 
 _ACP_MODULE = None
@@ -245,23 +246,42 @@ class SyncMixin:
         return "\n".join(lines)
 
     @staticmethod
-    def _advance_sync_cursor(binding_id, *, delivered_turns_count=2):
+    def _delivered_turn_messages(item=None, result=None):
+        prompt = ""
+        if isinstance(item, dict):
+            prompt = str(item.get("prompt_text") or item.get("acp_first_prompt") or "").strip()
+        reply = ""
+        if isinstance(result, dict):
+            reply = str(result.get("reply") or result.get("reply_markdown") or "").strip()
+        if not reply and isinstance(item, dict):
+            reply = str(item.get("reply") or item.get("reply_markdown") or "").strip()
+        if prompt and reply:
+            return [{"role": "user", "text": prompt}, {"role": "assistant", "text": reply}]
+        return None
+
+    @staticmethod
+    def _advance_sync_cursor(
+        binding_id,
+        *,
+        delivered_turns_count=2,
+        delivered_messages=None,
+        delivered_uuids=None,
+    ):
         if not binding_id:
             return
         try:
             with _acp().server.journal(wait_seconds=4) as db:
                 stored = _acp().server.binding(db, binding_id)
                 cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
-                if cs and cs.get("turns"):
-                    turns = cs["turns"]
-                    if "synced_uuids" not in stored:
-                        stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
-                    missing = chatstore.compute_unsynced_turns(stored, turns)
-                    if missing:
-                        to_mark = missing[-max(1, int(delivered_turns_count)):]
-                        chatstore.record_synced_turns(stored, to_mark)
-                stored["sync_cursor"] = stored["messages"]
-                stored.pop("sync_tail_recovered", None)
+                turns = cs.get("turns") if cs and cs.get("turns") else []
+                delivery_receipts.apply_delivery_receipt(
+                    stored,
+                    turns,
+                    delivered_messages=delivered_messages,
+                    delivered_uuids=delivered_uuids,
+                    delivered_turns_count=delivered_turns_count,
+                    identity_fn=getattr(_acp().server, "message_identity", None),
+                )
                 _acp().server.save_conversation(db, stored)
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             pass
@@ -543,7 +563,10 @@ class SyncMixin:
                     with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
                         item = _acp().server.read_task(db, task_id)
                         delivered = self.deliver_reply(db, item, result, emit)
-                    self._advance_sync_cursor(binding)
+                    self._advance_sync_cursor(
+                        binding,
+                        delivered_messages=self._delivered_turn_messages(item, result),
+                    )
                     return ("completed", delivered)
                 if cancelled.is_set():
                     return ("cancelled", None)
@@ -1336,12 +1359,17 @@ class SyncMixin:
             result = None
         if cancelled and cancelled.is_set():
             return None
+        if isinstance(result, dict) and result.get("status") == "completed":
+            with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
+                rec = _acp().server.read_task(db, task_id) or dict(item)
+                delivered = self.deliver_reply(db, rec, result, emit)
+            self._advance_sync_cursor(
+                rec.get("binding_id") or result.get("binding_id"),
+                delivered_messages=self._delivered_turn_messages(rec, result),
+            )
+            return delivered
         with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
             rec = _acp().server.read_task(db, task_id) or dict(item)
-            if isinstance(result, dict) and result.get("status") == "completed":
-                delivered = self.deliver_reply(db, rec, result, emit)
-                self._advance_sync_cursor(rec.get("binding_id") or result.get("binding_id"))
-                return delivered
             claimed_binding = rec.get("binding_id") or (result.get("binding_id") if isinstance(result, dict) else None)
             claimed_conv = rec.get("conversation_id") or (result.get("conversation_id") if isinstance(result, dict) else None)
         if claimed_binding or claimed_conv:
@@ -1456,8 +1484,13 @@ class SyncMixin:
             already_prefixed = item.get("files_via_bridge") and original_text.startswith(
                 (_acp().server.BRIDGE_FILE_HEADER, _acp().server.BRIDGE_FILE_HEADER_COMPACT)
             )
-            if files and not already_prefixed:
-                submit_args["files"] = files
+            if files:
+                if not already_prefixed:
+                    submit_args["files"] = files
+                else:
+                    native_images, _ = _acp().server.split_bridge_and_native_files(files)
+                    if native_images:
+                        submit_args["files"] = native_images
         else:
             submit_args["message"] = "请继续完成上一轮未完成的任务。如已有部分进展请直接接续，不要重复已完成的操作。"
         if rehome_missing_conversation and acp_session:
@@ -1526,7 +1559,10 @@ class SyncMixin:
             with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
                 rec = _acp().server.read_task(db, new_task_id)
                 delivered = self.deliver_reply(db, rec, submitted, emit)
-            self._advance_sync_cursor(binding or submitted.get("binding_id"))
+            self._advance_sync_cursor(
+                binding or submitted.get("binding_id"),
+                delivered_messages=self._delivered_turn_messages(rec, submitted),
+            )
             return delivered
         if st in {"not_submitted", "busy", "task_failed"}:
             return self._format_sync_diagnostic_zh(
@@ -2393,8 +2429,12 @@ class SyncMixin:
             if latest["status"] == "completed" and not latest.get("acp_delivered"):
                 with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
                     rec = _acp().server.read_task(db, latest["task_id"])
-                    delivered = self.deliver_reply(db, rec, _acp().server.expose(rec), emit)
-                self._advance_sync_cursor(session)
+                    exposed = _acp().server.expose(rec)
+                    delivered = self.deliver_reply(db, rec, exposed, emit)
+                self._advance_sync_cursor(
+                    session,
+                    delivered_messages=self._delivered_turn_messages(rec, exposed),
+                )
                 return delivered
             delivered_delta = self._deliver_stored_delta(
                 session,
@@ -2781,28 +2821,20 @@ class SyncMixin:
             if item.get("acp_delivered"):
                 return "这条 Gemini 回复已经投递过了。"
             if item["status"] == "completed":
-                delivered = self.deliver_reply(db, item, _acp().server.expose(item), emit)
+                exposed = _acp().server.expose(item)
+                delivered = self.deliver_reply(db, item, exposed, emit)
                 if session:
                     stored = _acp().server.binding(db, session) if db.execute("SELECT 1 FROM conversation WHERE id=?", (session,)).fetchone() else None
                     if stored is not None:
-                        stored["sync_cursor"] = stored["messages"]
                         cs = chatstore.read_chatstore_turns(stored.get("conversation_id"))
-                        if cs and cs.get("turns"):
-                            turns = cs["turns"]
-                            if "synced_uuids" not in stored:
-                                stored["synced_uuids"] = chatstore.bootstrap_synced_uuids(stored, turns)
-                            else:
-                                missing_turns = chatstore.compute_unsynced_turns(stored, turns)
-                                if missing_turns:
-                                    tail_turns = missing_turns[-1:]
-                                    if (
-                                        len(missing_turns) >= 2
-                                        and missing_turns[-1].get("role") == "assistant"
-                                        and missing_turns[-2].get("role") == "user"
-                                        and int(missing_turns[-1].get("index", 0)) - int(missing_turns[-2].get("index", 0)) == 1
-                                    ):
-                                        tail_turns = missing_turns[-2:]
-                                    chatstore.record_synced_turns(stored, tail_turns)
+                        turns = cs.get("turns") if cs and cs.get("turns") else []
+                        delivery_receipts.apply_delivery_receipt(
+                            stored,
+                            turns,
+                            delivered_messages=self._delivered_turn_messages(item, exposed),
+                            delivered_turns_count=2,
+                            identity_fn=getattr(_acp().server, "message_identity", None),
+                        )
                         _acp().server.save_conversation(db, stored)
                 return delivered
             if item["status"] == "not_submitted":
@@ -2949,8 +2981,12 @@ class SyncMixin:
                 return None
             if isinstance(result, dict) and result.get("status") == "completed":
                 with _acp().server.journal(wait_seconds=_acp().UI_QUEUE_SECONDS) as db:
-                    delivered = self.deliver_reply(db, _acp().server.read_task(db, task_id), result, emit)
-                self._advance_sync_cursor(session)
+                    rec = _acp().server.read_task(db, task_id)
+                    delivered = self.deliver_reply(db, rec, result, emit)
+                self._advance_sync_cursor(
+                    session,
+                    delivered_messages=self._delivered_turn_messages(rec, result),
+                )
                 if cancelled.is_set() or delivered is None:
                     return delivered
                 follow_up = self._maybe_follow_live_running_after_delivery(

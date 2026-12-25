@@ -4,6 +4,10 @@ set -euo pipefail
 project="$(cd "$(dirname "$0")/.." && pwd)"
 support="$HOME/Library/Application Support/Gemini Desktop Bridge"
 app="$HOME/Applications/Gemini Desktop Bridge.app"
+if [[ -e "$HOME/Applications/Gemini Bridge.app/Contents/Resources/manifest.json" ]]; then
+  echo 'Unified installation detected. Use scripts/build_unified.py to keep the signed helper and the console together.' >&2
+  exit 2
+fi
 allow_label="local.gemini-desktop-bridge.allow"
 allow_plist="$HOME/Library/LaunchAgents/$allow_label.plist"
 enable_allow=false
@@ -130,7 +134,11 @@ if [[ ! -x "$app/Contents/MacOS/GeminiDesktopBridge" ]] ||
   printf '%s\n' "$fingerprint" > "$support/helper-source.sha256"
 fi
 
-/bin/bash "$project/scripts/install_python.sh"
+# Python is a separately verified release. A native-only rebuild must never
+# overwrite the active ACP workers with an older checkout.
+if [[ ! -f "$support/acp.py" || "${GEMINI_INSTALL_PYTHON:-0}" == 1 ]]; then
+  /bin/bash "$project/scripts/install_python.sh"
+fi
 for runtime_lock in allow.lock confirmation-priority.lock; do
   if [[ -e "$support/$runtime_lock" ]]; then
     chmod 666 "$support/$runtime_lock"

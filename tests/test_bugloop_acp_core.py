@@ -106,7 +106,7 @@ class TestBugloopAcpCore(unittest.TestCase):
         ):
             self.assertNotIn(key, saved)
 
-    def test_2_advance_sync_cursor_marks_delivered_tail(self):
+    def test_2_unattributed_tail_does_not_advance(self):
         stored = {
             "id": "bind-2",
             "conversation_id": "conv-2",
@@ -130,9 +130,11 @@ class TestBugloopAcpCore(unittest.TestCase):
         ):
             acp_sync.SyncMixin._advance_sync_cursor("bind-2", delivered_turns_count=2)
 
-        self.assertEqual([t["uuid"] for t in recorded], ["u3", "u4"])
+        # A legacy stream without roles or indices cannot prove delivery.
+        self.assertEqual(recorded, [])
+        self.assertFalse(stored.get('sync_cursor'))
 
-    def test_2b_advance_sync_cursor_handles_fewer_missing_turns(self):
+    def test_2b_missing_turn_without_delivered_messages_does_not_advance(self):
         stored = {"id": "bind-2b", "conversation_id": "conv-2b", "messages": [], "synced_uuids": []}
         fake_server = _FakeServer(conv=stored)
         fake_acp = mock.Mock(server=fake_server)
@@ -151,7 +153,8 @@ class TestBugloopAcpCore(unittest.TestCase):
         ):
             acp_sync.SyncMixin._advance_sync_cursor("bind-2b", delivered_turns_count=3)
 
-        self.assertEqual([t["uuid"] for t in recorded], ["u1"])
+        self.assertEqual(recorded, [])
+        self.assertFalse(stored.get('synced_uuids'))
 
     def test_3_run_watch_daemon_escalates_backoff_and_caps_dispatches(self):
         with tempfile.TemporaryDirectory() as tmp:

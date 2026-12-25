@@ -210,6 +210,12 @@ def local_resource(uri):
     return None
 
 
+_IMAGE_EXTENSIONS = {
+    'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp',
+    'image/heic': '.heic', 'image/heif': '.heif', 'image/bmp': '.bmp', 'image/tiff': '.tiff',
+}
+
+
 def prompt_attachments(parts, staging):
     files = []
     references = []
@@ -243,6 +249,13 @@ def prompt_attachments(parts, staging):
                 raise ValueError(f"The ACP attachment is unavailable on this Mac: {path.name}")
             files.append(str(path.resolve()))
             continue
+        if kind == "image":
+            mime = str(part.get('mimeType') or '').lower()
+            if mime not in _IMAGE_EXTENSIONS or not part.get('data'):
+                raise ValueError('Unsupported or empty ACP image.')
+            kind = 'resource'
+            part = {'resource': {'name': 'image' + _IMAGE_EXTENSIONS[mime],
+                                 'blob': part['data'], 'mimeType': mime}}
         if kind == "resource" and isinstance(part.get("resource"), dict):
             resource = part["resource"]
             uri = resource.get("uri")
@@ -264,6 +277,9 @@ def prompt_attachments(parts, staging):
                 raw_name,
                 "resource.txt" if isinstance(text, str) else "resource.bin",
             )
+            image_extension = _IMAGE_EXTENSIONS.get(str(resource.get('mimeType') or '').lower())
+            if image_extension and not isinstance(text, str) and Path(name).suffix.lower() not in server.NATIVE_IMAGE_EXTENSIONS:
+                name += image_extension
             ensure_staging_directory()
             folder = staging / str(len(files))
             if folder.exists() or folder.is_symlink():

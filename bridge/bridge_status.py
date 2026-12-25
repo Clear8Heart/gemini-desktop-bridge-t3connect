@@ -1,0 +1,216 @@
+"""Bounded, read-only Bridge status snapshots. No prompts, credentials or raw logs on the mesh."""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import sqlite3
+import subprocess
+import time
+import urllib.request
+
+import doctor
+import server
+
+HOME = Path.home()
+SUPPORT = server.SUPPORT
+HOSTS = ('deemac', 'lamac', 'win-mac')
+TERMINAL = 'local.gemini-terminal-bridge.host'
+WATCHDOG = 'local.gemini-desktop-bridge.watchdog'
+
+
+def config(path):
+    try:
+        data = path.read_bytes()
+        obj = plistlib.loads(data) if path.suffix == '.plist' else json.loads(data)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return {}
+
+
+def agent(label):
+    return config(HOME / 'Library/LaunchAgents' / (label + '.plist'))
+
+
+def terminal_config():
+    env = agent(TERMINAL).get('EnvironmentVariables', {})
+    root = Path(env.get('GTB_ENDPOINT_DIR') or HOME / '.local/share/gemini-mcp/terminal-bridge').expanduser()
+    file = config(Path(env.get('GTB_HOST_CONFIG') or root / 'host-config.json').expanduser())
+    port = int(env.get('GTB_PORT') or file.get('port') or 3334)
+    token = env.get('GTB_TOKEN_FILE') or file.get('tokenFile')
+    mode = ('环境变量' if env.get('GTB_TOKEN') else '动态分配' if not token else
+            '已配置' if Path(token).expanduser().is_file() else '文件缺失')
+    return port, mode
+
+
+def terminal_health(port):
+    start = time.monotonic()
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                f'http://127.0.0.1:{port}/health', timeout=1.6) as response:
+            data = json.loads(response.read(32768))
+        bridge = data.get('bridge') or {}
+        ready = (data.get('ok') is True and bridge.get('commanderConnected') is True
+                 and not bridge.get('closed') and '/mcp/terminal' in data.get('routes', []))
+        return dict(terminal=ready, worker=int(data.get('pid') or 0), calls=int(data.get('inflightCalls') or 0),
+                    latency=max(1, round((time.monotonic()-start)*1000)), reconnects=int(bridge.get('reconnectCount') or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return dict(terminal=False, worker=0, calls=0, latency=0, reconnects=0)
+
+
+def task_summary():
+    with server.read_journal() as db:
+        if db is None:
+            return [], []
+        rows = db.execute('''SELECT id, json_extract(item,'$.status'), json_extract(item,'$.phase'),
+            json_extract(item,'$.submitted_at'), json_extract(item,'$.acp_delivered'),
+            json_extract(item,'$.acp_owner_pid'), json_extract(item,'$.acp_track_detached'),
+            active, json_extract(item,'$.expires_at'),json_extract(item,'$.binding_id')
+            FROM task WHERE json_extract(item,'$.status') NOT IN ('released','not_submitted','task_failed','timed_out')
+            AND (json_extract(item,'$.status') != 'completed' OR json_extract(item,'$.acp_delivered') = 0)
+            ORDER BY rowid DESC''').fetchall()
+        tasks = []
+        for key, state, phase, submitted, delivered, owner, detached, active, expiry, binding in rows:
+            if (not active and not binding and not detached and not owner and expiry
+                    and expiry <= time.time() and state != 'completed'):
+                continue
+            age = max(0, int(time.time()-(submitted or time.time())))
+            if state == 'completed':
+                state = 'pending_sync'
+            elif phase == 'user_input_required':
+                state = 'waiting'
+            elif detached or (owner and not doctor.acp._pid_alive(owner)) or (not owner and age > 120 and key.startswith('acp-')):
+                state = 'detached'
+            tasks.append(dict(id=key, state=state, age=age, phase=phase or ''))
+        events = [dict(id=str(row[0]), state=row[1] or '', age=max(0,int(time.time()-row[2])), phase=row[3] or '')
+                  for row in db.execute('SELECT task_id,to_status,ts,phase FROM task_events ORDER BY rowid DESC LIMIT 12')]
+    return tasks, events
+
+
+def loaded(label):
+    try:
+        return subprocess.run(['/bin/launchctl', 'print', f'gui/{os.getuid()}/{label}'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,timeout=2).returncode == 0
+    except (OSError,subprocess.TimeoutExpired):
+        return False
+
+
+def snapshot(manifest, full=False):
+    start = time.monotonic()
+    label = manifest['daemon']
+    port, token = terminal_config()
+    terminal = terminal_health(port)
+    ping = server.invoke_daemon('ping', 2) or {}
+    proc = doctor.check_gemini_process()
+    tasks, events = task_summary()
+    models = [m['label'] for m in server.read_model_catalog('task') if m.get('available')]
+    issues = []
+    if not proc.get('running'): issues.append('Gemini 未运行')
+    if ping.get('status') != 'ready': issues.append('桌面助手未响应')
+    if ping.get('binary_stale'): issues.append('桌面助手需重载')
+    window = '未检查'
+    if ping.get('allow') == 'accessibility_required':
+        issues.append('桌面助手缺少辅助功能权限')
+    elif ping.get('status') == 'ready' and proc.get('running'):
+        if full:
+            health = server.invoke_daemon('health', 4) or {}
+            status = health.get('status') or 'daemon_unavailable'
+            window = '就绪' if status == 'ready' else str(status)
+            if status != 'ready': issues.append('Gemini 窗口未就绪 · ' + window)
+        else:
+            sidebar = server.invoke_daemon('sidebar-status', 2) or {}
+            if sidebar.get('status') == 'ready' and sidebar.get('window_found') is not None:
+                window = '已检测到' if sidebar['window_found'] else '未检测到'
+                if not sidebar['window_found']: issues.append('未检测到 Gemini 窗口')
+    if not terminal['terminal']: issues.append('终端工具未连接' if terminal['worker'] else '终端未响应')
+    if token == '文件缺失': issues.append('终端配置文件缺失')
+    if not loaded(WATCHDOG): issues.append('守护任务未加载')
+    if any(t['state'] == 'detached' or (t['state']=='waiting' and t['age']>86400) for t in tasks): issues.append('有待核对的任务')
+    if ping.get('ax_backoff_s'): issues.append('辅助功能退避中')
+    if full:
+        report = doctor.collect_report()
+        issues.extend(report['health_reasons'])
+        for name, expected in manifest.get('python', {}).items():
+            p = SUPPORT / name
+            if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != expected:
+                issues.append('版本偏差 · ' + name)
+    env = agent(WATCHDOG).get('EnvironmentVariables', {})
+    threshold = env.get('GEMINI_WATCHDOG_MACLATOR_RSS_ROTATE_MB' if manifest['host']=='win-mac' else 'GEMINI_WATCHDOG_RSS_ROTATE_MB')
+    routes = config(SUPPORT / 'pool.json').get('nodes', [])
+    routing = [{'host': row['id'], 'weight':int(row.get('weight',1)), 'standby':bool(row.get('spillover_only'))}
+               for row in routes if isinstance(row,dict) and row.get('id') in HOSTS]
+    running = any(t['state'] in ('running','submission_unknown') for t in tasks)
+    return dict(host=manifest['host'], arch=platform.machine(), version=manifest['version'], release=manifest['release'],
+                routing=routing, window=window,
+                sampled=int(time.time()), duration=max(1,round((time.monotonic()-start)*1000)),
+                daemon=label, desktop=ping.get('status')=='ready', pid=int(ping.get('pid') or 0),
+                busy=bool(running or ping.get('ui_busy') or ping.get('queued') or server.submission_pending()),
+                ax=ping.get('allow') or 'unknown', rss=int(proc.get('rss_mb') or 0), threshold=int(float(threshold or 0)),
+                port=port, token=token, tasks=tasks[:60], events=events, models=models,
+                issues=list(dict.fromkeys(issues)), **terminal)
+
+
+def remote_snapshot(host):
+    if host not in HOSTS:
+        raise ValueError('Unknown node')
+    cmd = '/usr/bin/python3 -B "$HOME/Library/Application Support/Gemini Desktop Bridge/bridge_status.py" local'
+    proc = subprocess.run(['/usr/bin/ssh','-T','-oBatchMode=yes','-oConnectTimeout=3',host,cmd],
+                          stdin=subprocess.DEVNULL,capture_output=True,timeout=9,check=True)
+    result = json.loads(proc.stdout)
+    if result.get('host') != host: raise ValueError('Wrong node')
+    return result
+
+
+def restart(manifest, service):
+    before = snapshot(manifest)
+    if before['busy'] or before['calls'] or any(t['state'] in ('running','submission_unknown') for t in before['tasks']):
+        raise RuntimeError('有请求正在处理，稍后再试')
+    term = service == 'terminal'
+    label = TERMINAL if term else manifest['daemon']
+    args = agent(label).get('ProgramArguments', [])
+    if (not args or args[0] == '/usr/bin/open' or
+            not any('Gemini Bridge.app/Contents/Helpers/' in s or '/Gemini Desktop Bridge/terminal/' in s for s in args)):
+        raise RuntimeError('服务尚未迁移，不能确认重启目标')
+    pid = 'worker' if term else 'pid'
+    subprocess.run(['/bin/launchctl','kickstart','-k',f'gui/{os.getuid()}/{label}'],timeout=7,check=True,
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    deadline = time.monotonic()+12
+    while time.monotonic()<deadline:
+        time.sleep(.4)
+        after = snapshot(manifest)
+        if after[service] and after[pid] and after[pid] != before[pid]: return after
+    raise RuntimeError('重启后未确认新进程就绪')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=('local','mesh','doctor','desktop','terminal'))
+    action = parser.parse_args().action
+    manifest = config(SUPPORT / 'bridge-release.json')
+    if action == 'local':
+        print(json.dumps(snapshot(manifest), ensure_ascii=False))
+        return
+    errors = {}
+    nodes = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = {host: pool.submit(remote_snapshot, host) for host in HOSTS if host != manifest['host'] and action == 'mesh'}
+        if action in ('desktop','terminal'):
+            nodes.append(restart(manifest, action))
+        else:
+            nodes.append(snapshot(manifest, full=action=='doctor'))
+        for host, job in jobs.items():
+            try: nodes.append(job.result())
+            except (OSError, ValueError, subprocess.SubprocessError, AttributeError): errors[host]='未连接或未升级'
+    print(json.dumps(dict(nodes=nodes,errors=errors),ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    try: main()
+    except Exception as error:
+        print(str(error) if isinstance(error, RuntimeError) else type(error).__name__,file=__import__('sys').stderr)
+        raise SystemExit(1)

@@ -23,6 +23,7 @@ SUBMISSION_PRESSED_MISSING_CHECKS = 6
 SUBMISSION_MISSING_CHECK_INTERVAL = 25
 CONVERSATION_NOT_FOUND_SECONDS = 120
 CONVERSATION_NOT_FOUND_MAX_CHECKS = 4
+CONVERSATION_NOT_FOUND_ACTIVE_CHAT_SECONDS = 90.0
 TRANSIENT_REPLY_STUCK_SECONDS = 60
 TRANSIENT_REPLY_MAX_OBSERVATIONS = 6
 NATIVE_RECOVERY_STARVATION_SECONDS = 300
@@ -83,6 +84,10 @@ def should_trigger_scroll_reveal(item, now):
     for key in ("idle_without_reply_since", "result_unavailable_since", "submission_missing_since"):
         since = item.get(key)
         if since and now - since >= 10:
+            return True
+    if item.get("turn_observed"):
+        not_found_since = item.get("not_found_since")
+        if not_found_since and now - not_found_since >= 10:
             return True
     return False
 
@@ -231,6 +236,23 @@ def apply_convergence(item, target, observed, *, raw_status, status, now, focus_
 
     # 5. conversation_not_found (non-reopen / exhausted recovery) convergence
     if observed.get("status") == "conversation_not_found":
+        chat_silent = observed.get("chat_silent_seconds")
+        if (
+            item.get("turn_observed")
+            and isinstance(chat_silent, (int, float))
+            and 0.0 <= float(chat_silent) < CONVERSATION_NOT_FOUND_ACTIVE_CHAT_SECONDS
+        ):
+            item.pop("not_found_since", None)
+            item.pop("not_found_checks", None)
+            item["last_liveness_at"] = now
+            observed = {
+                "status": "running",
+                "phase": "chatstore_active_recovery",
+                "turn_observed": True,
+                "chat_silent_seconds": float(chat_silent),
+                **window_meta,
+            }
+            return observed
         item.setdefault("not_found_since", now)
         if (
             target.get("allowUnlabelledLookup")

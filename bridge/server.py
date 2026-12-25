@@ -45,7 +45,9 @@ from state_machine import (
 _DEFAULT_SUPPORT = Path.home() / "Library/Application Support/Gemini Desktop Bridge"
 SUPPORT = _DEFAULT_SUPPORT
 DAEMON_SOCK = SUPPORT / "bridge.sock"
-HELPER = Path.home() / "Applications/Gemini Desktop Bridge.app"
+HELPER = Path.home() / "Applications/Gemini Bridge.app/Contents/Helpers/Gemini Desktop Bridge.app"
+if not HELPER.is_dir():
+    HELPER = Path.home() / "Applications/Gemini Desktop Bridge.app"
 NATIVE_TURN_ERROR = journal_store.NATIVE_TURN_ERROR
 NATIVE_RECOVERY_LIMIT = 5
 NATIVE_RECOVERY_SECONDS = 90
@@ -85,20 +87,40 @@ def schema(properties, required=()):
     }
 
 
+NATIVE_IMAGE_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".heif", ".bmp", ".tif", ".tiff",
+})
+
+
+def split_bridge_and_native_files(files):
+    """Split image files (uploaded natively so Gemini receives vision pixels; MCP read_file drops image blocks)
+    from non-image files (read via terminal.read_file without NSOpenPanel)."""
+    native_images = []
+    bridge_files = []
+    for path in files or ():
+        if Path(path).suffix.lower() in NATIVE_IMAGE_EXTENSIONS:
+            native_images.append(path)
+        else:
+            bridge_files.append(path)
+    return native_images, bridge_files
+
+
 def bridge_file_prefix(files, directory=None):
+    _, bridge_files = split_bridge_and_native_files(files)
     prefix = BRIDGE_FILE_HEADER
     if directory:
         prefix += "Working directory on the Gemini host: " + json.dumps(directory, ensure_ascii=False) + "\n"
-    if files:
+    if bridge_files:
         prefix += "Read these input files with terminal.read_file:\n"
-        prefix += "".join(json.dumps(path, ensure_ascii=False) + "\n" for path in files)
+        prefix += "".join(json.dumps(path, ensure_ascii=False) + "\n" for path in bridge_files)
     return prefix
 
 
 def bridge_file_message(message, files, directory=None):
-    if not files and not directory:
+    _, bridge_files = split_bridge_and_native_files(files)
+    if not bridge_files and not directory:
         return message
-    result = bridge_file_prefix(files, directory) + message
+    result = bridge_file_prefix(bridge_files, directory) + message
     if len(result) > MAX_MESSAGE_CHARS:
         raise ValueError("The request and Bridge file paths exceed the Gemini prompt limit.")
     return result
@@ -945,6 +967,92 @@ def read_conversation(binding_id, *, follow_sidebar=False, select_bound=False, b
         return update_conversation(db, current, snapshot)
 
 
+def _normalize_chatstore_ts(raw_ts):
+    try:
+        val = float(raw_ts or 0.0)
+    except (ValueError, TypeError):
+        return 0.0
+    if val <= 0.0:
+        return 0.0
+    if val < 1_000_000_000.0:
+        return val + 978307200.0
+    return val
+
+
+def _chatstore_activity_for_conversation(conversation_id, *, submitted_at=0.0):
+    """Best-effort local ChatStore check for liveness & post-submit assistant turns."""
+    if not conversation_id:
+        return {}
+    try:
+        import chatstore as _chatstore
+        cs = _chatstore.read_chatstore_turns(conversation_id)
+    except Exception:
+        return {}
+    if not isinstance(cs, dict):
+        return {}
+    now = time.time()
+    last_ts = _normalize_chatstore_ts(cs.get("updated_at"))
+    post_submit = []
+    sub_ts = _normalize_chatstore_ts(submitted_at)
+    for turn in cs.get("turns") or ():
+        if not isinstance(turn, dict):
+            continue
+        t_ts = _normalize_chatstore_ts(turn.get("created_at"))
+        if t_ts > last_ts:
+            last_ts = t_ts
+        role = str(turn.get("role") or "").lower()
+        t_bytes = int(turn.get("bytes") or 0)
+        if sub_ts > 0.0 and t_ts >= sub_ts:
+            post_submit.append((role, t_bytes, turn.get("uuid")))
+    # A time window by itself also matches a preceding or subsequent answer.
+    pair = (len(post_submit) == 2 and post_submit[0][0] == "user"
+            and post_submit[1][0] == "assistant" and post_submit[1][1] > 0
+            and all(row[2] for row in post_submit))
+    out = {"has_new_assistant_turn": pair}
+    if last_ts > 0.0:
+        out["chat_silent_seconds"] = max(0.0, now - last_ts)
+    return out
+
+
+def _try_recover_observed_turn_via_sync(item, *, has_new_assistant_turn=False, budget=12):
+    """Attempt a bounded read_conversation tail recovery before failing an observed turn."""
+    binding_id = item.get("binding_id")
+    if not binding_id or not has_new_assistant_turn:
+        return None
+    try:
+        conv = read_conversation(
+            binding_id,
+            select_bound=True,
+            allow_scroll_reveal=True,
+            budget=budget,
+            wait_seconds=2,
+        )
+    except Exception:
+        return None
+    # A cached conversation may also be returned on snapshot failure. Only a
+    # finished, contiguous snapshot can establish the submitted occurrence.
+    if not isinstance(conv, dict) or conv.get("status") != "ready" or conv.get("unreadable_rows"):
+        return None
+    messages = conv.get("messages") or []
+    prompt = (item.get("prompt_text") or "").strip()
+    prior = item.get("cached_prior_matches")
+    if not prompt or not isinstance(prior, int) or len(messages) < 2:
+        return None
+    user, reply = messages[-2:]
+    if (user.get("role") != "user" or not prompt_matches([user], prompt)
+            or prompt_matches(messages[:-2], prompt) != prior or reply.get("role") != "assistant"):
+        return None
+    text = (reply.get("text") or "").strip()
+    if not text or transient_status_reply(text):
+        return None
+    prev_hash = item.get("previous_reply_hash")
+    if prev_hash:
+        norm = " ".join(text.split())
+        if hashlib.sha256(norm.encode("utf-8")).hexdigest() == prev_hash:
+            return None
+    return text
+
+
 def validate(tool, args):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
@@ -1175,7 +1283,8 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
                     "detail": "Query the active task before submitting another."}, None
     task_id = args["task_id"]
     marker = "[Gemini Bridge " + hashlib.sha256(task_id.encode()).hexdigest()[:20] + "]"
-    message = bridge_file_message(args["message"], files, shared_folder or directory)
+    native_images, bridge_files = split_bridge_and_native_files(files)
+    message = bridge_file_message(args["message"], bridge_files, shared_folder or directory)
     item = {
         "task_id": task_id,
         "mode": mode,
@@ -1224,7 +1333,7 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
     pin_conversation(item)
     request = dict(
         mode=mode, model=model, directory=None,
-        files=[], message=message, marker=marker,
+        files=native_images, message=message, marker=marker,
         continueMarker=parent["marker"] if parent else None,
         windowTitle=parent.get("window_title") if parent else None,
         **({"effort": effort} if effort is not None else {}),
@@ -1548,7 +1657,10 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
         target = {}
         if item.get("conversation_id"):
             now = time.time()
-            should_reveal = allow_scroll_reveal or state_machine.should_trigger_scroll_reveal(item, now)
+            not_found_escalate = bool(item.get("turn_observed")) and item.get("not_found_checks", 0) >= 2
+            if not_found_escalate:
+                force_lookup = True
+            should_reveal = allow_scroll_reveal or not_found_escalate or state_machine.should_trigger_scroll_reveal(item, now)
             target = {"conversationID": item["conversation_id"],
                       "allowUnlabelledLookup": force_lookup or should_reveal or now >= item.get("next_sidebar_lookup", 0)}
             if should_reveal:
@@ -1629,10 +1741,17 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
     can_recover = (recovery_tail and observed.get("code") == NATIVE_TURN_ERROR
                    and item.get("mode") == "task" and item.get("binding_id")
                    and (cancelled is None or not cancelled.is_set()))
-    if (
+    cs_activity = {}
+    need_chat_activity = (
         observed.get("phase") == "idle_without_reply"
-        and observed.get("chat_silent_seconds") is None
-    ):
+        or (observed.get("status") == "conversation_not_found" and item.get("turn_observed"))
+    )
+    if need_chat_activity and item.get("conversation_id"):
+        cs_activity = _chatstore_activity_for_conversation(
+            item["conversation_id"],
+            submitted_at=float(item.get("submitted_at") or 0.0),
+        )
+    if need_chat_activity and observed.get("chat_silent_seconds") is None:
         chat_silent = snap_chat_activity.get("_chat_silent_seconds")
         if chat_silent is None and item.get("conversation_id") and daemon_socket_path().exists():
             try:
@@ -1641,8 +1760,38 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
                     chat_silent = probe_snap.get("chat_silent_seconds")
             except Exception:
                 chat_silent = None
+        if chat_silent is None and isinstance(cs_activity.get("chat_silent_seconds"), (int, float)):
+            chat_silent = cs_activity["chat_silent_seconds"]
         if isinstance(chat_silent, (int, float)):
             observed["chat_silent_seconds"] = float(chat_silent)
+    if (
+        observed.get("status") == "conversation_not_found"
+        and item.get("turn_observed")
+        and item.get("binding_id")
+        and not recheck_delivery
+    ):
+        now_check = time.time()
+        not_found_since = float(item.get("not_found_since") or now_check)
+        near_terminal = (
+            item.get("not_found_checks", 0) + 1 >= CONVERSATION_NOT_FOUND_MAX_CHECKS
+            and (now_check - not_found_since) >= CONVERSATION_NOT_FOUND_SECONDS
+        )
+        has_new_assistant = bool(cs_activity.get("has_new_assistant_turn"))
+        if has_new_assistant or near_terminal:
+            recovered_reply = _try_recover_observed_turn_via_sync(
+                item,
+                has_new_assistant_turn=has_new_assistant,
+            )
+            if recovered_reply:
+                window_title = observed.get("window_title")
+                observed = {
+                    "status": "completed",
+                    "reply": recovered_reply,
+                    "turn_observed": True,
+                    "recovered_via_sync": True,
+                }
+                if window_title:
+                    observed["window_title"] = window_title
     with journal(wait_seconds=4) as db:
         current = read_task(db, task_id)
         if recheck_delivery:
@@ -1651,6 +1800,8 @@ def get_result(task_id, *, force_lookup=False, allow_scroll_reveal=False, cancel
                     or transient_status_reply(observed["reply"])):
                 return expose(current)
             return record_observation(db, item, target, observed)
+        if observed.get("recovered_via_sync") and newer_bound_turn(db, item):
+            return expose(current)
         if current != original:
             if (not target.get("recoveryMarker") or current.get("native_recovery_marker") != target["recoveryMarker"]
                     or current["status"] in TERMINAL
@@ -1901,10 +2052,11 @@ def recover_bound_turn(task_id, binding_id, owns_turn, *, cancelled=None, retry_
             files = item.get("files", [])
             if any(not Path(path).is_file() for path in files):
                 raise ValueError("An attachment from the interrupted T3 turn is no longer available.")
+            native_images, _ = split_bridge_and_native_files(files)
             request = {
                 "mode": item["mode"], "conversationID": item["conversation_id"], "message": recovery_prompt(item),
                 "conversationTitle": native["title"],
-                "marker": item["marker"], "files": [], "recoverStalledTurn": True, **anchors,
+                "marker": item["marker"], "files": native_images, "recoverStalledTurn": True, **anchors,
             }
             if item.get("model"):
                 request["model"] = item["model"]

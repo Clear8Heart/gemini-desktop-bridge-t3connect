@@ -33,6 +33,7 @@ except Exception:  # noqa: BLE001 - 缺模块不影响桥本身
 from urllib.parse import quote, unquote, urlsplit
 
 import acp_context
+import delivery_receipts
 import acp_errors
 import acp_goal
 import acp_skills
@@ -3591,6 +3592,7 @@ class Agent(acp_sync.SyncMixin):
                         )
         files, references = prompt_attachments(parts, staging)
         message = t3_saved_attachments(message, files)
+        native_images, _ = server.split_bridge_and_native_files(files)
         with self.state_lock:
             cwd = self.working_directories.get(session)
         is_followup = bool(binding and not handoff_mode)
@@ -3615,6 +3617,8 @@ class Agent(acp_sync.SyncMixin):
             message = preamble + message
         model, effort = self.selection(context_session)
         args = {"task_id": task_id, "message": message, "timeout_seconds": server.MAX_TRACKING_SECONDS}
+        if native_images:
+            args["files"] = native_images
         if binding:
             args["binding_id"] = binding
         if model != MODEL:
@@ -3708,32 +3712,20 @@ class Agent(acp_sync.SyncMixin):
             with server.journal(wait_seconds=8) as db:
                 if binding:
                     stored = server.binding(db, binding)
-                    cursor = stored.get("sync_cursor", [])
+                    prev_cursor = list(stored.get("sync_cursor", []))
                     own_turn = [{"role": "user", "text": message}, {"role": "assistant", "text": result["reply"]}]
-                    msgs = stored["messages"]
-                    tail_matches_reply = bool(
-                        msgs
-                        and msgs[-1].get("role") == "assistant"
-                        and server.message_identity(msgs[-1]) == server.message_identity({"role": "assistant", "text": result["reply"]})
-                    )
-                    if (
-                        list(map(server.message_identity, msgs)) == list(map(server.message_identity, cursor + own_turn))
-                        or (ran_tool_loop and tail_matches_reply)
-                    ):
-                        stored["sync_cursor"] = msgs
+                    turns = []
                     try:
                         import chatstore as _chatstore
                         cs = _chatstore.read_chatstore_turns(stored.get("conversation_id"))
                         if cs and cs.get("turns"):
                             turns = cs["turns"]
-                            if "synced_uuids" not in stored:
-                                stored["synced_uuids"] = _chatstore.bootstrap_synced_uuids(
-                                    stored, turns, align_tail=True
-                                )
-                            tail_turns = turns[-2:] if len(turns) >= 2 and turns[-1].get("role") == "assistant" and turns[-2].get("role") == "user" else turns[-1:]
-                            _chatstore.record_synced_turns(stored, tail_turns)
                     except Exception:
-                        pass
+                        turns = []
+                    delivery_receipts.apply_delivery_receipt(
+                        stored, turns, delivered_messages=own_turn, previous_cursor=prev_cursor,
+                        ran_tool_loop=ran_tool_loop, identity_fn=server.message_identity,
+                    )
                     if pending_selection is not None:
                         stored.setdefault("acp_selection", pending_selection)
                     if session and session != PROBE_SESSION and not BINDING_ID.fullmatch(session):
@@ -4746,7 +4738,7 @@ class Agent(acp_sync.SyncMixin):
             self.result(request_id, {"protocolVersion": 1,
                                     "agentInfo": {"name": "gemini-desktop-bridge", "title": "Gemini Desktop", "version": "1.0.0"},
                                     "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}},
-                                                          "promptCapabilities": {"embeddedContext": True},
+                                                          "promptCapabilities": {"embeddedContext": True, "image": True},
                                                           "_meta": {"extensionMethods": ["_session/steer"], "activeSteering": True}}})
         elif method == "session/list":
             def work():

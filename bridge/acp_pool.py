@@ -101,6 +101,7 @@ def _send_error(req_id, message: str, code: int = -32000) -> None:
 
 
 import hot_reload
+from pool_config_sync import PoolConfigSync
 import pool_failover
 from pool_router import (
     LEASE_REFRESH_INTERVAL,
@@ -187,8 +188,9 @@ class ACPPoolRouter:
         self.session_config_options: dict[str, list[dict]] = {}  # session_id -> non-env configOptions from worker
         self._last_base_config_options: list[dict] = []  # fallback non-env configOptions after pool restart
         self.session_init_params: dict[str, dict] = {}  # session_id -> {"cwd": ..., "mcpServers": ...}
-        self.session_non_env_configs: dict[str, dict[str, str]] = {}  # session_id -> {configId: value}
-        self.session_synced_workers: dict[str, set[str]] = {}  # session_id -> set of node_ids with synced state
+        self._config_sync = PoolConfigSync(lock=self.lock)
+        self.session_non_env_configs: dict[str, dict[str, str]] = self._config_sync.configs  # session_id -> {configId: value}
+        self.session_synced_workers: dict[str, set[str]] = self._config_sync.synced_workers  # session_id -> set of node_ids with synced state
         self._pending_config_sessions: dict = {}  # req_id -> session_id for session/load & session/set_config_option
         self.inflight_prompts: dict = {}  # request_id -> (node_id, session_id, binding_id)
         self.inflight_goal_meta: dict = {}  # request_id -> {session_id, node_id, binding_id, is_goal, retries}
@@ -418,26 +420,16 @@ class ACPPoolRouter:
         threading.Thread(target=_push, daemon=True).start()
 
     def _ensure_worker_session_state(self, node_id: str, session_id: str, worker) -> None:
-        """Replay cached model/config options to a worker that has not yet seen this session."""
+        """Replay confirmed model/config options to a worker that is stale or has not yet seen this session."""
         with self.lock:
-            synced = self.session_synced_workers.setdefault(session_id, set())
-            if node_id in synced:
-                return
-            configs = dict(self.session_non_env_configs.get(session_id) or {})
             eff_sid = self.session_failover_aliases.get(session_id) or session_id
-            synced.add(node_id)
-        if not configs:
-            return
-        for cfg_id, cfg_val in configs.items():
-            with contextlib.suppress(PoolError, OSError, ValueError):
-                if cfg_id == "model":
-                    worker.call_sync("session/set_model", {"sessionId": eff_sid, "modelId": cfg_val}, timeout=5.0)
-                else:
-                    worker.call_sync(
-                        "session/set_config_option",
-                        {"sessionId": eff_sid, "configId": cfg_id, "value": cfg_val},
-                        timeout=5.0,
-                    )
+        self._config_sync.ensure_synced(
+            node_id,
+            session_id,
+            worker,
+            effective_session_id=eff_sid,
+            timeout=5.0,
+        )
 
     def _apply_node_default_model(
         self,
@@ -465,11 +457,9 @@ class ACPPoolRouter:
             reply = worker.call_sync("session/set_model", {"sessionId": session_id, "modelId": default}, timeout=5.0)
         except (PoolError, OSError, ValueError):
             return
-        if "error" in reply:
+        if not isinstance(reply, dict) or "error" in reply or "result" not in reply:
             return
-        with self.lock:
-            self.session_non_env_configs.setdefault(session_id, {}).setdefault("model", default)
-            self.session_synced_workers.setdefault(session_id, set()).add(node.id)
+        self._config_sync.record_default_model(session_id, node.id, default)
         if option is not None:
             option["currentValue"] = default
 
@@ -960,7 +950,7 @@ class ACPPoolRouter:
                 self.session_bindings.pop(session_id, None)
                 self.session_failover_aliases.pop(session_id, None)
                 self._route_notice_state.pop(session_id, None)
-                self.session_synced_workers.pop(session_id, None)
+                self._config_sync.invalidate_session(session_id)
             self.state.record_sticky(
                 keys,
                 target,
@@ -1030,6 +1020,10 @@ class ACPPoolRouter:
         with self.lock:
             if self.workers.get(node_id) is worker:
                 self.workers.pop(node_id, None)
+            self._config_sync.invalidate_node(node_id)
+            self._config_sync.discard_pending_for_ids(orphaned_ids)
+            for req_id in orphaned_ids or []:
+                self._pending_config_sessions.pop(req_id, None)
             for sreq_id, sreq_entry in list(self.pending_server_requests.items()):
                 owner_id = sreq_entry[0] if isinstance(sreq_entry, tuple) else sreq_entry
                 if owner_id == node_id:
@@ -1237,6 +1231,7 @@ class ACPPoolRouter:
 
                 node = self.config.node_by_id(new_owner)
                 worker = self._get_worker(new_owner)
+                self._ensure_worker_session_state(new_owner, session_id, worker)
                 forwarded = self._prepare_request_for_node(node, request)
                 with self.lock:
                     self.inflight_prompts[req_id] = (new_owner, session_id, eff_bid)
@@ -1692,6 +1687,7 @@ class ACPPoolRouter:
                         daemon=True,
                     ).start()
         if ("result" in msg or "error" in msg) and method is None:
+            self._config_sync.handle_worker_response(node_id, msg_id, msg)
             with self.lock:
                 config_sid = self._pending_config_sessions.pop(msg_id, None)
             if isinstance(msg.get("result"), dict) and "configOptions" in msg["result"]:
@@ -1922,7 +1918,7 @@ class ACPPoolRouter:
         with self.lock:
             self.session_nodes[session_id] = target_node_id
             self.session_bindings.pop(session_id, None)
-            self.session_synced_workers.pop(session_id, None)
+            self._config_sync.invalidate_session(session_id)
             if fresh_sid and fresh_sid != session_id:
                 self.session_failover_aliases[session_id] = fresh_sid
             else:
@@ -2577,7 +2573,7 @@ class ACPPoolRouter:
                         "agentCapabilities": {
                             "loadSession": True,
                             "sessionCapabilities": {"list": {}},
-                            "promptCapabilities": {"embeddedContext": True},
+                            "promptCapabilities": {"embeddedContext": True, "image": True},
                             "_meta": {
                                 "extensionMethods": ["_session/steer"],
                                 "activeSteering": True,
@@ -2696,7 +2692,7 @@ class ACPPoolRouter:
                             preserved_title = (existing_sticky or {}).get("title")
                         with self.lock:
                             self.session_nodes[session_id] = node_id
-                            self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                            self._config_sync.mark_node_seeded(session_id, node_id)
                             if preserved_bid:
                                 self.session_bindings[session_id] = preserved_bid
                             if init_cache:
@@ -2882,18 +2878,29 @@ class ACPPoolRouter:
                     with self.lock:
                         if init_cache:
                             self.session_init_params[session_id] = {**self.session_init_params.get(session_id, {}), **init_cache}
-                        self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                        self._config_sync.mark_node_seeded(session_id, node_id)
                 elif method == "session/set_model" and isinstance(params.get("modelId"), str) and params["modelId"]:
-                    with self.lock:
-                        self.session_non_env_configs.setdefault(session_id, {})["model"] = params["modelId"]
-                        self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                    if req_id is not None:
+                        self._config_sync.register_pending(
+                            req_id,
+                            session_id=session_id,
+                            node_id=node_id,
+                            config_id="model",
+                            value=params["modelId"],
+                            method=method,
+                        )
                 elif method == "session/set_config_option":
                     cfg_id = params.get("configId")
                     cfg_val = params.get("value")
-                    if isinstance(cfg_id, str) and cfg_id and cfg_id != ENV_CONFIG_ID and isinstance(cfg_val, str):
-                        with self.lock:
-                            self.session_non_env_configs.setdefault(session_id, {})[cfg_id] = cfg_val
-                            self.session_synced_workers.setdefault(session_id, set()).add(node_id)
+                    if req_id is not None and isinstance(cfg_id, str) and cfg_id and cfg_id != ENV_CONFIG_ID and isinstance(cfg_val, str):
+                        self._config_sync.register_pending(
+                            req_id,
+                            session_id=session_id,
+                            node_id=node_id,
+                            config_id=cfg_id,
+                            value=cfg_val,
+                            method=method,
+                        )
                 elif method == "session/prompt":
                     self._ensure_worker_session_state(node_id, session_id, worker)
                 forwarded = self._prepare_request_for_node(node, request)
@@ -2939,6 +2946,10 @@ class ACPPoolRouter:
                 try:
                     worker.send(forwarded)
                 except Exception:
+                    if req_id is not None:
+                        self._config_sync.discard_pending(req_id)
+                        with self.lock:
+                            self._pending_config_sessions.pop(req_id, None)
                     if method == "session/prompt" and req_id is not None:
                         with self.lock:
                             self.inflight_prompts.pop(req_id, None)
@@ -2975,6 +2986,7 @@ class ACPPoolRouter:
                 and not self.inflight_failover_meta
                 and not self.pending_server_requests
                 and not self._pending_config_sessions
+                and not self._config_sync.has_pending()
             )
 
     def export_hot_state(self) -> dict:
@@ -3031,7 +3043,7 @@ class ACPPoolRouter:
                     if k and isinstance(v, dict):
                         self.session_non_env_configs[str(k)] = {str(ck): str(cv) for ck, cv in v.items() if ck and isinstance(cv, str)}
             # Workers are freshly spawned after execv, so replay cached model/config state on next turn.
-            self.session_synced_workers.clear()
+            self._config_sync.clear_all_synced()
 
     def _dispatch_raw_line(self, raw_line: str) -> None:
         line = raw_line.strip()

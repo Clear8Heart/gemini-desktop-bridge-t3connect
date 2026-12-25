@@ -1,4 +1,23 @@
-# Gemini Desktop Bridge
+# Gemini Bridge
+
+## 三台生产 Mac 的统一升级
+
+`Gemini Bridge.app` 是唯一的菜单栏入口。它内含采用原签名的桌面助手、ACP 模块和 Terminal MCP。版本 0.2.0 支持已有 Bridge 配置的 macOS 13 及以上主机。`deemac` 和 `lamac` 使用 arm64，`win-mac` 使用 x86_64 与 maclator。生产升级使用统一安装包中的 `安装 Gemini Bridge.command`。只检查签名和依赖时附加 `--check`。不要把 App 直接拖进应用程序目录，升级程序还需迁移两个 launchd 服务并保留 T3 路径。
+
+在对应主机的图形登录会话下构建和安装，`host` 必须与本机原签名匹配。Terminal 源码和依赖读取 `~/src/gemini-terminal-bridge`，保留各机现有 SuperAgent 策略、M6 API、TCC 许可和主机配置。
+
+```bash
+host=deemac # 也可为 lamac 或 win-mac
+out="$(mktemp -d)"
+/usr/bin/python3 -B scripts/build_unified.py "$host" --output "$out"
+/usr/bin/python3 -B scripts/install_unified.py "$out/Gemini Bridge.app" --check
+/usr/bin/python3 -B scripts/install_unified.py "$out/Gemini Bridge.app"
+/usr/bin/python3 -B "$HOME/Library/Application Support/Gemini Desktop Bridge/bridge_status.py" doctor
+```
+
+忙时升级自动中止。备份路径由安装器打印，位于 `~/Library/Application Support/Gemini Desktop Bridge/unified-backups/`。升级失败会自动恢复。手工回滚时用安装器的 `--rollback` 指定本次升级打印的完整备份目录。保留旧 App 时请勿从备份路径启动。主机签名不同，发布包只适用于对应主机。`win-mac` 禁止运行旧 `script/build_and_run.sh`。
+
+## 旧版独立部署说明（仅供维护未迁移的环境）
 
 本机或远程 Antigravity MCP。桥接通过 macOS 辅助功能控制已登录的 Gemini Desktop，可自动启动 Gemini 并等待窗口。默认工作流是在新会话进入「任务」模式，提交一次并轮询结果，文件读写由 Terminal Bridge MCP 完成。普通问答有单独的工具。
 
