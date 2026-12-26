@@ -369,6 +369,10 @@ func label(_ item: AXUIElement, _ key: String = "AXTitle") -> String {
     attr(item, key) as? String ?? ""
 }
 
+func isAttachmentPreview(_ labels: [String]) -> Bool {
+    labels.contains { ["预览附件", "預覽附件", "preview attachment", "preview file"].contains($0.lowercased()) }
+}
+
 func attachmentAppeared(names: [String], before: [Set<String>], after: [Set<String>]) -> Bool {
     func count(_ items: [Set<String>]) -> Int {
         items.filter { !$0.isDisjoint(with: names) }.count

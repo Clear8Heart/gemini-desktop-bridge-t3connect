@@ -369,9 +369,13 @@ extension Gemini {
         var targetNames = names
         func attachmentLabels(in items: [AXUIElement]) -> [Set<String>] {
             items.compactMap { element in
-                guard ["AXImage", "AXStaticText", "AXBusyIndicator"].contains(label(element, "AXRole")) else {
-                    return nil
+                let role = label(element, "AXRole")
+                if role == "AXButton" {
+                    guard isAttachmentPreview(labels(element)) else { return nil }
+                    let filename = label(element, "AXHelp")
+                    return filename.isEmpty ? nil : [filename]
                 }
+                guard ["AXImage", "AXStaticText", "AXBusyIndicator"].contains(role) else { return nil }
                 return Set(labels(element) + [label(element, "AXHelp")])
             }
         }
@@ -1341,6 +1345,11 @@ extension Gemini {
                     }
                 }
             }
+        }
+        if items(skipRows: true).contains(where: {
+            label($0, "AXRole") == "AXButton" && isAttachmentPreview(labels($0))
+        }) {
+            throw BridgeError("draft_present", "Gemini already contains an attachment. Check the existing draft before sending.")
         }
         let attachmentsStarted = callFolder.appendingPathComponent("attachments-started")
         var stagedAttachments: [(source: String, target: String)] = []

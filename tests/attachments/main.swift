@@ -1,4 +1,8 @@
 let uploaded = "771f9ae7.png"
+precondition(isAttachmentPreview(["", "预览附件"]))
+precondition(isAttachmentPreview(["Preview Attachment"]))
+precondition(!isAttachmentPreview(["移除附件", "重试上传"]))
+precondition(!isAttachmentPreview(["Preview Attachment: old.png"]))
 
 let pickerTree: [Int: (String, String?, [Int])] = [
     0: ("AXWindow", nil, [1, 2, 3, 4]),
