@@ -301,15 +301,28 @@ def session_binding(session):
     return imported_t3_binding() if session == PROBE_SESSION or is_current_acp_session(session) else session
 
 
+def _effective_model_id(model, models):
+    resolved = model_identity.resolve_slug(model, models)
+    if resolved in models:
+        return resolved
+    for key, entry in models.items():
+        if isinstance(entry, dict) and entry.get("selected"):
+            return key
+    return next(iter(models), MODEL)
+
+
 def updated_selection(selection, option, value, models):
     model, effort = selection
     model = model_identity.resolve_slug(model, models)
+    effective_model = _effective_model_id(model, models)
     if option == "model":
         value = model_identity.resolve_slug(value, models)
-        if value == MODEL or value in models:
+        if value == MODEL:
+            return MODEL, "default"
+        if value in models:
             return (value, "default") if value != model else (model, effort)
     if option == "effort" and value in {
-        level["value"] for level in models.get(model, {}).get("efforts", [])
+        level["value"] for level in models.get(effective_model, {}).get("efforts", [])
     } | {"default"}:
         return model, value
     raise ValueError(f"The Gemini task does not expose this {option} value.")
@@ -1908,10 +1921,11 @@ class Agent(acp_sync.SyncMixin):
         model_id = model_identity.resolve_slug(model_id, models)
         if model_id not in models:
             model_id = MODEL
+        effective_model_id = _effective_model_id(model_id, models)
         options = [DEFAULT] + [{"value": key, "name": model["label"]} for key, model in models.items()]
         config = [{"id": "model", "category": "model", "name": "Gemini model", "type": "select",
                    "currentValue": model_id, "options": options}]
-        efforts = models.get(model_id, {}).get("efforts", [])
+        efforts = models.get(effective_model_id, {}).get("efforts", [])
         if efforts:
             config.append({"id": "effort", "category": "thought_level", "name": "Thinking level · low uses AX, higher levels use Web", "type": "select",
                            "currentValue": effort, "options": [DEFAULT_EFFORT] + [
@@ -3844,11 +3858,10 @@ class Agent(acp_sync.SyncMixin):
             requested_effort = args.get("effort") or "low"
             web_eligible = (
                 not handoff_mode and not goal_mode and not steer_mode
+                and not binding
                 and requested_effort != "low"
                 and args.get("mode", "task") == "task" and not args.get("files")
             )
-            if web_eligible and binding:
-                raise RuntimeError("Web Task thinking levels require a fresh ACP session without an AX conversation binding.")
             if binding and not handoff_mode and not self.preflight_reconcile(
                 session, binding, tool, prior_turn_deadline, cancelled, skip_unsynced_replay=effective_steer
             ):
