@@ -35,17 +35,26 @@ def _mcp_config():
     endpoint = os.getenv('DESKTOP_ACP_WEB_MCP_URL', '').strip()
     authorization = os.getenv('DESKTOP_ACP_WEB_MCP_AUTH', '').strip()
     if not endpoint:
-        path = os.getenv(
-            'DESKTOP_ACP_WEB_MCP_CONFIG',
+        configured = os.getenv('DESKTOP_ACP_WEB_MCP_CONFIG', '').strip()
+        candidates = [configured] if configured else []
+        candidates += [
+            os.path.expanduser('~/Library/Application Support/Gemini Desktop Bridge/cloud-mcp.json'),
             os.path.expanduser('~/Library/Application Support/Gemini Desktop Bridge/t3-acp-mcp.json'),
-        )
-        try:
-            with open(path, encoding='utf-8') as fh:
-                saved = json.load(fh)
-            endpoint = str(saved.get('endpoint') or '').strip()
-            authorization = str(saved.get('authorization') or '').strip()
-        except (OSError, ValueError, TypeError):
+        ]
+        saved = None
+        for path in candidates:
+            if not path:
+                continue
+            try:
+                with open(path, encoding='utf-8') as fh:
+                    saved = json.load(fh)
+                break
+            except (OSError, ValueError, TypeError):
+                continue
+        if not isinstance(saved, dict):
             return None
+        endpoint = str(saved.get('endpoint') or '').strip()
+        authorization = str(saved.get('authorization') or '').strip()
     parsed = urlsplit(endpoint)
     if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
         return None
