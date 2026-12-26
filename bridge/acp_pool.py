@@ -114,6 +114,26 @@ from pool_router import (
     _parse_env_command,
     _sticky_keys_for,
 )
+def _saved_t3_mcp_server() -> dict | None:
+    """Build the persistent T3 Code MCP entry for a fresh ACP session."""
+    path = SUPPORT_DIR / "t3-acp-mcp.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    endpoint = str(state.get("endpoint") or "").strip()
+    authorization = str(state.get("authorization") or "").strip()
+    if not endpoint or not authorization:
+        return None
+    return {"name": "t3-code", "url": endpoint,
+            "headers": [{"name": "Authorization", "value": authorization}]}
+
+
+def _ensure_t3_mcp_server(params: dict) -> dict:
+    if params.get("mcpServers"):
+        return params
+    server_entry = _saved_t3_mcp_server()
+    return {**params, "mcpServers": [server_entry]} if server_entry else params
 
 
 def _parse_handoff_command(text: str | None) -> str | None:
@@ -2679,6 +2699,8 @@ class ACPPoolRouter:
                 worker = self._get_worker(node_id)
                 node = self.config.node_by_id(node_id)
                 forwarded = self._prepare_request_for_node(node, request)
+                if isinstance(forwarded.get("params"), dict):
+                    forwarded = {**forwarded, "params": _ensure_t3_mcp_server(forwarded["params"])}
                 response = worker.call_sync("session/new", forwarded.get("params") or {}, timeout=20.0)
                 if "result" in response and isinstance(response["result"], dict):
                     session_id = response["result"].get("sessionId")
