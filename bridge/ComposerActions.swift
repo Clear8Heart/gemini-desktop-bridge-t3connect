@@ -292,16 +292,10 @@ extension Gemini {
 
     func describeElement(_ element: AXUIElement) -> String {
         let role = label(element, "AXRole")
-        let parts: [(String, String)] = [
-            ("id", label(element, "AXIdentifier")),
-            ("title", label(element, "AXTitle")),
-            ("desc", label(element, "AXDescription")),
-            ("value", label(element, "AXValue")),
-            ("help", label(element, "AXHelp")),
-        ]
+        let identifier = label(element, "AXIdentifier")
         var fields = [role]
-        for (name, value) in parts where !value.isEmpty {
-            fields.append("\(name)=\(value)")
+        if ["ListView", "open-panel", "OKButton", "OpenButton"].contains(identifier) {
+            fields.append("id=\(identifier)")
         }
         if let selected = attr(element, "AXSelected") as? Bool, selected {
             fields.append("selected")
@@ -313,7 +307,7 @@ extension Gemini {
     }
 
     func appendTree(_ element: AXUIElement, depth: Int, into lines: inout [String]) {
-        guard depth < 26 else { return }
+        guard depth < 26, lines.count < 512, !shouldYield(), Date().timeIntervalSince1970 < request.deadline else { return }
         lines.append(String(repeating: "  ", count: depth) + describeElement(element))
         for child in attr(element, "AXChildren") as? [AXUIElement] ?? [] {
             appendTree(child, depth: depth + 1, into: &lines)
@@ -329,18 +323,7 @@ extension Gemini {
 
     func writePickerDump(_ reason: String) {
         var lines = ["# \(reason)", "time: \(Date())"]
-        let windows = attr(root, "AXWindows") as? [AXUIElement] ?? []
-        lines.append("windows: \(windows.count)")
-        if let focused = asAXElement(attr(root, "AXFocusedWindow")) {
-            lines.append("focused: \(describeElement(focused))")
-        }
-        for window in windows {
-            lines.append("window: \(describeElement(window))")
-        }
-        for window in windows {
-            lines.append("--- tree for \(label(window, "AXIdentifier")) ---")
-            appendTree(window, depth: 0, into: &lines)
-        }
+        if let panel = openPanel() { appendTree(panel, depth: 0, into: &lines) }
         try? lines.joined(separator: "\n").write(
             to: support.appendingPathComponent("picker-dump.txt"), atomically: true, encoding: .utf8)
     }
@@ -378,12 +361,8 @@ extension Gemini {
         guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
             throw BridgeError("file_not_found", "Attachment must be an existing regular file: \(path)")
         }
-        if let existingPanel = openPanel() {
-            cancelOpenPanel(existingPanel)
-            sleepBriefly()
-            if openPanel() != nil {
-                throw BridgeError("gemini_dialog", "Close the existing file picker in Gemini and retry.")
-            }
+        if openPanel() != nil {
+            throw BridgeError("gemini_dialog", "Close the existing file picker in Gemini and retry.")
         }
         let normalizedPath = url.resolvingSymlinksInPath().path
         let names = displayNames(for: normalizedPath)
@@ -431,16 +410,20 @@ extension Gemini {
         // events posted by the helper never reach it. Select the attachment through
         // the panel's own accessibility tree instead, copying the file into the
         // folder the panel shows when the folder cannot be set directly.
+        func browserRole(_ element: AXUIElement, _ role: String) -> String {
+            if role == "AXOutline", label(element, "AXIdentifier") == "ListView" { return "AXFileList" }
+            return role
+        }
         func listItem(in current: AXUIElement) -> (list: AXUIElement, row: AXUIElement)? {
             attachmentRow(in: current, named: targetNames[0], continuing: {
                 Date().timeIntervalSince1970 < request.deadline && cancelCheck?() != true
             }) { element in
                 if let fields = batchAttrs(element, ["AXRole", "AXChildren", "AXValue"]),
                    let role = fields[0] as? String {
-                    return (role, fields[2] as? String, fields[1] as? [AXUIElement] ?? [])
+                    return (browserRole(element, role), fields[2] as? String, fields[1] as? [AXUIElement] ?? [])
                 }
                 guard let role = attr(element, "AXRole") as? String else { return nil }
-                return (role, attr(element, "AXValue") as? String, attr(element, "AXChildren") as? [AXUIElement] ?? [])
+                return (browserRole(element, role), attr(element, "AXValue") as? String, attr(element, "AXChildren") as? [AXUIElement] ?? [])
             }
         }
         func openButton(in current: AXUIElement) -> AXUIElement? {
@@ -493,9 +476,10 @@ extension Gemini {
             throw BridgeError("file_picker_missing", "Gemini's file picker changed before selection.")
         }
         let row = match.row
-        _ = AXUIElementSetAttributeValue(match.list, "AXSelectedChildren" as CFString, [row] as CFArray)
+        let selectionKey = label(match.list, "AXRole") == "AXOutline" ? "AXSelectedRows" : "AXSelectedChildren"
+        _ = AXUIElementSetAttributeValue(match.list, selectionKey as CFString, [row] as CFArray)
         func targetSelected() -> Bool {
-            if let selected = attr(match.list, "AXSelectedChildren") as? [AXUIElement] {
+            if let selected = attr(match.list, selectionKey) as? [AXUIElement] {
                 return selected.count == 1 && CFEqual(selected[0], row)
             }
             return attr(row, "AXSelected") as? Bool == true

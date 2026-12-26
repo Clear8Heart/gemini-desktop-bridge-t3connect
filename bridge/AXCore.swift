@@ -397,8 +397,11 @@ func attachmentRow<Element>(in root: Element, named name: String, continuing: ()
         guard depth < 28, let fields = read(element) else { continue }
         if fields.role == "AXTextField", fields.value == name, let list, let row { return (list, row) }
         if ["AXOutline", "AXScrollBar", "AXImage", "AXSplitter", "AXButton"].contains(fields.role) { continue }
-        let owner = fields.role == "AXList" ? element : list
-        let candidate = fields.role == "AXList" ? nil : (fields.role == "AXGroup" && row == nil ? element : row)
+        // Only the file browser's ListView is promoted to AXFileList by the
+        // caller. The Favorites sidebar also has the AXOutline role.
+        let container = fields.role == "AXList" || fields.role == "AXFileList"
+        let owner = container ? element : list
+        let candidate = container ? nil : (fields.role == "AXRow" || (fields.role == "AXGroup" && row == nil) ? element : row)
         for child in fields.children.reversed() {
             pending.append((child, owner, owner == nil ? nil : candidate, depth + 1))
         }

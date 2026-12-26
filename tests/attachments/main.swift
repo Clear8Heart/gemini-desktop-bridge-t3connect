@@ -14,6 +14,15 @@ let pickerTree: [Int: (String, String?, [Int])] = [
     10: ("AXGroup", nil, [11]),
     11: ("AXTextField", uploaded, []),
 ]
+let outlineTree: [Int: (String, String?, [Int])] = [
+    0: ("AXWindow", nil, [1, 4]),
+    1: ("AXOutline", nil, [2]), 2: ("AXRow", nil, [3]), 3: ("AXTextField", uploaded, []),
+    4: ("AXFileList", nil, [5]), 5: ("AXRow", nil, [6]), 6: ("AXCell", nil, [7]),
+    7: ("AXTextField", uploaded, [])
+]
+let outlineMatch = attachmentRow(in: 0, named: uploaded, continuing: { true }, read: { outlineTree[$0] })
+precondition(outlineMatch?.list == 4 && outlineMatch?.row == 5)
+precondition(attachmentRow(in: 1, named: uploaded, continuing: { true }, read: { outlineTree[$0] }) == nil)
 var inspected: [Int] = []
 let match = attachmentRow(in: 0, named: uploaded, continuing: { true }) { element in
     inspected.append(element)
