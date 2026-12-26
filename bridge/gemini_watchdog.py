@@ -27,6 +27,22 @@ if str(SCRIPT_DIR) not in sys.path:
 if str(SUPPORT_DIR) not in sys.path:
     sys.path.append(str(SUPPORT_DIR))
 
+import importlib.util
+
+
+def load_user_module(name: str) -> None:
+    path = SUPPORT_DIR / (name + ".py")
+    if not path.is_file():
+        return
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        return
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+
+
+load_user_module("superagent_slash")
 import doctor
 try:
     import peer_lease
