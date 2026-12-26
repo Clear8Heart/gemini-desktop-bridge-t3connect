@@ -336,6 +336,27 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                 self.assertEqual(workers_by_node["lamac"].behavior.get("elicitation_reply", {}).get("id"), "elicit-lamac-1")
                 router.shutdown()
 
+    def test_signed_out_node_rejects_new_work_but_does_not_lose_bound_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            bid = 'gemini-' + 'a' * 24
+            store.record_sticky([f'binding:{bid}', f'session:{bid}'], 'lamac', binding_id=bid)
+            def probe(node, **kwargs):
+                reason = 'login_required' if node.id == 'lamac' else None
+                return dict(node_id=node.id, reachable=True, daemon_alive=True, ready=not reason,
+                            idle=not reason, admission_block=reason, block_reason=reason)
+            router = acp_pool.ACPPoolRouter(cfg, state_store=store, probe_fn=probe)
+            try:
+                for preferred in (None, 'lamac'):
+                    chosen, _, _ = router._allocate_new_session_node(preferred, sticky_node_id='lamac')
+                    self.assertEqual(chosen, 'win-mac')
+                self.assertEqual(router._allocate_new_session_node(None, sticky_node_id='lamac', preserve_binding=True)[0], 'lamac')
+                self.assertEqual(router.resolve_session_node(bid), 'lamac')
+                self.assertEqual(store.lookup_sticky([f'binding:{bid}'])['node_id'], 'lamac')
+            finally:
+                router.shutdown()
+
     def test_router_failover_when_sticky_node_offline_and_strict_mode(self):
         with tempfile.TemporaryDirectory() as folder:
             bid = "gemini-" + "c" * 24

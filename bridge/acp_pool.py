@@ -493,6 +493,7 @@ class ACPPoolRouter:
         sticky_node_id: str | None = None,
         find_session: str | None = None,
         keep_session: bool = False,
+        preserve_binding: bool = False,
     ) -> tuple[str, str | None, dict[str, dict]]:
         """Allocate a node for session/new, honoring existing thread sticky node then soft-preference default_node."""
         probes = probe_all_nodes(
@@ -505,6 +506,10 @@ class ACPPoolRouter:
         degraded = self._update_circuit_breaker(probes)
         if sticky_node_id and self.config.node_by_id(sticky_node_id) is not None:
             sticky_probe = probes.get(sticky_node_id) or {}
+            # A live owner with a blocked UI can still serve /sync. Opening a
+            # thread must not discard its native history or change accounts.
+            if preserve_binding and sticky_probe.get('admission_block'):
+                return sticky_node_id, None, probes
             if sticky_probe.get("ready") and sticky_node_id not in degraded:
                 _pool_log(f"reused sticky node '{sticky_node_id}' for session/new")
                 return sticky_node_id, None, probes
@@ -2106,6 +2111,13 @@ class ACPPoolRouter:
                     title=sticky["title"],
                 )
 
+        if sticky and (sticky.get('binding_id') or sticky.get('conversation_id') or known_binding_id):
+            owner = sticky.get('node_id')
+            if (probes.get(owner) or {}).get('admission_block'):
+                # Route control and history to the true owner. Its native helper
+                # rechecks login and input ownership before any write.
+                return owner
+
         # Soft-preferred environment routing: honor preferred_node when ready, fallback with notice when unavailable,
         # and automatically switch back once preferred_node recovers.
         if not for_new and preferred_node and self.config.node_by_id(preferred_node) is not None:
@@ -2649,10 +2661,12 @@ class ACPPoolRouter:
                     sticky_node_id=sticky_node_id,
                     find_session=ephemeral_find_bid,
                     keep_session=keep_session,
+                    preserve_binding=bool(existing_sticky and (existing_sticky.get('binding_id') or existing_sticky.get('conversation_id'))),
                 )
                 ephemeral_reset = False
                 ephemeral_reason = ""
-                if existing_sticky and sticky_node_id and node_id == sticky_node_id:
+                if (existing_sticky and sticky_node_id and node_id == sticky_node_id
+                        and not (alloc_probes.get(node_id) or {}).get('admission_block')):
                     ephemeral_reset, ephemeral_reason = self._is_ephemeral_sticky_stale(
                         sticky_node_id,
                         existing_sticky,

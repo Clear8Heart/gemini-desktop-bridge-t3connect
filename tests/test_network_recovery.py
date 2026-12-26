@@ -110,6 +110,30 @@ class NetworkRecoveryTests(unittest.TestCase):
             self.append(5, "[Stream] [5s] RECV#1: data")
             self.assertTrue(acp.node_status()["ready"])
 
+    def test_scheduler_requires_a_usable_gemini_window_even_when_daemon_is_alive(self):
+        ping = {'status': 'ready', 'allow': 'running', 'daemon': True, 'submission_probe': True}
+        with mock.patch.object(server, 'daemon_ping', return_value=ping), \
+             mock.patch.object(bridge_gate, 'is_screen_locked', return_value=False), \
+             mock.patch.object(server, '_read_gemini_mcp_gate_state', return_value=None), \
+             mock.patch.object(server, 'invoke_daemon') as check:
+            for blocker in ('login_required', 'window_not_ready', 'background_unavailable', 'gemini_dialog', None):
+                with self.subTest(blocker=blocker):
+                    check.return_value = {'status': blocker} if blocker else None
+                    status = acp.node_status()
+                    self.assertTrue(status['daemon_alive'])
+                    self.assertFalse(status['ready'])
+                    self.assertFalse(status['idle'])
+                    self.assertEqual(status['block_reason'], blocker or 'submission_probe_unavailable')
+                    probes = {'lamac': dict(status, node_id='lamac'), 'peer': {'node_id': 'peer', 'ready': True}}
+                    state = mock.Mock()
+                    state.active_lease_counts.return_value = state.last_assigned_map.return_value = {}
+                    self.assertEqual(pool_transport.select_idle_node(probes, state)['node_id'], 'peer')
+            check.return_value = {'status': 'ready'}
+            self.assertTrue(acp.node_status()['ready'])
+            check.assert_called_with('submit-readiness', 1.5)
+            check.side_effect = TimeoutError()
+            self.assertFalse(acp.node_status()['ready'])
+
     def test_probe_coalesces_workers_and_never_kills_an_existing_selector(self):
         config = self.home / ".config/mihomo-smart-selector/config.json"
         agent = self.home / "Library/LaunchAgents/local.mihomo-smart-selector.plist"

@@ -6,6 +6,14 @@ import CryptoKit
 private let uiDiagThrottleLock = NSLock()
 private var uiDiagLastDump: [String: TimeInterval] = [:]
 
+extension AgentDisplay {
+    func allowsActiveInput(_ window: AXUIElement) -> Bool {
+        guard let target, valid(target), let frame = AutomaticConfirmation.axWindowFrame(window) else { return false }
+        return DisplayInputPolicy.permitsActiveAX(idle: BridgeInputMode.hidIdle,
+            buttonsDown: NSEvent.pressedMouseButtons != 0, window: frame, target: target)
+    }
+}
+
 final class Gemini {
     let request: Request
     let armedURL: URL
@@ -41,11 +49,8 @@ final class Gemini {
         guard !mayUseForeground, app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
         // A frontmost app can be idle indefinitely. Only its actual window on
         // our live virtual display may take AX input, never a system keystroke.
-        guard let display = agentDisplay, let target = display.target, display.valid(target),
-              let current = window(), let main = mainWindow(), CFEqual(current, main),
-              let frame = AutomaticConfirmation.axWindowFrame(main),
-              DisplayInputPolicy.permitsActiveAX(idle: BridgeInputMode.hidIdle,
-                  buttonsDown: NSEvent.pressedMouseButtons != 0, window: frame, target: target) else {
+        guard let current = window(), let main = mainWindow(), CFEqual(current, main),
+              agentDisplay?.allowsActiveInput(main) == true else {
             throw blockedInput("操作正在前台使用或未移入专属虚拟屏的 Gemini 窗口")
         }
     }
@@ -90,6 +95,9 @@ final class Gemini {
         let startupRemaining: TimeInterval = (usesNativeLauncher ? app.launchDate.map { max(0, 50 - Date().timeIntervalSince($0)) } : nil) ?? 0
         if usesNativeLauncher && request.action == "query", startupRemaining > 5 {
             throw BridgeError("app_starting", "Gemini is starting. Bridge will check the original task again.")
+        }
+        if let current = window(), isGeminiLoginWindow(current) {
+            throw BridgeError("login_required", "Sign in to Gemini Desktop on this Mac before submitting a task.")
         }
         if needsForeground { try activateGemini() }
         if !isReadOnlyAX { try checkInputOwner() }

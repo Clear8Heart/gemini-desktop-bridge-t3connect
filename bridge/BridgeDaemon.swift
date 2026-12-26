@@ -1400,6 +1400,11 @@ final class BridgeDaemon {
                 condition.unlock()
             }
         }
+        if request.action == "submit-readiness" {
+            pending = frame.remainder
+            let state = submissionReadiness(support: support, display: allow.agentDisplay, deadline: request.deadline)
+            return sendJSON(["status": state, "pid": getpid()], to: fd)
+        }
         if request.action == "health" || request.action == "ping" {
             let state = !cachedAXIsProcessTrusted() ? "accessibility_required" : (allow.paused ? "paused" : "running")
             pending = frame.remainder
@@ -1409,6 +1414,7 @@ final class BridgeDaemon {
             result["allow"] = state
             result["daemon"] = true
             result["pid"] = getpid()
+            result["submission_probe"] = true
             result["binary_stale"] = isBinaryStale()
             let uptimeNow = ProcessInfo.processInfo.systemUptime
             let wallNow = Date().timeIntervalSince1970

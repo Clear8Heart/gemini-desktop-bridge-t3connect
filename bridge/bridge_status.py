@@ -175,7 +175,13 @@ def snapshot(manifest, full=False):
             sidebar = server.invoke_daemon('sidebar-status', 2) or {}
             if sidebar.get('status') == 'ready' and sidebar.get('window_found') is not None:
                 window = '已检测到' if sidebar['window_found'] else '未检测到'
-                if not sidebar['window_found']: issues.append('未检测到 Gemini 窗口')
+                if not sidebar['window_found']:
+                    admission = server.invoke_daemon('submit-readiness', 1.5) if ping.get('submission_probe') else None
+                    if (admission or {}).get('status') == 'login_required':
+                        window = '需要登录'
+                        issues.append('请在本机登录 Gemini，已暂停分配新会话')
+                    else:
+                        issues.append('未检测到 Gemini 窗口')
     if not terminal['terminal']: issues.append('终端工具未连接' if terminal['worker'] else '终端未响应')
     if token == '文件缺失': issues.append('终端配置文件缺失')
     if not loaded(WATCHDOG): issues.append('守护任务未加载')

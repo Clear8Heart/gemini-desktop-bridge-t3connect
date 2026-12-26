@@ -693,6 +693,21 @@ def node_status(*, with_bindings=False, find_session=None):
         except Exception:
             pass
 
+    # A responsive daemon may be sitting at Gemini's sign-in screen. Query the
+    # native window before allocating work. Never run a helper or wake the Mac.
+    admission_block = None
+    if daemon_alive and not block_reason and raw_ping.get('submission_probe') is True:
+        try:
+            admission = server.invoke_daemon('submit-readiness', 1.5)
+        except (OSError, ValueError):
+            admission = None
+        status = admission.get('status') if isinstance(admission, dict) else None
+        if not isinstance(status, str) or not status or admission.get('pid') != raw_ping.get('pid'):
+            block_reason = 'submission_probe_unavailable'
+        elif status != 'ready':
+            block_reason = status
+        admission_block = block_reason
+
     runtime_kind = _detect_runtime_kind()
     send_window_busy = _probe_lock_busy(("send-window.lock", "send-priority.lock", "stop-priority.lock"))
     locks_busy = send_window_busy or _probe_lock_busy(("helper.lock",))
@@ -918,6 +933,7 @@ def node_status(*, with_bindings=False, find_session=None):
         "daemon_alive": daemon_alive,
         "allow_enabled": allow_enabled,
         "block_reason": block_reason,
+        "admission_block": admission_block,
         "ready": ready,
         "idle": idle,
         "one_active_busy": one_active_busy,

@@ -1844,6 +1844,21 @@ final class AutomaticConfirmation {
             pendingSwitch = nil
             return .empty
         }
+        if windows.count == 1, let window = windows.first, isGeminiLoginWindow(window) {
+            // The login window has no sidebar. Keep it available for manual
+            // sign-in via the existing Return to main screen control.
+            if let display, let target = display.target, let frame = Self.axWindowFrame(window) {
+                let onDisplay = windowOnDisplay(windowFrame: frame, displayFrame: target.frame)
+                if target.returning && onDisplay {
+                    updateVirtualDisplayPin(for: window, app: app, root: root, display: display, target: target)
+                } else {
+                    display.report(target, "Gemini 需要登录，暂停分配新会话", onDisplay: onDisplay,
+                                   safeToRemove: !onDisplay)
+                }
+            }
+            pendingSwitch = nil
+            return .empty
+        }
         guard !windows.contains(where: { label($0, "AXIdentifier") == "open-panel" }) else {
             pendingSwitch = nil
             return .transientSkip

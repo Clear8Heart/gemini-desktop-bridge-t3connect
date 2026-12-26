@@ -116,7 +116,19 @@ func uniqueTitleMatch(_ title: String, entries: [String: String]) -> String? {
     return matches.count == 1 ? matches.first?.key : nil
 }
 
+let geminiLoginButtons: Set<String> = ["tab_stop_登录", "tab_stop_Sign in", "tab_stop_Sign In", "tab_stop_Log in"]
+
+func isGeminiLoginWindow(_ window: AXUIElement) -> Bool {
+    // A conversation can have the same title. Require the actual sign-in control.
+    guard ["登录 Gemini", "Sign in to Gemini", "Log in to Gemini", "Welcome to Gemini", "欢迎使用 Gemini"].contains(label(window)),
+          let children = attr(window, "AXChildren") as? [AXUIElement] else { return false }
+    return children.prefix(12).contains { child in
+        geminiLoginButtons.contains(label(child, "AXIdentifier")) && label(child, "AXRole") == "AXButton"
+    }
+}
+
 func nativeWindowStatus(identifiers: Set<String>, roles: Set<String>) -> String {
+    if !identifiers.isDisjoint(with: geminiLoginButtons) && !roles.contains("AXTextArea") { return "login_required" }
     if identifiers.contains(where: { $0.hasPrefix("AccessDeniedView.") }) { return "account_unavailable" }
     if !roles.isDisjoint(with: ["AXSheet", "AXDialog"]) || identifiers.contains("open-panel") { return "gemini_dialog" }
     if identifiers.contains("gemini_search_view") { return "search_open" }
@@ -130,6 +142,32 @@ let taskComposerNames = ["分配任务", "描述任务", "接下来做什么？"
 func isFocusedComposer(role: String?, focused: Bool?, enabled: Bool?, sameWindow: Bool, names: [String]) -> Bool {
     role == "AXTextArea" && focused == true && enabled != false && sameWindow &&
         names.contains { chatComposerNames.contains($0) || taskComposerNames.contains($0) }
+}
+
+// Read-only admission for new work. Keep ping independent of AX, and do not
+// open, raise, type into or move any window while a scheduler is probing it.
+func submissionReadiness(support: URL, display: AgentDisplay?, deadline: TimeInterval) -> String {
+    guard cachedAXIsProcessTrusted() else { return "accessibility_required" }
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
+        return "app_not_running"
+    }
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root, 0.35)
+    guard let fields = batchAttrs(root, ["AXWindows", "AXFocusedWindow"]),
+          let windows = fields[0] as? [AXUIElement] else { return "submission_probe_unavailable" }
+    guard let window = asAXElement(fields[1] as AnyObject) ?? windows.first else { return "window_not_ready" }
+    AXUIElementSetMessagingTimeout(window, 0.25)
+    if isGeminiLoginWindow(window) { return "login_required" }
+    guard let info = batchAttrs(window, ["AXModal", "AXIdentifier", "AXMinimized", "AXSheets"]),
+          Date().timeIntervalSince1970 < deadline else { return "submission_probe_unavailable" }
+    if info[0] as? Bool == true || info[1] as? String == "open-panel" ||
+        (info[3] as? [AXUIElement])?.isEmpty == false { return "gemini_dialog" }
+    if info[2] as? Bool == true && !BridgeInputMode.load(support).allowsForeground { return "window_not_ready" }
+    if !BridgeInputMode.load(support).allowsForeground &&
+        (app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier) {
+        guard let display, display.allowsActiveInput(window) else { return "background_unavailable" }
+    }
+    return "ready"
 }
 
 func nativeHealth(deadline: TimeInterval) -> [String: Any] {
