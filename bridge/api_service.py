@@ -33,6 +33,10 @@ class NativeDesktop:
         import server
         self.server = server
 
+    @staticmethod
+    def task_id(turn_id):
+        return 'acp-api-' + hashlib.sha256(str(turn_id).encode()).hexdigest()[:32]
+
     def catalog(self):
         return self.server.read_model_catalog('task')
 
@@ -43,13 +47,13 @@ class NativeDesktop:
         return self.server.call('gemini_submit_task', args)
 
     def query(self, tid):
-        return self.server.call('gemini_get_result', {'task_id':tid})
+        return self.server.call('gemini_get_result', {'task_id': self.task_id(tid)})
 
     def stop(self, tid):
-        return self.server.stop_task(tid)
+        return self.server.stop_task(self.task_id(tid))
 
     def answer(self, tid, question, answers):
-        return self.server.answer_task_input(tid, question['text'], question['options'], answers, cancelled=None)
+        return self.server.answer_task_input(self.task_id(tid), question['text'], question['options'], answers, cancelled=None)
 
     def artifacts(self, tid, result):
         # Use only native media that server.expose tied to this task's marker.
@@ -73,17 +77,18 @@ def catalog(rows):
     return {aliases.get(slug, slug): item for slug, item in model_identity.index_task_models(rows).items()}
 
 
-def native_request(turn, normalized, selected, root):
+def native_request(turn, normalized, selected, root, *, desktop_task_id=None):
     parts = normalized['parts']
     if any(block['type'] not in ('text','image','resource') for block in parts):
         raise ValueError('Only embedded resources and text are supported')
     message = '\n'.join(p['text'] for p in parts if p['type'] == 'text')
-    args = {'task_id': turn['turn_id'], 'message': message or '请查看随附图片。', 'model': selected['label']}
+    task_id = desktop_task_id or turn['turn_id']
+    args = {'task_id': task_id, 'message': message or '请查看随附图片。', 'model': selected['label']}
     effort = normalized.get('effort')
     if effort and effort != 'auto':
         args['effort'] = effort
     if turn.get('continue_from_task_id'):
-        args['continue_from_task_id'] = turn['continue_from_task_id']
+        args['continue_from_task_id'] = (desktop_task_id and NativeDesktop.task_id(turn['continue_from_task_id'])) or turn['continue_from_task_id']
     files, _ = acp_context.prompt_attachments(parts, root/turn['turn_id'])
     if files:
         args['files'] = files
@@ -270,6 +275,10 @@ class TaskService:
                 if self.get(turn['client'],turn['turn_id'])['status'] == 'queued':
                     self._change(turn,'failed',code='attachment_invalid')
             return
+        if isinstance(self.desktop, NativeDesktop):
+            args['task_id'] = NativeDesktop.task_id(turn['turn_id'])
+            if turn.get('continue_from_task_id'):
+                args['continue_from_task_id'] = NativeDesktop.task_id(turn['continue_from_task_id'])
         with self._guard:
             if self._stopping.is_set() or self.get(turn['client'],turn['turn_id'])['status'] != 'queued':
                 return
