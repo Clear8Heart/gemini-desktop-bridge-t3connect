@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import sqlite3
 import ssl
+import socket
 import subprocess
 import tempfile
 
@@ -187,6 +188,37 @@ def prepare(root):
     return target
 
 
+def bootstrap_local(root, name, address='127.0.0.1', http_port=8787, peer_port=8788):
+    """Create and load a safe single-node API runtime for this Mac."""
+    root = root.absolute()
+    if (root/'config.json').exists():
+        config = load(root)
+        if config.get('name') != name:
+            raise ValueError('Existing API identity belongs to another host')
+        target = prepare(root) if not config.get('enabled') else root/'local.gemini-bridge.api-v3.plist'
+        if not target.exists():
+            target = prepare(root)
+    else:
+        initialize(root, name, address, peer_port, count=1, role='primary', account_group=name, capacity=1)
+        config = load(root)
+        config['port'] = int(http_port)
+        save(root, config)
+        target = prepare(root)
+    domain = f'gui/{os.getuid()}'
+    result = subprocess.run(['/bin/launchctl','bootstrap',domain,str(target)], capture_output=True, text=True)
+    if result.returncode != 0 and 'already bootstrapped' not in (result.stderr or '').lower():
+        raise RuntimeError((result.stderr or result.stdout or 'launchctl bootstrap failed').strip())
+    subprocess.run(['/bin/launchctl','kickstart','-k',f'{domain}/local.gemini-bridge.api-v3'], capture_output=True, text=True, check=False)
+    return target
+
+
+def stop_local(root):
+    subprocess.run(['/bin/launchctl','bootout',f'gui/{os.getuid()}/local.gemini-bridge.api-v3'], capture_output=True, text=True, check=False)
+    config = load(root)
+    config['enabled'] = False
+    save(root, config)
+
+
 def main():
     default = Path.home()/'Library/Application Support/Gemini Desktop Bridge/api-v3'
     cli = argparse.ArgumentParser(description=__doc__)
@@ -213,6 +245,8 @@ def main():
     commands.add_parser('remove').add_argument('node',type=node_name)
     commands.add_parser('show')
     commands.add_parser('prepare')
+    commands.add_parser('bootstrap-local')
+    commands.add_parser('stop-local')
     args=cli.parse_args()
     root=args.root.absolute()
     os.umask(0o077)
@@ -240,6 +274,10 @@ def main():
                 remove(root,args.node)
             elif args.action=='resize':
                 resize(root,args.count,address=args.address)
+            elif args.action=='bootstrap-local':
+                print('Bootstrapped',bootstrap_local(root, socket.gethostname().split('.')[0]))
+            elif args.action=='stop-local':
+                stop_local(root)
             else:
                 target = prepare(root)
                 if not args.json:

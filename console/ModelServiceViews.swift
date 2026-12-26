@@ -61,7 +61,12 @@ struct APIServicePageView: View {
                 KeyValueRow("执行模式", "仅支持 Task 模式 · 工具经 Gemini Desktop 原生 MCP 执行")
                 HStack {
                     Button("测试连接") { store.checkAPI(test: true) }
-                        .disabled(store.apiChecking || store.managing)
+                        .disabled(store.apiChecking || store.managing || store.apiProvisioning)
+                    if api?.listening != true {
+                        Button(store.apiProvisioning ? "正在启用…" : "启用本机 API") { store.enableLocalAPI() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(store.apiChecking || store.managing || store.apiProvisioning)
+                    }
                     Button("复制本机地址") { store.copy(baseURL) }
                     Spacer()
                     Text("仅检查 /health 和本机管理连接，不调用模型").font(.caption).foregroundColor(.secondary)

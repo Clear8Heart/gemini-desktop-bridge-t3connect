@@ -772,10 +772,10 @@ def collect_api_service(sdir: Path, *, include_turns: bool = False) -> dict[str,
         keys, registry_available = [], False
         note += " · 客户端登记表不可用"
     protocols = [
-        {"name": "OpenAI Chat Completions", "endpoint": "/v1/chat/completions", "status": "未验证", "note": "仅支持 Task 模式"},
-        {"name": "OpenAI Responses", "endpoint": "/v1/responses", "status": "未验证", "note": "需客户端实测"},
-        {"name": "Anthropic Messages", "endpoint": "/v1/messages", "status": "未验证", "note": "需客户端实测"},
-        {"name": "Bridge Native Tasks", "endpoint": "/v1/turns", "status": "未验证", "note": "原生任务接口"},
+        {"name": "OpenAI Chat Completions", "endpoint": "/v1/chat/completions", "status": "已监听" if listening else "未验证", "note": "Task 模式" if listening else "仅支持 Task 模式"},
+        {"name": "OpenAI Responses", "endpoint": "/v1/responses", "status": "已监听" if listening else "未验证", "note": "Task 模式" if listening else "需客户端实测"},
+        {"name": "Anthropic Messages", "endpoint": "/v1/messages", "status": "已监听" if listening else "未验证", "note": "Task 模式" if listening else "需客户端实测"},
+        {"name": "Bridge Native Tasks", "endpoint": "/v1/turns", "status": "已监听" if listening else "未验证", "note": "原生任务接口"},
     ]
 
     return {

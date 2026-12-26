@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'bridge'))
 from api_grants import Grant, NoQuorum, Quorum, Voter
@@ -14,7 +15,7 @@ from api_membership import majority, membership, node_name, profiles_for
 from api_runtime import Runtime
 from api_scheduler import policy_for_profiles, NodeSnapshot, ScheduleRequest, schedule_request
 from api_service import ServiceError
-from api_setup import configuration_lock, describe, initialize, pair, prepare, public_id, remove, resize
+from api_setup import configuration_lock, describe, initialize, pair, prepare, public_id, remove, resize, bootstrap_local
 from api_store import Store
 from test_api_mesh import Desktop
 
@@ -154,6 +155,17 @@ class VariableRuntimeTest(unittest.TestCase):
             with self.assertRaises(ServiceError):
                 app.mesh.submit('pi','blocked',{'parts':[{'type':'text','text':'no'}]})
             self.assertEqual(app.mesh.local.desktop.requests,[])
+
+    def test_bootstrap_local_is_explicit_and_loads_existing_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'api-v3'
+            initialize(root, 'local-test', '127.0.0.1', count=1, capacity=1)
+            prepare(root)
+            with mock.patch('api_setup.subprocess.run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) as run:
+                target = bootstrap_local(root, 'local-test')
+            self.assertTrue(target.is_file())
+            self.assertTrue(json.loads((root / 'config.json').read_text())['enabled'])
+            self.assertTrue(any('bootstrap' in call.args[0] for call in run.call_args_list))
 
     def test_count_pair_remove_and_unsettled_turn(self):
         root=self.root/'settings'

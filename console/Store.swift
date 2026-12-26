@@ -126,6 +126,11 @@ enum Probe {
         }
     }
 
+    static func bootstrapAPI() throws -> String {
+        let data = try runPython("api_setup.py", arguments: ["bootstrap-local"], timeoutSeconds: 55)
+        return String(decoding: data, as: UTF8.self)
+    }
+
     static func manage(_ request: ManagementRequest) throws -> ManagementReply {
         let input = try JSONEncoder().encode(request)
         guard input.count <= 65536 else {
@@ -248,6 +253,7 @@ enum Probe {
     @Published private var clusterSnapshot: [PairedNode]?
     var managedNodes: [PairedNode] { clusterSnapshot ?? [] }
     @Published private(set) var apiChecking = false
+    @Published private(set) var apiProvisioning = false
     @Published private(set) var managing = false
     @Published private(set) var apiFeedback = ""
     @Published private(set) var apiError = ""
@@ -277,6 +283,28 @@ enum Probe {
         return comps.string ?? "127.0.0.1:8787"
     }
     var logURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GeminiTerminalBridge.log") }
+
+    func enableLocalAPI() {
+        guard !apiProvisioning, !apiChecking else { return }
+        apiProvisioning = true
+        apiError = ""
+        apiFeedback = "正在初始化本机 0.3 API…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try Probe.bootstrapAPI() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.apiProvisioning = false
+                switch result {
+                case .success:
+                    self.apiFeedback = "本机 API 已初始化，正在检查服务状态。"
+                    self.checkAPI(test: true)
+                case .failure(let error):
+                    self.apiError = "本机 API 初始化失败：\(error.localizedDescription)"
+                }
+                self.onChange?()
+            }
+        }
+    }
 
     func checkAPI(test: Bool = false) {
         guard !apiChecking, !managing else { return }
