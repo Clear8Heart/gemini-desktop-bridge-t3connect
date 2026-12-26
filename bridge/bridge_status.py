@@ -4,12 +4,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
-import image_transport
+import bridge_gate
+import image_routing
 import json
 import os
 from pathlib import Path
 import platform
-import plistlib
 import re
 import sqlite3
 import subprocess
@@ -26,13 +26,7 @@ TERMINAL = 'local.gemini-terminal-bridge.host'
 WATCHDOG = 'local.gemini-desktop-bridge.watchdog'
 
 
-def config(path):
-    try:
-        data = path.read_bytes()
-        obj = plistlib.loads(data) if path.suffix == '.plist' else json.loads(data)
-        return obj if isinstance(obj, dict) else {}
-    except (OSError, ValueError, plistlib.InvalidFileException):
-        return {}
+config = bridge_gate.read_config
 
 
 def valid_node(name):
@@ -100,14 +94,7 @@ def agent(label):
 
 
 def terminal_config():
-    env = agent(TERMINAL).get('EnvironmentVariables', {})
-    root = Path(env.get('GTB_ENDPOINT_DIR') or HOME / '.local/share/gemini-mcp/terminal-bridge').expanduser()
-    file = config(Path(env.get('GTB_HOST_CONFIG') or root / 'host-config.json').expanduser())
-    port = int(env.get('GTB_PORT') or file.get('port') or 3334)
-    token = env.get('GTB_TOKEN_FILE') or file.get('tokenFile')
-    mode = ('环境变量' if env.get('GTB_TOKEN') else '动态分配' if not token else
-            '已配置' if Path(token).expanduser().is_file() else '文件缺失')
-    return port, mode
+    return bridge_gate.terminal_config(HOME)
 
 
 def terminal_health(port):
@@ -212,8 +199,8 @@ def snapshot(manifest, full=False):
                 busy=bool(running or ping.get('ui_busy') or ping.get('queued') or server.submission_pending()),
                 ax=ping.get('allow') or 'unknown', rss=int(proc.get('rss_mb') or 0), threshold=int(float(threshold or 0)),
                 port=port, token=token, tasks=tasks[:60], events=events, models=models,
-                verifiedImageModels=[label for label in models if image_transport.verified(
-                    SUPPORT, image_transport.version_key(SUPPORT, label))],
+                verifiedImageModels=[label for label in models if image_routing.verified(
+                    SUPPORT, image_routing.version_key(SUPPORT, label))],
                 issues=list(dict.fromkeys(issues)), **terminal)
 
 

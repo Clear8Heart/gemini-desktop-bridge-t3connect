@@ -20,7 +20,7 @@ import time
 
 import bridge_gate
 import daemon_client
-import image_transport
+import image_routing
 import journal_store
 import model_driver
 try:
@@ -729,7 +729,7 @@ def owned_reply_media_urls(item):
 def save(db, item):
     normalize_task_anchor(item)
     normalize_failed_reply(item)
-    image_transport.finalize(SUPPORT, item)
+    image_routing.finalize(SUPPORT, item)
     native_id = item.pop("new_conversation_id", None)
     if native_id and item.get("acp_session") and not item.get("binding_id"):
         created = remember_conversation(db, {
@@ -1299,7 +1299,7 @@ def prepare_submission(db, mode, args, handoff_items, acp_session=None):
         "submitted_at": time.time(),
     }
     if native_images and mode == 'task':
-        message, batch, reason = image_transport.route(SUPPORT, native_images, model, message, MAX_MESSAGE_CHARS)
+        message, batch, reason = image_routing.route(SUPPORT, native_images, model, message, MAX_MESSAGE_CHARS)
         item.update(image_route='terminal' if batch else 'native', image_reason=reason, image_count=len(native_images))
         if batch:
             item['image_batch'] = batch
@@ -2069,7 +2069,7 @@ def recover_bound_turn(task_id, binding_id, owns_turn, *, cancelled=None, retry_
                 raise ValueError("An attachment from the interrupted T3 turn is no longer available.")
             native_images, _ = split_bridge_and_native_files(files)
             if item.get('image_route') == 'terminal':
-                if not (image_transport.folder(SUPPORT, item['image_batch'])).is_dir():
+                if not image_routing.folder(SUPPORT, item['image_batch']).is_dir():
                     raise ValueError('The original Terminal image batch is no longer available.')
                 native_images = []
             request = {

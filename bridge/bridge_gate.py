@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import sqlite3
 import subprocess
@@ -22,6 +23,27 @@ NETWORK_BLOCK = "gemini_network_interrupted"
 # to renew the hold, but never strand a node on an old or truncated log.
 NETWORK_HOLD_SECONDS = 210.0
 _STREAM_FAILURE = re.compile(r"\[Stream\] Failure diagnostics: errorDomain=com\.google\.iRPC\.Error, errorCode=(?:14|4)\b")
+
+
+def read_config(path):
+    try:
+        data = path.read_bytes()
+        obj = plistlib.loads(data) if path.suffix == '.plist' else json.loads(data)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return {}
+
+
+def terminal_config(home):
+    agent = read_config(home / 'Library/LaunchAgents/local.gemini-terminal-bridge.host.plist')
+    env = agent.get('EnvironmentVariables', {})
+    root = Path(env.get('GTB_ENDPOINT_DIR') or home / '.local/share/gemini-mcp/terminal-bridge').expanduser()
+    file = read_config(Path(env.get('GTB_HOST_CONFIG') or root / 'host-config.json').expanduser())
+    port = int(env.get('GTB_PORT') or file.get('port') or 3334)
+    token = env.get('GTB_TOKEN_FILE') or file.get('tokenFile')
+    mode = ('环境变量' if env.get('GTB_TOKEN') else '动态分配' if not token else
+            '已配置' if Path(token).expanduser().is_file() else '文件缺失')
+    return port, mode
 
 
 def network_interrupted(state, now):
