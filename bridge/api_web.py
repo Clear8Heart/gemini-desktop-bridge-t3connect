@@ -17,12 +17,142 @@ WEB = 'web2api_gemini'
 AX = 'macos_gemini'
 MAX_BYTES = 8 * 1024 * 1024
 LEVELS = ('minimal','low','medium','high','max')
+MCP_PROTOCOL_VERSION = '2025-06-18'
+MCP_MAX_TOOLS = 256
+MCP_MAX_TOOL_ROUNDS = 8
 
 
 class WebFailure(Exception):
     def __init__(self, code, *, retry=False):
         super().__init__(code)
         self.code, self.retry = code, retry
+
+
+def _mcp_config():
+    """Load the persisted MCP endpoint without putting credentials in prompts or logs."""
+    if os.getenv('DESKTOP_ACP_WEB_MCP_ENABLED', '').lower() not in {'1', 'true', 'yes', 'on'}:
+        return None
+    endpoint = os.getenv('DESKTOP_ACP_WEB_MCP_URL', '').strip()
+    authorization = os.getenv('DESKTOP_ACP_WEB_MCP_AUTH', '').strip()
+    if not endpoint:
+        path = os.getenv(
+            'DESKTOP_ACP_WEB_MCP_CONFIG',
+            os.path.expanduser('~/Library/Application Support/Gemini Desktop Bridge/t3-acp-mcp.json'),
+        )
+        try:
+            with open(path, encoding='utf-8') as fh:
+                saved = json.load(fh)
+            endpoint = str(saved.get('endpoint') or '').strip()
+            authorization = str(saved.get('authorization') or '').strip()
+        except (OSError, ValueError, TypeError):
+            return None
+    parsed = urlsplit(endpoint)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    if not authorization.startswith('Bearer '):
+        return None
+    return endpoint, authorization
+
+
+class _MCPClient:
+    def __init__(self, endpoint, authorization):
+        self.url = urlsplit(endpoint)
+        self.authorization = authorization
+        self.session = None
+        self._next_id = 0
+        self._lock = threading.Lock()
+
+    def _connection(self, timeout=15):
+        cls = http.client.HTTPSConnection if self.url.scheme == 'https' else http.client.HTTPConnection
+        return cls(self.url.hostname, self.url.port, timeout=timeout)
+
+    def _request(self, method, params=None, *, notification=False):
+        with self._lock:
+            self._next_id += 1
+            ident = self._next_id
+            body = {'jsonrpc': '2.0', 'method': method}
+            if not notification:
+                body['id'] = ident
+            if params is not None:
+                body['params'] = params
+            headers = {
+                'Authorization': self.authorization,
+                'Content-Type': 'application/json',
+                'Accept': 'application/json, text/event-stream',
+                'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
+            }
+            if self.session:
+                headers['Mcp-Session-Id'] = self.session
+            conn = self._connection()
+            try:
+                conn.request('POST', self.url.path or '/mcp', json.dumps(body).encode(), headers)
+                response = conn.getresponse()
+                raw = response.read(MAX_BYTES + 1)
+                if response.status not in (200, 202):
+                    raise WebFailure('web_mcp_http_' + str(response.status), retry=response.status >= 500)
+                if len(raw) > MAX_BYTES:
+                    raise WebFailure('web_mcp_response_too_large')
+                if notification:
+                    return None
+                content_type = response.getheader('Content-Type', '').lower()
+                if 'text/event-stream' in content_type:
+                    messages = []
+                    for line in raw.decode('utf-8', 'replace').splitlines():
+                        if line.startswith('data:') and line[5:].strip():
+                            messages.append(json.loads(line[5:].strip()))
+                    result = messages[-1] if messages else {}
+                else:
+                    result = json.loads(raw or b'{}')
+                if result.get('error'):
+                    raise WebFailure('web_mcp_' + str(result['error'].get('code', 'error')))
+                if not notification and result.get('id') != ident:
+                    raise WebFailure('web_mcp_response_mismatch')
+                if not self.session:
+                    self.session = response.getheader('Mcp-Session-Id')
+                return result.get('result') or {}
+            except WebFailure:
+                raise
+            except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as exc:
+                raise WebFailure('web_mcp_unreachable', retry=True) from exc
+            finally:
+                conn.close()
+
+    def tools(self):
+        self._request('initialize', {
+            'protocolVersion': MCP_PROTOCOL_VERSION,
+            'capabilities': {},
+            'clientInfo': {'name': 'gemini-desktop-bridge-web', 'version': '0.3'},
+        })
+        self._request('notifications/initialized', notification=True)
+        result = self._request('tools/list', {'cursor': None})
+        tools = result.get('tools') if isinstance(result, dict) else []
+        return [tool for tool in tools if isinstance(tool, dict) and isinstance(tool.get('name'), str)][:MCP_MAX_TOOLS]
+
+    def call(self, name, arguments):
+        return self._request('tools/call', {'name': name, 'arguments': arguments or {}})
+
+
+def _mcp_tools(client):
+    tools = []
+    for item in client.tools():
+        schema = item.get('inputSchema') or {'type': 'object', 'properties': {}}
+        if not isinstance(schema, dict):
+            schema = {'type': 'object', 'properties': {}}
+        tools.append({'type': 'function', 'function': {
+            'name': item['name'][:128],
+            'description': str(item.get('description') or '')[:4096],
+            'parameters': schema,
+        }})
+    return tools
+
+
+def _mcp_result(result):
+    if not isinstance(result, dict):
+        return json.dumps(result, ensure_ascii=False)
+    payload = result.get('structuredContent')
+    if payload is None:
+        payload = result.get('content', result)
+    return json.dumps(payload, ensure_ascii=False, default=str)[:MAX_BYTES]
 
 
 def normalize_suffix(body):
@@ -104,6 +234,7 @@ class WebRouter:
         self._expires = 0
         self._reason = None
         self._alert = None
+        self._mcp_config = _mcp_config()
 
     def _connection(self, timeout):
         cls = http.client.HTTPSConnection if self.url.scheme=='https' else http.client.HTTPConnection
@@ -190,12 +321,10 @@ class WebRouter:
                 except OSError:
                     pass
 
-    def complete(self, tid, model, message, effort, notify, cancelled):
-        body = dict(model=model,messages=[dict(role='user',content=message)],stream=True,user=tid)
-        if effort and effort!='auto':
-            body['reasoning_effort'] = effort
+    def _complete_request(self, tid, body, notify, cancelled):
         conn = self._connection(3)
-        output = {'content':[], 'reasoning_content':[]}
+        output = {'content': [], 'reasoning_content': []}
+        tool_calls = {}
         emitted = False
         connected = False
         try:
@@ -206,20 +335,35 @@ class WebRouter:
                 self._active[tid] = conn.sock
             if cancelled():
                 raise WebFailure('web_cancelled')
-            conn.request('POST',self.url.path.rstrip('/')+'/v1/chat/completions',json.dumps(body).encode(),self._headers())
+            conn.request('POST', self.url.path.rstrip('/')+'/v1/chat/completions',
+                         json.dumps(body).encode(), self._headers())
             with conn.getresponse() as response:
                 _check_response(response)
                 for chunk in _chunks(response):
+                    if not isinstance(chunk, dict):
+                        continue
                     for key, pieces in output.items():
                         value = chunk.get(key)
-                        if isinstance(value,str) and value:
+                        if isinstance(value, str) and value:
                             emitted = True
                             pieces.append(value)
                             if notify:
-                                notify({key:value})
-            if not ''.join(output['content']).strip():
-                raise WebFailure('web_empty_response')
-            return {key:''.join(parts) for key,parts in output.items()}
+                                notify({key: value})
+                    for item in chunk.get('tool_calls') or []:
+                        index = int(item.get('index', 0))
+                        call = tool_calls.setdefault(index, {'id': '', 'type': 'function',
+                                                              'function': {'name': '', 'arguments': ''}})
+                        if item.get('id'):
+                            call['id'] += str(item['id'])
+                        fn = item.get('function') or {}
+                        if fn.get('name'):
+                            call['function']['name'] += str(fn['name'])
+                        if fn.get('arguments'):
+                            call['function']['arguments'] += str(fn['arguments'])
+            return {
+                **{key: ''.join(parts) for key, parts in output.items()},
+                'tool_calls': [tool_calls[key] for key in sorted(tool_calls)],
+            }
         except WebFailure as exc:
             if exc.retry:
                 with self._lock:
@@ -227,14 +371,56 @@ class WebRouter:
             if emitted:
                 raise WebFailure('web_stream_interrupted') from exc
             raise
-        except (OSError,http.client.HTTPException,ValueError,KeyError,TypeError,AttributeError,IndexError) as exc:
-            # A timeout after writing the POST is ambiguous even before the first delta.
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
             if connected:
                 raise WebFailure('web_stream_interrupted' if emitted else 'web_delivery_unknown') from exc
             with self._lock:
                 self._block('web_unreachable')
-            raise WebFailure('web_unreachable',retry=True) from exc
+            raise WebFailure('web_unreachable', retry=True) from exc
         finally:
             with self._lock:
-                self._active.pop(tid,None)
+                self._active.pop(tid, None)
             conn.close()
+
+    def complete(self, tid, model, message, effort, notify, cancelled):
+        messages = [dict(role='user', content=message)]
+        mcp = None
+        tools = []
+        if self._mcp_config:
+            try:
+                mcp = _MCPClient(*self._mcp_config)
+                tools = _mcp_tools(mcp)
+            except WebFailure:
+                raise
+            except Exception as exc:
+                raise WebFailure('web_mcp_unavailable', retry=True) from exc
+        for _round in range(MCP_MAX_TOOL_ROUNDS + 1):
+            body = dict(model=model, messages=messages, stream=True, user=tid)
+            if effort and effort != 'auto':
+                body['reasoning_effort'] = effort
+            if tools:
+                body['tools'] = tools
+                body['tool_choice'] = 'auto'
+            result = self._complete_request(tid, body, notify, cancelled)
+            calls = result.get('tool_calls') or []
+            if not calls:
+                if not result['content'].strip():
+                    raise WebFailure('web_empty_response')
+                return {key: result[key] for key in ('content', 'reasoning_content')}
+            if mcp is None:
+                raise WebFailure('web_tool_call_without_mcp')
+            assistant = {'role': 'assistant', 'content': result['content'] or None, 'tool_calls': calls}
+            messages.append(assistant)
+            for call in calls:
+                try:
+                    arguments = json.loads(call['function'].get('arguments') or '{}')
+                except (TypeError, ValueError) as exc:
+                    raise WebFailure('web_mcp_invalid_arguments') from exc
+                tool_result = mcp.call(call['function']['name'], arguments)
+                messages.append({
+                    'role': 'tool',
+                    'tool_call_id': call.get('id') or f'web-mcp-{_round}',
+                    'name': call['function']['name'],
+                    'content': _mcp_result(tool_result),
+                })
+        raise WebFailure('web_mcp_tool_round_limit')

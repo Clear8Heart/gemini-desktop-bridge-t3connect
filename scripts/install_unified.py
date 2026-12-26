@@ -308,6 +308,7 @@ def configurations(meta, terminal):
                 environment = cfg[label].setdefault('EnvironmentVariables', {})
                 environment['HOME'] = str(HOME)
                 environment['PYTHONPATH'] = str(SUPPORT)
+                environment['DESKTOP_ACP_WEB_MCP_ENABLED'] = 'true'
             script = APP/RES/'bridge'/name if label == WATCHDOG else SUPPORT/name
             cfg[label].update(ProgramArguments=[str(APP/PYTHON), '-E', '-s', '-B', str(script),
                                                  *args[index+1:]], WorkingDirectory=str(SUPPORT))
