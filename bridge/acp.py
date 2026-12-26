@@ -4029,16 +4029,30 @@ class Agent(acp_sync.SyncMixin):
                         and not cancelled.is_set()
                     ):
                         transient_retries += 1
+                        code = str(result.get("code") or "not_submitted")
                         acp_errors.record_diagnostic(
                             task_id=task_id,
                             phase="submit",
-                            code=str(result.get("code") or "not_submitted"),
+                            code=code,
                             recovery_action=f"transient_retry_{transient_retries}",
                             detail=str(result.get("detail") or ""),
                         )
-                        delay = 1.5 * transient_retries
+                        background_recovery = code == "background_unavailable"
+                        if background_recovery:
+                            bridge_gate.write_watchdog_nudge(
+                                server.SUPPORT,
+                                "background_unavailable",
+                                host_node=os.environ.get("GEMINI_BRIDGE_NODE", ""),
+                            )
+                        delay = (8.0 * transient_retries) if background_recovery else (1.5 * transient_retries)
+                        recovery_label = (
+                            "免打扰窗口正在自动恢复专属虚拟屏"
+                            if background_recovery else "Gemini 界面暂未就绪"
+                        )
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
-                                              "title": _with_goal_badge(f"Gemini 界面暂未就绪，正在自动重试 ({transient_retries}/{MAX_SUBMIT_TRANSIENT_RETRIES})…")})
+                                              "title": _with_goal_badge(
+                                                  f"{recovery_label}，正在自动重试 ({transient_retries}/{MAX_SUBMIT_TRANSIENT_RETRIES})…"
+                                              )})
                         if cancelled.wait(delay):
                             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
                                                   "title": _with_goal_badge("Gemini submission cancelled")})

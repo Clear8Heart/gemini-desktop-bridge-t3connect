@@ -12,6 +12,7 @@ import socket
 import threading
 
 RETRYABLE_NOT_SUBMITTED_CODES = frozenset({
+    "background_unavailable",
     "gemini_not_frontmost",
     "window_unavailable",
     "gemini_main_window_not_focused",
@@ -41,7 +42,7 @@ RETRYABLE_NOT_SUBMITTED_CODES = frozenset({
     "ui_deadline",
 })
 
-MAX_SUBMIT_TRANSIENT_RETRIES = 2
+MAX_SUBMIT_TRANSIENT_RETRIES = 5
 
 DIAGNOSTIC_LOG_PATH = Path.home() / "Library" / "Logs" / "gemini-desktop-bridge.diagnostics.jsonl"
 DIAGNOSTIC_LOG_MAX_BYTES = 2 * 1024 * 1024
@@ -130,7 +131,7 @@ HARD_BLOCKER_CODES = frozenset({
 })
 
 _HARD_BLOCKER_MESSAGES = {
-    "background_unavailable": "免打扰模式已暂停操作。若 Gemini 在前台，请切回其他应用，或让执行节点空闲 30 秒并确认窗口已进入专属虚拟屏。若仍受阻，请查看 Gemini Bridge 设置中的最近阻止原因。",
+    "background_unavailable": "免打扰窗口正在自动恢复专属虚拟屏。Bridge 会等待窗口空闲并自动重试，不会使用全局鼠标、键盘或剪贴板。若恢复窗口耗尽仍失败，再查看 Gemini Bridge 设置中的最近阻止原因。",
     "accessibility_required": "缺少 macOS 辅助功能权限，请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。",
     "screen_locked": "Mac 当前处于锁屏状态，请解锁屏幕后重试。",
     "gemini_dialog": "Gemini 弹出需要人工确认的系统或应用弹窗，请处理后重试。",
