@@ -335,8 +335,10 @@ class WebRouter:
                 self._active[tid] = conn.sock
             if cancelled():
                 raise WebFailure('web_cancelled')
+            headers = self._headers()
+            headers['Idempotency-Key'] = 'gemini-desktop-bridge-' + str(body.get('user') or tid) + '-' + str(len(body.get('messages') or []))
             conn.request('POST', self.url.path.rstrip('/')+'/v1/chat/completions',
-                         json.dumps(body).encode(), self._headers())
+                         json.dumps(body).encode(), headers)
             with conn.getresponse() as response:
                 _check_response(response)
                 for chunk in _chunks(response):
