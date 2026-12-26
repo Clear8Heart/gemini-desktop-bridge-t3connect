@@ -22,8 +22,8 @@ from release_manifest import (COMMAND, DESKTOP_ID, EXCLUDED, EXECUTABLES, HOSTS,
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
 TERM = ROOT / 'services/terminal'
-VERSION = '0.3.0-alpha.29'
-BUILD = '30029'
+VERSION = '0.3.0-alpha.30'
+BUILD = '30030'
 TARGET = '13.0'
 
 

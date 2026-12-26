@@ -43,6 +43,7 @@ import bridge_gate
 import model_identity
 import server
 import t3_adapter
+from api_web import WebFailure, WebRouter
 
 
 MODEL = "gemini-desktop"
@@ -3857,6 +3858,34 @@ class Agent(acp_sync.SyncMixin):
                         "text": notice_text,
                     },
                 })
+            if (not binding and not handoff_mode and not goal_mode and not steer_mode
+                    and args.get("mode", "task") == "task" and not args.get("files")):
+                web = WebRouter({})
+                request = {"model": args.get("model"), "effort": args.get("effort"),
+                           "parts": [{"type": "text", "text": args.get("message", "")}],
+                           "web_chat": True}
+                selected = web.select(request)
+                if selected:
+                    self.update(session, {"sessionUpdate": "tool_call_update", **tool,
+                                          "title": _with_goal_badge("Web Bridge Task"), "status": "running"})
+                    try:
+                        result = web.complete(
+                            task_id, selected["id"], args["message"], args.get("effort"),
+                            lambda item: self.update(session, {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {"type": "text", "text": item.get("reasoning_content", "")},
+                            }) if item.get("reasoning_content") else None,
+                            cancelled.is_set,
+                        )
+                    except WebFailure as error:
+                        if error.code in {"web_stream_interrupted", "web_delivery_unknown"}:
+                            self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
+                            raise RuntimeError(error.code)
+                    else:
+                        reply = result["content"]
+                        self.text(session, "assistant", reply)
+                        self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed"})
+                        return ("completed", None, reply)
             while True:
                 try:
                     if rehome_acp_session:
