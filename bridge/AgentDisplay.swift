@@ -120,7 +120,27 @@ final class AgentDisplay {
         return frame
     }
 
+    private static func ensureDriver() {
+        let status = Process()
+        status.executableURL = URL(fileURLWithPath: "/Applications/CuaDriver.app/Contents/MacOS/cua-driver")
+        status.arguments = ["status"]
+        status.standardInput = FileHandle.nullDevice
+        status.standardOutput = FileHandle.nullDevice
+        status.standardError = FileHandle.nullDevice
+        do { try status.run(); status.waitUntilExit() } catch { return }
+        guard status.terminationStatus != 0 else { return }
+        let daemon = Process()
+        daemon.executableURL = URL(fileURLWithPath: "/Applications/CuaDriver.app/Contents/MacOS/cua-driver")
+        daemon.arguments = ["serve", "--no-overlay", "--no-automation-prompts"]
+        daemon.standardInput = FileHandle.nullDevice
+        daemon.standardOutput = FileHandle.nullDevice
+        daemon.standardError = FileHandle.nullDevice
+        try? daemon.run()
+        Thread.sleep(forTimeInterval: 0.4)
+    }
+
     private static func invoke(_ args: [String: Any]) -> Data? {
+        ensureDriver()
         guard let json = try? JSONSerialization.data(withJSONObject: args),
               let payload = String(data: json, encoding: .utf8) else { return nil }
         let process = Process(), pipe = Pipe()
