@@ -3046,7 +3046,9 @@ class Agent(acp_sync.SyncMixin):
                             "content": {"type": "text", "text": f"🧪 正在执行硬验收命令：`{verify_cmd}`…"},
                         })
                         verify_cwd = (cur_goal_snapshot or {}).get("verify_cwd") or self.working_directories.get(session)
-                        v_passed, v_rc, v_out = acp_goal.run_verify_command(verify_cmd, verify_cwd, cancelled=cancelled)
+                        v_passed, v_rc, v_out = acp_goal.run_verify_command(
+                            acp_goal.goal_verify_command(cur_goal_snapshot), verify_cwd, cancelled=cancelled,
+                        )
                         if cancelled.is_set():
                             paused_c = self.goal_store.update_status(goal_scopes, "paused", reason="用户已取消（硬验收中止）")
                             if paused_c:
@@ -3054,6 +3056,8 @@ class Agent(acp_sync.SyncMixin):
                             self.result(request_id, {"stopReason": "cancelled"})
                             return
                         if not v_passed:
+                            if v_out.startswith('UI_LOOP_STALE:'):
+                                self.text(session, 'assistant', '\n\n⚠️ 缺少本次 UI Loop 的验收记录，旧报告不能证明本次任务完成。')
                             is_host_cfg_err = acp_goal.is_host_verify_config_error(v_rc, v_out, verify_cwd)
                             fail_sig = (int(v_rc), (v_out or "").strip()[:300])
                             if fail_sig == last_verify_fail_sig:
@@ -3703,6 +3707,10 @@ class Agent(acp_sync.SyncMixin):
         raw_reply = server.prefer_complete_markdown(result.get("reply_markdown"), result.get("reply", ""))
         with self.state_lock:
             turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""
+            turn_goal = self._active_goal_turn_meta.get(session, {}).get('goal') if goal_mode else None
+        if (turn_goal and acp_goal.ui_request_id(turn_goal)
+                and acp_goal.evaluate_turn_reply(raw_reply)[0] == 'complete'):
+            turn_prefix += '以下为模型自述，等待 Bridge 核对本轮 UI Loop 验收记录。\n\n'
         with server.journal(wait_seconds=8) as db:
             self.deliver_reply(
                 db,

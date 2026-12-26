@@ -348,6 +348,74 @@ def is_host_verify_config_error(returncode: int, output: str, cwd: str | None = 
     return False
 
 
+UI_LOOP_GATE = 'node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-run.mjs gate'
+LEGACY_UI_LOOP_GATE = (
+    'node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-preflight.mjs . --mode operate --with-skills'
+    ' && node /ws/shared/qilaoshi-agent-loops/scripts/uiloop-gate.mjs .'
+)
+
+
+def ui_request_id(goal: dict) -> str:
+    """Identify the default v3 execution request across retries, resume and peer import."""
+    objective = goal.get('objective', '')
+    if (goal.get('verify_cmd') not in (UI_LOOP_GATE, LEGACY_UI_LOOP_GATE) or
+            '[Loop Preset Contract: uiloop]' not in objective.splitlines()):
+        return ''
+    # The store replaces created_at on every new Goal and preserves it on resume.
+    identity = json.dumps([goal['created_at'], objective], ensure_ascii=False).encode()
+    return hashlib.sha256(identity).hexdigest()[:32]
+
+
+def _ui_instructions(goal: dict) -> str:
+    request = ui_request_id(goal)
+    if not request:
+        return ''
+    return (f'UI Loop request {request}. Before start set the top-level field '
+            f'"bridgeRequestId":"{request}" in .uiloop/task.json. '
+            'Resume only a session started for this request. Preserve prior work and archive a completed '
+            'prior session before changing its task. If a different run is still open, report the blocker. '
+            'Run start, the requested rounds, verify and a fresh independent review for this request. '
+            'Never edit past evidence to make it match.\n')
+
+
+# Run on the checkout host with the same Node used by the stock CLI. Its verify
+# step already binds taskHash to the skill receipt and verifies the report bytes.
+# The additional check binds that task to this Goal, even for unchanged source.
+_UI_EVIDENCE = r'''
+const fs = require('node:fs');
+const [request, started] = process.argv.slice(1);
+const file = name => '.uiloop/' + name;
+const read = name => JSON.parse(fs.readFileSync(file(name), 'utf8'));
+try {
+  const session = read('session.json');
+  const raw = fs.readFileSync(file('task.json'));
+  const hash = require('node:crypto').createHash('sha256').update(raw).digest('hex');
+  const receipts = ['dom-probe.json', 'checker-verdict.json', 'skill-receipt.json'];
+  const artifacts = [...receipts, 'uiloop-acceptance-report.html', 'session.json'];
+  if (JSON.parse(raw).bridgeRequestId !== request || hash !== session.taskHash ||
+      !session.id || session.complete !== true ||
+      !receipts.every(name => read(name).runId === session.id) ||
+      !artifacts.every(name => fs.statSync(file(name)).mtimeMs >= Number(started))) {
+    throw Error('mismatch');
+  }
+} catch {
+  console.error('UI_LOOP_STALE: missing or mismatched evidence for request ' + request);
+  process.exit(1);
+}
+'''
+
+
+def goal_verify_command(goal: dict) -> str:
+    cmd = goal.get('verify_cmd') or ''
+    request = ui_request_id(goal)
+    if not request:
+        return cmd
+    # The stored legacy preflight is a compound command. Keep the entire check
+    # in the same conditional chain as the working-directory change over SSH.
+    guard = shlex.join(['node', '-e', _UI_EVIDENCE, request, str(int(goal['created_at'] * 1000))])
+    return f'{guard} && {cmd}'
+
+
 def run_verify_command(
     verify_cmd: str,
     cwd: str | None = None,
@@ -435,6 +503,7 @@ def build_verify_failed_prompt(goal: dict, verify_cmd: str, returncode: int, out
     out_block = output.strip() or "(no output)"
     return (
         f"[Autonomous Goal Mode — Turn {next_turn}/{max_turns} · Verification Failed]\n"
+        f"{_ui_instructions(goal)}"
         f"You ended the previous turn with `[GOAL_STATUS: COMPLETE]`, but the required hard verification command FAILED:\n"
         f"- Command: `{verify_cmd}`\n"
         f"- Exit code: `{returncode}`\n\n"
@@ -789,6 +858,7 @@ def build_initial_prompt(goal: dict, *, attachment_suffix: str = "", plan_mode: 
     prompt = (
         "You are operating in persistent Goal Mode (adapted from Codex / claude-goal).\n"
         f"Turn budget for this run: up to {max_turns} autonomous turns.\n\n"
+        f"{_ui_instructions(goal)}"
         "<objective>\n"
         f"{objective}\n"
         "</objective>\n\n"
@@ -950,6 +1020,7 @@ def build_continuation_prompt(
             "- End with EXACTLY ONE final-line status marker: "
             "`[GOAL_STATUS: CONTINUE]`, `[GOAL_STATUS: COMPLETE]`, or `[GOAL_STATUS: BLOCKED: <reason>]`.\n"
         )
+    prompt = _ui_instructions(goal) + prompt
     if attachment_suffix:
         prompt = f"{prompt}\n{attachment_suffix}\n"
     return prompt

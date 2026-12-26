@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix='gb-test-',dir='/tmp') as tmp:
             env=dict(HOME=tmp,TMPDIR=tmp+'/',PATH='/usr/bin:/bin:/usr/sbin:/sbin',PYTHONPATH='tests:bridge',
                      PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1',GEMINI_API_PORT='1')
+            if file.stem == 'test_ui_goal' and (node := shutil.which('node')):
+                (Path(tmp)/'node').symlink_to(node)
+                env['PATH'] = tmp + os.pathsep + env['PATH']
             cmd=['/usr/bin/sandbox-exec','-p',PROFILE,sys.executable,'-B','-m','unittest','-v',file.stem]
             try:
                 result=subprocess.run(cmd,env=env,cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
