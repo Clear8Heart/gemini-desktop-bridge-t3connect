@@ -28,18 +28,25 @@ if str(SUPPORT_DIR) not in sys.path:
     sys.path.append(str(SUPPORT_DIR))
 
 import importlib.util
+import types
 
 
 def load_user_module(name: str) -> None:
     path = SUPPORT_DIR / (name + ".py")
-    if not path.is_file():
-        return
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        return
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
+    if path.is_file():
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+                return
+            except Exception:
+                sys.modules.pop(name, None)
+    if name == "superagent_slash":
+        fallback = types.ModuleType(name)
+        fallback.SUPERAGENT_COMMAND = {"name": "superagent", "description": "Run SuperAgent tasks", "input": {"hint": ""}}
+        sys.modules[name] = fallback
 
 
 load_user_module("superagent_slash")
