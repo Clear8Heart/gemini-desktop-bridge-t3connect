@@ -18,8 +18,14 @@ import tempfile
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+SUPPORT_DIR = Path.home() / "Library/Application Support/Gemini Desktop Bridge"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+# User-specific policy files are intentionally kept in Support. Core runtime
+# modules stay in the signed app bundle, while policy_shim/superagent_slash can
+# be resolved from this second path without importing the external source tree.
+if str(SUPPORT_DIR) not in sys.path:
+    sys.path.append(str(SUPPORT_DIR))
 
 import doctor
 try:
