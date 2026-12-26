@@ -377,9 +377,16 @@ final class AutomaticConfirmation {
         priorityLockHeldSince = nil
         flock(priority, LOCK_UN)
     }
-    private var lastDisplayPinCheck: TimeInterval = 0
-    private var lastActiveYieldCheck: TimeInterval = 0
-    private var userYieldUntil: TimeInterval = 0
+    private lazy var agentDisplay: AgentDisplay? = {
+        // Only initialize after the daemon has acquired the service lock.
+        guard CommandLine.arguments.dropFirst().elementsEqual(["--daemon"]) else { return nil }
+        let display = AgentDisplay(support: support)
+        display.start()
+        return display
+    }()
+    private var lastDisplayPinCheck: TimeInterval = -.infinity
+    private var displayPlacement = AgentDisplayPlacement()
+    private var lastDisplayWindow: AXUIElement?
     private var lastIdleParkAt: TimeInterval = 0
     private var latestScannedRows: [AXUIElement] = []
     private let thoughtCaptureQueue = DispatchQueue(label: "gemini.bridge.thought-capture", qos: .utility)
@@ -578,6 +585,7 @@ final class AutomaticConfirmation {
     }
 
     func resetState(priority: Int32) {
+        _ = agentDisplay
         lastFallbackScan.removeAll()
         rowOffsets.removeAll()
         cachedSidebars.removeAll()
@@ -1749,7 +1757,12 @@ final class AutomaticConfirmation {
             if priorityLockHeldSince != nil { releasePriorityLock(priority) }
             return .transientSkip
         }
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
+        let display = agentDisplay
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID)
+        guard let app = apps.first else {
+            if let display, let target = display.target {
+                display.report(target, "等待 Gemini 启动", onDisplay: false, safeToRemove: true)
+            }
             if priorityLockHeldSince != nil { releasePriorityLock(priority) }
             return .empty
         }
@@ -1827,6 +1840,9 @@ final class AutomaticConfirmation {
             return .transientSkip
         }
         if windows.isEmpty {
+            if apps.count == 1, let display, let target = display.target {
+                display.report(target, "等待 Gemini 窗口", onDisplay: false, safeToRemove: !app.isActive)
+            }
             pendingSwitch = nil
             return .empty
         }
@@ -1854,12 +1870,12 @@ final class AutomaticConfirmation {
                 allWindowsFullyInspected = false
                 break
             }
-            if !rules.virtualDisplayName.isEmpty {
-                updateVirtualDisplayPin(for: window, geminiActive: app.isActive)
-            }
             guard let outline = sidebar(in: window) else {
                 allWindowsFullyInspected = false
                 continue
+            }
+            if apps.count == 1, windows.count == 1, let display, let target = display.target {
+                updateVirtualDisplayPin(for: window, app: app, root: root, display: display, target: target)
             }
             sawSidebar = true
             let selected = selectedButton(in: outline)
@@ -2039,18 +2055,6 @@ final class AutomaticConfirmation {
         return nil
     }
 
-    private func targetVirtualDisplayFrame() -> CGRect? {
-        let screens = NSScreen.screens
-        guard let primary = screens.first(where: { $0.frame.origin == .zero }) ?? screens.first else { return nil }
-        let primaryHeight = primary.frame.height
-        let mapped: [(name: String, isPrimary: Bool, axFrame: CGRect)] = screens.map { screen in
-            let f = screen.frame
-            let axRect = CGRect(x: f.origin.x, y: primaryHeight - (f.origin.y + f.height), width: f.width, height: f.height)
-            return (name: screen.localizedName, isPrimary: screen === primary, axFrame: axRect)
-        }
-        return matchVirtualDisplay(screens: mapped, needle: rules.virtualDisplayName)
-    }
-
     private func axWindowFrame(_ window: AXUIElement) -> CGRect? {
         guard let rawPos = attr(window, "AXPosition"), let rawSize = attr(window, "AXSize"),
               CFGetTypeID(rawPos) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID() else {
@@ -2065,37 +2069,58 @@ final class AutomaticConfirmation {
         return CGRect(origin: pos, size: size)
     }
 
-    private func updateVirtualDisplayPin(for window: AXUIElement, geminiActive: Bool) {
+    private func updateVirtualDisplayPin(for window: AXUIElement, app: NSRunningApplication,
+                                         root: AXUIElement, display: AgentDisplay, target: AgentDisplayTarget) {
         let now = ProcessInfo.processInfo.systemUptime
-        if geminiActive {
-            guard now - lastActiveYieldCheck >= 2.0 || lastActiveYieldCheck == 0 else { return }
-            lastActiveYieldCheck = now
-        } else {
-            guard now - lastDisplayPinCheck >= 12.0 || lastDisplayPinCheck == 0 else { return }
-            lastDisplayPinCheck = now
+        guard target != displayPlacement.lastTarget || now - lastDisplayPinCheck >= 2 else { return }
+        lastDisplayPinCheck = now
+        guard let frame = axWindowFrame(window), display.valid(target) else { return }
+        let onVirtual = windowOnDisplay(windowFrame: frame, displayFrame: target.frame)
+        let main = CGDisplayBounds(CGMainDisplayID())
+        let active = app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        if lastDisplayWindow != window { displayPlacement.wasOnDisplay = false }
+        lastDisplayWindow = window
+        let move = displayPlacement.shouldMove(to: target, onVirtual: onVirtual,
+            onMain: windowOnDisplay(windowFrame: frame, displayFrame: main),
+            active: active, now: now, yieldSeconds: rules.virtualDisplayYieldSeconds)
+        if target.returning && !onVirtual {
+            return display.report(target, "已停止自动移入虚拟屏", onDisplay: false, safeToRemove: !active)
         }
-        guard let displayFrame = targetVirtualDisplayFrame(), let winFrame = axWindowFrame(window) else {
-            return
+        if !target.returning && onVirtual {
+            return display.report(target, "Gemini 已在虚拟屏", onDisplay: true)
         }
-        let onVirtual = windowOnDisplay(windowFrame: winFrame, displayFrame: displayFrame)
-        if geminiActive && !onVirtual {
-            userYieldUntil = now + rules.virtualDisplayYieldSeconds
-            return
+        guard move, !app.isHidden, !app.isTerminated, NSEvent.pressedMouseButtons == 0 else {
+            return display.report(target, "保留用户当前窗口位置", onDisplay: onVirtual)
         }
-        guard shouldPinWindowToVirtualDisplay(geminiActive: geminiActive, onVirtualDisplay: onVirtual,
-                                              userYieldUntil: userYieldUntil, now: now) else { return }
-        var targetSize = CGSize(width: min(rules.virtualDisplayWidth, displayFrame.width),
-                                height: min(rules.virtualDisplayHeight, displayFrame.height))
-        var targetOrigin = CGPoint(
-            x: displayFrame.origin.x + max(0, (displayFrame.width - targetSize.width) / 2),
-            y: displayFrame.origin.y + max(0, (displayFrame.height - targetSize.height) / 2)
-        )
-        if let posVal = AXValueCreate(.cgPoint, &targetOrigin) {
-            AXUIElementSetAttributeValue(window, "AXPosition" as CFString, posVal)
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid == app.processIdentifier,
+              let info = batchAttrs(window, ["AXSubrole", "AXModal", "AXMinimized", "AXFullScreen"]),
+              info[0] as? String == "AXStandardWindow", info[1] as? Bool == false,
+              info[2] as? Bool == false, info[3] as? Bool != true,
+              !hasUnsentDraftOrDialog(window), !interrupted(),
+              let current = attr(root, "AXWindows") as? [AXUIElement],
+              current.count == 1, current.first == window,
+              !windowHasSheet(window, until: ProcessInfo.processInfo.systemUptime + 0.15),
+              !app.isActive, !app.isTerminated, NSEvent.pressedMouseButtons == 0, display.valid(target),
+              CGDisplayBounds(CGMainDisplayID()) == main, axWindowFrame(window) == frame else {
+            return display.report(target, "等待可移动的 Gemini 窗口", onDisplay: onVirtual)
         }
-        if let sizeVal = AXValueCreate(.cgSize, &targetSize) {
-            AXUIElementSetAttributeValue(window, "AXSize" as CFString, sizeVal)
+        let destination = target.returning ? main : target.frame
+        var size = CGSize(width: min(target.returning ? frame.width : rules.virtualDisplayWidth, destination.width),
+                          height: min(target.returning ? frame.height : rules.virtualDisplayHeight, destination.height))
+        var origin = CGPoint(x: destination.midX - size.width / 2, y: destination.midY - size.height / 2)
+        guard let position = AXValueCreate(.cgPoint, &origin),
+              AXUIElementSetAttributeValue(window, "AXPosition" as CFString, position) == .success,
+              let placed = axWindowFrame(window), windowOnDisplay(windowFrame: placed, displayFrame: destination) else {
+            return display.report(target, "窗口移动未确认，等待复查", onDisplay: onVirtual)
         }
-        log("Allow pin_virtual_display target=\(rules.virtualDisplayName) frame=\(Int(targetOrigin.x)),\(Int(targetOrigin.y)),\(Int(targetSize.width))x\(Int(targetSize.height))")
+        if placed.size != size, !app.isActive, !interrupted(), display.valid(target),
+           !windowHasSheet(window, until: ProcessInfo.processInfo.systemUptime + 0.15),
+           let value = AXValueCreate(.cgSize, &size) {
+            AXUIElementSetAttributeValue(window, "AXSize" as CFString, value)
+        }
+        guard let actual = axWindowFrame(window), windowOnDisplay(windowFrame: actual, displayFrame: destination) else { return }
+        displayPlacement.wasOnDisplay = !target.returning
+        display.report(target, target.returning ? "Gemini 已移回主屏" : "Gemini 已在虚拟屏", onDisplay: !target.returning)
     }
 }

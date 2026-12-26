@@ -5,6 +5,7 @@ bridge/SidebarNavigator.swift
 bridge/ComposerActions.swift
 bridge/ReplyExtractor.swift
 bridge/ConfirmationRules.swift
+bridge/AgentDisplay.swift
 bridge/AutomaticConfirmation.swift
 bridge/ConversationDeletion.swift
 bridge/WindowArbiter.swift

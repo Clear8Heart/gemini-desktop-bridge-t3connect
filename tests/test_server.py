@@ -27,7 +27,9 @@ class ServerTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.support = Path(self.tmp.name) / "support"
         self.work_dir = Path(self.tmp.name) / "project"
+        self.support.mkdir()
         self.work_dir.mkdir()
+        (self.support / "input-mode").write_text("foreground\n", encoding="utf-8")
         self.file_a = self.work_dir / "a.txt"
         self.file_a.write_text("a", encoding="utf-8")
         self.file_b = self.work_dir / "b.pdf"
@@ -1143,7 +1145,7 @@ class ServerTest(unittest.TestCase):
         frames = []
         first = acp.Agent(frames.append)
         native = "sidebar.conversation.new-task"
-        self.support.mkdir()
+        self.support.mkdir(exist_ok=True)
         (self.support / "default-shared-folder").write_text(str(self.work_dir))
         with mock.patch.dict(acp.os.environ, {"T3CODE_THREAD_ID": "new-t3-thread"}), \
              mock.patch.object(server, "invoke_with_foreground_recovery", side_effect=[
@@ -1663,7 +1665,7 @@ class ServerTest(unittest.TestCase):
 
     def test_t3_first_turn_waits_for_another_native_binding_without_holding_the_window(self):
         frames = []
-        self.support.mkdir()
+        self.support.mkdir(exist_ok=True)
         (self.support / "default-shared-folder").write_text(str(self.work_dir))
         first_args = {"task_id": "first", "message": "First task"}
         first_native = "sidebar.conversation.first"
@@ -2704,7 +2706,9 @@ defer { close(sockets[0]); close(sockets[1]) }
 requestData.withUnsafeBytes { raw in
     _ = send(sockets[0], raw.baseAddress, requestData.count, 0)
 }
-let daemon = BridgeDaemon(support: URL(fileURLWithPath: NSTemporaryDirectory()))
+let support = URL(fileURLWithPath: NSTemporaryDirectory())
+try? Data("foreground\n".utf8).write(to: support.appendingPathComponent("input-mode"))
+let daemon = BridgeDaemon(support: support)
 daemon.testUnboundCooldown()
 var backoff = AXUnresponsiveBackoff()
 precondition(!backoff.isActive && backoff.remaining(at: 100) == 0)

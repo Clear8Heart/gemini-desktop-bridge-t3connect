@@ -118,6 +118,7 @@ def read_recent_diagnostics(limit: int = 20, *, log_path: str | Path | None = No
 
 
 HARD_BLOCKER_CODES = frozenset({
+    "background_unavailable",
     "accessibility_required",
     "screen_locked",
     "gemini_dialog",
@@ -129,6 +130,7 @@ HARD_BLOCKER_CODES = frozenset({
 })
 
 _HARD_BLOCKER_MESSAGES = {
+    "background_unavailable": "免打扰模式已阻止前台操作。请检查执行节点上的 Gemini 窗口或在 Gemini Bridge 设置中调整输入模式。",
     "accessibility_required": "缺少 macOS 辅助功能权限，请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。",
     "screen_locked": "Mac 当前处于锁屏状态，请解锁屏幕后重试。",
     "gemini_dialog": "Gemini 弹出需要人工确认的系统或应用弹窗，请处理后重试。",
@@ -140,6 +142,7 @@ _HARD_BLOCKER_MESSAGES = {
 }
 
 _HARD_BLOCKER_PATTERNS = (
+    ("background_unavailable", ("background_unavailable", "免打扰模式已阻止")),
     ("accessibility_required", ("accessibility_required", "accessibility permission", "keyboard event permission", "辅助功能权限")),
     ("screen_locked", ("screen_locked", "screen is locked", "unlock the mac", "锁屏")),
     ("gemini_dialog", ("gemini_dialog", "open dialog", "file picker", "系统或应用弹窗", "未关闭的弹窗", "文件选择器")),

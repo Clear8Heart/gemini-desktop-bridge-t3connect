@@ -140,6 +140,7 @@ extension Gemini {
     }
 
     func selectFolder(_ path: String) throws {
+        try requireForeground("通过快捷键选择新目录")
         let names = displayNames(for: path)
         try press(matchingButton(["文件夹", "Folders", "Folder"]), verifyEffect: true)
         let addFolder = try matchingButton(["添加新文件夹…", "添加新文件夹", "Add new folder…", "Add new folder...", "Add New Folder…"])
@@ -218,13 +219,13 @@ extension Gemini {
             }
             sleepBriefly()
             if nodes(panel).contains(where: { CFEqual($0, sheet) }),
-               app.isActive, cachedCGPreflightPostEventAccess() {
+               mayUseForeground, app.isActive, cachedCGPreflightPostEventAccess() {
                 _ = AXUIElementPerformAction(panel, "AXRaise" as CFString)
                 sleepBriefly()
                 let sheetFocused = nodes(sheet).contains { element in
                     (attr(element, "AXFocused") as? Bool) == true || isFocused(element)
                 }
-                if app.isActive, sheetFocused {
+                if mayUseForeground, app.isActive, sheetFocused {
                     for down in [true, false] {
                         CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)?
                             .post(tap: .cghidEventTap)
@@ -551,7 +552,7 @@ extension Gemini {
         }
         var matches = try sidebarOutline(main).map { try matchingControls(in: $0, role: "AXButton") } ?? []
         try yieldToSubmission()
-        if matches.isEmpty, let menuBar = asAXElement(attr(root, "AXMenuBar")),
+        if matches.isEmpty, mayUseForeground, let menuBar = asAXElement(attr(root, "AXMenuBar")),
            let menus = attr(menuBar, "AXChildren") as? [AXUIElement],
            let conversations = menus.first(where: {
                !self.shouldYield() && Date().timeIntervalSince1970 < self.request.deadline &&
@@ -593,7 +594,8 @@ extension Gemini {
         }
 
         func findMenuBarNewChat() -> AXUIElement? {
-            asAXElement(attr(root, "AXMenuBar")).flatMap { menuBar in
+            guard mayUseForeground else { return nil }
+            return asAXElement(attr(root, "AXMenuBar")).flatMap { menuBar in
                 button(nodes(menuBar, skipSidebar: false, deadline: request.deadline), newChatNames)
             }
         }
@@ -800,6 +802,12 @@ extension Gemini {
     func closePopover(_ popover: AXUIElement) throws {
         guard popovers.contains(where: { CFEqual($0, popover) }) else { return }
         if AXUIElementPerformAction(popover, "AXCancel" as CFString) != .success {
+            if !mayUseForeground, let selector = modelSelector,
+               popovers.contains(where: { CFEqual($0, popover) }) {
+                try press(selector, verifyEffect: true)
+                try waitForPopoverToClose(popover)
+                return
+            }
             try activateGemini()
             if popovers.contains(where: { CFEqual($0, popover) }) {
                 try key(53)
@@ -1160,7 +1168,7 @@ extension Gemini {
             throw BridgeError("composer_changed", "Gemini switched conversations before the message could be sent.")
         }
         func restoreComposer() throws {
-            try activateGemini()
+            if mayUseForeground { try activateGemini() }
             guard openPanel() == nil else {
                 throw BridgeError("gemini_dialog", "Finish or cancel the open picker in Gemini.")
             }
@@ -1464,9 +1472,29 @@ extension Gemini {
         }
         try Data().write(to: draftURL, options: .atomic)
         try checkCancellation()
+        try checkInputOwner()
+        // Address the composer itself. Selected-text replacement sends a native
+        // edit notification on controls where AXValue alone leaves Submit disabled.
+        func replaceBackgroundDraft() throws {
+            try checkTarget()
+            try checkInputOwner()
+            guard composer(pickerElements(in: main)).map({ CFEqual($0, input) }) == true,
+                  let current = attr(input, "AXValue") as? String,
+                  current == initialText || current == prompt else {
+                throw BridgeError("composer_changed", "The composer changed before the background edit.")
+            }
+            var range = CFRange(location: 0, length: current.utf16.count)
+            guard let selection = AXValueCreate(.cfRange, &range),
+                  AXUIElementSetAttributeValue(input, "AXSelectedTextRange" as CFString, selection) == .success,
+                  (attr(input, "AXValue") as? String) == current else { throw blockedInput("前台粘贴草稿") }
+            try checkInputOwner()
+            try checkTarget()
+            guard AXUIElementSetAttributeValue(input, "AXSelectedText" as CFString, prompt as CFString) == .success,
+                  (attr(input, "AXValue") as? String) == prompt else { throw blockedInput("前台粘贴草稿") }
+        }
         if AXUIElementSetAttributeValue(input, "AXValue" as CFString, prompt as CFString) != .success ||
             label(input, "AXValue") != prompt {
-            try pasteDraft()
+            if mayUseForeground { try pasteDraft() } else { try replaceBackgroundDraft() }
         }
         func attachmentElement(_ target: String, role: String, in items: [AXUIElement]) -> AXUIElement? {
             items.first { element in
@@ -1513,6 +1541,8 @@ extension Gemini {
                   uploadFailed(target, in: current) else { return false }
             try checkTarget()
             try checkCancellation()
+            try requireForeground("全局鼠标点击附件")
+            guard app.isActive else { throw blockedInput("向非活动窗口点击附件") }
             for event in [CGEventType.leftMouseDown, .leftMouseUp] {
                 CGEvent(mouseEventSource: nil, mouseType: event, mouseCursorPosition: point,
                         mouseButton: .left)?.post(tap: .cghidEventTap)
@@ -1621,7 +1651,7 @@ extension Gemini {
         let send: AXUIElement
         if stagedAttachments.isEmpty {
             let detail = "Gemini did not enable Submit for the current draft."
-            let canPaste = cachedCGPreflightPostEventAccess()
+            let canPaste = mayUseForeground && cachedCGPreflightPostEventAccess()
             var cachedSend = button(beforeControls.map(\.0), ["send_button"])
             func enabledSubmit() -> AXUIElement? {
                 if let fast = cachedSend {
@@ -1637,11 +1667,15 @@ extension Gemini {
                 return (attr(control, "AXEnabled") as? Bool) == true ? control : nil
             }
             do {
-                send = try waitFor("composer_not_ready", detail, seconds: canPaste ? (usesNativeLauncher ? 0.8 : 0.6) : 20, enabledSubmit)
-            } catch let error as BridgeError where error.code == "composer_not_ready" && canPaste {
-                // Some composers update AXValue before Gemini processes the text edit.
-                try pasteDraft(replacingBridgeDraft: true)
-                recordSubmissionStage("composer_paste")
+                send = try waitFor("composer_not_ready", detail, seconds: canPaste ? (usesNativeLauncher ? 0.8 : 0.6) : 2, enabledSubmit)
+            } catch let error as BridgeError where error.code == "composer_not_ready" {
+                if canPaste && mayUseForeground {
+                    try pasteDraft(replacingBridgeDraft: true)
+                    recordSubmissionStage("composer_paste")
+                } else {
+                    try replaceBackgroundDraft()
+                    recordSubmissionStage("composer_ax_edit")
+                }
                 send = try waitFor("composer_not_ready", detail, seconds: 19, enabledSubmit)
             }
         } else {

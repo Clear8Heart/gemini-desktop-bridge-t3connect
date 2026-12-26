@@ -554,7 +554,10 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
             break
         if status in {"window_unavailable", "app_unresponsive"}:
             unresponsive_streak += 1
-            wake_info = bridge_gate.wake_display_and_app(timeout=min(4.0, remaining), cancelled=cancelled)
+            wake_info = bridge_gate.wake_display_and_app(
+                timeout=min(4.0, remaining), cancelled=cancelled,
+                allow_foreground=bridge_gate.explicit_foreground(SUPPORT),
+            )
             if wake_info.get("screen_locked"):
                 result = {
                     "status": "screen_locked",
@@ -571,7 +574,7 @@ def invoke_with_foreground_recovery(action, budget, *, cancelled=None, **request
                     pass
         elif status in {"daemon_restarting", "app_starting", "watchdog_restarting"}:
             wait_for_mcp_registration_ready(cancelled=cancelled)
-        else:
+        elif bridge_gate.explicit_foreground(SUPPORT):
             try:
                 subprocess.run(
                     ["/usr/bin/open", "-b", "com.google.GeminiMacOS"],

@@ -38,6 +38,15 @@ struct Node: Decodable, Identifiable {
     let verifiedImageModels: [String]?
     var id: String { host }
     var healthy: Bool { issues.isEmpty && desktop && terminal }
+    var accessibilityStatus: String {
+        // The helper's ping reports AX trust independently of whether automation is paused.
+        guard desktop else { return "待验证" }
+        switch ax {
+        case "running", "paused", "ready", "granted", "ok": return "已验证"
+        case "accessibility_required": return "未授权"
+        default: return "待验证"
+        }
+    }
     var time: String { DateFormatter.localizedString(from:Date(timeIntervalSince1970:Double(sampled)), dateStyle:.none,timeStyle:.medium) }
     var endpoint: String {
         var comps = URLComponents()
@@ -354,7 +363,12 @@ enum Probe {
                     }
                     if request != "mesh", let first = self.local {
                         let ms = Int(Date().timeIntervalSince(start)*1000)
-                        let outcome = action == "doctor" ? (first.healthy ? "本机检查通过" : "本机有 \(first.issues.count) 项需核对") : "已验证新进程"
+                        let outcome: String
+                        switch action {
+                        case "local": outcome = "本机状态已刷新"
+                        case "doctor": outcome = first.healthy ? "本机检查通过" : "本机有 \(first.issues.count) 项需核对"
+                        default: outcome = "已验证新进程"
+                        }
                         self.message = "\(outcome) · \(ms) ms"
                         self.reports = Array(([first.report] + self.reports).prefix(12))
                     }
@@ -495,16 +509,9 @@ enum Probe {
         onChange?()
     }
 
-    func resolvedPermissions() -> [PermissionItem] {
+    func otherPermissions() -> [PermissionItem] {
         let base = consoleData?.permissions ?? []
-        return base.map { item in
-            if item.id == "accessibility", let local = local {
-                if local.ax == "ready" || local.ax == "granted" || local.ax == "ok" {
-                    return PermissionItem(id: item.id, name: item.name, status: "已验证", process: item.process, lastError: "", settingsUrl: item.settingsUrl, optional: item.optional)
-                } else if local.ax == "accessibility_required" {
-                    return PermissionItem(id: item.id, name: item.name, status: "未授权", process: item.process, lastError: "桌面助手返回 accessibility_required", settingsUrl: item.settingsUrl, optional: item.optional)
-                }
-            }
+        return base.filter { $0.id != "accessibility" && $0.id != "folder_access" }.map { item in
             if item.id == "login_items" && login {
                 return PermissionItem(id: item.id, name: item.name, status: "已验证", process: item.process, lastError: "", settingsUrl: item.settingsUrl, optional: item.optional)
             }

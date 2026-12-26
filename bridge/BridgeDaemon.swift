@@ -1054,6 +1054,7 @@ final class BridgeDaemon {
     }
 
     func requiresKeyboardEvents(_ request: Request) -> Bool {
+        guard BridgeInputMode.load(support).allowsForeground else { return false }
         if request.action == "quota" { return true }
         if request.action == "submit" {
             // Any submission can fall back to paste or keyboard shortcuts.

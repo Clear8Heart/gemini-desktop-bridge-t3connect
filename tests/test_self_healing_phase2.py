@@ -162,7 +162,10 @@ class Phase2SelfHealingTests(unittest.TestCase):
 
         with mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch.object(bridge_gate, "is_screen_locked", return_value=False):
-            res_ok = bridge_gate.wake_display_and_app(timeout=3.0)
+            blocked = bridge_gate.wake_display_and_app(timeout=3.0)
+            self.assertEqual(blocked, {"woke": False, "opened": False, "screen_locked": False})
+            self.assertEqual(seen_cmds, [])
+            res_ok = bridge_gate.wake_display_and_app(timeout=3.0, allow_foreground=True)
         self.assertTrue(res_ok["woke"])
         self.assertTrue(res_ok["opened"])
         self.assertIn(["/usr/bin/caffeinate", "-u", "-t", "1"], seen_cmds)

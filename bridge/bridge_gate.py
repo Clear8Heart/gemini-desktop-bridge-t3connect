@@ -364,11 +364,22 @@ def is_screen_locked() -> bool:
     return False
 
 
-def wake_display_and_app(bundle_id: str = "com.google.GeminiMacOS", *, timeout: float = 4.0, cancelled=None) -> dict:
+def explicit_foreground(support):
+    # Only the native input owner can check idle state immediately before acting.
+    try:
+        return (support / 'input-mode').read_text(encoding='utf-8').strip() == 'foreground'
+    except (OSError, UnicodeError):
+        return False
+
+
+def wake_display_and_app(bundle_id: str = "com.google.GeminiMacOS", *, timeout: float = 4.0, cancelled=None,
+                         allow_foreground=False) -> dict:
     """Wake display via caffeinate -u -t 1 and open/activate Gemini app; report if screen is locked."""
     import subprocess
     if cancelled is not None and cancelled.is_set():
         return {"woke": False, "opened": False, "screen_locked": False}
+    if not allow_foreground:
+        return {"woke": False, "opened": False, "screen_locked": is_screen_locked()}
     woke = False
     try:
         proc = subprocess.run(

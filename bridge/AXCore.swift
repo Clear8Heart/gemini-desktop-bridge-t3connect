@@ -248,6 +248,30 @@ struct Request: Decodable {
     var deadline: TimeInterval
 }
 
+// A second display shares the login session's cursor, focus and pasteboard.
+// Decide at the operation boundary, including fallback paths after an AX timeout.
+enum BridgeInputMode: String {
+    case strict, smart, foreground
+
+    static func load(_ support: URL) -> Self {
+        let file = support.appendingPathComponent("input-mode")
+        let name = (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.flatMap(Self.init(rawValue:)) ?? .strict
+    }
+
+    func permitsForeground(idle: TimeInterval) -> Bool {
+        self == .foreground || (self == .smart && idle.isFinite && idle >= 30)
+    }
+
+    var allowsForeground: Bool {
+        if self != .smart { return self == .foreground }
+        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDown,
+            .rightMouseDown, .otherMouseDown, .scrollWheel, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let idle = types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0
+        return permitsForeground(idle: idle)
+    }
+}
+
 struct BridgeError: Error {
     let code: String
     let detail: String

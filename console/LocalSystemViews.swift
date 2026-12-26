@@ -28,6 +28,7 @@ struct DesktopHelperPageView: View {
                 }
 
                 HStack {
+                    Button("权限中心") { store.page = .permissions }
                     Button("打开运行支持目录") { NSWorkspace.shared.open(Probe.support) }
                     Spacer()
                     Button("重启本机桌面助手…") { onRequestRestart("desktop") }
@@ -93,6 +94,7 @@ struct FilesPageView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            Button("在权限中心测试目录读取…") { store.page = .permissions }
             if let f = files {
                 ConsoleCard("已登记的共享目录（tasks.sqlite3）") {
                     if f.sharedFolders.isEmpty {
@@ -147,10 +149,80 @@ struct FilesPageView: View {
     }
 }
 
+@MainActor private struct FolderReadTest: View {
+    @State private var directory: URL?
+    @State private var checking = false
+    @State private var result = ""
+
+    private func chooseDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要测试读取的目录"
+        panel.prompt = "选择目录"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        directory = url
+        result = ""
+    }
+
+    private func testRead() {
+        guard let url = directory, !checking else { return }
+        checking = true
+        result = ""
+        Task { @MainActor in
+            result = await Task.detached(priority: .userInitiated) {
+                do {
+                    _ = try FileManager.default.contentsOfDirectory(atPath: url.path)
+                    return "本次测试成功，控制台可以列出所选目录。"
+                } catch {
+                    return "控制台读取失败。\(error.localizedDescription)"
+                }
+            }.value
+            checking = false
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button("选择目录…") { chooseDirectory() }
+                Text(verbatim: directory?.path ?? "尚未选择目录")
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    .help(directory?.path ?? "")
+                Spacer()
+                Button(checking ? "读取中…" : "测试读取") { testRead() }.disabled(directory == nil)
+            }.disabled(checking)
+            if !result.isEmpty { Text(verbatim: result).font(.callout) }
+            Text("点击测试后，控制台只列出这一层目录，系统可能询问是否允许访问。结果不代表可读取文件内容、可写入或 Terminal Host 已获授权。")
+                .font(.caption).foregroundColor(.secondary)
+        }
+    }
+}
+
 struct PermissionsPageView: View {
     @ObservedObject var store: Store
+    @State private var actionError = ""
 
-    private var permissions: [PermissionItem] { store.resolvedPermissions() }
+    private func openPrivacy(_ pane: String) {
+        actionError = ""
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)"),
+              NSWorkspace.shared.open(url) else {
+            actionError = "无法打开系统设置，请手动前往“隐私与安全性”。"
+            return
+        }
+    }
+
+    private func revealHelper() {
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Gemini Desktop Bridge.app")
+        guard FileManager.default.isExecutableFile(atPath: helper.appendingPathComponent("Contents/MacOS/GeminiDesktopBridge").path) else {
+            actionError = "当前应用内未找到 Gemini Desktop Bridge.app，请检查安装包。"
+            return
+        }
+        actionError = ""
+        NSWorkspace.shared.activateFileViewerSelecting([helper])
+    }
 
     private func tone(for status: String) -> StatusPill.Tone {
         if status == "已验证" { return .ok }
@@ -160,18 +232,41 @@ struct PermissionsPageView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("未取得明确证据的权限一律显示“待验证”，不会自动申请或代替用户授予 macOS 系统隐私权限。")
-                    .font(.callout)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Button("重新检测") { store.refresh("doctor") }.disabled(store.busy)
+            if !actionError.isEmpty {
+                Label(actionError, systemImage: "exclamationmark.triangle").foregroundColor(.orange)
             }
-
-            if permissions.isEmpty {
-                EmptyOtterView(title: "等待权限自检", subtitle: "点击右上角“重新检测”读取本机各项权限与负责进程状态。")
-            } else {
-                ConsoleCard("本机权限项（Q41）") {
+            ConsoleCard("辅助功能", subtitle: "Gemini Desktop Bridge.app") {
+                HStack {
+                    let status = store.error.isEmpty ? store.local?.accessibilityStatus ?? "待验证" : "待验证"
+                    StatusPill(text: status, tone: tone(for: status))
+                    if let node = store.local, node.desktop, store.error.isEmpty {
+                        Text("桌面助手采样于 \(node.time)").font(.caption).foregroundColor(.secondary)
+                    } else {
+                        Text("尚未取得桌面助手的响应").font(.caption).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("重新检测") { store.refresh("local") }.disabled(store.busy)
+                }
+                Text("请在系统设置中核对桌面助手。若列表中没有它，可从访达将助手拖入列表。更改后稍等片刻再检测。")
+                    .font(.caption).foregroundColor(.secondary)
+                HStack {
+                    Button("打开辅助功能设置") { openPrivacy("Privacy_Accessibility") }
+                    Button("在访达中显示桌面助手") { revealHelper() }
+                }
+            }
+            ConsoleCard("文件访问", subtitle: "文件与文件夹") {
+                HStack {
+                    Text("Gemini Terminal Host.app")
+                    StatusPill(text: "待验证", tone: .neutral)
+                    Spacer()
+                    Button("打开文件与文件夹设置") { openPrivacy("Privacy_FilesAndFolders") }
+                }
+                Divider()
+                FolderReadTest()
+            }
+            let permissions = store.otherPermissions()
+            if !permissions.isEmpty {
+                ConsoleCard("其他本机权限") {
                     ForEach(permissions) { perm in
                         HStack(alignment: .top, spacing: 12) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -251,6 +346,199 @@ struct DiagnosticsPageView: View {
             } else {
                 EmptyOtterView(title: "等待诊断数据", subtitle: "点击右上角“本机体检”或“刷新”收集本机诊断信息。")
             }
+        }
+    }
+}
+
+struct DesktopPreferences {
+    let support: URL
+
+    enum InputMode: String {
+        case strict, smart, foreground
+
+        var explanation: String {
+            switch self {
+            case .strict: return "只在后台操作。需要切到前台时，助手会阻止该操作。"
+            case .smart: return "仅当你连续空闲至少 30 秒时，助手才可以切到前台。"
+            case .foreground: return "沿用原有行为。助手可随时切到前台，可能打断你的输入。"
+            }
+        }
+    }
+
+    struct Resolution: Hashable {
+        let width, height: Int
+        var label: String { "\(width) × \(height)" }
+        static let presets = [Resolution(width: 1280, height: 720), Resolution(width: 1920, height: 1080),
+                              Resolution(width: 2560, height: 1440), Resolution(width: 3840, height: 2160)]
+    }
+
+    struct Display: Codable, Equatable {
+        var enabled = true
+        var width = 1920
+        var height = 1080
+        var returnToMain = false
+        enum CodingKeys: String, CodingKey { case enabled, width, height, returnToMain = "return" }
+
+        init() {}
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = try fields.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
+            width = try fields.decodeIfPresent(Int.self, forKey: .width) ?? width
+            height = try fields.decodeIfPresent(Int.self, forKey: .height) ?? height
+            returnToMain = try fields.decodeIfPresent(Bool.self, forKey: .returnToMain) ?? returnToMain
+            guard (800...7680).contains(width), (600...4320).contains(height) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+
+        var resolution: Resolution {
+            get { Resolution(width: width, height: height) }
+            set { width = newValue.width; height = newValue.height }
+        }
+    }
+
+    struct DisplayStatus: Decodable, Equatable {
+        let state: String
+        let displayID: UInt32
+        let onDisplay: Bool
+    }
+
+    struct InputStatus: Decodable, Equatable {
+        let operation: String
+        let time: TimeInterval
+    }
+
+    private func read<T: Decodable>(_ file: String) throws -> T {
+        try JSONDecoder().decode(T.self, from: Data(contentsOf: support.appendingPathComponent(file)))
+    }
+
+    var displayStatus: DisplayStatus? { try? read("virtual-display-status.json") }
+    var inputStatus: InputStatus? { try? read("input-status.json") }
+
+    func loadDisplay() throws -> Display {
+        do { return try read("virtual-display.json") }
+        catch CocoaError.fileReadNoSuchFile { return Display() }
+    }
+
+    var mode: InputMode {
+        let raw = try? String(contentsOf: support.appendingPathComponent("input-mode"), encoding: .utf8)
+        return InputMode(rawValue: raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? .strict
+    }
+
+    private func write(_ data: Data, to name: String) throws {
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try data.write(to: support.appendingPathComponent(name), options: .atomic)
+    }
+
+    func save(_ mode: InputMode) throws { try write(Data(mode.rawValue.utf8), to: "input-mode") }
+    func save(_ display: Display) throws { try write(JSONEncoder().encode(display), to: "virtual-display.json") }
+}
+
+private struct DesktopControlSettings: View {
+    private let files = DesktopPreferences(support: Probe.support)
+    @State private var mode = DesktopPreferences.InputMode.strict
+    @State private var display = DesktopPreferences.Display()
+    @State private var inputStatus: DesktopPreferences.InputStatus?
+    @State private var displayStatus: DesktopPreferences.DisplayStatus?
+    @State private var modeError = ""
+    @State private var displayError = ""
+    @State private var invalidDisplay = false
+
+    private func reload() {
+        mode = files.mode
+        inputStatus = files.inputStatus
+        displayStatus = files.displayStatus
+        do {
+            display = try files.loadDisplay()
+            invalidDisplay = false
+        } catch { invalidDisplay = true }
+    }
+
+    private func saveMode(_ value: DesktopPreferences.InputMode) {
+        do {
+            try files.save(value)
+            mode = value
+            modeError = ""
+        } catch { modeError = "无法保存免打扰模式。\(error.localizedDescription)" }
+    }
+
+    private func saveDisplay(_ value: DesktopPreferences.Display) {
+        do {
+            try files.save(value)
+            display = value
+            invalidDisplay = false
+            displayError = ""
+        } catch { displayError = "无法保存虚拟屏设置。\(error.localizedDescription)" }
+    }
+
+    private var displayControls: some View {
+        HStack {
+            Toggle("启用虚拟屏", isOn: Binding(get: { display.enabled }, set: { enabled in
+                var updated = display
+                updated.enabled = enabled
+                updated.returnToMain = false
+                saveDisplay(updated)
+            }))
+            Picker("分辨率", selection: Binding(get: { display.resolution }, set: { resolution in
+                var updated = display
+                updated.resolution = resolution
+                saveDisplay(updated)
+            })) {
+                let presets = DesktopPreferences.Resolution.presets
+                ForEach(presets, id: \.self) { size in Text(size.label).tag(size) }
+                if !presets.contains(display.resolution) {
+                    Text(display.resolution.label).tag(display.resolution)
+                }
+            }.frame(maxWidth: 200).disabled(!display.enabled)
+            Spacer()
+            Button(display.returnToMain ? "送回虚拟屏" : "临时拉回主屏") {
+                var updated = display
+                updated.returnToMain.toggle()
+                saveDisplay(updated)
+            }.disabled(!display.enabled)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            ConsoleCard("免打扰模式", subtitle: "本机桌面助手") {
+                Picker("前台操作", selection: Binding(get: { mode }, set: saveMode)) {
+                    Text("严格（默认）").tag(DesktopPreferences.InputMode.strict)
+                    Text("智能").tag(DesktopPreferences.InputMode.smart)
+                    Text("前台兼容").tag(DesktopPreferences.InputMode.foreground)
+                }.pickerStyle(.segmented)
+                Text(mode.explanation).font(.caption).foregroundColor(.secondary)
+                if let event = inputStatus, event.time > 0, !event.operation.isEmpty {
+                    let time = DateFormatter.localizedString(from: Date(timeIntervalSince1970: event.time), dateStyle: .short, timeStyle: .medium)
+                    KeyValueRow("最近阻止", "\(event.operation) · \(time)")
+                } else {
+                    KeyValueRow("最近阻止", "暂无记录")
+                }
+                if !modeError.isEmpty { Text(modeError).foregroundColor(.orange) }
+            }
+            ConsoleCard("虚拟屏", subtitle: "本机 Gemini 窗口") {
+                if invalidDisplay {
+                    HStack {
+                        Text("无法读取虚拟屏配置").foregroundColor(.orange)
+                        Button("恢复默认设置") { saveDisplay(.init()) }
+                    }
+                } else {
+                    displayControls
+                }
+                if let status = displayStatus {
+                    KeyValueRow("助手最近状态", status.state)
+                    if status.displayID != 0 {
+                        KeyValueRow("虚拟屏 ID \(status.displayID)", status.onDisplay ? "Gemini 在虚拟屏上" : "Gemini 未在虚拟屏上")
+                    }
+                } else {
+                    KeyValueRow("助手最近状态", "等待桌面助手上报")
+                }
+                if !displayError.isEmpty { Text(displayError).foregroundColor(.orange) }
+            }
+        }
+        .onAppear { reload() }
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+            if NSApp.isActive { reload() }
         }
     }
 }
@@ -354,6 +642,8 @@ struct SettingsPageView: View {
                     .foregroundColor(.secondary)
             }
 
+            DesktopControlSettings()
+            Button("打开权限中心…") { store.page = .permissions }
             if let local = store.local { ImageTransportSettings(node: local) }
 
             ConsoleCard("数据保留策略（Q40 默认规则，只读展示）") {

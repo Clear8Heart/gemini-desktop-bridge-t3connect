@@ -148,6 +148,7 @@ extension Gemini {
             ) { self.window() }
         }
         if CFEqual(focused, main) { return main }
+        try requireForeground("将 Gemini 主窗口置顶")
         if isSettingsWindow(focused) {
             try checkForSheet(in: main)
             _ = AXUIElementPerformAction(main, "AXRaise" as CFString)
@@ -539,7 +540,7 @@ extension Gemini {
         let control = firstNode(in: main, skipSidebar: false, skipRows: true, maxDepth: 12, deadline: request.deadline, {
             label($0, "AXIdentifier") == "sidebar_header_search"
         }) ??
-            asAXElement(attr(root, "AXMenuBar")).flatMap { bar in
+            (mayUseForeground ? asAXElement(attr(root, "AXMenuBar")) : nil).flatMap { bar in
                 (attr(bar, "AXChildren") as? [AXUIElement] ?? []).first {
                     ["对话", "Conversation", "Conversations"].contains(label($0))
                 }
@@ -804,7 +805,7 @@ extension Gemini {
             try switchToTarget(in: main, seconds: selectionWait)
         } catch let error as BridgeError where (request.action == "submit" || request.action == "snapshot" || request.allowUnlabelledLookup == true)
             && (error.code == code || error.code == "ax_control_unavailable") {
-            try activateGemini()
+            if mayUseForeground { try activateGemini() }
             let current = try focusMainWindow()
             if !isSelected(id, in: current) {
                 try switchToTarget(in: current, seconds: 8)

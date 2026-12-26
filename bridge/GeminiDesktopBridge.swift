@@ -18,6 +18,30 @@ final class Gemini {
     var previousFrontmostApp: NSRunningApplication?
     var activatedForeground = false
     var savedMouseLocation: CGPoint?
+    // A mode change may restrict an in-flight operation, never escalate it.
+    let initialInputMode: BridgeInputMode
+    var mayUseForeground: Bool {
+        initialInputMode.allowsForeground && BridgeInputMode.load(support).allowsForeground
+    }
+
+    func blockedInput(_ operation: String) -> BridgeError {
+        let record: [String: Any] = ["operation": operation, "time": Date().timeIntervalSince1970]
+        if let data = try? JSONSerialization.data(withJSONObject: record) {
+            try? data.write(to: support.appendingPathComponent("input-status.json"), options: .atomic)
+        }
+        return BridgeError("background_unavailable", "免打扰模式已阻止\(operation)。请检查 Gemini 窗口或在本机设置中切换工作模式。")
+    }
+
+    func requireForeground(_ operation: String) throws {
+        guard mayUseForeground else { throw blockedInput(operation) }
+    }
+
+    func checkInputOwner() throws {
+        if !mayUseForeground && app.isActive {
+            throw blockedInput("操作正在前台使用的 Gemini 窗口")
+        }
+    }
+
     var pickerCopies: [URL] = []
     var submissionCheckpoint = ProcessInfo.processInfo.systemUptime
     var submissionTimings: [String: Int] = [:]
@@ -33,13 +57,14 @@ final class Gemini {
         self.request = request
         self.armedURL = armedURL
         self.support = armedURL.deletingLastPathComponent().deletingLastPathComponent()
+        initialInputMode = BridgeInputMode.load(support)
         self.yieldCheck = yieldCheck
         self.cancelCheck = cancelCheck
         let hasFileAttachments = !(request.files ?? []).isEmpty
         let backgroundSubmit = request.action == "submit" &&
             (request.mode == "chat" || request.continueMarker != nil || request.conversationID != nil) &&
             !hasFileAttachments
-        let needsForeground = !["query", "snapshot", "select", "answer-input", "discover"].contains(request.action) && !backgroundSubmit
+        let needsForeground = initialInputMode == .foreground && !["query", "snapshot", "select", "answer-input", "discover"].contains(request.action) && !backgroundSubmit
         if NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).isEmpty {
             try openGemini(inBackground: !needsForeground)
         }
@@ -58,6 +83,7 @@ final class Gemini {
             throw BridgeError("app_starting", "Gemini is starting. Bridge will check the original task again.")
         }
         if needsForeground { try activateGemini() }
+        if !isReadOnlyAX { try checkInputOwner() }
         let initialWindowWait: TimeInterval = isSubmit
             ? max(needsForeground ? 30 : 12, startupRemaining)
             : (needsForeground ? 30 : 4)
@@ -104,6 +130,7 @@ final class Gemini {
     }
 
     func activateGemini() throws {
+        try requireForeground("激活 Gemini")
         if app.isActive { return }
         if previousFrontmostApp == nil,
            let current = NSWorkspace.shared.frontmostApplication,
@@ -121,6 +148,7 @@ final class Gemini {
             self.app.isActive ? true : nil
         })) == true { return }
         try openGemini(inBackground: false)
+        try requireForeground("重新激活 Gemini")
         _ = app.activate()
         _ = AXUIElementSetAttributeValue(root, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         _ = try waitFor("gemini_not_frontmost", "Gemini could not become the active app.", seconds: hostProfile.swiftBudgets.frontmostWaitS) {
@@ -129,6 +157,7 @@ final class Gemini {
     }
 
     func restoreFocusIfNeeded() {
+        guard mayUseForeground else { return }
         if let saved = savedMouseLocation {
             savedMouseLocation = nil
             CGWarpMouseCursorPosition(saved)
@@ -202,6 +231,7 @@ final class Gemini {
     }
 
     func openGemini(inBackground: Bool) throws {
+        if !inBackground { try requireForeground("在前台打开 Gemini") }
         let launch = Process()
         launch.executableURL = usesNativeLauncher ? nativeLauncher : URL(fileURLWithPath: "/usr/bin/open")
         launch.arguments = usesNativeLauncher ? (inBackground ? ["--background"] : []) : (inBackground ? ["-g"] : []) + ["-b", geminiID]
@@ -220,6 +250,7 @@ final class Gemini {
     }
 
     func restartGeminiForRecovery(in main: AXUIElement, conversationID: String) throws {
+        try checkInputOwner()
         guard !conversationButtons(main).contains(where: {
             label($0, "AXIdentifier") != conversationID &&
                 SidebarTaskStatus(description: label($0, "AXDescription")) == .running
@@ -358,6 +389,13 @@ final class Gemini {
             throw BridgeError("ui_deadline", "The desktop operation ran out of time.")
         }
         try checkCancellation()
+        try checkInputOwner()
+        if !mayUseForeground {
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(item, &pid) == .success, pid == app.processIdentifier else {
+                throw blockedInput("操作归属不明的控件")
+            }
+        }
         try beforeAction()
         let result = AXUIElementPerformAction(item, "AXPress" as CFString)
         if let code = Self.classifyAXPressError(result, verifyEffect: verifyEffect) {
@@ -392,6 +430,7 @@ final class Gemini {
             throw BridgeError("ax_control_unavailable", "Gemini did not expose usable attachment bounds.")
         }
         let center = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+        try requireForeground("移动鼠标")
         if savedMouseLocation == nil {
             savedMouseLocation = CGEvent(source: nil)?.location
         }
@@ -409,6 +448,7 @@ final class Gemini {
     func key(_ code: CGKeyCode, flags: CGEventFlags = [],
                      tap: CGEventTapLocation = .cghidEventTap) throws {
         try checkCancellation()
+        try requireForeground("发送全局按键")
         guard Date().timeIntervalSince1970 < request.deadline, app.isActive, cachedCGPreflightPostEventAccess() else {
             throw BridgeError("keyboard_unavailable", "Gemini must be active and the bridge must have keyboard event permission.")
         }
@@ -438,6 +478,7 @@ final class Gemini {
     }
 
     func paste(_ text: String) throws {
+        try requireForeground("使用系统剪贴板粘贴")
         let board = NSPasteboard.general
         let saved = preserveClipboard()
         board.clearContents()

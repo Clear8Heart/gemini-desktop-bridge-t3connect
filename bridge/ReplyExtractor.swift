@@ -147,6 +147,7 @@ extension Gemini {
             if signature(candidate) == expected { return true }
             return expected.count >= 16 && alnum(candidate).contains(expected)
         }
+        guard mayUseForeground else { return nil }
         let expected = text.map(signature)
         let board = NSPasteboard.general
         let prior = board.changeCount
@@ -766,7 +767,7 @@ extension Gemini {
             }
             let stopped = copy == nil ? stoppedResponseFooter(in: content) : nil
             let replyFooter = copy ?? stopped
-            let canFastCopy = (sidebarStatus != .running && sidebarStatus != .attention) &&
+            let canFastCopy = mayUseForeground && (sidebarStatus != .running && sidebarStatus != .attention) &&
                 (sidebarStatus.hasResult || toolbarDone) &&
                 copy != nil && label(copy!, "AXIdentifier") == "copy-button" &&
                 content.count > 40
@@ -1501,7 +1502,8 @@ extension Gemini {
             || (answers.count == 1 && card.textField != nil && !card.choices.contains(where: { $0.text == answers[0] }))
         if isCustomTextAnswer, let field = card.textField {
             let text = answers[0]
-            _ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanTrue)
+            try checkInputOwner()
+            if mayUseForeground { _ = AXUIElementSetAttributeValue(field, "AXFocused" as CFString, kCFBooleanTrue) }
             let setResult = AXUIElementSetAttributeValue(field, "AXValue" as CFString, text as CFTypeRef)
             guard setResult == .success else { throw changed }
             var consecutiveMissingCard = 0
@@ -1689,7 +1691,7 @@ extension Gemini {
         guard let id = request.nativeConversationID, !id.isEmpty else {
             throw BridgeError("conversation_not_selected", "Gemini could not identify the task to stop.")
         }
-        try activateGemini()
+        if mayUseForeground { try activateGemini() }
         var main = try focusMainWindow()
         try selectTaskForTracking(id, in: main)
         main = mainWindow() ?? main
