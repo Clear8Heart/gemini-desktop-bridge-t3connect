@@ -43,7 +43,15 @@ import bridge_gate
 import model_identity
 import server
 import t3_adapter
-from api_web import WebFailure, WebRouter
+try:
+    from api_web import WebFailure, WebRouter
+except ModuleNotFoundError:
+    # ACP runs from the private Support directory while API modules live in
+    # the signed app bundle. Keep the import available in both layouts.
+    _bundle_bridge = Path.home() / "Applications/Gemini Bridge.app/Contents/Resources/bridge"
+    if _bundle_bridge.is_dir():
+        sys.path.insert(0, str(_bundle_bridge))
+    from api_web import WebFailure, WebRouter
 
 
 MODEL = "gemini-desktop"
