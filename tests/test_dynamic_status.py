@@ -32,6 +32,24 @@ class DynamicStatusTests(unittest.TestCase):
         self.run_process = processes.start()
         self.addCleanup(processes.stop)
 
+    def test_real_closed_journal_keeps_recent_events(self):
+        import sqlite3
+        from contextlib import closing
+        db = sqlite3.connect(':memory:')
+        db.executescript('''CREATE TABLE task(id TEXT,item TEXT,active INT);
+            CREATE TABLE task_events(task_id TEXT,to_status TEXT,ts REAL,phase TEXT);
+            INSERT INTO task_events VALUES ('a','running',1,NULL), ('a','running',2,NULL), ('a','completed',3,NULL);''')
+        with patch.object(status.server, 'read_journal', return_value=closing(db)):
+            tasks, events = status.task_summary()
+        self.assertEqual(tasks, [])
+        self.assertEqual([e['state'] for e in events], ['completed','running'])
+
+    def test_existing_loopback_bootstrap_preserves_the_acp_pool(self):
+        self.pool.write_text(json.dumps(dict(self_node='deemac', nodes=[{'id': 'deemac'}, {'id': 'second'}])))
+        self.api.write_text(json.dumps(dict(name='deemac', expected_count=1, nodes={'deemac':{'address':'127.0.0.1'}})))
+        self.assertEqual(status.topology(self.manifest)[2], {'second': 'second'})
+        self.assertEqual(console_data.collect_scheduling_and_accounts(self.root)[0]['source'], 'pool.json')
+
     def test_api_nodes_override_pool_without_granting_ssh(self):
         self.pool.write_text(json.dumps({'self_node': 'deemac', 'nodes': [{'id': 'legacy-only'}]}))
         names = ['alpha', 'b-1', 'c.d', '4_x', 'z' * 48]

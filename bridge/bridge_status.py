@@ -68,8 +68,10 @@ def topology(manifest):
     # API configs had no marker, so retain the three-host legacy view when no
     # pool config exists on one of the original hosts.
     api_only = api.get('local_only') is True
-    legacy_single_api = (len(valid_members) == 1 and not by_id
-                         and local in LEGACY_HOSTS and api_path.exists())
+    legacy_single_api = (len(valid_members) == 1 and local in valid_members and local in LEGACY_HOSTS
+                         and api.get('expected_count') == 1 and api.get('local_only') is not False
+                         and valid_members[local].get('address') == '127.0.0.1') or (
+                             len(valid_members) == 1 and not by_id and local in LEGACY_HOSTS and api_path.exists())
     use_api_members = bool(valid_members) and not api_only and not legacy_single_api
     if use_api_members:
         if valid_node(api.get('name')):
@@ -147,9 +149,10 @@ def task_summary():
             elif detached or (owner and not doctor.acp._pid_alive(owner)) or (not owner and age > 120 and key.startswith('acp-')):
                 state = 'detached'
             tasks.append(dict(id=key, state=state, age=age, phase=phase or ''))
+        recent = db.execute('SELECT task_id,to_status,ts,phase FROM task_events ORDER BY rowid DESC LIMIT 100').fetchall()
     events = []
     seen_events = set()
-    for row in db.execute('SELECT task_id,to_status,ts,phase FROM task_events ORDER BY rowid DESC LIMIT 100'):
+    for row in recent:
         key = (row[0], row[1] or '', row[3] or '')
         if key in seen_events:
             continue

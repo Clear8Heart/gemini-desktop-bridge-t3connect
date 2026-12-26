@@ -201,8 +201,10 @@ def _load_pool_account_map(sdir: Path) -> tuple[str, dict[str, str], dict[str, A
         local_host = next((name for name, row in rows.items()
                            if row.get("is_local") or row.get("hosts") in ("local", ["local"])), local_host)
     api_only = api.get("local_only") is True
-    legacy_single_api = (len(valid_members) == 1 and not rows
-                         and local_host in LEGACY_HOSTS and (sdir / "api-v3/config.json").exists())
+    legacy_single_api = (len(valid_members) == 1 and local_host in valid_members and local_host in LEGACY_HOSTS
+                         and api.get("expected_count") == 1 and api.get("local_only") is not False
+                         and valid_members[local_host].get("address") == "127.0.0.1") or (
+                             len(valid_members) == 1 and not rows and local_host in LEGACY_HOSTS and (sdir / "api-v3/config.json").exists())
     use_api_members = bool(valid_members) and not api_only and not legacy_single_api
     if use_api_members:
         source = "api-v3/config.json"
