@@ -355,21 +355,37 @@ LEGACY_UI_LOOP_GATE = (
 )
 
 
-def ui_request_id(goal: dict) -> str:
-    """Identify the default v3 execution request across retries, resume and peer import."""
+def loop_request_id(goal: dict) -> str:
+    """Bind shared loop evidence to one Goal request. BugLoop already has its own ID."""
     objective = goal.get('objective', '')
-    if (goal.get('verify_cmd') not in (UI_LOOP_GATE, LEGACY_UI_LOOP_GATE) or
-            '[Loop Preset Contract: uiloop]' not in objective.splitlines()):
+    if '[Loop Preset Contract: bugloop]' in objective:
         return ''
-    # The store replaces created_at on every new Goal and preserves it on resume.
-    identity = json.dumps([goal['created_at'], objective], ensure_ascii=False).encode()
+    if not any(marker in objective for marker in ('[Loop Preset Contract: uiloop]', '[Loop Preset Contract: e2eloop:')):
+        return ''
+    verify = goal.get('verify_cmd', '')
+    if '[Loop Preset Contract: uiloop]' in objective and verify not in (UI_LOOP_GATE, LEGACY_UI_LOOP_GATE):
+        return ''
+    if '[Loop Preset Contract: e2eloop:' in objective and 'project_verify.py e2e --scope' not in verify:
+        return ''
+    identity = json.dumps([goal.get('created_at'), objective, verify], ensure_ascii=False).encode()
     return hashlib.sha256(identity).hexdigest()[:32]
 
 
-def _ui_instructions(goal: dict) -> str:
-    request = ui_request_id(goal)
+def ui_request_id(goal: dict) -> str:
+    """Backward-compatible name used by the UI evidence path."""
+    if '[Loop Preset Contract: uiloop]' not in goal.get('objective', ''):
+        return ''
+    return loop_request_id(goal)
+
+
+def _loop_instructions(goal: dict) -> str:
+    request = loop_request_id(goal)
     if not request:
         return ''
+    if '[Loop Preset Contract: e2eloop:' in goal.get('objective', ''):
+        return (f'E2E Loop request {request}. Before running project_verify, write this exact request ID to '
+                '`.codex/loops/e2e-student/state/bridge-request-id`. Run project verification and the E2E gate '
+                'for this request. Do not reuse an older run-meta or receipt.\n')
     return (f'UI Loop request {request}. Before start set the top-level field '
             f'"bridgeRequestId":"{request}" in .uiloop/task.json. '
             'Resume only a session started for this request. Preserve prior work and archive a completed '
@@ -378,15 +394,29 @@ def _ui_instructions(goal: dict) -> str:
             'Never edit past evidence to make it match.\n')
 
 
+def _ui_instructions(goal: dict) -> str:
+    return _loop_instructions(goal)
+
+
 # Run on the checkout host with the same Node used by the stock CLI. Its verify
 # step already binds taskHash to the skill receipt and verifies the report bytes.
 # The additional check binds that task to this Goal, even for unchanged source.
 _UI_EVIDENCE = r'''
 const fs = require('node:fs');
-const [request, started] = process.argv.slice(1);
+const [request, started, loop] = process.argv.slice(1);
 const file = name => '.uiloop/' + name;
 const read = name => JSON.parse(fs.readFileSync(file(name), 'utf8'));
 try {
+  if (loop === 'e2e') {
+    const marker = '.codex/loops/e2e-student/state/bridge-request-id';
+    const meta = '.codex/loops/e2e-student/state/.run-meta.json';
+    const receipt = '.verify/e2e/receipt.json';
+    if (fs.readFileSync(marker, 'utf8').trim() !== request ||
+        fs.statSync(marker).mtimeMs < Number(started) ||
+        fs.statSync(meta).mtimeMs < Number(started) ||
+        fs.statSync(receipt).mtimeMs < Number(started)) throw Error('mismatch');
+    process.exit(0);
+  }
   const session = read('session.json');
   const raw = fs.readFileSync(file('task.json'));
   const hash = require('node:crypto').createHash('sha256').update(raw).digest('hex');
@@ -407,12 +437,11 @@ try {
 
 def goal_verify_command(goal: dict) -> str:
     cmd = goal.get('verify_cmd') or ''
-    request = ui_request_id(goal)
+    request = loop_request_id(goal)
     if not request:
         return cmd
-    # The stored legacy preflight is a compound command. Keep the entire check
-    # in the same conditional chain as the working-directory change over SSH.
-    guard = shlex.join(['node', '-e', _UI_EVIDENCE, request, str(int(goal['created_at'] * 1000))])
+    loop = 'e2e' if '[Loop Preset Contract: e2eloop:' in goal.get('objective', '') else 'uiloop'
+    guard = shlex.join(['node', '-e', _UI_EVIDENCE, request, str(int(goal['created_at'] * 1000)), loop])
     return f'{guard} && {cmd}'
 
 
