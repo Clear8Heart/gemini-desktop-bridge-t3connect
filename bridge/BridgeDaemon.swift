@@ -2067,6 +2067,8 @@ final class BridgeDaemon {
     /// background cadence. Acquires short leases from `windowArbiter` and broadcasts sidebar
     /// and `allowActionVersion` updates back to `WatchHub` without blocking upstream scheduling.
     func confirmationWorkerLoop(priorityLock: Int32) {
+        // Normal startup never enters resetState (pause or shutdown).
+        allow.agentDisplay?.start()
         var previousState = ""
         var ticks = 0
         var confirmations = ConfirmationSchedule()

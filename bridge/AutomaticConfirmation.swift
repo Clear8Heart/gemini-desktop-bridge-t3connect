@@ -580,8 +580,6 @@ final class AutomaticConfirmation {
     }
 
     func resetState(priority: Int32) {
-        // The confirmation worker owns startup after acquiring the daemon lock.
-        agentDisplay?.start()
         lastFallbackScan.removeAll()
         rowOffsets.removeAll()
         cachedSidebars.removeAll()
@@ -2101,9 +2099,13 @@ final class AutomaticConfirmation {
         guard AXUIElementGetPid(window, &pid) == .success, pid == app.processIdentifier,
               let info = batchAttrs(window, ["AXSubrole", "AXModal", "AXMinimized", "AXFullScreen"]),
               info[0] as? String == "AXStandardWindow", info[1] as? Bool == false,
-              info[2] as? Bool == false, info[3] as? Bool != true,
-              !hasUnsentDraftOrDialog(window, moving: true), !interrupted(),
-              let current = attr(root, "AXWindows") as? [AXUIElement],
+              info[2] as? Bool == false, info[3] as? Bool != true else {
+            return display.report(target, "等待普通、非模态的 Gemini 主窗口", onDisplay: onVirtual)
+        }
+        guard !hasUnsentDraftOrDialog(window, moving: true), !interrupted() else {
+            return display.report(target, "正在等待草稿、弹窗或窗口占用解除", onDisplay: onVirtual)
+        }
+        guard let current = attr(root, "AXWindows") as? [AXUIElement],
               current.count == 1, current.first == window,
               !windowHasSheet(window, until: ProcessInfo.processInfo.systemUptime + 0.15),
               !app.isTerminated, display.valid(target),
