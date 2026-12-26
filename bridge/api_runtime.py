@@ -110,9 +110,22 @@ class Runtime:
         self.aliases = config.get('client_identities',{})
         if not all(isinstance(v,str) and v.strip() for v in self.aliases.values()):
             raise ValueError('Invalid client identity')
+        from api_web import WebRouter
+        # Remote members require the native binding protocol. Web is local to a standalone entry.
+        web = None
+        if isinstance(desktop,NativeDesktop) and not peers:
+            settings = config.get('driver',{})
+            driver_file = self.root/'bridge.toml'
+            if driver_file.is_file():
+                import tomllib  # Native runtime ships Python 3.11.
+                with driver_file.open('rb') as stream:
+                    settings = {**settings,**tomllib.load(stream).get('driver',{})}
+            web = WebRouter(settings)
+            if web.primary=='web2api_gemini' and web.url.port==config.get('port',8787):
+                raise ValueError('Web upstream cannot use the API listener port')
         self.mesh = Mesh(Voter(name,self.root/'votes.sqlite3'),peers,Store(self.root/'turns.sqlite3'),
                          desktop,nodes,files=files or FileStore(self.root/'files'),poll=config.get('poll',1),
-                         manage_from=config.get('manage_from',[]))
+                         manage_from=config.get('manage_from',[]),web=web)
         self.workers = []
         self.servers = []
         try:

@@ -24,7 +24,6 @@ SUPPORTED_PATHS = (
 _SUPPORTED_PATH_SET = frozenset(SUPPORTED_PATHS)
 
 VALID_EFFORTS = ("auto", "low", "medium", "high", "max")
-_VALID_EFFORT_SET = frozenset(VALID_EFFORTS)
 
 MAX_EMBEDDED_BYTES = 10 * 1024 * 1024
 _MAX_B64_LEN = 4 * ((MAX_EMBEDDED_BYTES + 2) // 3)
@@ -149,7 +148,8 @@ def _parse_model_and_environment(body: dict[str, Any]) -> tuple[str | None, str 
     return model_name, explicit_env or model_env
 
 
-def _parse_effort(body: dict[str, Any], path: str) -> str | None:
+def _parse_effort(body: dict[str, Any], path: str, *, web_task=False) -> str | None:
+    levels = (*VALID_EFFORTS, 'minimal') if web_task else VALID_EFFORTS
     candidates: list[str] = []
 
     def add_effort(raw: Any, field: str) -> None:
@@ -157,12 +157,12 @@ def _parse_effort(body: dict[str, Any], path: str) -> str | None:
             return
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(
-                f"Unsupported {field}: {raw!r}. Supported values: {', '.join(VALID_EFFORTS)}."
+                f"Unsupported {field}: {raw!r}. Supported values: {', '.join(levels)}."
             )
         normalized = raw.strip().lower()
-        if normalized not in _VALID_EFFORT_SET:
+        if normalized not in levels:
             raise ValueError(
-                f"Unsupported {field}: {raw!r}. Supported values: {', '.join(VALID_EFFORTS)}."
+                f"Unsupported {field}: {raw!r}. Supported values: {', '.join(levels)}."
             )
         candidates.append(normalized)
 
@@ -702,7 +702,7 @@ def _normalize_turns_input(body: dict[str, Any], *, continuing_session: bool) ->
     return [{"type": "text", "text": raw_input.strip()}]
 
 
-def normalize(path: str, body: dict[str, Any]) -> dict[str, Any]:
+def normalize(path: str, body: dict[str, Any], *, web_task=False) -> dict[str, Any]:
     """Normalize a client API request into Task-only ACP dispatch fields."""
     norm_path = _require_path(path)
     if not isinstance(body, dict):
@@ -710,7 +710,7 @@ def normalize(path: str, body: dict[str, Any]) -> dict[str, Any]:
 
     _validate_unsupported_options(body, norm_path)
     model, environment = _parse_model_and_environment(body)
-    effort = _parse_effort(body, norm_path)
+    effort = _parse_effort(body, norm_path, web_task=web_task)
     session_id = _parse_session_id(body, norm_path)
     continuing = session_id is not None
 

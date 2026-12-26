@@ -16,6 +16,7 @@ import threading
 import acp_context
 import api_scheduler
 import model_identity
+from api_web import AX, WEB, WebFailure
 from api_grants import ConflictingTurn, NoQuorum
 from api_membership import turn_prefix
 from api_store import TERMINAL_STATUSES
@@ -152,7 +153,9 @@ def request_fingerprint(normalized):
 
 class TaskService:
     def __init__(self, store, desktop, node, *, poll=1.0, queue_limit=32, quorum=None, files=None,
-                 max_capacity=None, capacity=None):
+                 max_capacity=None, capacity=None, web=None):
+        self.web = web
+        self._web_cancel = {}
         self.files = files
         self.draining = False
         if isinstance(desktop, NativeDesktop) and quorum is None:
@@ -179,6 +182,8 @@ class TaskService:
                     raise RuntimeError('Ledger contains work for a different node')
                 if turn['status'] == 'queued':
                     self._resume_queue(turn)
+                elif turn.get('driver') == WEB:
+                    self._change(turn,'failed',code='web_delivery_unknown',http_status=502)
                 elif turn['status'] != 'needs_input':
                     self._executor.submit(self._observe, turn)
         except Exception:
@@ -190,6 +195,9 @@ class TaskService:
             if self._stopping.is_set():
                 return
             self._stopping.set()
+            for tid, cancelled in self._web_cancel.items():
+                cancelled.set()
+                self.web.cancel(tid)
         self._executor.shutdown(wait=True)
         os.close(self._owner)
 
@@ -228,7 +236,9 @@ class TaskService:
         if payload is None:
             self._change(turn,'failed',code='interrupted_before_submit')
             return
-        selected = catalog(self.desktop.catalog()).get(turn['model'])
+        selected = self._select_web(payload) or catalog(self.desktop.catalog()).get(turn['model'])
+        if payload.get('web_chat') and self.web and not self.web.fallback and not (selected or {}).get('web'):
+            selected = None
         if selected is None:
             self._change(turn,'failed',code='model_unavailable')
             return
@@ -244,7 +254,14 @@ class TaskService:
                 continue
             self.store.released(item['turn_id'])
 
-    def submit(self, client, key, normalized, *, reservation=None):
+    def _select_web(self, request):
+        if self.web and request.get('web_chat'):
+            row = self.web.select(request)
+            if row:
+                return {'label':row['id'],'web':True,'efforts':[{'value':v} for v in row['efforts']]}
+        return None
+
+    def submit(self, client, key, normalized, *, reservation=None, notify=None):
         fingerprint = request_fingerprint(normalized)
         if reservation and (self.quorum is None or reservation.owner!=self.node or
                             reservation.client!=client or reservation.key!='key:'+key or
@@ -267,21 +284,27 @@ class TaskService:
                 raise ServiceError(503, 'node_unavailable', 'The pinned node is unavailable here.')
             if len(self.store.open_turns()) >= self.queue_limit:
                 raise ServiceError(429,'queue_full','Task queue is full.')
-            rows = self.desktop.catalog()
-            available = catalog(rows)
-            asked = normalized.get('model') or 'gemini-auto'
-            asked = model_identity.resolve_slug(asked, model_identity.index_task_models(rows))
-            previous = self.store.latest(client, sid) if sid else None
-            text = '\n'.join(p['text'] for p in normalized['parts'] if p['type']=='text')
-            images = sum(p['type']=='image' for p in normalized['parts'])
-            if sum(p['type']!='text' for p in normalized['parts']) > 10:
-                raise ValueError('At most ten attachments are supported')
-            model, _ = api_scheduler.select_auto_model(asked, list(available),
-                session_model=previous and previous['model'], prompt_hint=text,
-                context_chars=len(text), attachment_count=images)
-            if model not in available:
-                raise ValueError('Requested Task model is unavailable')
-            selected = available[model]
+            web = self._select_web(normalized)
+            if self.web and normalized.get('web_chat') and not web and not self.web.fallback:
+                raise ServiceError(503,'web_unavailable','Web Task driver unavailable.')
+            if web:
+                model, selected = web['label'],web
+            else:
+                rows = self.desktop.catalog()
+                available = catalog(rows)
+                asked = normalized.get('model') or 'gemini-auto'
+                asked = model_identity.resolve_slug(asked, model_identity.index_task_models(rows))
+                previous = self.store.latest(client, sid) if sid else None
+                text = '\n'.join(p['text'] for p in normalized['parts'] if p['type']=='text')
+                images = sum(p['type']=='image' for p in normalized['parts'])
+                if sum(p['type']!='text' for p in normalized['parts']) > 10:
+                    raise ValueError('At most ten attachments are supported')
+                model, _ = api_scheduler.select_auto_model(asked, list(available),
+                    session_model=previous and previous['model'], prompt_hint=text,
+                    context_chars=len(text), attachment_count=images)
+                if model not in available:
+                    raise ValueError('Requested Task model is unavailable')
+                selected = available[model]
             if normalized.get('effort') not in (None, 'auto', *(v['value'] for v in selected.get('efforts', []))):
                 raise ValueError('This model does not support the requested reasoning effort')
             try:
@@ -291,10 +314,10 @@ class TaskService:
             except ValueError as exc:
                 raise ServiceError(409,'turn_conflict','A turn is active or the retry key is already in use.') from exc
             if created:
-                self._executor.submit(self._execute, turn, normalized, selected)
+                self._executor.submit(self._execute, turn, normalized, selected, notify)
             return turn
 
-    def _execute(self, turn, request, selected):
+    def _execute(self, turn, request, selected, notify=None):
         # Lowering capacity never cancels a native turn. Reserve before staging
         # so concurrent entry points cannot overbook a newly reduced limit.
         while not self._stopping.is_set():
@@ -310,12 +333,12 @@ class TaskService:
         else:
             return
         try:
-            self._dispatch(turn,request,selected)
+            self._dispatch(turn,request,selected,notify)
         finally:
             with self._guard:
                 self._staging.discard(turn['turn_id'])
 
-    def _dispatch(self, turn, request, selected):
+    def _dispatch(self, turn, request, selected, notify=None):
         try:
             if self.files and any(p['type']=='file' for p in request['parts']):
                 request = dict(request, parts=self.files.expand(turn['client'], request['parts'], turn['turn_id']))
@@ -353,8 +376,43 @@ class TaskService:
                 if not self.quorum.start(claim):
                     self._change(turn, 'failed', code='dispatch_unconfirmed', http_status=503)
                     return
-            turn = self._change(turn, 'running')
-            self._staging.discard(turn['turn_id'])
+            tid = turn['turn_id']
+            web = selected.get('web',False)
+            turn = self._change(turn,'running',driver=WEB if web else AX)
+            self._staging.discard(tid)
+            if web:
+                cancelled = self._web_cancel[tid] = threading.Event()
+        if web:
+            try:
+                result = self.web.complete(tid,selected['label'],args['message'],args.get('effort'),notify,cancelled.is_set)
+            except WebFailure as exc:
+                failure = exc
+            except Exception:
+                failure = WebFailure('web_delivery_unknown')
+            else:
+                failure = None
+            with self._guard:
+                self._web_cancel.pop(tid,None)
+                if cancelled.is_set():
+                    self._change(turn,'cancelled')
+                    return
+                if not failure:
+                    self._change(turn,'completed',text=result['content'],reasoning_content=result['reasoning_content'])
+                    return
+                if not failure.retry or not self.web.fallback:
+                    self._change(turn,'failed',code=failure.code,http_status=502)
+                    return
+                model = api_scheduler.normalize_model_name(selected['label'].removesuffix('-task'))
+                try:
+                    fallback = catalog(self.desktop.catalog()).get(model) if self.desktop.ready() else None
+                except (OSError,RuntimeError,ValueError):
+                    fallback = None
+                if (not fallback or
+                        args.get('effort') not in (None,*(v['value'] for v in fallback.get('efforts',[])))):
+                    self._change(turn,'failed',code='fallback_unavailable',http_status=503)
+                    return
+                args['model'] = fallback['label']
+                turn = self._change(turn,'running',model=model,driver=AX,fallback_reason=failure.code)
         try:
             result = self.desktop.submit(args)
             if result.get('status')=='busy':
@@ -419,6 +477,12 @@ class TaskService:
             if self.quorum is not None and turn['status'] not in TERMINAL_STATUSES | {'queued'}:
                 if not self.quorum.confirm(self.store.grant(turn)):
                     raise ServiceError(503,'no_quorum','Cannot confirm execution ownership.')
+            if turn_id in self._web_cancel:
+                if action!='cancel':
+                    raise ServiceError(409,'unsupported_control','Only cancellation is available for Web turns.')
+                self._web_cancel[turn_id].set()
+                self.web.cancel(turn_id)
+                return turn
             if action=='cancel':
                 if turn['status'] in TERMINAL_STATUSES:
                     return turn

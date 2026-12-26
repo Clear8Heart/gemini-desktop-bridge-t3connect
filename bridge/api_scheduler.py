@@ -56,6 +56,7 @@ MODEL_CARBON = "gemini-carbon"
 
 MODEL_ALIASES: Mapping[str, str] = {
     "gemini-helium": MODEL_HELIUM,
+    "gemini-helium-task": MODEL_HELIUM,
     "gemini-8b0ee5cabd04d5ba": MODEL_HELIUM,
     "gemini-hydrogen-task": MODEL_HELIUM,
     "helium": MODEL_HELIUM,

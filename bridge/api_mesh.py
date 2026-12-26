@@ -58,7 +58,8 @@ class Mesh:
     def draining(self):
         return self.local.draining
 
-    def __init__(self, voter, peers, store, desktop, profiles, *, files=None, poll=1.0, manage_from=()):
+    def __init__(self, voter, peers, store, desktop, profiles, *, files=None, poll=1.0, manage_from=(), web=None):
+        self.web = web if not peers else None
         self.name = voter.name
         self.voter = voter
         self.peers = {p.name:p for p in peers}
@@ -74,7 +75,7 @@ class Mesh:
         self.files = MeshFiles(self,files) if files else None
         self.local = TaskService(store,desktop,self.name,quorum=self.quorum,poll=poll,files=self.files,
                                  max_capacity=self.policy.node_hard_caps[self.name],
-                                 capacity=self.profiles[self.name]['capacity'])
+                                 capacity=self.profiles[self.name]['capacity'],web=self.web)
         self.pool = ThreadPoolExecutor(max_workers=6)
         initial = json.loads(self.settings.read_text()) if self.settings.is_file() else {}
         self.set_intake(initial,persist=False)
@@ -223,6 +224,13 @@ class Mesh:
         if pin and bound and pin!=bound:
             raise ServiceError(409,'session_pinned','Explicit handoff is required to change nodes.')
         pin = pin or bound
+        if self.web and request.get('web_chat'):
+            row = self.web.select(request)
+            if row:
+                # Standalone execution still reserves a grant and capacity below.
+                return self.name
+            if not self.web.fallback:
+                raise ServiceError(503,'web_unavailable','Web Task driver unavailable and fallback disabled.')
         nodes = []
         for name, summary in self._collect('snapshot'):
             if summary['node_id']!=name or self.profiles[name]['account_group']!=summary['account_group']:
@@ -253,7 +261,7 @@ class Mesh:
         raise ServiceError(decision.http_status if decision.http_status>=400 else 503,
                            decision.reason,'No eligible execution node.')
 
-    def submit(self,client,key,normalized):
+    def submit(self,client,key,normalized,*,notify=None):
         if self.local.draining:
             raise ServiceError(503,'draining','This entry is draining.')
         key = key or secrets.token_hex(20)
@@ -289,6 +297,8 @@ class Mesh:
             raise ServiceError(409,'turn_conflict','The current session already has a turn.') from exc
         except NoQuorum as exc:
             raise ServiceError(503,'no_quorum','Unable to confirm execution ownership.') from exc
+        if self.web and normalized.get('web_chat') and granted.owner==self.name:
+            return self.local.submit(client,key,normalized,reservation=granted,notify=notify)
         return self._call(granted.owner,'submit',grant=asdict(granted),key=key,request=normalized)
 
     def _owner(self,tid):

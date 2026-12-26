@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import queue
 import re
 import time
 from typing import Any, Callable
@@ -199,10 +200,12 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
-    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+    def _send_json(self, status: int, payload: dict[str, Any], *, driver=None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             self.send_response(status)
+            if driver:
+                self.send_header('X-Bridge-Driver', driver)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -223,9 +226,11 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
     ) -> None:
         self._send_json(status, _error_payload(path, status, code, message, extra=extra))
 
-    def _begin_sse(self) -> bool:
+    def _begin_sse(self, driver=None) -> bool:
         try:
             self.send_response(200)
+            if driver:
+                self.send_header('X-Bridge-Driver', driver)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")
@@ -350,12 +355,65 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             turn = self.server.service.get(client, turn_id)
         return turn, False
 
+    def _stream_chat(self, client, turn, pending):
+        # Headers commit to an executor only after the first upstream delta or AX takeover.
+        tid = turn['turn_id']
+        deadline = time.monotonic()+self.server.wait_timeout
+        opened = False
+        while True:
+            finished = turn['status'] not in _ACTIVE_STATUSES
+            while not pending.empty():
+                delta = pending.get_nowait()
+                if not opened:
+                    if not self._begin_sse('web2api_gemini'):
+                        return
+                    opened = True
+                    delta = dict(delta,role='assistant')
+                if not self._write_sse(_sse_frame(dict(id=tid,object='chat.completion.chunk',created=int(time.time()),
+                        model=turn['model'],choices=[dict(index=0,delta=delta,finish_reason=None)]))):
+                    return
+            if finished:
+                break
+            if time.monotonic()>=deadline:
+                if opened:
+                    return self._write_sse(api_formats.error_event(self.path,tid,'turn_timeout','Turn timeout'))
+                return self._send_error_json(self.path,504,'turn_timeout','Turn timeout',extra={'turn_id':tid})
+            time.sleep(self.server.poll_interval)
+            turn = self.server.service.get(client,tid)
+        path = '/v1/chat/completions'
+        if turn['status']!='completed':
+            status,code,msg,extra = _turn_failure_info(turn)
+            if opened:
+                return self._write_sse(api_formats.error_event(path,tid,code,msg))
+            return self._send_error_json(path,status,code,msg,extra=extra)
+        if not opened and not self._begin_sse(turn.get('driver')):
+            return
+        frames = api_formats.stream(path,tid,turn['model'],'' if opened else turn['text'])
+        if not opened and turn.get('reasoning_content'):
+            frames.insert(1,_sse_frame(dict(id=tid,object='chat.completion.chunk',created=int(time.time()),
+                model=turn['model'],choices=[dict(index=0,delta={'reasoning_content':turn['reasoning_content']},finish_reason=None)])))
+        for frame in frames[1:] if opened else frames:
+            if not self._write_sse(frame):
+                return
+
     def _handle_standard_post(self, path: str, client: str) -> None:
         body = self._read_json_body(path)
         if body is None:
             return
+        web = getattr(self.server.service,'web',None) if path=='/v1/chat/completions' else None
+        pending = None
         try:
-            normalized = api_formats.normalize(path, body)
+            if web:
+                from api_web import normalize_suffix
+                body = normalize_suffix(body)
+            normalized = api_formats.normalize(path, body, web_task=bool(web and web.primary=='web2api_gemini'))
+            if (web and web.primary=='web2api_gemini' and not normalized['session_id'] and
+                    all(p['type']=='text' for p in normalized['parts'])):
+                normalized['web_chat'] = True
+                if not normalized.get('effort') and web.effort:
+                    normalized['effort'] = web.effort
+                if body.get('stream') is True:
+                    pending = queue.SimpleQueue()
         except Exception as exc:
             status, code, msg = _map_exception(exc)
             self._send_error_json(path, status, code, msg)
@@ -363,15 +421,15 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
 
         wants_stream = body.get("stream") is True
         try:
-            turn = self.server.service.submit(client, self._idempotency_key(), normalized)
+            options = {'notify':pending.put} if pending is not None else {}
+            turn = self.server.service.submit(client, self._idempotency_key(), normalized, **options)
         except Exception as exc:
             status, code, msg = _map_exception(exc)
-            self._send_error_json(path, status, code, msg)
-            return
-
-        turn_id = str(turn.get("turn_id") or "")
-        fallback_model = str(turn.get("model") or normalized.get("model") or "gemini-auto")
-
+            return self._send_error_json(path,status,code,msg)
+        if pending is not None:
+            return self._stream_chat(client,turn,pending)
+        turn_id = str(turn.get('turn_id') or '')
+        fallback_model = str(turn.get('model') or normalized.get('model') or 'gemini-auto')
         if not wants_stream:
             try:
                 settled, _disconnected = self._poll_until_settled(client, turn)
@@ -397,13 +455,15 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                     status, code, msg = _map_exception(exc)
                     self._send_error_json(path, status, code, msg)
                     return
-                self._send_json(200, payload)
+                if web and settled.get('reasoning_content'):
+                    payload['choices'][0]['message']['reasoning_content'] = settled['reasoning_content']
+                self._send_json(200, payload,driver=settled.get('driver'))
                 return
             http_status, code, msg, extra = _turn_failure_info(settled)
             self._send_error_json(path, http_status, code, msg, extra=extra)
             return
 
-        if not self._begin_sse():
+        if not self._begin_sse('macos_gemini' if web else None):
             return
         try:
             settled, disconnected = self._poll_until_settled(
@@ -552,11 +612,13 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
         if not self._check_security(path):
             return
 
+        web = getattr(self.server.service,'web',None)
         if path == "/health":
             if method != "GET":
                 self._send_error_json(path, 405, "method_not_allowed", "Method not allowed.")
                 return
-            self._send_json(200, {"status": "ok", "service":"gemini-bridge", "version":"0.3.0"})
+            self._send_json(200, {"status": "ok", "service":"gemini-bridge", "version":"0.3.0",
+                                  **(web.health() if web else {})})
             return
 
         client = self._authenticate(path)
@@ -569,6 +631,10 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 result = self.server.service.ready()
+                if web:
+                    result = web.ready(result)
+                    if self.server.service.draining:
+                        result.update(ready=False,active_driver=None,fallback_active=False)
             except Exception as exc:
                 status, code, msg = _map_exception(exc)
                 self._send_error_json(path, status, code, msg)
@@ -582,12 +648,15 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(path, 405, "method_not_allowed", "Method not allowed.")
                 return
             try:
-                models = self.server.service.models(client)
+                remote = web.models() if web else []
+                native = self.server.service.models(client) if not web or web.primary=='macos_gemini' or web.fallback else []
+                models = remote + [row for row in native if row['id'] not in {m['id'] for m in remote}]
             except Exception as exc:
                 status, code, msg = _map_exception(exc)
                 self._send_error_json(path, status, code, msg)
                 return
-            self._send_json(200, {"object": "list", "data": models})
+            self._send_json(200, {"object": "list", "data": models},
+                            driver=('web2api_gemini' if remote else 'macos_gemini') if web and models else None)
             return
 
         match = _FILE_RE.fullmatch(path)
