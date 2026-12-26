@@ -56,7 +56,7 @@ except ModuleNotFoundError:
 
 MODEL = "gemini-desktop"
 DEFAULT = {"value": MODEL, "name": "Use Gemini’s current model"}
-DEFAULT_EFFORT = {"value": "default", "name": "Use Gemini’s current thinking level"}
+DEFAULT_EFFORT = {"value": "default", "name": "Default · low · AX Task"}
 SYNC_COMMAND = acp_skills.SYNC_COMMAND
 GOAL_COMMAND = acp_goal.GOAL_COMMAND
 HANDOFF_COMMAND = acp_skills.HANDOFF_COMMAND
@@ -1902,9 +1902,11 @@ class Agent(acp_sync.SyncMixin):
                    "currentValue": model_id, "options": options}]
         efforts = models.get(model_id, {}).get("efforts", [])
         if efforts:
-            config.append({"id": "effort", "category": "thought_level", "name": "Thinking level", "type": "select",
+            config.append({"id": "effort", "category": "thought_level", "name": "Thinking level · low uses AX, higher levels use Web", "type": "select",
                            "currentValue": effort, "options": [DEFAULT_EFFORT] + [
-                               {"value": level["value"], "name": level["label"]} for level in efforts
+                               {"value": level["value"],
+                                "name": f"{level['label']} · {'AX Task' if level['value'] == 'low' else 'Web Task'}"}
+                               for level in efforts
                            ]})
         return config
 
@@ -3826,6 +3828,14 @@ class Agent(acp_sync.SyncMixin):
             tool = {"toolCallId": task_id}
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": _with_goal_badge("Waiting for the Gemini Desktop window"), "status": "pending"})
+            requested_effort = args.get("effort") or "low"
+            web_eligible = (
+                not handoff_mode and not goal_mode and not steer_mode
+                and requested_effort != "low"
+                and args.get("mode", "task") == "task" and not args.get("files")
+            )
+            if web_eligible and binding:
+                raise RuntimeError("Web Task thinking levels require a fresh ACP session without an AX conversation binding.")
             if binding and not handoff_mode and not self.preflight_reconcile(
                 session, binding, tool, prior_turn_deadline, cancelled, skip_unsynced_replay=effective_steer
             ):
@@ -3866,34 +3876,32 @@ class Agent(acp_sync.SyncMixin):
                         "text": notice_text,
                     },
                 })
-            if (not binding and not handoff_mode and not goal_mode and not steer_mode
-                    and args.get("mode", "task") == "task" and not args.get("files")):
-                web = WebRouter({})
-                request = {"model": args.get("model"), "effort": args.get("effort"),
+            if web_eligible:
+                web = WebRouter({"fallback": "off"})
+                request = {"model": args.get("model"), "effort": requested_effort,
                            "parts": [{"type": "text", "text": args.get("message", "")}],
                            "web_chat": True}
                 selected = web.select(request)
-                if selected:
-                    self.update(session, {"sessionUpdate": "tool_call_update", **tool,
-                                          "title": _with_goal_badge("Web Bridge Task"), "status": "running"})
-                    try:
-                        result = web.complete(
-                            task_id, selected["id"], args["message"], args.get("effort"),
-                            lambda item: self.update(session, {
-                                "sessionUpdate": "agent_thought_chunk",
-                                "content": {"type": "text", "text": item.get("reasoning_content", "")},
-                            }) if item.get("reasoning_content") else None,
-                            cancelled.is_set,
-                        )
-                    except WebFailure as error:
-                        if error.code in {"web_stream_interrupted", "web_delivery_unknown"}:
-                            self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
-                            raise RuntimeError(error.code)
-                    else:
-                        reply = result["content"]
-                        self.text(session, "assistant", reply)
-                        self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed"})
-                        return ("completed", None, reply)
+                if not selected:
+                    raise RuntimeError(f"Web Task does not provide the requested thinking level: {requested_effort}.")
+                self.update(session, {"sessionUpdate": "tool_call_update", **tool,
+                                      "title": _with_goal_badge("Web Bridge Task"), "status": "running"})
+                try:
+                    result = web.complete(
+                        task_id, selected["id"], args["message"], requested_effort,
+                        lambda item: self.update(session, {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": item.get("reasoning_content", "")},
+                        }) if item.get("reasoning_content") else None,
+                        cancelled.is_set,
+                    )
+                except WebFailure as error:
+                    self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
+                    raise RuntimeError(f"Web Task failed: {error.code}")
+                reply = result["content"]
+                self.text(session, "assistant", reply)
+                self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed"})
+                return ("completed", None, reply)
             while True:
                 try:
                     if rehome_acp_session:
