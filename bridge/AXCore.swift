@@ -203,6 +203,8 @@ func nativeHealth(deadline: TimeInterval) -> [String: Any] {
         return response
     }
     if pending.count == 1, let window = pending.first, let focus = asAXElement(fields[1] as AnyObject),
+       let windowFrame = AutomaticConfirmation.axWindowFrame(window),
+       (windowFrame.width >= 600 && windowFrame.height >= 400 || mayBeSignInWindow(title: label(window), width: windowFrame.width)),
        let input = read(focus, ["AXRole", "AXFocused", "AXEnabled", "AXWindow", "AXDescription", "AXPlaceholderValue"]),
        let owner = asAXElement(input[3] as AnyObject),
        isFocusedComposer(role: input[0] as? String, focused: input[1] as? Bool, enabled: input[2] as? Bool,
@@ -371,6 +373,19 @@ func label(_ item: AXUIElement, _ key: String = "AXTitle") -> String {
 
 func isAttachmentPreview(_ labels: [String]) -> Bool {
     labels.contains { ["预览附件", "預覽附件", "preview attachment", "preview file"].contains($0.lowercased()) }
+}
+
+func usableGeminiWindow(_ window: AXUIElement, minimum: CGSize = CGSize(width: 600, height: 400)) -> Bool {
+    guard let info = batchAttrs(window, ["AXSubrole", "AXModal", "AXMinimized", "AXFullScreen"]),
+          info[0] as? String == "AXStandardWindow", info[1] as? Bool == false,
+          info[2] as? Bool == false, info[3] as? Bool != true,
+          let frame = AutomaticConfirmation.axWindowFrame(window) else { return false }
+    return frame.width >= minimum.width && frame.height >= minimum.height
+}
+
+func isCompactGeminiWindow(_ window: AXUIElement) -> Bool {
+    guard let frame = AutomaticConfirmation.axWindowFrame(window) else { return true }
+    return frame.width < 600 || frame.height < 400
 }
 
 func attachmentAppeared(names: [String], before: [Set<String>], after: [Set<String>]) -> Bool {

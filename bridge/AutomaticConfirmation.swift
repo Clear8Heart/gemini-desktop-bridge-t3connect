@@ -1845,16 +1845,12 @@ final class AutomaticConfirmation {
             return .empty
         }
         if windows.count == 1, let window = windows.first, isGeminiLoginWindow(window) {
-            // The login window has no sidebar. Keep it available for manual
-            // sign-in via the existing Return to main screen control.
+            // Login is an intentional manual interaction. Keep it on the user's
+            // screen, and never count it as a private-display-ready main window.
             if let display, let target = display.target, let frame = Self.axWindowFrame(window) {
                 let onDisplay = windowOnDisplay(windowFrame: frame, displayFrame: target.frame)
-                if target.returning && onDisplay {
-                    updateVirtualDisplayPin(for: window, app: app, root: root, display: display, target: target)
-                } else {
-                    display.report(target, "Gemini 需要登录，暂停分配新会话", onDisplay: onDisplay,
-                                   safeToRemove: !onDisplay)
-                }
+                display.report(target, "Gemini 需要登录，完成登录后自动移入虚拟屏", onDisplay: false,
+                               safeToRemove: !onDisplay && !app.isActive)
             }
             pendingSwitch = nil
             return .empty
@@ -1884,6 +1880,10 @@ final class AutomaticConfirmation {
                 break
             }
             guard let outline = sidebar(in: window) else {
+                if apps.count == 1, let display, let target = display.target,
+                   isCompactGeminiWindow(window) {
+                    updateVirtualDisplayPin(for: window, app: app, root: root, display: display, target: target)
+                }
                 allWindowsFullyInspected = false
                 continue
             }
@@ -2087,8 +2087,7 @@ final class AutomaticConfirmation {
         let now = ProcessInfo.processInfo.systemUptime
         guard target != displayPlacement.lastTarget || now - lastDisplayPinCheck >= 2 else { return }
         lastDisplayPinCheck = now
-        guard let frame = Self.axWindowFrame(window), display.valid(target) else { return }
-        let onVirtual = windowOnDisplay(windowFrame: frame, displayFrame: target.frame)
+        guard var frame = Self.axWindowFrame(window), display.valid(target) else { return }
         let main = CGDisplayBounds(CGMainDisplayID())
         func occupied() -> Bool {
             let front = app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
@@ -2096,6 +2095,23 @@ final class AutomaticConfirmation {
                                                buttonsDown: NSEvent.pressedMouseButtons != 0)
         }
         let active = occupied()
+        if isCompactGeminiWindow(window) {
+            guard !active, !target.returning, !app.isHidden, !app.isTerminated else {
+                return display.report(target, "等待 Gemini 主窗口恢复尺寸", onDisplay: false)
+            }
+            var size = CGSize(width: min(rules.virtualDisplayWidth, target.frame.width),
+                              height: min(rules.virtualDisplayHeight, target.frame.height))
+            guard let value = AXValueCreate(.cgSize, &size),
+                  AXUIElementSetAttributeValue(window, "AXSize" as CFString, value) == .success,
+                  let resized = Self.axWindowFrame(window) else {
+                return display.report(target, "Gemini 主窗口尺寸恢复失败", onDisplay: false)
+            }
+            frame = resized
+            if isCompactGeminiWindow(window) {
+                return display.report(target, "等待 Gemini 主窗口恢复尺寸", onDisplay: false)
+            }
+        }
+        let onVirtual = windowOnDisplay(windowFrame: frame, displayFrame: target.frame)
         if lastDisplayWindow != window { displayPlacement.wasOnDisplay = false }
         lastDisplayWindow = window
         let move = displayPlacement.shouldMove(to: target, onVirtual: onVirtual,
@@ -2112,9 +2128,7 @@ final class AutomaticConfirmation {
         }
         var pid: pid_t = 0
         guard AXUIElementGetPid(window, &pid) == .success, pid == app.processIdentifier,
-              let info = batchAttrs(window, ["AXSubrole", "AXModal", "AXMinimized", "AXFullScreen"]),
-              info[0] as? String == "AXStandardWindow", info[1] as? Bool == false,
-              info[2] as? Bool == false, info[3] as? Bool != true else {
+              usableGeminiWindow(window) else {
             return display.report(target, "等待普通、非模态的 Gemini 主窗口", onDisplay: onVirtual)
         }
         guard !hasUnsentDraftOrDialog(window, moving: true), !interrupted() else {
@@ -2141,7 +2155,9 @@ final class AutomaticConfirmation {
            let value = AXValueCreate(.cgSize, &size) {
             AXUIElementSetAttributeValue(window, "AXSize" as CFString, value)
         }
-        guard let actual = Self.axWindowFrame(window), windowOnDisplay(windowFrame: actual, displayFrame: destination) else { return }
+        guard let actual = Self.axWindowFrame(window), windowOnDisplay(windowFrame: actual, displayFrame: destination) else {
+            return display.report(target, "窗口移动未确认，等待复查", onDisplay: onVirtual)
+        }
         displayPlacement.wasOnDisplay = !target.returning
         display.report(target, target.returning ? "Gemini 已移回主屏" : "Gemini 已在虚拟屏", onDisplay: !target.returning)
     }
