@@ -400,6 +400,8 @@ class MigrationFixture(unittest.TestCase):
         watchdog = plistlib.loads((self.agents/(installer.WATCHDOG+'.plist')).read_bytes())
         watch = plistlib.loads((self.agents/(installer.WATCH+'.plist')).read_bytes())
         self.assertEqual(Path(watchdog['ProgramArguments'][4]), self.app/installer.RES/'bridge/gemini_watchdog.py')
+        self.assertEqual(watchdog['EnvironmentVariables']['HOME'], str(self.home))
+        self.assertEqual(watchdog['EnvironmentVariables']['PYTHONPATH'], str(self.support))
         self.assertEqual(Path(watch['ProgramArguments'][4]), self.support/'acp.py')
         (self.support/'live.sqlite').write_bytes(b'new user data')
         installer.recover(backup, self.src, self.meta)

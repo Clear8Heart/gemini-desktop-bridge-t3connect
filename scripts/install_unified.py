@@ -304,6 +304,10 @@ def configurations(meta, terminal):
             index = next((i for i, arg in enumerate(args) if Path(arg).name == name), None)
             if index is None or (label == WATCH and '--watch-daemon' not in args[index+1:]):
                 raise RuntimeError('Unrecognized service: '+label)
+            if label == WATCHDOG:
+                environment = cfg[label].setdefault('EnvironmentVariables', {})
+                environment['HOME'] = str(HOME)
+                environment['PYTHONPATH'] = str(SUPPORT)
             script = APP/RES/'bridge'/name if label == WATCHDOG else SUPPORT/name
             cfg[label].update(ProgramArguments=[str(APP/PYTHON), '-E', '-s', '-B', str(script),
                                                  *args[index+1:]], WorkingDirectory=str(SUPPORT))
