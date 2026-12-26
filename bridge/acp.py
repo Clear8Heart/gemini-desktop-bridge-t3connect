@@ -170,7 +170,18 @@ def remote_mode():
 
 
 def task_models():
-    return model_identity.index_task_models(server.read_model_catalog("task"))
+    models = model_identity.index_task_models(server.read_model_catalog("task"))
+    # Desktop's catalog may omit effort metadata even though ACP supports the
+    # canonical Task levels. Keep the menu stable across AX and Web drivers.
+    levels = (
+        {"value": "low", "label": "Low"},
+        {"value": "medium", "label": "Medium"},
+        {"value": "high", "label": "High"},
+    )
+    for model in models.values():
+        existing = {item.get("value") for item in model.get("efforts", []) if isinstance(item, dict)}
+        model["efforts"] = [*model.get("efforts", []), *(level for level in levels if level["value"] not in existing)]
+    return models
 
 
 def task_folders():
