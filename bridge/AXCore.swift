@@ -118,13 +118,16 @@ func uniqueTitleMatch(_ title: String, entries: [String: String]) -> String? {
 
 let geminiLoginButtons: Set<String> = ["tab_stop_登录", "tab_stop_Sign in", "tab_stop_Sign In", "tab_stop_Log in"]
 
+func mayBeSignInWindow(title: String, width: CGFloat?) -> Bool {
+    // The sign-in sheet is compact, and its title can be localized or absent.
+    if let width, width > 0, width < 600 { return true }
+    return ["登录 Gemini", "Sign in to Gemini", "Log in to Gemini", "Welcome to Gemini", "欢迎使用 Gemini"].contains(title)
+}
+
 func isGeminiLoginWindow(_ window: AXUIElement) -> Bool {
-    // A conversation can have the same title. Require the actual sign-in control.
-    guard ["登录 Gemini", "Sign in to Gemini", "Log in to Gemini", "Welcome to Gemini", "欢迎使用 Gemini"].contains(label(window)),
-          let children = attr(window, "AXChildren") as? [AXUIElement] else { return false }
-    return children.prefix(12).contains { child in
-        geminiLoginButtons.contains(label(child, "AXIdentifier")) && label(child, "AXRole") == "AXButton"
-    }
+    guard mayBeSignInWindow(title: label(window), width: AutomaticConfirmation.axWindowFrame(window)?.width) else { return false }
+    // AX groups may be flattened by an inspector. Reuse the actual health walk.
+    return nativeHealth(deadline: Date().timeIntervalSince1970 + 0.75)["status"] as? String == "login_required"
 }
 
 func nativeWindowStatus(identifiers: Set<String>, roles: Set<String>) -> String {
@@ -146,7 +149,7 @@ func isFocusedComposer(role: String?, focused: Bool?, enabled: Bool?, sameWindow
 
 // Read-only admission for new work. Keep ping independent of AX, and do not
 // open, raise, type into or move any window while a scheduler is probing it.
-func submissionReadiness(support: URL, display: AgentDisplay?, deadline: TimeInterval) -> String {
+func submissionReadiness(support: URL, display: AgentDisplay?, deadline: TimeInterval, recentSidebar: Bool) -> String {
     guard cachedAXIsProcessTrusted() else { return "accessibility_required" }
     guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID).first else {
         return "app_not_running"
@@ -157,7 +160,10 @@ func submissionReadiness(support: URL, display: AgentDisplay?, deadline: TimeInt
           let windows = fields[0] as? [AXUIElement] else { return "submission_probe_unavailable" }
     guard let window = asAXElement(fields[1] as AnyObject) ?? windows.first else { return "window_not_ready" }
     AXUIElementSetMessagingTimeout(window, 0.25)
-    if isGeminiLoginWindow(window) { return "login_required" }
+    if !recentSidebar || mayBeSignInWindow(title: label(window), width: AutomaticConfirmation.axWindowFrame(window)?.width) {
+        let health = nativeHealth(deadline: deadline)["status"] as? String ?? "submission_probe_unavailable"
+        guard health == "ready" else { return health }
+    }
     guard let info = batchAttrs(window, ["AXModal", "AXIdentifier", "AXMinimized", "AXSheets"]),
           Date().timeIntervalSince1970 < deadline else { return "submission_probe_unavailable" }
     if info[0] as? Bool == true || info[1] as? String == "open-panel" ||

@@ -1402,7 +1402,11 @@ final class BridgeDaemon {
         }
         if request.action == "submit-readiness" {
             pending = frame.remainder
-            let state = submissionReadiness(support: support, display: allow.agentDisplay, deadline: request.deadline)
+            condition.lock()
+            let recent = latestSidebar.windowFound && Date().timeIntervalSince1970 - latestSidebar.updatedAt < 15
+            condition.unlock()
+            let state = submissionReadiness(support: support, display: allow.agentDisplay,
+                                            deadline: request.deadline, recentSidebar: recent)
             return sendJSON(["status": state, "pid": getpid()], to: fd)
         }
         if request.action == "health" || request.action == "ping" {
