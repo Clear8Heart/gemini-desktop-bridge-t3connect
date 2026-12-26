@@ -29,6 +29,7 @@ class SnapshotTests(unittest.TestCase):
             api = support / 'api-v3'
             api.mkdir(mode=0o700)
             (api/'config.json').write_text('{}')
+            (api/'bridge.toml').write_text('[driver]\nname="web2api_gemini"\n')
             (api/'membership.lock').touch()
             with sqlite3.connect(api/'jobs.sqlite') as jobs:
                 jobs.execute('CREATE TABLE jobs(id TEXT)')
@@ -50,6 +51,7 @@ class SnapshotTests(unittest.TestCase):
                 rel = support.relative_to(home)
                 self.assertEqual(data['databases'][str(rel/'api-v3/jobs.sqlite')], {'jobs': 0})
                 self.assertIn(str(rel/'api-v3/config.json'), data['files'])
+                self.assertEqual((snap/rel/'api-v3/bridge.toml').read_bytes(), (api/'bridge.toml').read_bytes())
                 self.assertFalse((snap/rel/'api-v3/membership.lock').exists())
                 self.assertEqual(data['databases'][str(rel/'tasks.sqlite3')], {'task': 1})
                 self.assertEqual(data['links'][str(rel/'acp.py')], str(home/'original.py'))

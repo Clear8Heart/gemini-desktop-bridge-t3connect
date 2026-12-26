@@ -77,7 +77,8 @@ def snapshot(home):
             for entry in file.iterdir():
                 if entry.is_symlink():
                     raise ValueError('Unexpected API file link')
-                if entry.is_file() and entry.suffix in ('.json', '.key', '.pem', '.sqlite3', '.sqlite', '.plist'):
+                if entry.is_file() and (entry.name == 'bridge.toml' or entry.suffix in
+                                        ('.json', '.key', '.pem', '.sqlite3', '.sqlite', '.plist')):
                     collect(entry)
             continue
         if file.is_dir() and file.name not in ('profiles', 'thread-mirror', 'acp-attachments', 'conversation-pins', 'superagent', 'goals'):

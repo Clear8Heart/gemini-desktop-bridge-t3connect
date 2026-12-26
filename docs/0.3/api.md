@@ -15,6 +15,33 @@
 
 按实时 Task 目录生成列表，名称解析沿用 `model_identity.py`。`model@node` 或显式 `environment` 绑定机器，两者冲突时拒绝。`reasoning_effort` 接受 `auto / low / medium / high / max`，明确不支持时拒绝并返回可选值。原生 MCP 独占工具执行，外部可执行 `tools` 要明确报错。不得把模型输出的文本指令当控制命令。
 
+## Alpha 29 的单机 Web 与 AX 路由
+
+已启用的单机 API 对无会话绑定的纯文本 `POST /v1/chat/completions` 优先使用本机 OpenAI 兼容 Web 服务，默认地址 `http://127.0.0.1:18007`。仅公布上游的 `-task` 模型，并保留本机可用的原生模型。`gemini-neon-task(high)`、`gemini-neon-task@think=high` 与 `reasoning_effort`、`effort`、`reasoning.effort` 可表达思考强度。显式字段优先于模型后缀，多个显式字段必须一致。普通多轮请求由客户端传入消息历史。
+
+`session_id` 或 `conversation_id`、附件、Responses、Messages、原生轮次、SuperAgent、配对集群和 T3 ACP 仍走原生路径，避免丢失原生工具或会话上下文。没有本机 Web 服务时自动使用 AX。Bridge 不代管 Web 服务的登录信息，也不会自动将请求发往另一台机器的 Web 服务。
+
+默认配置可通过 `~/Library/Application Support/Gemini Desktop Bridge/api-v3/bridge.toml` 覆盖，重载本机 API 后生效。`fallback = "off"` 禁用 Web 请求的 AX 回退，`name = "macos_gemini"` 强制使用原生路径。
+
+```toml
+[driver]
+name = "web2api_gemini"
+fallback = "macos_gemini"
+url = "http://127.0.0.1:18007"
+model = "gemini-neon-task"
+```
+
+`GET /ready` 返回 `active_driver`、`native_ready`、`fallback_active`、`primary_block_reason` 和 `cookie_alert`。`GET /health` 仅记录脱敏后的最近告警，历史告警可能在恢复后保留。实际执行路径以 `X-Bridge-Driver` 和轮次中的 `driver` 为准。连接拒绝、明确的鉴权拒绝、429 和服务端 5xx 可在输出前回退。已发送请求却没有收到明确响应、流中断或取消时不再提交到 AX。Web 结果包括上游实际返回的 `reasoning_content`，SSE 以 `[DONE]` 校验完成。
+
+命令行使用现有本机 Task 客户端密钥，由调用环境提供 `GEMINI_BRIDGE_API_KEY`。`mcp` 子命令提供独立 stdio 接口。`bridge_list_conversations` 仅列出本次 MCP 进程使用的命名绑定。该接口不会修改 T3 Provider 或 Gemini Desktop 的 Cloud Terminal 配置。
+
+```bash
+res="$HOME/Applications/Gemini Bridge.app/Contents/Resources"
+"$res/python/bin/python3" -I -B -S "$res/bridge/api_cli.py" doctor
+"$res/python/bin/python3" -I -B -S "$res/bridge/api_cli.py" models
+"$res/python/bin/python3" -I -B -S "$res/bridge/api_cli.py" mcp
+```
+
 ## 请求示例
 
 ```http
@@ -53,6 +80,6 @@ Content-Type: application/json
 
 ## 状态和错误
 
-排队、执行、需输入、提交结果未知、恢复中、完成、失败、取消和超时分别表达。事件包含单调序号、轮次 ID 和类型。断开 HTTP 不取消已登记任务。只有原生结果确认后才能发送成功结束事件。流已开始后按客户端协议发送可识别的失败事件，并保留可查询的失败状态。不得把失败当作普通文本成功结束。
+排队、执行、需输入、提交结果未知、恢复中、完成、失败、取消和超时分别表达。事件包含单调序号、轮次 ID 和类型。断开 HTTP 不取消已登记任务。只有执行驱动确认结果后才能发送成功结束事件。流已开始后按客户端协议发送可识别的失败事件，并保留可查询的失败状态。不得把失败当作普通文本成功结束。
 
 无认证返回 401，无权限 403，资源不可见 404，绑定或问题过期冲突 409，无法支持的参数返回 400，队列满返回 429 并说明重试条件，无法安全获得执行权时明确返回等待或不可用状态。服务端不向普通客户端返回本机绝对路径、凭据或原始堆栈。
