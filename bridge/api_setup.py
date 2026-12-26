@@ -268,7 +268,7 @@ def main():
                 return
             print(json.dumps(describe(root),indent=2))
             return
-        if (root/'control.sock').is_socket():
+        if (root/'control.sock').is_socket() and args.action not in ('bootstrap-local', 'stop-local'):
             cli.error('Stop the API runtime before changing membership')
         if args.action=='bootstrap-local':
             print('Bootstrapped', bootstrap_local(root))
