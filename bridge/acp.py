@@ -3674,7 +3674,9 @@ class Agent(acp_sync.SyncMixin):
                 }})
             else:
                 args["model"] = selected["label"]
-        if effort != "default":
+        if effort == "default":
+            args["effort"] = "low"
+        else:
             args["effort"] = effort
         return args, message, items, handoff_mode, auto_handoff_info, effective_steer
 
