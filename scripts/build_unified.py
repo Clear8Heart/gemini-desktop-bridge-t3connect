@@ -22,8 +22,8 @@ from release_manifest import (COMMAND, DESKTOP_ID, EXCLUDED, EXECUTABLES, HOSTS,
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
 TERM = ROOT / 'services/terminal'
-VERSION = '0.3.0-alpha.23'
-BUILD = '30023'
+VERSION = '0.3.0-alpha.24'
+BUILD = '30024'
 TARGET = '13.0'
 
 
@@ -208,6 +208,8 @@ def main():
             if name not in files: raise RuntimeError('Invalid overlay target')
             target=resources/'bridge'/name
             run('/usr/bin/patch','--batch','-F0',target,patch)
+            for suffix in ('.orig', '.rej'):
+                target.with_name(target.name + suffix).unlink(missing_ok=True)
             compile(target.read_text(),name,'exec')
         stage_entrypoints(resources/'bridge')
         files, optional = inventories(resources/'bridge')
