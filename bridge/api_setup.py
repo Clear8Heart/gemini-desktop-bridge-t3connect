@@ -188,22 +188,33 @@ def prepare(root):
     return target
 
 
-def bootstrap_local(root, name, address='127.0.0.1', http_port=8787, peer_port=8788):
+def bootstrap_local(root, name=None, address='127.0.0.1', http_port=8787, peer_port=8788):
     """Create and load a safe single-node API runtime for this Mac."""
     root = root.absolute()
-    if (root/'config.json').exists():
-        config = load(root)
-        if config.get('name') != name:
-            raise ValueError('Existing API identity belongs to another host')
-        target = prepare(root) if not config.get('enabled') else root/'local.gemini-bridge.api-v3.plist'
-        if not target.exists():
+    manifest = root.parent / 'bridge-release.json'
+    expected = json.loads(manifest.read_text()).get('host') if manifest.exists() else None
+    name = name or expected or socket.gethostname().split('.')[0]
+    if expected:
+        name = expected
+    with configuration_lock(root):
+        if (root/'config.json').exists():
+            config = load(root)
+            if config.get('name') != name and len(config.get('nodes', {})) == 1:
+                old_name, member = next(iter(config['nodes'].items()))
+                config['name'] = name
+                config['nodes'] = {name: member}
+                save(root, config)
+            if config.get('name') != name:
+                raise ValueError('Existing API identity belongs to another host')
+            target = prepare(root) if not config.get('enabled') else root/'local.gemini-bridge.api-v3.plist'
+            if not target.exists():
+                target = prepare(root)
+        else:
+            initialize(root, name, address, peer_port, count=1, role='primary', account_group=name, capacity=1)
+            config = load(root)
+            config['port'] = int(http_port)
+            save(root, config)
             target = prepare(root)
-    else:
-        initialize(root, name, address, peer_port, count=1, role='primary', account_group=name, capacity=1)
-        config = load(root)
-        config['port'] = int(http_port)
-        save(root, config)
-        target = prepare(root)
     domain = f'gui/{os.getuid()}'
     result = subprocess.run(['/bin/launchctl','bootstrap',domain,str(target)], capture_output=True, text=True)
     if result.returncode != 0 and 'already bootstrapped' not in (result.stderr or '').lower():
@@ -259,6 +270,10 @@ def main():
             return
         if (root/'control.sock').is_socket():
             cli.error('Stop the API runtime before changing membership')
+        if args.action=='bootstrap-local':
+            print('Bootstrapped', bootstrap_local(root))
+            print(json.dumps(describe(root),indent=2))
+            return
         with configuration_lock(root):
             if args.action in ('init','pair'):
                 attrs=dict(role=args.role,capacity=args.capacity,account_group=args.account_group)
@@ -275,7 +290,7 @@ def main():
             elif args.action=='resize':
                 resize(root,args.count,address=args.address)
             elif args.action=='bootstrap-local':
-                print('Bootstrapped',bootstrap_local(root, socket.gethostname().split('.')[0]))
+                raise RuntimeError('bootstrap-local is handled before the configuration lock')
             elif args.action=='stop-local':
                 stop_local(root)
             else:
