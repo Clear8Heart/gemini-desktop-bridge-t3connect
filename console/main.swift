@@ -133,6 +133,15 @@ import SwiftUI
     @objc func settings() { store.page = .settings; openWindow() }
     @objc func quit() { NSApp.terminate(nil) }
 
+    private static func onBridgeDisplay(_ current: NSScreen?) -> Bool {
+        let status = Probe.support.appendingPathComponent("virtual-display-status.json")
+        guard let data = try? Data(contentsOf: status),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["displayID"] as? NSNumber, id.uint32Value != 0,
+              let current else { return false }
+        return current.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber == id
+    }
+
     @objc func openWindow() {
         if window == nil {
             let w = NSWindow(contentViewController: NSHostingController(rootView: ConsoleView(store: store)))
@@ -144,6 +153,14 @@ import SwiftUI
             w.setFrameAutosaveName("GeminiBridgeMain")
             w.center()
             window = w
+        }
+        // An active Gemini on the automation display can make AppKit center
+        // the console there, out of sight of the person opening the menu.
+        if let window, let wanted = NSScreen.screens.first, window.screen != wanted, Self.onBridgeDisplay(window.screen) {
+            let area = wanted.visibleFrame
+            let size = window.frame.size
+            window.setFrameOrigin(NSPoint(x: max(area.minX, area.midX - size.width / 2),
+                                          y: min(area.maxY - size.height, area.midY - size.height / 2)))
         }
         store.checkAPI()
         window?.makeKeyAndOrderFront(nil)

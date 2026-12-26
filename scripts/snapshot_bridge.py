@@ -71,6 +71,15 @@ def snapshot(home):
     for file in support.iterdir():
         if file.name.startswith(('daemon-call-', 'daemon-readonly', 'before-', 'backup-', 'unified-backups')):
             continue
+        if file.name == 'api-v3' and file.is_dir():
+            if file.is_symlink():
+                raise ValueError('Unexpected API data link')
+            for entry in file.iterdir():
+                if entry.is_symlink():
+                    raise ValueError('Unexpected API file link')
+                if entry.is_file() and entry.suffix in ('.json', '.key', '.pem', '.sqlite3', '.sqlite', '.plist'):
+                    collect(entry)
+            continue
         if file.is_dir() and file.name not in ('profiles', 'thread-mirror', 'acp-attachments', 'conversation-pins', 'superagent', 'goals'):
             continue
         if file.name.endswith(('-wal', '-shm', '-journal', '.lock', '.log', '.sock')):

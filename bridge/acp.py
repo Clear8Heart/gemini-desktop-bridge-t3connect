@@ -3072,8 +3072,9 @@ class Agent(acp_sync.SyncMixin):
                             self.result(request_id, {"stopReason": "cancelled"})
                             return
                         if not v_passed:
-                            if v_out.startswith('UI_LOOP_STALE:'):
-                                self.text(session, 'assistant', '\n\n⚠️ 缺少本次 UI Loop 的验收记录，旧报告不能证明本次任务完成。')
+                            if v_out.startswith(('UI_LOOP_STALE:', 'E2E_LOOP_STALE:')):
+                                loop_name = 'E2E' if v_out.startswith('E2E_') else 'UI'
+                                self.text(session, 'assistant', f'\n\n⚠️ 缺少本次 {loop_name} Loop 的验收记录，旧报告不能证明本次任务完成。')
                             is_host_cfg_err = acp_goal.is_host_verify_config_error(v_rc, v_out, verify_cwd)
                             fail_sig = (int(v_rc), (v_out or "").strip()[:300])
                             if fail_sig == last_verify_fail_sig:
@@ -3724,9 +3725,10 @@ class Agent(acp_sync.SyncMixin):
         with self.state_lock:
             turn_prefix = self._pending_goal_turn_prefix.pop(session, "") if goal_mode else ""
             turn_goal = self._active_goal_turn_meta.get(session, {}).get('goal') if goal_mode else None
-        if (turn_goal and acp_goal.ui_request_id(turn_goal)
+        if (turn_goal and acp_goal.loop_request_id(turn_goal)
                 and acp_goal.evaluate_turn_reply(raw_reply)[0] == 'complete'):
-            turn_prefix += '以下为模型自述，等待 Bridge 核对本轮 UI Loop 验收记录。\n\n'
+            loop_name = 'UI' if acp_goal.ui_request_id(turn_goal) else 'E2E'
+            turn_prefix += f'以下为模型自述，等待 Bridge 核对本轮 {loop_name} Loop 验收记录。\n\n'
         with server.journal(wait_seconds=8) as db:
             self.deliver_reply(
                 db,

@@ -493,6 +493,34 @@ class MigrationFixture(unittest.TestCase):
         self.inspect.assert_not_called()
         self.unload.assert_not_called()
 
+    def test_api_restart_preserves_pause_and_rechecks_after_drain(self):
+        self.prepare()
+        root = self.support/'api-v3'
+        root.mkdir()
+        (root/'config.json').write_text('{}')
+        for paused in (False, True):
+            ops = []
+            def action(src, op):
+                ops.append(op)
+                return paused
+            with patch.object(installer, 'loaded', return_value=True), patch.object(installer, 'unload') as unload, \
+                 patch.object(installer, 'api_transition', side_effect=action):
+                previous = installer.pause_api(self.src)
+                unload.assert_called_once_with(installer.API_LABEL)
+                installer.restore_api(self.src, previous)
+            self.assertEqual(ops, ['check','check','start'] if paused else ['check','pause','check','start','resume'])
+
+    def test_busy_api_cannot_be_interrupted_by_an_upgrade(self):
+        self.prepare()
+        root = self.support/'api-v3'
+        root.mkdir()
+        (root/'config.json').write_text('{}')
+        with patch.object(installer, 'loaded', return_value=True), patch.object(installer, 'unload') as unload, \
+             patch.object(installer, 'api_transition', side_effect=RuntimeError('open tasks')):
+            with self.assertRaisesRegex(RuntimeError,'open tasks'):
+                installer.pause_api(self.src)
+            unload.assert_not_called()
+
     def test_deemac_upgrade_and_rollback(self):
         self.round_trip('deemac')
 

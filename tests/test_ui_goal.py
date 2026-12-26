@@ -74,6 +74,31 @@ class UiGoalTests(unittest.TestCase):
             self.assertEqual(acp_goal.goal_verify_command(dict(goal, verify_cmd='npm test')), 'npm test')
             self.assertEqual(acp_goal.goal_verify_command(dict(goal, verify_cmd='')), '')
 
+    def test_e2e_touched_old_or_mixed_receipts_are_not_current(self):
+        from datetime import datetime, timezone
+        start = time.time() - 5
+        goal = dict(verify_cmd='true project_verify.py e2e --scope smoke',
+                    objective='[Loop Preset Contract: e2eloop:smoke]', created_at=start)
+        command = acp_goal.goal_verify_command(goal)
+        state = self.root/'.codex/loops/e2e-student/state'
+        state.mkdir(parents=True)
+        marker = state/'bridge-request-id'
+        marker.write_text(acp_goal.loop_request_id(goal))
+        os.utime(marker, (start+1, start+1))
+        meta = dict(loop='e2e-student', run_id='run42', started_at_epoch=start+2)
+        proof = dict(id='abc', e2eRun='run42', at=datetime.now(timezone.utc).isoformat())
+        folder = self.root/'.verify/e2e'
+        folder.mkdir(parents=True)
+        for run, receipt, ok in [(meta, proof, True), (dict(meta, started_at_epoch=start-200), proof, False),
+                                 (meta, dict(proof, e2eRun='old'), False), (meta, dict(proof, at='invalid'), False),
+                                 (meta, dict(proof, bridgeRequestId='other'), False)]:
+            (state/'.run-meta.json').write_text(json.dumps(run))
+            (folder/'receipt.json').write_text(json.dumps(receipt))
+            passed, _, output = acp_goal.run_verify_command(command, str(self.root))
+            self.assertEqual(passed, ok, output)
+            if not ok:
+                self.assertIn('E2E_LOOP_STALE', output)
+
     def test_binding_stays_on_resume_and_changes_on_repetition(self):
         goal = dict(verify_cmd=self.command, objective=self.objective, created_at=time.time(), max_turns=36)
         request = acp_goal.ui_request_id(goal)

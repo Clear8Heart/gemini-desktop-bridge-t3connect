@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -11,7 +12,7 @@ from http.client import HTTPConnection
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bridge'))
 from api_http import make_server
-from api_service import TaskService
+from api_service import NativeDesktop, TaskService
 from api_store import Store
 from model_identity import TIERS
 
@@ -43,6 +44,99 @@ class FakeDesktop:
         self.answers.append(answers)
         self.finished.set()
         return {'status':'input_submitted'}
+
+
+class NativeServerStub:
+    def __init__(self, root):
+        self.SUPPORT = root
+        self.calls = []
+        self.stop_ids = []
+        self.answer_ids = []
+        self.health = {'status': 'ready'}
+        self.probe = {'status': 'ready', 'submission_probe': True, 'pid': 7}
+        self.admission = {'status': 'ready', 'pid': 7}
+        self.legacy_task_id = None
+
+    def call(self, name, args, **kwargs):
+        self.calls.append((name, args, kwargs))
+        if name == 'gemini_submit_task':
+            return {'status': 'running'}
+        if name == 'gemini_health':
+            return self.health
+        if name == 'gemini_get_result':
+            if self.legacy_task_id and args['task_id'] != self.legacy_task_id:
+                return {'task_id': args['task_id'], 'status': 'unknown_task'}
+            return {'task_id': args['task_id'], 'status': 'completed',
+                    'reply_markdown': '# 已交付', 'reply': '已交付'}
+        return {'status': 'ready'}
+
+    def stop_task(self, task_id):
+        self.stop_ids.append(task_id)
+        if self.legacy_task_id and task_id != self.legacy_task_id:
+            return {'task_id': task_id, 'status': 'unknown_task'}
+        return {'task_id': task_id, 'status': 'task_failed', 'code': 'gemini_turn_stopped'}
+
+    def answer_task_input(self, task_id, question, options, answers, *, cancelled):
+        self.answer_ids.append((task_id, question, options, answers, cancelled))
+        if self.legacy_task_id and task_id != self.legacy_task_id:
+            return {'task_id': task_id, 'status': 'unknown_task'}
+        return {'task_id': task_id, 'status': 'input_submitted'}
+
+    def daemon_ping(self, *, timeout):
+        return self.probe
+
+    def invoke_daemon(self, action, budget):
+        self.calls.append((action, budget, {}))
+        return self.admission
+
+
+class NativeDesktopAdapterTests(unittest.TestCase):
+    def test_capture_session_and_markdown_are_isolated_from_real_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native = NativeDesktop(NativeServerStub(root))
+            first = {'task_id': NativeDesktop.task_id('turn-one'), 'message': 'hello'}
+            native.submit(first)
+            submit = native.server.calls[0]
+            self.assertEqual(submit[2], {'acp_session': first['task_id']})
+
+            continuation = {'task_id': NativeDesktop.task_id('turn-two'),
+                            'continue_from_task_id': NativeDesktop.task_id('turn-one'),
+                            'message': 'again'}
+            native.submit(continuation)
+            self.assertEqual(native.server.calls[1][2], {'acp_session': None})
+            result = native.query('turn-one')
+            self.assertEqual(result['reply_markdown'], '# 已交付')
+            self.assertEqual(result['reply'], '已交付')
+
+    def test_legacy_task_ids_are_used_for_query_controls_and_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = NativeServerStub(root)
+            server.legacy_task_id = 'turn-legacy'
+            native = NativeDesktop(server)
+            question = {'text': '选择', 'options': ['是']}
+            self.assertEqual(native.query('turn-legacy')['task_id'], 'turn-legacy')
+            self.assertEqual(native.stop('turn-legacy')['task_id'], 'turn-legacy')
+            self.assertEqual(native.answer('turn-legacy', question, ['是'])['task_id'], 'turn-legacy')
+            payload = b'generated'
+            output = root/'outputs'/'turn-legacy'
+            output.mkdir(parents=True)
+            artifact = output/'note.md'
+            artifact.write_bytes(payload)
+            result = {'media': [{'name': 'note.md', 'path': str(artifact), 'mime_type': 'text/markdown',
+                                 'bytes': len(payload), 'digest': hashlib.sha256(payload).hexdigest()}]}
+            self.assertEqual(list(native.artifacts('turn-legacy', result)),
+                             [('note.md', 'text/markdown', payload)])
+
+    def test_ready_checks_existing_submission_readiness_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server = NativeServerStub(Path(directory))
+            native = NativeDesktop(server)
+            self.assertTrue(native.ready())
+            self.assertEqual(server.calls[-1][0], 'submit-readiness')
+            server.admission = {'status': 'login_required', 'pid': 7}
+            self.assertFalse(native.ready())
 
 
 class ServiceTests(unittest.TestCase):

@@ -1,3 +1,15 @@
+let wrapper = "## 标题\nThis **strong** and *italic* inline code Example.\n * Apple\n| Item | Count |\n|---|---|\n| Pear | 22 |\n```python\nprint(42)\n```\nEnd"
+let axPlain = "标题\nThis strong and italic inline code Example.\n\u{fffc}Apple\nItem\nCount\nPear\n22\n\u{fffc}\nEnd"
+precondition(AXMarkdown.matched(wrapper, plain: axPlain, hasCode: true) == wrapper)
+precondition(AXMarkdown.matched(wrapper, plain: axPlain + " missing tail", hasCode: true) == nil)
+precondition(AXMarkdown.matched("**other**", plain: "short", hasCode: false) == nil)
+precondition(AXMarkdown.matched("```swift\nlet n = 1\n```", plain: "\u{fffc}", hasCode: true) != nil)
+precondition(AXMarkdown.matched("activity text", plain: "", hasCode: false) == nil)
+let inline = NSMutableAttributedString(string: "inline code Example")
+inline.addAttribute(.link, value: "https://example.org/", range: NSRange(location: 12, length: 7))
+inline.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: 17, weight: .regular), range: NSRange(location: 0, length: 11))
+precondition(AXMarkdown.enrich(wrapper, attributed: inline).contains("`inline code` [Example](<https://example.org/>)"))
+precondition(AXMarkdown.enrich("`inline code` Example Example", attributed: inline) == "`inline code` Example Example")
 let copiedHTML = """
 <h2>活动设计</h2>
 <p><strong>优先验证</strong> <code>goal_steps</code>，再看 <a href="https://example.org/docs">文档</a>。</p>

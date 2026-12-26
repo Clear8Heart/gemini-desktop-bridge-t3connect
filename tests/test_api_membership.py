@@ -1,5 +1,6 @@
 """Variable membership, including mTLS, actual peer loss and offline resizing."""
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -15,7 +16,8 @@ from api_membership import majority, membership, node_name, profiles_for
 from api_runtime import Runtime
 from api_scheduler import policy_for_profiles, NodeSnapshot, ScheduleRequest, schedule_request
 from api_service import ServiceError
-from api_setup import configuration_lock, describe, initialize, pair, prepare, public_id, remove, resize, bootstrap_local
+import api_setup
+from api_setup import configuration_lock, describe, initialize, pair, prepare, public_id, remove, resize, bootstrap_local, stop_local
 from api_store import Store
 from test_api_mesh import Desktop
 
@@ -159,13 +161,96 @@ class VariableRuntimeTest(unittest.TestCase):
     def test_bootstrap_local_is_explicit_and_loads_existing_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'api-v3'
+            home = Path(tmp) / 'home'
             initialize(root, 'local-test', '127.0.0.1', count=1, capacity=1)
             prepare(root)
-            with mock.patch('api_setup.subprocess.run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) as run:
+            def launchctl_result(command, **_):
+                return mock.Mock(returncode=1 if command[1] == 'print' else 0, stdout='', stderr='')
+            with mock.patch('api_setup.Path.home', return_value=home), \
+                 mock.patch('api_setup.subprocess.run', side_effect=launchctl_result) as run, \
+                 mock.patch('api_setup._wait_for_runtime') as ready:
                 target = bootstrap_local(root, 'local-test')
             self.assertTrue(target.is_file())
+            self.assertEqual(target, home/'Library/LaunchAgents/local.gemini-bridge.api-v3.plist')
             self.assertTrue(json.loads((root / 'config.json').read_text())['enabled'])
-            self.assertTrue(any('bootstrap' in call.args[0] for call in run.call_args_list))
+            ready.assert_called_once()
+            self.assertTrue(any(call.args[0][:2] == ['/bin/launchctl','bootstrap'] for call in run.call_args_list))
+            self.assertFalse(any('-k' in call.args[0] for call in run.call_args_list))
+
+    def test_bootstrap_local_rejects_name_confusion_and_preserves_pairing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'api-v3'
+            initialize(root, 'local-test', '127.0.0.1', count=2, capacity=1)
+            cert = self.root/'desk'/'cert'
+            pair(root, 'desk', '127.0.0.1', 8790, cert, public_id(cert), True)
+            before = json.loads((root/'config.json').read_text())
+            def launchctl_result(command, **_):
+                return mock.Mock(returncode=1 if command[1] == 'print' else 0, stdout='', stderr='')
+            with mock.patch('api_setup.Path.home', return_value=Path(tmp)/'home'), \
+                 mock.patch('api_setup.subprocess.run', side_effect=launchctl_result), \
+                 mock.patch('api_setup._wait_for_runtime'):
+                bootstrap_local(root, 'local-test')
+            after = json.loads((root/'config.json').read_text())
+            self.assertEqual(after['nodes'], before['nodes'])
+            self.assertEqual(after['manage_from'], ['desk'])
+            self.assertEqual(after['expected_count'], 2)
+            with self.assertRaises(ValueError):
+                bootstrap_local(root, 'other-host')
+
+    def test_runtime_readiness_preserves_paused_intake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'api-v3'
+            initialize(root, 'local-test', '127.0.0.1', count=1)
+            config = json.loads((root/'config.json').read_text())
+            state = {'node':'local-test','members':['local-test'],'required':1,'draining':True}
+            with mock.patch('api_setup._control_request', return_value=state) as control, \
+                 mock.patch('api_setup._http_health') as health:
+                api_setup._wait_for_runtime(root, config, timeout=0.1)
+            control.assert_called_once_with(root, {'action':'status'})
+            health.assert_called_once_with(8787)
+
+    def test_stop_local_drains_before_bootout_and_disables_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'api-v3'
+            home = Path(tmp) / 'home'
+            initialize(root, 'local-test', '127.0.0.1', count=1)
+            agent = home/'Library/LaunchAgents/local.gemini-bridge.api-v3.plist'
+            agent.parent.mkdir(parents=True)
+            agent.write_text('plist')
+            with mock.patch('api_setup.Path.home', return_value=home), \
+                 mock.patch.object(Path, 'is_socket', return_value=True), \
+                 mock.patch('api_setup._control_request') as control, \
+                 mock.patch('api_setup._wait_for_idle') as idle, \
+                 mock.patch('api_setup.subprocess.run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) as run:
+                stop_local(root)
+            control.assert_called_once_with(root, {'action':'drain','enabled':True})
+            idle.assert_called_once_with(root)
+            self.assertEqual(run.call_args.args[0], ['/bin/launchctl','bootout',f'gui/{os.getuid()}/local.gemini-bridge.api-v3'])
+            self.assertFalse(agent.exists())
+            self.assertFalse(json.loads((root/'config.json').read_text())['enabled'])
+
+    def test_jobs_protect_resize_and_local_only_is_removed_on_expansion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom = Path(tmp) / 'custom'
+            initialize(custom, 'custom', '127.0.0.1', count=1, capacity=2)
+            self.assertNotIn('local_only', json.loads((custom/'config.json').read_text()))
+            root = Path(tmp) / 'api-v3'
+            initialize(root, 'local-test', '127.0.0.1', count=1, local_only=True)
+            self.assertTrue(json.loads((root/'config.json').read_text())['local_only'])
+            import sqlite3
+            db = sqlite3.connect(root/'jobs.sqlite')
+            db.execute('CREATE TABLE jobs(done INTEGER NOT NULL)')
+            db.execute('INSERT INTO jobs(done) VALUES (0)')
+            db.commit()
+            db.close()
+            with self.assertRaises(RuntimeError):
+                resize(root, 2)
+            db = sqlite3.connect(root/'jobs.sqlite')
+            db.execute('UPDATE jobs SET done=1')
+            db.commit()
+            db.close()
+            resize(root, 2)
+            self.assertNotIn('local_only', json.loads((root/'config.json').read_text()))
 
     def test_count_pair_remove_and_unsettled_turn(self):
         root=self.root/'settings'

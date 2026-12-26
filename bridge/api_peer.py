@@ -67,8 +67,8 @@ class Remote:
             if op in ('control','submit','admin_quota'):
                 c.sock.settimeout(48)
             c.request('POST','/bridge/v2/rpc',raw,{'Content-Type':'application/json','X-Bridge-Roster':self.roster})
-            response = c.getresponse()
-            data = response.read(MAX_PACKET+1)
+            with c.getresponse() as response:
+                data = response.read(MAX_PACKET+1)
             if len(data)>MAX_PACKET:
                 raise OSError('Peer response exceeds size limit')
             body = json.loads(data)

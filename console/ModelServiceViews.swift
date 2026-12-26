@@ -4,6 +4,7 @@ import SwiftUI
 struct APIServicePageView: View {
     @ObservedObject var store: Store
     @State private var selectedSnippet = "curl"
+    @State private var confirmStop = false
 
     private var api: APIServiceInfo? { store.api }
     private var baseURL: String { store.apiLocalAddress }
@@ -62,8 +63,16 @@ struct APIServicePageView: View {
                 HStack {
                     Button("测试连接") { store.checkAPI(test: true) }
                         .disabled(store.apiChecking || store.managing || store.apiProvisioning)
-                    if api?.listening != true {
-                        Button(store.apiProvisioning ? "正在启用…" : "启用本机 API") { store.enableLocalAPI() }
+                    if api?.managementApiAvailable == true {
+                        Button("停止本机 API…") { confirmStop = true }
+                            .disabled(!store.canManage || store.apiChecking || store.nativeTurns.contains(where: \.active))
+                            .confirmationDialog("停止本机 API？", isPresented: $confirmStop) {
+                                Button("停止并关闭登录启动", role: .destructive) { store.setLocalAPI(enabled: false) }
+                            } message: {
+                                Text("本机 API 将停止接单。密钥和历史记录会保留，ACP 继续运行。")
+                            }
+                    } else if api?.listening != true {
+                        Button(store.apiProvisioning ? "正在启用…" : "启用本机 API") { store.setLocalAPI(enabled: true) }
                             .buttonStyle(.borderedProminent)
                             .disabled(store.apiChecking || store.managing || store.apiProvisioning)
                     }

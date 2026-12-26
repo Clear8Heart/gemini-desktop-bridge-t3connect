@@ -6,7 +6,7 @@ struct BridgeTask: Decodable, Identifiable {
     let id, state, phase: String
     let age: Int
     var label: String {
-        ["waiting":"等待输入", "running":"运行中", "detached":"失联", "pending_sync":"待同步", "completed":"已完成", "task_failed":"失败", "attention_required":"需要处理", "timed_out":"超时"][state] ?? state
+        ["waiting":"等待输入", "running":"运行中", "detached":"失联", "pending_sync":"待同步", "completed":"已完成", "task_failed":"失败", "attention_required":"需要处理", "timed_out":"超时", "submission_unknown":"提交结果未知"][state] ?? state
     }
 }
 struct Route: Decodable {
@@ -126,9 +126,8 @@ enum Probe {
         }
     }
 
-    static func bootstrapAPI() throws -> String {
-        let data = try runPython("api_setup.py", arguments: ["bootstrap-local"], timeoutSeconds: 55)
-        return String(decoding: data, as: UTF8.self)
+    static func setLocalAPI(enabled: Bool) throws {
+        _ = try runPython("api_setup.py", arguments: [enabled ? "bootstrap-local" : "stop-local"], timeoutSeconds: 95)
     }
 
     static func manage(_ request: ManagementRequest) throws -> ManagementReply {
@@ -259,7 +258,7 @@ enum Probe {
     @Published private(set) var apiError = ""
     private var checkID = UUID()
     private var needsControlRefresh = false
-    var canManage: Bool { api?.listening == true && api?.managementApiAvailable == true && !managing && !needsControlRefresh }
+    var canManage: Bool { api?.listening == true && api?.managementApiAvailable == true && !managing && !needsControlRefresh && !apiProvisioning }
     var nativeTurns: [NativeTurn] { api?.turns ?? [] }
     var liveTasks: [BridgeTask] {
         let ids = Set(nativeTurns.map(\.id))
@@ -284,22 +283,25 @@ enum Probe {
     }
     var logURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GeminiTerminalBridge.log") }
 
-    func enableLocalAPI() {
-        guard !apiProvisioning, !apiChecking else { return }
+    func setLocalAPI(enabled: Bool) {
+        guard !apiProvisioning, !apiChecking, !managing else { return }
         apiProvisioning = true
         apiError = ""
-        apiFeedback = "正在初始化本机 0.3 API…"
+        apiFeedback = enabled ? "正在启动并验证本机 API…" : "正在等待已接收的 API 任务结束…"
         DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try Probe.bootstrapAPI() }
+            let result = Result { try Probe.setLocalAPI(enabled: enabled) }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.apiProvisioning = false
                 switch result {
                 case .success:
-                    self.apiFeedback = "本机 API 已初始化，正在检查服务状态。"
-                    self.checkAPI(test: true)
+                    self.message = enabled ? "已验证本机 API 和管理连接" : "本机 API 已停止"
+                    self.apiFeedback = ""
+                    self.refresh()
                 case .failure(let error):
-                    self.apiError = "本机 API 初始化失败：\(error.localizedDescription)"
+                    self.apiFeedback = ""
+                    self.apiError = "本机 API 操作未完成，\(error.localizedDescription)"
+                    self.checkAPI()
                 }
                 self.onChange?()
             }
@@ -307,7 +309,7 @@ enum Probe {
     }
 
     func checkAPI(test: Bool = false) {
-        guard !apiChecking, !managing else { return }
+        guard !apiChecking, !managing, !apiProvisioning else { return }
         apiChecking = true
         if test { apiFeedback = ""; apiError = "" }
         let id = UUID()

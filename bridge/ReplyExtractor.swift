@@ -14,6 +14,8 @@ extension Gemini {
         // drawers (which contain AXStaticText, never AXTextArea) excluded.
         let body: [AXUIElement]
         var hasInlineTableCopy = false
+        var wrappers: [(range: Range<Int>, description: String, code: Bool)] = []
+        var codeWidgets = 0
         if request.mode == "task" {
             var expanded: [AXUIElement] = []
             func collectWrappedReplyNodes(_ container: AXUIElement, depth: Int, into out: inout [AXUIElement]) {
@@ -32,6 +34,7 @@ extension Gemini {
                     if childRole == "AXTextArea" || childRole == "AXImage" || childRole == "AXTable" || childRole == "AXList" {
                         out.append(child)
                     } else if childRole == "AXButton" {
+                        if cid == "code-widget-copy-button" { codeWidgets += 1 }
                         if cid.hasPrefix("copy-button-copy-button") ||
                             (cid.hasPrefix("code-widget-") && cid.contains("-code-widget-")) {
                             out.append(child)
@@ -46,8 +49,14 @@ extension Gemini {
             for element in rawBody {
                 if label(element, "AXRole") == "AXGroup" {
                     var nested: [AXUIElement] = []
+                    let previousCode = codeWidgets
                     collectWrappedReplyNodes(element, depth: 0, into: &nested)
-                    if !nested.isEmpty {
+                    let code = codeWidgets > previousCode
+                    if !nested.isEmpty || code {
+                        let description = label(element, "AXDescription")
+                        if !description.isEmpty {
+                            wrappers.append((expanded.count..<(expanded.count + nested.count), description, code))
+                        }
                         expanded.append(contentsOf: nested)
                     } else {
                         expanded.append(element)
@@ -63,7 +72,8 @@ extension Gemini {
         var roles: [String] = []
         var identifiers: [String] = hasInlineTableCopy ? ["copy-table-button"] : []
         var mediaURLs: [String] = []
-        let fragments = body.compactMap { element -> (text: String, markdown: String)? in
+        var areas: [(Int, AXUIElement, String)] = []
+        let fragments = body.enumerated().map { index, element -> (text: String, markdown: String)? in
             let role: String
             let identifier: String
             let title: String
@@ -116,6 +126,7 @@ extension Gemini {
             if role == "AXStaticText" && isGeminiTransientStatusText(text) {
                 return nil
             }
+            if role == "AXTextArea" { areas.append((index, element, text)) }
             let markdown: String
             if role == "AXStaticText",
                let complete = MarkdownReply.preferCompleteMarkdown(description, plain: text) {
@@ -125,9 +136,23 @@ extension Gemini {
             }
             return (text, markdown)
         }
-        let rawText = fragments.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        let markdown = MarkdownReply.cleanAX(fragments.map(\.markdown).joined(separator: "\n"))
+        let visible = fragments.compactMap { $0 }
+        var rawText = visible.map(\.text).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        var formatted = fragments.map { $0?.markdown }
+        for wrapper in wrappers.reversed() {
+            let plain = fragments[wrapper.range].compactMap { $0?.text }.joined(separator: "\n")
+            guard var md = AXMarkdown.matched(wrapper.description, plain: plain, hasCode: wrapper.code) else { continue }
+            for (index, area, text) in areas where wrapper.range.contains(index) {
+                if Date().timeIntervalSince1970 >= request.deadline || shouldYield() { break }
+                if let rich = AXMarkdown.richText(area, matching: text) { md = AXMarkdown.enrich(md, attributed: rich) }
+            }
+            formatted.replaceSubrange(wrapper.range, with: [md])
+        }
+        let markdown = MarkdownReply.cleanAX(formatted.compactMap { $0 }.joined(separator: "\n"))
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if MarkdownReply.cleanAX(rawText).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            rawText = markdown
+        }
         guard !rawText.isEmpty || !mediaURLs.isEmpty else { return nil }
         let needsCopy = roles.contains("AXImage") ||
             ReplyBody.needsClipboardMarkdown(roles: roles, identifiers: identifiers, rawText: rawText)
@@ -998,6 +1023,7 @@ extension Gemini {
             } else if let reply = chatReply {
                 result["status"] = "completed"
                 result["reply"] = reply.text
+                if let markdown = reply.markdown, markdown != reply.text { result["reply_markdown"] = markdown }
                 recordReplyMedia(reply.mediaURLs, conversationID: selected, in: main, result: &result)
             } else {
                 result["status"] = "result_unavailable"
@@ -1031,7 +1057,8 @@ extension Gemini {
         return nil
     }
 
-    func replyText(_ copy: AXUIElement) -> (text: String, mediaURLs: [String])? {
+    func replyText(_ copy: AXUIElement) -> (text: String, markdown: String?, mediaURLs: [String])? {
+        var descriptions: [String] = []
         var fragments: [String] = []
         var roles: [String] = []
         var identifiers: [String] = []
@@ -1053,8 +1080,11 @@ extension Gemini {
                 }
                 return
             }
-            if role == "AXStaticText" {
-                let candidates = [fields[2] as? String, fields[3] as? String, fields[4] as? String]
+            if role == "AXGroup", let description = fields[3] as? String, !description.isEmpty {
+                descriptions.append(description)
+            }
+            if role == "AXStaticText" || role == "AXTextArea" {
+                let candidates = [fields[4] as? String, fields[3] as? String, fields[2] as? String]
                     .compactMap { $0 }
                 if let content = candidates.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
                     if !isGeminiTransientStatusText(content) {
@@ -1072,7 +1102,10 @@ extension Gemini {
         let copied = app.isActive && needsCopy ? copiedReply(copy, matching: axText) : nil
         let text = MarkdownReply.cleanAX(copied?.text ?? axText ?? "")
         mediaURLs = (copied?.mediaURLs ?? []) + mediaURLs
-        return text.isEmpty && mediaURLs.isEmpty ? nil : (text, mediaURLs)
+        let md = copied?.markdown ?? descriptions.lazy.compactMap {
+            AXMarkdown.matched($0, plain: text, hasCode: false)
+        }.first
+        return text.isEmpty && mediaURLs.isEmpty ? nil : (text, md, mediaURLs)
     }
 
     struct TaskInputCard {

@@ -363,7 +363,58 @@ def app_paths():
     return [APP, *(APPS/name for name in OLD)]
 
 
-def recover(backup, src, meta, *, restart_release=None):
+def api_transition(src, operation):
+    # Read the current runtime over its private socket. A running Python process
+    # otherwise keeps the previous release's modules after the app is swapped.
+    program = '''import json,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import api_setup as api
+root=Path(sys.argv[2]); action=sys.argv[3]
+if action == 'check':
+    status=api._control_request(root,{'action':'status'})
+    if status['turns'] or api._has_outstanding_work(root):
+        raise RuntimeError('API has open tasks')
+    print(json.dumps(status['draining']))
+elif action == 'pause':
+    api._control_request(root,{'action':'drain','enabled':True})
+elif action == 'resume':
+    api._control_request(root,{'action':'drain','enabled':False})
+elif action == 'start':
+    api.bootstrap_local(root)
+'''
+    result = run(src/PYTHON, '-I', '-B', '-S', '-c', program, src/RES/'bridge', SUPPORT/'api-v3', operation, timeout=35)
+    if operation == 'check':
+        return json.loads(result.stdout)
+
+
+API_LABEL = 'local.gemini-bridge.api-v3'
+
+
+def pause_api(src):
+    if not (SUPPORT/'api-v3/config.json').is_file() or not loaded(API_LABEL):
+        return None
+    paused = api_transition(src, 'check')
+    if not paused:
+        api_transition(src, 'pause')
+    try:
+        api_transition(src, 'check')
+        unload(API_LABEL)
+    except BaseException:
+        restore_api(src, paused)
+        raise
+    return paused
+
+
+def restore_api(src, paused):
+    if paused is None:
+        return
+    api_transition(src, 'start')
+    if not paused:
+        api_transition(src, 'resume')
+
+
+def recover(backup, src, meta, *, restart_release=None, api_paused=None):
     plan, receipt = backups.verified(BACKUPS, backup, meta['host'], committed=False)
     if not receipt.get('started') or receipt.get('restored'):
         raise RuntimeError('This backup has no active transaction')
@@ -396,6 +447,10 @@ def recover(backup, src, meta, *, restart_release=None):
         check_restart(before, meta, restart_release)
         if (not interrupted and not ready(before)) or backups.file_state(paths) != live:
             raise RuntimeError('Installation changed or workers not ready for rollback')
+        if api_paused is None:
+            api_paused = pause_api(src)
+        elif loaded(API_LABEL):
+            pause_api(src)
         backups.mark(backup, receipt, restoring=True)
         for label in reversed(plan['loaded']):
             unload(label)
@@ -419,6 +474,7 @@ def recover(backup, src, meta, *, restart_release=None):
         for label in plan['loaded']:
             load(label)
         wait_ready(src, before)
+        restore_api(src, api_paused)
         if plan['console_running']:
             run('/usr/bin/open', '-g', APP if APP.exists() else APPS/OLD[2])
         backups.mark(backup, receipt, restored=True, restoring=False)
@@ -480,7 +536,12 @@ def install(src, check_only, *, restart_release=None):
         check_restart(latest, meta, restart_release)
         if not ready(latest) or workers(current) != workers(latest):
             raise RuntimeError('Worker changed during staging')
-        backups.mark(backup, receipt, started=True)
+        api_paused = pause_api(src)
+        try:
+            backups.mark(backup, receipt, started=True)
+        except BaseException:
+            restore_api(src, api_paused)
+            raise
         try:
             for label in reversed(active):
                 unload(label)
@@ -503,9 +564,10 @@ def install(src, check_only, *, restart_release=None):
             run('/usr/bin/open', '-g', APP)
             time.sleep(2)
             run('/usr/bin/pgrep', '-x', 'GeminiBridge')
+            restore_api(src, api_paused)
             backups.commit(backup, meta['host'], paths)
         except BaseException:
-            recover(backup, src, meta, restart_release=restart_release)
+            recover(backup, src, meta, restart_release=restart_release, api_paused=api_paused)
             raise
     print('Installed', meta['host'], meta['release'], 'daemon', after['pid'], 'MCP', after['worker'])
     try:

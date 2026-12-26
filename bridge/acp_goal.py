@@ -383,9 +383,9 @@ def _loop_instructions(goal: dict) -> str:
     if not request:
         return ''
     if '[Loop Preset Contract: e2eloop:' in goal.get('objective', ''):
-        return (f'E2E Loop request {request}. Before running project_verify, write this exact request ID to '
-                '`.codex/loops/e2e-student/state/bridge-request-id`. Run project verification and the E2E gate '
-                'for this request. Do not reuse an older run-meta or receipt.\n')
+        return (f'E2E Loop request {request}. Before starting the E2E run, write this exact request ID to '
+                '`.codex/loops/e2e-student/state/bridge-request-id`. Start a new run, run project_verify.py run --loop e2e '
+                'and the E2E gate for this request. Do not reuse an older run-meta or receipt.\n')
     return (f'UI Loop request {request}. Before start set the top-level field '
             f'"bridgeRequestId":"{request}" in .uiloop/task.json. '
             'Resume only a session started for this request. Preserve prior work and archive a completed '
@@ -411,8 +411,16 @@ try {
     const marker = '.codex/loops/e2e-student/state/bridge-request-id';
     const meta = '.codex/loops/e2e-student/state/.run-meta.json';
     const receipt = '.verify/e2e/receipt.json';
-    if (fs.readFileSync(marker, 'utf8').trim() !== request ||
-        fs.statSync(marker).mtimeMs < Number(started) ||
+    const run = JSON.parse(fs.readFileSync(meta, 'utf8'));
+    const proof = JSON.parse(fs.readFileSync(receipt, 'utf8'));
+    const began = Math.floor(run.started_at_epoch * 1000);
+    const verified = Date.parse(proof.at);
+    const marked = Math.floor(fs.statSync(marker).mtimeMs);
+    if (fs.readFileSync(marker, 'utf8').trim() !== request || marked < Number(started) ||
+        run.loop !== 'e2e-student' || typeof run.run_id !== 'string' || !run.run_id.trim() ||
+        typeof run.started_at_epoch !== 'number' || !Number.isFinite(began) || began < marked ||
+        !Number.isFinite(verified) || verified < began || proof.e2eRun !== run.run_id ||
+        !proof.id || [run, proof].some(v => v.bridgeRequestId !== undefined && v.bridgeRequestId !== request) ||
         fs.statSync(meta).mtimeMs < Number(started) ||
         fs.statSync(receipt).mtimeMs < Number(started)) throw Error('mismatch');
     process.exit(0);
@@ -429,7 +437,7 @@ try {
     throw Error('mismatch');
   }
 } catch {
-  console.error('UI_LOOP_STALE: missing or mismatched evidence for request ' + request);
+  console.error((loop === 'e2e' ? 'E2E_LOOP_STALE' : 'UI_LOOP_STALE') + ': missing or mismatched evidence for request ' + request);
   process.exit(1);
 }
 '''

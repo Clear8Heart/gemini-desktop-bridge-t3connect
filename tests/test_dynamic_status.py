@@ -131,6 +131,41 @@ class DynamicStatusTests(unittest.TestCase):
         self.assertEqual((local, [r['host'] for r in routes], allowed), ('solo', ['solo'], {}))
         self.run_process.assert_not_called()
 
+    def test_local_only_api_keeps_custom_acp_pool(self):
+        custom = [{'id': 'desk-east', 'is_local': True, 'account_group': 'primary'},
+                  {'id': 'desk-west', 'hosts': ['desk-west']}]
+        self.pool.write_text(json.dumps({'self_node': 'desk-east', 'nodes': custom}))
+        self.api.write_text(json.dumps({
+            'name': 'desk-east', 'local_only': True,
+            'nodes': {'desk-east': {'role': 'primary', 'address': '127.0.0.1'}},
+        }))
+        local, routes, allowed = status.topology(self.manifest)
+        self.assertEqual(local, 'desk-east')
+        self.assertEqual([r['host'] for r in routes], ['desk-east', 'desk-west'])
+        self.assertEqual(allowed, {'desk-west': 'desk-west'})
+        host, _, cfg = console_data._load_pool_account_map(self.root)
+        self.assertEqual(host, 'desk-east')
+        self.assertEqual(cfg['source'], 'pool.json')
+        self.assertEqual([row['id'] for row in cfg['nodes']], ['desk-east', 'desk-west'])
+
+    def test_unmarked_single_api_on_legacy_host_keeps_three_host_view(self):
+        self.api.write_text(json.dumps({'name': 'deemac', 'nodes': {'deemac': {'role': 'primary'}}}))
+        local, routes, allowed = status.topology(self.manifest)
+        self.assertEqual(local, 'deemac')
+        self.assertEqual([r['host'] for r in routes], list(status.LEGACY_HOSTS))
+        self.assertEqual(set(allowed), {'lamac', 'win-mac'})
+        host, _, cfg = console_data._load_pool_account_map(self.root)
+        self.assertEqual(host, 'deemac')
+        self.assertEqual(cfg['source'], 'legacy')
+        self.assertEqual([row['id'] for row in cfg['nodes']], list(console_data.LEGACY_HOSTS))
+
+    def test_api_task_id_is_not_misclassified_as_acp(self):
+        self.assertEqual(console_data._infer_client('acp-api-123', {}), 'HTTP API')
+        self.assertEqual(console_data._infer_client('acp-task-123', {}), 'ACP / T3')
+        self.assertFalse(console_data._is_acp_task('acp-api-123', {}))
+        self.assertTrue(console_data._is_acp_task('acp-task-123', {}))
+
+
 
 if __name__ == '__main__':
     unittest.main()

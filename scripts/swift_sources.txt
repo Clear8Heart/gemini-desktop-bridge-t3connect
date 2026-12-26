@@ -1,6 +1,7 @@
 bridge/HostProfile.swift
 bridge/DaemonRuntime.swift
 bridge/AXCore.swift
+bridge/AXMarkdown.swift
 bridge/SidebarNavigator.swift
 bridge/ComposerActions.swift
 bridge/ReplyExtractor.swift

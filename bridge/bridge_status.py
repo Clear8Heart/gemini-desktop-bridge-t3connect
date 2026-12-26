@@ -60,15 +60,26 @@ def topology(manifest):
                            if row.get('is_local') or row.get('hosts') in ('local', ['local'])), None)
     local = pool_local or manifest.get('host')
     targets = {name: pool_target(row) for name, row in by_id.items() if name != pool_local}
-    if isinstance(members, dict) and members:
+    valid_members = {name: row for name, row in members.items()
+                     if valid_node(name) and isinstance(row, dict)} \
+        if isinstance(members, dict) else {}
+    # bootstrap-local creates an API-only membership. It must not erase the
+    # independent ACP pool topology shown by the console. Older single-node
+    # API configs had no marker, so retain the three-host legacy view when no
+    # pool config exists on one of the original hosts.
+    api_only = api.get('local_only') is True
+    legacy_single_api = (len(valid_members) == 1 and not by_id
+                         and local in LEGACY_HOSTS and api_path.exists())
+    use_api_members = bool(valid_members) and not api_only and not legacy_single_api
+    if use_api_members:
         if valid_node(api.get('name')):
             local = api['name']
         else:
             targets = {}
         by_id = {name: dict(row, spillover_only=row.get('role') == 'standby')
-                 for name, row in members.items() if valid_node(name) and isinstance(row, dict)}
-    elif not rows:
-        legacy = local in LEGACY_HOSTS and not api_path.exists() and not pool_path.exists()
+                 for name, row in valid_members.items()}
+    elif not by_id:
+        legacy = local in LEGACY_HOSTS and ((not api_path.exists() and not pool_path.exists()) or legacy_single_api)
         by_id = {name: {} for name in (LEGACY_HOSTS if legacy else [local]) if valid_node(name)}
         if legacy:
             targets = {name: name for name in LEGACY_HOSTS}
@@ -136,8 +147,16 @@ def task_summary():
             elif detached or (owner and not doctor.acp._pid_alive(owner)) or (not owner and age > 120 and key.startswith('acp-')):
                 state = 'detached'
             tasks.append(dict(id=key, state=state, age=age, phase=phase or ''))
-        events = [dict(id=str(row[0]), state=row[1] or '', age=max(0,int(time.time()-row[2])), phase=row[3] or '')
-                  for row in db.execute('SELECT task_id,to_status,ts,phase FROM task_events ORDER BY rowid DESC LIMIT 12')]
+    events = []
+    seen_events = set()
+    for row in db.execute('SELECT task_id,to_status,ts,phase FROM task_events ORDER BY rowid DESC LIMIT 100'):
+        key = (row[0], row[1] or '', row[3] or '')
+        if key in seen_events:
+            continue
+        seen_events.add(key)
+        events.append(dict(id=str(row[0]), state=row[1] or '', age=max(0,int(time.time()-row[2])), phase=row[3] or ''))
+        if len(events) >= 12:
+            break
     return tasks, events
 
 

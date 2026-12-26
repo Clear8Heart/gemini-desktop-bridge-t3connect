@@ -29,13 +29,31 @@ class ServiceError(Exception):
 
 class NativeDesktop:
     """Call the existing task implementation without changing the ACP or M6 routes."""
-    def __init__(self):
-        import server
-        self.server = server
+    def __init__(self, server_module=None):
+        if server_module is None:
+            import server
+            server_module = server
+        self.server = server_module
 
     @staticmethod
     def task_id(turn_id):
         return 'acp-api-' + hashlib.sha256(str(turn_id).encode()).hexdigest()[:32]
+
+    @classmethod
+    def _task_ids(cls, turn_id):
+        native = cls.task_id(turn_id)
+        return (native, turn_id) if native != turn_id else (native,)
+
+    @classmethod
+    def _with_legacy_task_id(cls, operation, turn_id, *args, **kwargs):
+        native, *legacy = cls._task_ids(turn_id)
+        result = operation(native, *args, **kwargs)
+        if isinstance(result, dict) and result.get('status') == 'unknown_task':
+            for task_id in legacy:
+                result = operation(task_id, *args, **kwargs)
+                if not (isinstance(result, dict) and result.get('status') == 'unknown_task'):
+                    break
+        return result
 
     def catalog(self):
         return self.server.read_model_catalog('task')
@@ -44,32 +62,64 @@ class NativeDesktop:
         return self.server.call('gemini_get_weekly_quota', {'mode':'task'})
 
     def submit(self, args):
-        return self.server.call('gemini_submit_task', args)
+        # The first native task gets a capture session. Continuations already
+        # identify their native parent and must not be treated as first turns.
+        acp_session = None if args.get('continue_from_task_id') else args.get('task_id')
+        return self.server.call('gemini_submit_task', args, acp_session=acp_session)
 
     def query(self, tid):
-        return self.server.call('gemini_get_result', {'task_id': self.task_id(tid)})
+        return self._with_legacy_task_id(
+            lambda task_id: self.server.call('gemini_get_result', {'task_id': task_id}), tid,
+        )
 
     def stop(self, tid):
-        return self.server.stop_task(self.task_id(tid))
+        return self._with_legacy_task_id(self.server.stop_task, tid)
 
     def answer(self, tid, question, answers):
-        return self.server.answer_task_input(self.task_id(tid), question['text'], question['options'], answers, cancelled=None)
+        return self._with_legacy_task_id(
+            lambda task_id: self.server.answer_task_input(
+                task_id, question['text'], question['options'], answers, cancelled=None,
+            ), tid,
+        )
 
     def artifacts(self, tid, result):
         # Use only native media that server.expose tied to this task's marker.
-        root = self.server.SUPPORT/'outputs'/tid
+        task_ids = self._task_ids(tid)
+        if result.get('task_id') and result['task_id'] not in task_ids:
+            return
         for entry in result.get('media') or []:
-            path = root/entry['name']
-            if (path.parent != root or root.is_symlink() or path.is_symlink() or
-                    str(path)!=entry.get('path') or entry.get('bytes',0)>10*1024*1024):
-                continue
-            with path.open('rb') as stream:
-                data = stream.read(10*1024*1024+1)
-            if hashlib.sha256(data).hexdigest()==entry.get('digest') and len(data)==entry.get('bytes'):
-                yield path.name,entry['mime_type'],data
+            for task_id in task_ids:
+                root = self.server.SUPPORT/'outputs'/task_id
+                path = root/entry['name']
+                if (path.parent != root or root.is_symlink() or path.is_symlink() or
+                        str(path)!=entry.get('path') or entry.get('bytes',0)>10*1024*1024):
+                    continue
+                with path.open('rb') as stream:
+                    data = stream.read(10*1024*1024+1)
+                if hashlib.sha256(data).hexdigest()==entry.get('digest') and len(data)==entry.get('bytes'):
+                    yield path.name,entry['mime_type'],data
+                    break
 
     def ready(self):
-        return self.server.call('gemini_health', {}).get('status') == 'ready'
+        if self.server.call('gemini_health', {}).get('status') != 'ready':
+            return False
+        ping = getattr(self.server, 'daemon_ping', None)
+        invoke_daemon = getattr(self.server, 'invoke_daemon', None)
+        if not callable(ping) or not callable(invoke_daemon):
+            return True
+        try:
+            probe = ping(timeout=0.8)
+        except Exception:
+            return False
+        if not isinstance(probe, dict) or probe.get('submission_probe') is not True:
+            return True
+        try:
+            admission = invoke_daemon('submit-readiness', 1.5)
+        except Exception:
+            return False
+        if not isinstance(admission, dict) or admission.get('status') != 'ready':
+            return False
+        return not (probe.get('pid') and admission.get('pid') and probe['pid'] != admission['pid'])
 
 
 def catalog(rows):
@@ -269,16 +319,20 @@ class TaskService:
         try:
             if self.files and any(p['type']=='file' for p in request['parts']):
                 request = dict(request, parts=self.files.expand(turn['client'], request['parts'], turn['turn_id']))
-            args = native_request(turn, request, selected, self.store.path.parent/'attachments')
+            native = isinstance(self.desktop, NativeDesktop)
+            args = native_request(turn, request, selected, self.store.path.parent/'attachments',
+                                  desktop_task_id=self.desktop.task_id(turn['turn_id']) if native else None)
+            if native and turn.get('continue_from_task_id') and hasattr(self.desktop.server, 'read_journal'):
+                with self.desktop.server.read_journal() as db:
+                    if self.desktop.server.read_task(db, args['continue_from_task_id']) is None:
+                        legacy = self.desktop.server.read_task(db, turn['continue_from_task_id'])
+                        if legacy and legacy.get('status') == 'completed':
+                            args['continue_from_task_id'] = turn['continue_from_task_id']
         except (OSError, ValueError, TypeError, KeyError, ServiceError):
             with self._guard:
                 if self.get(turn['client'],turn['turn_id'])['status'] == 'queued':
                     self._change(turn,'failed',code='attachment_invalid')
             return
-        if isinstance(self.desktop, NativeDesktop):
-            args['task_id'] = NativeDesktop.task_id(turn['turn_id'])
-            if turn.get('continue_from_task_id'):
-                args['continue_from_task_id'] = NativeDesktop.task_id(turn['continue_from_task_id'])
         with self._guard:
             if self._stopping.is_set() or self.get(turn['client'],turn['turn_id'])['status'] != 'queued':
                 return

@@ -148,11 +148,17 @@ def _infer_client(task_id: str, item: dict[str, Any]) -> str:
     explicit = str(item.get("client") or item.get("source") or "").strip()
     if explicit:
         return explicit
+    # Native API turns use an acp-api-* task key internally. Keep that
+    # implementation detail from making API traffic look like ACP/T3 traffic.
+    if task_id.startswith(("acp-api-", "api-")) or item.get("api_client"):
+        return "HTTP API"
     if item.get("acp_session") or task_id.startswith("acp-"):
         return "ACP / T3"
-    if task_id.startswith("api-"):
-        return "HTTP API"
     return "本地调用"
+
+
+def _is_acp_task(task_id: str, item: dict[str, Any]) -> bool:
+    return bool(item.get("acp_session") or (task_id.startswith("acp-") and not task_id.startswith("acp-api-")))
 
 
 def _normalize_status(item: dict[str, Any]) -> str:
@@ -183,23 +189,34 @@ def _load_pool_account_map(sdir: Path) -> tuple[str, dict[str, str], dict[str, A
         local_host = pool_cfg["self_node"]
     members = api.get("nodes")
     pool_nodes = pool_cfg.get("nodes")
-    if isinstance(members, dict) and members:
+    rows = {row["id"]: row for row in pool_nodes
+            if isinstance(row, dict) and _valid_node(row.get("id"))} \
+        if isinstance(pool_nodes, list) else {}
+    valid_members = {name: row for name, row in members.items()
+                     if _valid_node(name) and isinstance(row, dict)} \
+        if isinstance(members, dict) else {}
+    if _valid_node(pool_cfg.get("self_node")):
+        local_host = pool_cfg["self_node"]
+    elif rows:
+        local_host = next((name for name, row in rows.items()
+                           if row.get("is_local") or row.get("hosts") in ("local", ["local"])), local_host)
+    api_only = api.get("local_only") is True
+    legacy_single_api = (len(valid_members) == 1 and not rows
+                         and local_host in LEGACY_HOSTS and (sdir / "api-v3/config.json").exists())
+    use_api_members = bool(valid_members) and not api_only and not legacy_single_api
+    if use_api_members:
         source = "api-v3/config.json"
         if _valid_node(api.get("name")):
             local_host = api["name"]
         rows = {name: dict(row, id=name, spillover_only=row.get("role") == "standby")
-                for name, row in members.items() if _valid_node(name) and isinstance(row, dict)}
-    elif isinstance(pool_nodes, list) and pool_nodes:
+                for name, row in valid_members.items()}
+    elif rows:
         source = "pool.json"
-        rows = {row["id"]: row for row in pool_nodes if isinstance(row, dict) and _valid_node(row.get("id"))}
-        if not _valid_node(pool_cfg.get("self_node")):
-            local_host = next((name for name, row in rows.items()
-                               if row.get("is_local") or row.get("hosts") in ("local", ["local"])), local_host)
     else:
-        legacy = (local_host in LEGACY_HOSTS and not (sdir / "api-v3/config.json").exists()
-                  and not (sdir / "pool.json").exists())
+        legacy = local_host in LEGACY_HOSTS and ((not (sdir / "api-v3/config.json").exists()
+                  and not (sdir / "pool.json").exists()) or legacy_single_api)
         source = "legacy" if legacy else "local"
-        rows = {name: {"id": name} for name in (LEGACY_HOSTS if source == "legacy" else [local_host])}
+        rows = {name: {"id": name} for name in (LEGACY_HOSTS if legacy else [local_host])}
     default_account = str(pool_cfg.get("account") or "default") if source == "pool.json" else "default"
     node_accounts = {name: str(row.get("account_group") or row.get("account") or default_account)
                      for name, row in rows.items()}
@@ -289,7 +306,7 @@ def collect_tasks_and_requests(sdir: Path, limit: int = 200) -> tuple[list[dict[
                 "id": tid,
                 "ts": int(submitted or updated),
                 "client": client,
-                "protocol": "ACP" if (item.get("acp_session") or tid.startswith("acp-")) else "Task",
+                "protocol": "ACP" if _is_acp_task(tid, item) else "Task",
                 "model": model,
                 "node": node,
                 "account_group": account_group,
@@ -415,68 +432,85 @@ def collect_task_detail(sdir: Path, task_id: str) -> dict[str, Any]:
 
 
 def collect_superagent_runs(sdir: Path) -> list[dict[str, Any]]:
+    # The production ledger is superagent.db. Keep the older names for
+    # installations created before the console shipped and avoid reading the
+    # same inode twice when a compatibility link is present.
     candidates = [
+        sdir / "superagent.db",
         sdir / "superagent.sqlite3",
         sdir / "superagent-ledger.sqlite3",
         sdir / "superagent_orchestrator.sqlite3",
     ]
     runs: list[dict[str, Any]] = []
     seen_runs: set[str] = set()
+    seen_paths: set[Path] = set()
+
+    def value(row: sqlite3.Row, name: str, default: Any = "") -> Any:
+        return row[name] if name in row.keys() else default
+
     for db_path in candidates:
+        try:
+            resolved = db_path.resolve()
+        except OSError:
+            resolved = db_path
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
         with open_sqlite_ro(db_path) as db:
             if not table_exists(db, "superagent_runs"):
                 continue
-            r_rows = db.execute(
-                "SELECT run_id, caller_thread_id, repo_path, status, waves_executed, final_head, started_at, finished_at "
-                "FROM superagent_runs ORDER BY started_at DESC LIMIT 30"
-            ).fetchall()
+            run_columns = {str(row[1]) for row in db.execute("PRAGMA table_info(superagent_runs)").fetchall()}
+            run_order = " ORDER BY started_at DESC" if "started_at" in run_columns else ""
+            r_rows = db.execute(f"SELECT * FROM superagent_runs{run_order} LIMIT 30").fetchall()
             for r in r_rows:
-                rid = str(r["run_id"])
-                if rid in seen_runs:
+                rid = str(value(r, "run_id", ""))
+                if not rid or rid in seen_runs:
                     continue
                 seen_runs.add(rid)
                 tasks: list[dict[str, Any]] = []
                 if table_exists(db, "superagent_tasks"):
+                    task_columns = {str(row[1]) for row in db.execute("PRAGMA table_info(superagent_tasks)").fetchall()}
+                    task_order = " ORDER BY task_id ASC" if "task_id" in task_columns else ""
                     t_rows = db.execute(
-                        "SELECT task_id, status, attempts, provider, model, mode, duration_sec, merged_commit, error, envelope_json, updated_at "
-                        "FROM superagent_tasks WHERE run_id=? ORDER BY task_id ASC",
+                        f"SELECT * FROM superagent_tasks WHERE run_id=?{task_order}",
                         (rid,),
                     ).fetchall()
                     for t in t_rows:
                         env_obj: dict[str, Any] = {}
+                        envelope = value(t, "envelope_json", value(t, "envelope", ""))
                         try:
-                            if t["envelope_json"]:
-                                parsed = json.loads(t["envelope_json"])
+                            if envelope:
+                                parsed = json.loads(envelope)
                                 if isinstance(parsed, dict):
                                     env_obj = parsed
                         except (TypeError, ValueError):
                             pass
                         tasks.append({
-                            "task_id": str(t["task_id"]),
-                            "role": str(env_obj.get("role") or t["mode"] or "worker"),
-                            "status": str(t["status"]),
-                            "attempts": _safe_int(t["attempts"], 0),
-                            "provider": str(t["provider"] or ""),
-                            "model": str(t["model"] or ""),
-                            "mode": str(t["mode"] or ""),
-                            "node": str(env_obj.get("node") or t["provider"] or "本机"),
-                            "duration_sec": round(_safe_float(t["duration_sec"], 0.0), 2),
+                            "task_id": str(value(t, "task_id", "")),
+                            "role": str(env_obj.get("role") or value(t, "mode", "") or "worker"),
+                            "status": str(value(t, "status", "unknown")),
+                            "attempts": _safe_int(value(t, "attempts", 0), 0),
+                            "provider": str(value(t, "provider", "")),
+                            "model": str(value(t, "model", "")),
+                            "mode": str(value(t, "mode", "")),
+                            "node": str(env_obj.get("node") or value(t, "provider", "") or "本机"),
+                            "duration_sec": round(_safe_float(value(t, "duration_sec", 0.0), 0.0), 2),
                             "depends_on": [str(x) for x in (env_obj.get("depends_on") or []) if x],
-                            "merged_commit": str(t["merged_commit"] or ""),
-                            "error": str(t["error"] or ""),
+                            "merged_commit": str(value(t, "merged_commit", "")),
+                            "error": str(value(t, "error", "")),
                             "files_changed": [str(x) for x in (env_obj.get("files_changed") or env_obj.get("changed_files") or []) if x],
                             "artifacts": [str(x) for x in (env_obj.get("artifacts") or []) if x],
                             "summary": str(env_obj.get("summary") or "")[:300],
                         })
                 runs.append({
                     "run_id": rid,
-                    "caller_thread_id": str(r["caller_thread_id"] or ""),
-                    "repo_path": str(r["repo_path"] or ""),
-                    "status": str(r["status"] or "unknown"),
-                    "waves_executed": _safe_int(r["waves_executed"], 0),
-                    "final_head": str(r["final_head"] or ""),
-                    "started_at": int(_safe_float(r["started_at"], 0.0)),
-                    "finished_at": int(_safe_float(r["finished_at"], 0.0)),
+                    "caller_thread_id": str(value(r, "caller_thread_id", "")),
+                    "repo_path": str(value(r, "repo_path", "")),
+                    "status": str(value(r, "status", "unknown")),
+                    "waves_executed": _safe_int(value(r, "waves_executed", 0), 0),
+                    "final_head": str(value(r, "final_head", "")),
+                    "started_at": int(_safe_float(value(r, "started_at", 0.0), 0.0)),
+                    "finished_at": int(_safe_float(value(r, "finished_at", 0.0), 0.0)),
                     "tasks": tasks,
                 })
     return runs

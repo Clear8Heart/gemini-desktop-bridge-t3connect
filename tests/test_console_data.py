@@ -203,8 +203,9 @@ def _seed_isolated_home(home: Path) -> dict[str, str]:
     pool_db.commit()
     pool_db.close()
 
-    # Seed superagent.sqlite3
-    sa_db = sqlite3.connect(str(sdir / "superagent.sqlite3"))
+    # The production ledger is superagent.db. The collector still accepts the
+    # older names for installed consoles created before this path was standard.
+    sa_db = sqlite3.connect(str(sdir / "superagent.db"))
     sa_db.executescript(
         """
         CREATE TABLE superagent_runs (
@@ -338,6 +339,24 @@ class ConsoleDataTests(unittest.TestCase):
             self.assertEqual(sa_tasks["t-code"]["depends_on"], ["t-plan"])
             self.assertEqual(sa_tasks["t-code"]["files_changed"], ["console/main.swift"])
 
+    def test_legacy_superagent_sqlite_name_remains_compatible(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            sdir = home / "Library" / "Application Support" / "Gemini Desktop Bridge"
+            sdir.mkdir(parents=True)
+            db = sqlite3.connect(str(sdir / "superagent.sqlite3"))
+            db.executescript("""
+                CREATE TABLE superagent_runs (run_id TEXT, caller_thread_id TEXT, repo_path TEXT,
+                    status TEXT, waves_executed INTEGER, final_head TEXT, started_at REAL, finished_at REAL);
+                CREATE TABLE superagent_tasks (run_id TEXT, task_id TEXT, status TEXT, attempts INTEGER,
+                    provider TEXT, model TEXT, mode TEXT, duration_sec REAL, merged_commit TEXT,
+                    error TEXT, envelope_json TEXT, updated_at REAL);
+            """)
+            db.execute("INSERT INTO superagent_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       ("legacy-run", "thread", "/tmp/repo", "completed", 1, "head", time.time(), time.time()))
+            db.commit()
+            db.close()
+            self.assertEqual(console_data.collect_superagent_runs(sdir)[0]["run_id"], "legacy-run")
     def test_task_detail_on_demand_and_honest_actions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _seed_isolated_home(Path(tmp))
