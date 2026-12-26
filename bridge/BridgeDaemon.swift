@@ -2401,6 +2401,7 @@ final class BridgeDaemon {
             request: effectiveRequest,
             callFolder: folder,
             supportURL: support,
+            agentDisplay: allow.agentDisplay,
             yieldCheck: { [weak self] in
                 guard let self else { return true }
                 if job.request.action == "stop" {

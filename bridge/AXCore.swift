@@ -265,10 +265,14 @@ enum BridgeInputMode: String {
 
     var allowsForeground: Bool {
         if self != .smart { return self == .foreground }
-        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDown,
-            .rightMouseDown, .otherMouseDown, .scrollWheel, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        let idle = types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0
-        return permitsForeground(idle: idle)
+        return permitsForeground(idle: Self.hidIdle)
+    }
+
+    static var hidIdle: TimeInterval {
+        let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDown, .leftMouseUp,
+            .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        return types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? 0
     }
 }
 

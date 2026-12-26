@@ -19,6 +19,7 @@ final class Gemini {
     var activatedForeground = false
     var savedMouseLocation: CGPoint?
     // A mode change may restrict an in-flight operation, never escalate it.
+    let agentDisplay: AgentDisplay?
     let initialInputMode: BridgeInputMode
     var mayUseForeground: Bool {
         initialInputMode.allowsForeground && BridgeInputMode.load(support).allowsForeground
@@ -37,8 +38,15 @@ final class Gemini {
     }
 
     func checkInputOwner() throws {
-        if !mayUseForeground && app.isActive {
-            throw blockedInput("操作正在前台使用的 Gemini 窗口")
+        guard !mayUseForeground, app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
+        // A frontmost app can be idle indefinitely. Only its actual window on
+        // our live virtual display may take AX input, never a system keystroke.
+        guard let display = agentDisplay, let target = display.target, display.valid(target),
+              let current = window(), let main = mainWindow(), CFEqual(current, main),
+              let frame = AutomaticConfirmation.axWindowFrame(main),
+              DisplayInputPolicy.permitsActiveAX(idle: BridgeInputMode.hidIdle,
+                  buttonsDown: NSEvent.pressedMouseButtons != 0, window: frame, target: target) else {
+            throw blockedInput("操作正在前台使用或未移入专属虚拟屏的 Gemini 窗口")
         }
     }
 
@@ -52,8 +60,9 @@ final class Gemini {
         submissionCheckpoint = now
     }
 
-    init(_ request: Request, armedURL: URL,
+    init(_ request: Request, armedURL: URL, agentDisplay: AgentDisplay? = nil,
          yieldCheck: (() -> Bool)? = nil, cancelCheck: (() -> Bool)? = nil) throws {
+        self.agentDisplay = agentDisplay
         self.request = request
         self.armedURL = armedURL
         self.support = armedURL.deletingLastPathComponent().deletingLastPathComponent()
@@ -519,6 +528,7 @@ func readSubmissionAnchor(from armedURL: URL) -> [String: Any] {
 }
 
 func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
+                         agentDisplay: AgentDisplay? = nil,
                          yieldCheck: (() -> Bool)? = nil, cancelCheck: (() -> Bool)? = nil) -> [String: Any] {
     let armedURL = callFolder.appendingPathComponent("armed")
     let submitting = request.action == "submit"
@@ -550,7 +560,7 @@ func executeBridgeAction(request: Request, callFolder: URL, supportURL: URL,
             )
             result = try deleter.run()
         } else {
-            let gemini = try Gemini(request, armedURL: armedURL, yieldCheck: yieldCheck, cancelCheck: cancelCheck)
+            let gemini = try Gemini(request, armedURL: armedURL, agentDisplay: agentDisplay, yieldCheck: yieldCheck, cancelCheck: cancelCheck)
             activeGemini = gemini
             do {
                 switch request.action {

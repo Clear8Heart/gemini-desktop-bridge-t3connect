@@ -40,6 +40,21 @@ struct AgentDisplayTarget: Equatable {
     var returning: Bool { config.returnToMain || retiring }
 }
 
+// Frontmost is sticky when a Mac is controlled from a phone. Recent HID
+// activity protects the user. Idleness alone never authorizes global events.
+enum DisplayInputPolicy {
+    static func occupied(frontmost: Bool, idle: TimeInterval, buttonsDown: Bool) -> Bool {
+        buttonsDown || (frontmost && (!idle.isFinite || idle < 30))
+    }
+
+    static func permitsActiveAX(idle: TimeInterval, buttonsDown: Bool,
+                                window: CGRect, target: AgentDisplayTarget?) -> Bool {
+        guard let target, !target.returning, !window.isEmpty,
+              target.frame.contains(window) else { return false }
+        return !occupied(frontmost: true, idle: idle, buttonsDown: buttonsDown)
+    }
+}
+
 struct AgentDisplayPlacement {
     var lastTarget: AgentDisplayTarget?
     var wasOnDisplay = false
@@ -52,7 +67,9 @@ struct AgentDisplayPlacement {
             if lastTarget?.returning == true && !target.returning { yieldUntil = 0 }
         }
         lastTarget = target
-        if !target.returning && !onVirtual && (active || wasOnDisplay) { yieldUntil = now + yieldSeconds }
+        // Only a manual move out of our display gets the extra grace period.
+        // Merely polling the active application must not extend the lease forever.
+        if !target.returning && !onVirtual && wasOnDisplay { yieldUntil = now + yieldSeconds }
         wasOnDisplay = onVirtual
         guard !active else { return false }
         if target.returning { return onVirtual }
@@ -101,6 +118,7 @@ final class AgentDisplay {
     }
 
     func start() {
+        guard timer == nil else { return }
         let source = DispatchSource.makeTimerSource(queue: queue)
         source.schedule(deadline: .now(), repeating: .seconds(2), leeway: .milliseconds(300))
         source.setEventHandler { [weak self] in

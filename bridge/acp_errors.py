@@ -130,7 +130,7 @@ HARD_BLOCKER_CODES = frozenset({
 })
 
 _HARD_BLOCKER_MESSAGES = {
-    "background_unavailable": "免打扰模式已阻止前台操作。请检查执行节点上的 Gemini 窗口或在 Gemini Bridge 设置中调整输入模式。",
+    "background_unavailable": "免打扰模式已暂停操作。若 Gemini 在前台，请切回其他应用，或让执行节点空闲 30 秒并确认窗口已进入专属虚拟屏。若仍受阻，请查看 Gemini Bridge 设置中的最近阻止原因。",
     "accessibility_required": "缺少 macOS 辅助功能权限，请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。",
     "screen_locked": "Mac 当前处于锁屏状态，请解锁屏幕后重试。",
     "gemini_dialog": "Gemini 弹出需要人工确认的系统或应用弹窗，请处理后重试。",

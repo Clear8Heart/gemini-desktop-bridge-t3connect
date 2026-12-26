@@ -377,13 +377,7 @@ final class AutomaticConfirmation {
         priorityLockHeldSince = nil
         flock(priority, LOCK_UN)
     }
-    private lazy var agentDisplay: AgentDisplay? = {
-        // Only initialize after the daemon has acquired the service lock.
-        guard CommandLine.arguments.dropFirst().elementsEqual(["--daemon"]) else { return nil }
-        let display = AgentDisplay(support: support)
-        display.start()
-        return display
-    }()
+    let agentDisplay: AgentDisplay?
     private var lastDisplayPinCheck: TimeInterval = -.infinity
     private var displayPlacement = AgentDisplayPlacement()
     private var lastDisplayWindow: AXUIElement?
@@ -484,6 +478,7 @@ final class AutomaticConfirmation {
          onThoughtCaptured: ((String, String, String) -> Void)? = nil,
          onPressMeasured: ((String, Int) -> Void)? = nil) {
         self.support = support
+        agentDisplay = CommandLine.arguments.dropFirst().elementsEqual(["--daemon"]) ? AgentDisplay(support: support) : nil
         self.rotatingLog = logURL.map { RotatingLog(url: $0) }
         self.interruptedHook = interruptedHook
         self.onThoughtCaptured = onThoughtCaptured
@@ -585,7 +580,8 @@ final class AutomaticConfirmation {
     }
 
     func resetState(priority: Int32) {
-        _ = agentDisplay
+        // The confirmation worker owns startup after acquiring the daemon lock.
+        agentDisplay?.start()
         lastFallbackScan.removeAll()
         rowOffsets.removeAll()
         cachedSidebars.removeAll()
@@ -1578,16 +1574,20 @@ final class AutomaticConfirmation {
         emptyVisitCount[id] = min(cap, (emptyVisitCount[id] ?? 0) + 1)
     }
 
-    private func hasUnsentDraftOrDialog(_ window: AXUIElement) -> Bool {
+    private func hasUnsentDraftOrDialog(_ window: AXUIElement, moving: Bool = false) -> Bool {
         let until = ProcessInfo.processInfo.systemUptime + 0.5
         if windowHasSheet(window, until: until) { return true }
         var pending = [window]
         while let item = pending.popLast() {
             guard !interrupted() else { return true }
-            if ProcessInfo.processInfo.systemUptime >= until { return false }
+            if ProcessInfo.processInfo.systemUptime >= until { return moving }
             var result: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(item, ["AXRole", "AXChildren"] as CFArray, [], &result) == .success,
-                  let values = result as? [Any], values.count == 2, let role = values.first as? String else { continue }
+                  let values = result as? [Any], values.count == 2, let role = values.first as? String else {
+                if moving { return true }
+                continue
+            }
+            if moving && role == "AXTextArea" && !readComposerDraftState(item, retries: 0).isBlank { return true }
             if ["AXSheet", "AXDialog", "AXMenu", "AXPopover"].contains(role) { return true }
             if !["AXOutline", "AXRow", "AXColumn", "AXTable", "AXToolbar", "AXMenuBar"].contains(role),
                let children = values[1] as? [AXUIElement] {
@@ -2055,7 +2055,7 @@ final class AutomaticConfirmation {
         return nil
     }
 
-    private func axWindowFrame(_ window: AXUIElement) -> CGRect? {
+    static func axWindowFrame(_ window: AXUIElement) -> CGRect? {
         guard let rawPos = attr(window, "AXPosition"), let rawSize = attr(window, "AXSize"),
               CFGetTypeID(rawPos) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID() else {
             return nil
@@ -2074,10 +2074,15 @@ final class AutomaticConfirmation {
         let now = ProcessInfo.processInfo.systemUptime
         guard target != displayPlacement.lastTarget || now - lastDisplayPinCheck >= 2 else { return }
         lastDisplayPinCheck = now
-        guard let frame = axWindowFrame(window), display.valid(target) else { return }
+        guard let frame = Self.axWindowFrame(window), display.valid(target) else { return }
         let onVirtual = windowOnDisplay(windowFrame: frame, displayFrame: target.frame)
         let main = CGDisplayBounds(CGMainDisplayID())
-        let active = app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+        func occupied() -> Bool {
+            let front = app.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+            return DisplayInputPolicy.occupied(frontmost: front, idle: BridgeInputMode.hidIdle,
+                                               buttonsDown: NSEvent.pressedMouseButtons != 0)
+        }
+        let active = occupied()
         if lastDisplayWindow != window { displayPlacement.wasOnDisplay = false }
         lastDisplayWindow = window
         let move = displayPlacement.shouldMove(to: target, onVirtual: onVirtual,
@@ -2097,12 +2102,12 @@ final class AutomaticConfirmation {
               let info = batchAttrs(window, ["AXSubrole", "AXModal", "AXMinimized", "AXFullScreen"]),
               info[0] as? String == "AXStandardWindow", info[1] as? Bool == false,
               info[2] as? Bool == false, info[3] as? Bool != true,
-              !hasUnsentDraftOrDialog(window), !interrupted(),
+              !hasUnsentDraftOrDialog(window, moving: true), !interrupted(),
               let current = attr(root, "AXWindows") as? [AXUIElement],
               current.count == 1, current.first == window,
               !windowHasSheet(window, until: ProcessInfo.processInfo.systemUptime + 0.15),
-              !app.isActive, !app.isTerminated, NSEvent.pressedMouseButtons == 0, display.valid(target),
-              CGDisplayBounds(CGMainDisplayID()) == main, axWindowFrame(window) == frame else {
+              !app.isTerminated, display.valid(target),
+              CGDisplayBounds(CGMainDisplayID()) == main, Self.axWindowFrame(window) == frame, !occupied() else {
             return display.report(target, "等待可移动的 Gemini 窗口", onDisplay: onVirtual)
         }
         let destination = target.returning ? main : target.frame
@@ -2111,15 +2116,15 @@ final class AutomaticConfirmation {
         var origin = CGPoint(x: destination.midX - size.width / 2, y: destination.midY - size.height / 2)
         guard let position = AXValueCreate(.cgPoint, &origin),
               AXUIElementSetAttributeValue(window, "AXPosition" as CFString, position) == .success,
-              let placed = axWindowFrame(window), windowOnDisplay(windowFrame: placed, displayFrame: destination) else {
+              let placed = Self.axWindowFrame(window), windowOnDisplay(windowFrame: placed, displayFrame: destination) else {
             return display.report(target, "窗口移动未确认，等待复查", onDisplay: onVirtual)
         }
-        if placed.size != size, !app.isActive, !interrupted(), display.valid(target),
+        if placed.size != size, !occupied(), !interrupted(), display.valid(target),
            !windowHasSheet(window, until: ProcessInfo.processInfo.systemUptime + 0.15),
            let value = AXValueCreate(.cgSize, &size) {
             AXUIElementSetAttributeValue(window, "AXSize" as CFString, value)
         }
-        guard let actual = axWindowFrame(window), windowOnDisplay(windowFrame: actual, displayFrame: destination) else { return }
+        guard let actual = Self.axWindowFrame(window), windowOnDisplay(windowFrame: actual, displayFrame: destination) else { return }
         displayPlacement.wasOnDisplay = !target.returning
         display.report(target, target.returning ? "Gemini 已移回主屏" : "Gemini 已在虚拟屏", onDisplay: !target.returning)
     }

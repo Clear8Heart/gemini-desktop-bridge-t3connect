@@ -358,7 +358,7 @@ struct DesktopPreferences {
 
         var explanation: String {
             switch self {
-            case .strict: return "只在后台操作。需要切到前台时，助手会阻止该操作。"
+            case .strict: return "只用控件操作，不使用全局键鼠或剪贴板。Gemini 停在前台时，连续空闲 30 秒后可将窗口移至专属虚拟屏继续处理。"
             case .smart: return "仅当你连续空闲至少 30 秒时，助手才可以切到前台。"
             case .foreground: return "沿用原有行为。助手可随时切到前台，可能打断你的输入。"
             }

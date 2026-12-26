@@ -38,6 +38,27 @@ display.refresh(now: 0)
 display.refresh(now: 2)
 let target = display.target!
 precondition(target.lease.id == 51 && calls == ["create", "list"])
+// A phone request may arrive hours after Gemini acquired focus. No keyboard
+// or mouse input occurred. Repeated polls must let the window progress.
+let idleWindow = CGRect(x: -1800, y: 80, width: 1120, height: 760)
+func allowed(_ seconds: Double, held: Bool = false, bounds: CGRect = idleWindow,
+             screen: AgentDisplayTarget? = target) -> Bool {
+    DisplayInputPolicy.permitsActiveAX(idle: seconds, buttonsDown: held, window: bounds, target: screen)
+}
+precondition(!allowed(29.99) && allowed(30) && allowed(5795))
+precondition(!allowed(.nan) && !allowed(.infinity) && !allowed(300, held: true))
+precondition(!allowed(300, screen: nil) && !allowed(300, bounds: .zero))
+precondition(!allowed(300, bounds: CGRect(x: 220, y: 37, width: 1249, height: 834)))
+precondition(!allowed(300, bounds: CGRect(x: -1000, y: 0, width: 1100, height: 800)))
+precondition(!DisplayInputPolicy.occupied(frontmost: false, idle: 0, buttonsDown: false))
+precondition(DisplayInputPolicy.occupied(frontmost: false, idle: 90, buttonsDown: true))
+var idlePlacement = AgentDisplayPlacement()
+for i in 0...30 {
+    let busy = DisplayInputPolicy.occupied(frontmost: true, idle: Double(i), buttonsDown: false)
+    let moved = idlePlacement.shouldMove(to: target, onVirtual: false, onMain: true, active: busy,
+                                         now: Double(i), yieldSeconds: 180)
+    precondition(moved == (i == 30))
+}
 var placement = AgentDisplayPlacement()
 func move(_ snapshot: AgentDisplayTarget, _ time: Double, on: Bool, main: Bool, active: Bool = false) -> Bool {
     placement.shouldMove(to: snapshot, onVirtual: on, onMain: main, active: active, now: time, yieldSeconds: 180)
@@ -66,12 +87,14 @@ precondition(display.target?.lease.id == 52 && display.target?.lease.session != 
 try Data(#"{"return":true}"#.utf8).write(to: config)
 display.refresh(now: 127)
 let returning = display.target!
+precondition(!allowed(300, screen: returning))
 precondition(move(returning, 200, on: true, main: false))
 precondition(!move(returning, 201, on: true, main: false, active: true))
 precondition(!move(returning, 202, on: false, main: true))
 try Data(#"{"enabled":false}"#.utf8).write(to: config)
 display.refresh(now: 129)
 let retiring = display.target!
+precondition(!allowed(300, screen: retiring))
 display.applyReport(retiring, "等待", onDisplay: true, safeToRemove: false)
 precondition(!calls.contains("remove"))
 display.applyReport(retiring, "移回", onDisplay: false, safeToRemove: true)
