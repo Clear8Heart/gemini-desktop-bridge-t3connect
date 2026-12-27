@@ -309,6 +309,16 @@ class WebRouter:
                 conn.close()
             return self._models
 
+    def refresh_models(self):
+        """Drop the short negative cache before an ACP recovery retry."""
+        with self._lock:
+            self._expires = 0
+        return self.models()
+
+    def availability_reason(self):
+        with self._lock:
+            return self._reason or ('web_no_task_models' if not self._models else None)
+
     def select(self, request):
         if not request.get('web_chat') or request.get('session_id') or any(p['type']!='text' for p in request['parts']):
             return None

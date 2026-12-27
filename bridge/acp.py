@@ -3907,8 +3907,29 @@ class Agent(acp_sync.SyncMixin):
                 request = {"model": args.get("model"), "effort": requested_effort,
                            "parts": [{"type": "text", "text": args.get("message", "")}],
                            "web_chat": True}
-                selected = web.select(request)
+                selected = None
+                for web_attempt in range(3):
+                    selected = web.select(request)
+                    if selected:
+                        break
+                    if web_attempt < 2:
+                        self.update(session, {"sessionUpdate": "tool_call_update", **tool,
+                                              "status": "pending",
+                                              "title": _with_goal_badge(
+                                                  f"Web Bridge 暂时没有可用模型，正在自动恢复 ({web_attempt + 1}/2)…"
+                                              )})
+                        if cancelled.wait(5.0):
+                            self.update(session, {"sessionUpdate": "tool_call_update", **tool,
+                                                  "status": "failed",
+                                                  "title": _with_goal_badge("Gemini submission cancelled")})
+                            return ("cancelled", binding, None)
+                        web.refresh_models()
                 if not selected:
+                    reason = web.availability_reason()
+                    if reason in {"web_unreachable", "web_auth_unavailable", "web_no_task_models"}:
+                        raise RuntimeError(
+                            f"Web Bridge temporarily unavailable ({reason}). Please retry after automatic recovery."
+                        )
                     raise RuntimeError(f"Web Task does not provide the requested thinking level: {requested_effort}.")
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool,
                                       "title": _with_goal_badge("Web Bridge Task"), "status": "running"})
