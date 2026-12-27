@@ -3912,20 +3912,35 @@ class Agent(acp_sync.SyncMixin):
                     raise RuntimeError(f"Web Task does not provide the requested thinking level: {requested_effort}.")
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool,
                                       "title": _with_goal_badge("Web Bridge Task"), "status": "running"})
+                streamed_parts = []
+                def _web_notify(item):
+                    if not isinstance(item, dict):
+                        return
+                    thought = item.get("reasoning_content")
+                    if thought:
+                        self.update(session, {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": thought},
+                        })
+                    chunk = item.get("content")
+                    if chunk:
+                        streamed_parts.append(chunk)
+                        self.text(session, "assistant", chunk)
                 try:
                     result = web.complete(
                         task_id, selected["id"], args["message"], requested_effort,
-                        lambda item: self.update(session, {
-                            "sessionUpdate": "agent_thought_chunk",
-                            "content": {"type": "text", "text": item.get("reasoning_content", "")},
-                        }) if item.get("reasoning_content") else None,
+                        _web_notify,
                         cancelled.is_set,
                     )
                 except WebFailure as error:
                     self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
                     raise RuntimeError(f"Web Task failed: {error.code}")
                 reply = result["content"]
-                self.text(session, "assistant", reply)
+                streamed = "".join(streamed_parts)
+                if not streamed:
+                    self.text(session, "assistant", reply)
+                elif reply.startswith(streamed) and len(reply) > len(streamed):
+                    self.text(session, "assistant", reply[len(streamed):])
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed"})
                 return ("completed", None, reply)
             while True:
