@@ -101,6 +101,7 @@ def _web_api_key():
         return ''
 
 
+class _MCPClient:
     def __init__(self, endpoint, authorization):
         self.url = urlsplit(endpoint)
         self.authorization = authorization
