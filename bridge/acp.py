@@ -3904,6 +3904,17 @@ class Agent(acp_sync.SyncMixin):
             if web_eligible:
                 web = WebRouter({"fallback": "off"})
                 web_model = args.get("model")
+                if not web_model:
+                    try:
+                        desktop_models = task_models()
+                        selected_desktop = next(
+                            (entry for entry in desktop_models.values() if entry.get("selected")),
+                            None,
+                        )
+                        if selected_desktop:
+                            web_model = selected_desktop.get("label")
+                    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                        web_model = None
                 if isinstance(web_model, str) and web_model and not web_model.startswith("gemini-"):
                     web_model = model_identity.model_slug(web_model)
                 request = {"model": web_model, "effort": requested_effort,
@@ -3933,6 +3944,17 @@ class Agent(acp_sync.SyncMixin):
                             f"Web Bridge temporarily unavailable ({reason}). Please retry after automatic recovery."
                         )
                     raise RuntimeError(f"Web Task does not provide the requested thinking level: {requested_effort}.")
+                expected_web_model = str(web_model or "").removesuffix("-task")
+                expected_web_model = {
+                    model_identity.TIERS["fast"][0]: "gemini-helium",
+                    model_identity.TIERS["deep"][0]: "gemini-neon",
+                    model_identity.TIERS["complex"][0]: "gemini-carbon",
+                }.get(expected_web_model, expected_web_model)
+                actual_web_model = str(selected.get("id") or "").removesuffix("-task")
+                if expected_web_model and actual_web_model != expected_web_model:
+                    raise RuntimeError(
+                        f"web_model_mismatch expected={expected_web_model} actual={actual_web_model}"
+                    )
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool,
                                       "title": _with_goal_badge("Web Bridge Task"), "status": "running"})
                 streamed_parts = []
