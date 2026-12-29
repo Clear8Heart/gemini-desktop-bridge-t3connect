@@ -380,8 +380,25 @@ class WebRouter:
                     upstream_id = str(m.get('id') or '')
                     if m.get('available_account_count', 1) > 0:
                         tasks.append(dict(m, id=task_id, wire_id=upstream_id or task_id))
-                self._models = [dict(id=m['id'], wire_id=m.get('wire_id', m['id']), object='model', owned_by=WEB,
-                                     efforts=['low', 'medium', 'high']) for m in tasks]
+                preferred = {
+                    task_id: UPSTREAM_MODELS.get(task_id, '')
+                    for task_id in DESKTOP_TO_TASK.values()
+                }
+                chosen = {}
+                for item in tasks:
+                    task_id = item['id']
+                    wire = item.get('wire_id', '')
+                    score = (
+                        100 if wire == preferred.get(task_id) else 0,
+                        80 if wire.endswith('-thinking') else 0,
+                        40 if any(token in wire for token in ('neon', 'hydrogen', 'argon', 'carbon')) else 0,
+                        len(wire),
+                    )
+                    if task_id not in chosen or score > chosen[task_id][0]:
+                        chosen[task_id] = (score, item)
+                self._models = [dict(item, object='model', owned_by=WEB,
+                                     efforts=['low', 'medium', 'high'])
+                                for _, item in sorted(chosen.values(), key=lambda pair: pair[1]['id'])]
                 if not self._models:
                     raise WebFailure('web_auth_unavailable' if tasks else 'web_no_task_models')
                 self._reason = None
