@@ -258,7 +258,8 @@ class TaskService:
         if self.web and request.get('web_chat'):
             row = self.web.select(request)
             if row:
-                return {'label':row['id'],'web':True,'efforts':[{'value':v} for v in row['efforts']]}
+                return {'label':row['id'],'wire_model':row.get('wire_id', row['id']),
+                        'web':True,'efforts':[{'value':v} for v in row['efforts']]}
         return None
 
     def submit(self, client, key, normalized, *, reservation=None, notify=None):
@@ -384,7 +385,13 @@ class TaskService:
                 cancelled = self._web_cancel[tid] = threading.Event()
         if web:
             try:
-                result = self.web.complete(tid,selected['label'],args['message'],args.get('effort'),notify,cancelled.is_set)
+                wire_model = selected.get("wire_model")
+                if wire_model and wire_model != selected.get("label"):
+                    result = self.web.complete(tid, selected['label'], args['message'], args.get('effort'), notify,
+                                               cancelled.is_set, wire_model)
+                else:
+                    result = self.web.complete(tid, selected['label'], args['message'], args.get('effort'), notify,
+                                               cancelled.is_set)
             except WebFailure as exc:
                 failure = exc
             except Exception:

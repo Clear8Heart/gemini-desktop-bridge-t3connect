@@ -345,8 +345,8 @@ class WebRouter:
                     if not task_id and upstream_id.endswith('-task'):
                         task_id = upstream_id
                     if task_id and m.get('available_account_count', 1) > 0:
-                        tasks.append(dict(m, id=task_id))
-                self._models = [dict(id=m['id'],object='model',owned_by=WEB,
+                        tasks.append(dict(m, id=task_id, wire_id=upstream_id))
+                self._models = [dict(id=m['id'], wire_id=m.get('wire_id', m['id']), object='model', owned_by=WEB,
                                      efforts=['low', 'medium', 'high']) for m in tasks]
                 if not self._models:
                     raise WebFailure('web_auth_unavailable' if tasks else 'web_no_task_models')
@@ -454,7 +454,7 @@ class WebRouter:
                 self._active.pop(tid, None)
             conn.close()
 
-    def complete(self, tid, model, message, effort, notify, cancelled):
+    def complete(self, tid, model, message, effort, notify, cancelled, wire_model=None):
         messages = [dict(role='user', content=message)]
         mcp_clients = []
         tool_owners = {}
@@ -468,7 +468,7 @@ class WebRouter:
         else:
             tools = []
         for _round in range(MCP_MAX_TOOL_ROUNDS + 1):
-            body = dict(model=UPSTREAM_MODELS.get(model, model), messages=messages, stream=True, user=tid)
+            body = dict(model=wire_model or UPSTREAM_MODELS.get(model, model), messages=messages, stream=True, user=tid)
             if effort and effort != 'auto':
                 body['reasoning_effort'] = effort
             if tools:

@@ -3976,11 +3976,17 @@ class Agent(acp_sync.SyncMixin):
                         streamed_parts.append(chunk)
                         self.text(session, "assistant", chunk)
                 try:
-                    result = web.complete(
-                        task_id, selected["id"], args["message"], requested_effort,
-                        _web_notify,
-                        cancelled.is_set,
-                    )
+                    wire_model = selected.get("wire_id")
+                    if wire_model and wire_model != selected.get("id"):
+                        result = web.complete(
+                            task_id, selected["id"], args["message"], requested_effort,
+                            _web_notify, cancelled.is_set, wire_model,
+                        )
+                    else:
+                        result = web.complete(
+                            task_id, selected["id"], args["message"], requested_effort,
+                            _web_notify, cancelled.is_set,
+                        )
                 except WebFailure as error:
                     self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed"})
                     raise RuntimeError(f"Web Task failed: {error.code}")
