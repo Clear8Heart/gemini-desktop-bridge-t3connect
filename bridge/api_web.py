@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import http.client
 import json
 import logging
@@ -127,8 +128,8 @@ class _MCPClient:
         self.url = urlsplit(endpoint)
         self.authorization = authorization
         self.session = None
-        self._next_id = 0
         self._lock = threading.Lock()
+        self._active_connection = None
 
     def _connection(self, timeout=15):
         cls = http.client.HTTPSConnection if self.url.scheme == 'https' else http.client.HTTPConnection
@@ -153,6 +154,8 @@ class _MCPClient:
                 headers['Mcp-Session-Id'] = self.session
             conn = self._connection()
             try:
+                with self._lock:
+                    self._active_connection = conn
                 conn.request('POST', self.url.path or '/mcp', json.dumps(body).encode(), headers)
                 response = conn.getresponse()
                 raw = response.read(MAX_BYTES + 1)
@@ -183,9 +186,18 @@ class _MCPClient:
             except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as exc:
                 raise WebFailure('web_mcp_unreachable', retry=True) from exc
             finally:
+                with self._lock:
+                    if self._active_connection is conn:
+                        self._active_connection = None
                 conn.close()
 
-    def tools(self):
+    def cancel(self):
+        with self._lock:
+            conn = self._active_connection
+        if conn is not None:
+            with contextlib.suppress(OSError):
+                conn.close()
+
         self._request('initialize', {
             'protocolVersion': MCP_PROTOCOL_VERSION,
             'capabilities': {},
@@ -264,10 +276,15 @@ def _compact_mcp_messages(messages):
         if candidate is None:
             break
         candidate['content'] = '[older context compacted]'
-    if size() > MCP_CONTEXT_MAX_BYTES:
-        raw = json.dumps(compacted, ensure_ascii=False, default=str).encode('utf-8')
-        raw = raw[:MCP_CONTEXT_MAX_BYTES]
-        compacted = [{'role': 'user', 'content': raw.decode('utf-8', 'ignore') + '\n[context truncated by Bridge]'}]
+    while size() > MCP_CONTEXT_MAX_BYTES:
+        candidates = [item for item in compacted if isinstance(item.get('content'), str)]
+        if not candidates:
+            break
+        candidate = max(candidates, key=lambda item: len(item['content'].encode('utf-8')))
+        raw = candidate['content'].encode('utf-8')
+        overflow = size() - MCP_CONTEXT_MAX_BYTES
+        keep = max(0, len(raw) - overflow - 64)
+        candidate['content'] = raw[:keep].decode('utf-8', 'ignore') + '\n[context truncated by Bridge]'
     return compacted
 
 
@@ -347,6 +364,7 @@ class WebRouter:
             raise ValueError('Unsupported Web effort')
         self._lock = threading.Lock()
         self._active = {}
+        self._active_mcp_clients = set()
         self._models = []
         self._expires = 0
         self._reason = None
@@ -490,6 +508,9 @@ class WebRouter:
             self._ego.cancel(tid)
             return
         with self._lock:
+            for client in tuple(self._active_mcp_clients):
+                client.cancel()
+            self._active_mcp_clients.clear()
             sock = self._active.get(tid)
             if sock:
                 try:
@@ -569,6 +590,8 @@ class WebRouter:
                 except Exception:
                     continue
             if mcp_clients:
+                with self._lock:
+                    self._active_mcp_clients.update(mcp_clients)
                 tools, owners = _mcp_tools_from_clients(mcp_clients)
                 return self._ego.complete_with_mcp(
                     tid, model, message, effort, notify, cancelled, tools, owners,
@@ -584,6 +607,8 @@ class WebRouter:
             except Exception:
                 continue
         if mcp_clients:
+            with self._lock:
+                self._active_mcp_clients.update(mcp_clients)
             tools, tool_owners = _mcp_tools_from_clients(mcp_clients)
         else:
             tools = []
