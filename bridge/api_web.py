@@ -21,6 +21,8 @@ MAX_BYTES = 8 * 1024 * 1024
 LEVELS = ('minimal','low','medium','high','max')
 MCP_PROTOCOL_VERSION = '2025-06-18'
 MCP_MAX_TOOLS = 256
+MCP_TOOL_RESULT_MAX_BYTES = 256 * 1024
+MCP_CONTEXT_MAX_BYTES = 768 * 1024
 UPSTREAM_MODELS = {
     'gemini-helium-task': 'gemini-4-hydrogen-thinking',
     'gemini-neon-task': 'gemini-4-neon-thinking',
@@ -231,13 +233,35 @@ def _mcp_tools_from_clients(clients):
     return tools, owners
 
 
-def _mcp_result(result):
+def _compact_mcp_messages(messages):
+    """Keep long-running MCP sessions within a usable upstream context budget."""
+    compacted = [dict(item) for item in messages]
+    for item in compacted:
+        if item.get('role') != 'tool' or not isinstance(item.get('content'), str):
+            continue
+        if len(item['content'].encode('utf-8')) > MCP_TOOL_RESULT_MAX_BYTES:
+            raw = item['content'].encode('utf-8')[:MCP_TOOL_RESULT_MAX_BYTES]
+            item['content'] = raw.decode('utf-8', 'ignore') + '\n[tool result truncated by Bridge]'
+    def size():
+        return len(json.dumps(compacted, ensure_ascii=False, default=str).encode('utf-8'))
+    while size() > MCP_CONTEXT_MAX_BYTES:
+        candidate = next((item for item in compacted
+                          if item.get('role') == 'tool'
+                          and isinstance(item.get('content'), str)
+                          and item['content'] != '[older tool result compacted]'), None)
+        if candidate is None:
+            break
+        candidate['content'] = '[older tool result compacted]'
+    return compacted
+
+
+
     if not isinstance(result, dict):
         return json.dumps(result, ensure_ascii=False)
     payload = result.get('structuredContent')
     if payload is None:
         payload = result.get('content', result)
-    return json.dumps(payload, ensure_ascii=False, default=str)[:MAX_BYTES]
+    return json.dumps(payload, ensure_ascii=False, default=str)[:MCP_TOOL_RESULT_MAX_BYTES]
 
 
 def normalize_suffix(body):
@@ -520,7 +544,8 @@ class WebRouter:
         else:
             tools = []
         while True:
-            body = dict(model=wire_model or UPSTREAM_MODELS.get(model, model), messages=messages, stream=True, user=tid)
+            body = dict(model=wire_model or UPSTREAM_MODELS.get(model, model),
+                        messages=_compact_mcp_messages(messages), stream=True, user=tid)
             if effort and effort != 'auto':
                 body['reasoning_effort'] = effort
             if tools:
