@@ -3856,9 +3856,13 @@ class Agent(acp_sync.SyncMixin):
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": _with_goal_badge("Waiting for the Gemini Desktop window"), "status": "pending"})
             requested_effort = args.get("effort") or "low"
+            mcp_intent = any(marker in str(args.get("message") or "") for marker in (
+                "Cloud Terminal MCP", "T3 Code MCP", "t3_thread_read", "delegate_task", "task_status",
+                "start_process", "sh.exec", "tools/call", "tools/list",
+            ))
             web_eligible = (
                 not handoff_mode and not goal_mode and not steer_mode
-                and requested_effort != "low"
+                and (requested_effort != "low" or mcp_intent)
                 and args.get("mode", "task") == "task" and not args.get("files")
             )
             if binding and not web_eligible and not handoff_mode and not self.preflight_reconcile(
@@ -3902,7 +3906,7 @@ class Agent(acp_sync.SyncMixin):
                     },
                 })
             if web_eligible:
-                web = WebRouter({"fallback": "off"})
+                web = WebRouter({"fallback": "off", "mcp": True})
                 web_model = args.get("model")
                 if not web_model:
                     try:

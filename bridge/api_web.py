@@ -28,40 +28,49 @@ class WebFailure(Exception):
         self.code, self.retry = code, retry
 
 
-def _mcp_config():
-    """Load the persisted MCP endpoint without putting credentials in prompts or logs."""
+def _mcp_configs(force=False):
+    """Load all persisted MCP endpoints, preserving Cloud and T3 Code separately."""
     enabled = os.getenv('DESKTOP_ACP_WEB_MCP_ENABLED', '').lower()
-    if enabled in {'0', 'false', 'no', 'off'}:
-        return None
+    if enabled in {'0', 'false', 'no', 'off'} or (not force and enabled not in {'1', 'true', 'yes', 'on'}):
+        return []
     endpoint = os.getenv('DESKTOP_ACP_WEB_MCP_URL', '').strip()
     authorization = os.getenv('DESKTOP_ACP_WEB_MCP_AUTH', '').strip()
-    if not endpoint:
-        configured = os.getenv('DESKTOP_ACP_WEB_MCP_CONFIG', '').strip()
-        candidates = [configured] if configured else []
-        candidates += [
-            os.path.expanduser('~/Library/Application Support/Gemini Desktop Bridge/cloud-mcp.json'),
-            os.path.expanduser('~/Library/Application Support/Gemini Desktop Bridge/t3-acp-mcp.json'),
-        ]
-        saved = None
-        for path in candidates:
-            if not path:
-                continue
-            try:
-                with open(path, encoding='utf-8') as fh:
-                    saved = json.load(fh)
-                break
-            except (OSError, ValueError, TypeError):
-                continue
+    candidates = []
+    configured = os.getenv('DESKTOP_ACP_WEB_MCP_CONFIG', '').strip()
+    if configured:
+        candidates.append(configured)
+    candidates += [
+        os.path.expanduser('~/Library/Application Support/Gemini Desktop Bridge/cloud-mcp.json'),
+        os.path.expanduser('~/Library/Application Support/Gemini Desktop Bridge/t3-acp-mcp.json'),
+    ]
+    configs = []
+    if endpoint and authorization:
+        candidates = []
+        configs.append((endpoint, authorization))
+    for path in candidates:
+        try:
+            with open(path, encoding='utf-8') as fh:
+                saved = json.load(fh)
+        except (OSError, ValueError, TypeError):
+            continue
         if not isinstance(saved, dict):
-            return None
+            continue
         endpoint = str(saved.get('endpoint') or '').strip()
         authorization = str(saved.get('authorization') or '').strip()
-    parsed = urlsplit(endpoint)
-    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
-        return None
-    if not authorization.startswith('Bearer '):
-        return None
-    return endpoint, authorization
+        parsed = urlsplit(endpoint)
+        if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+                or parsed.username or parsed.password or not authorization.startswith('Bearer ')):
+            continue
+        pair = (endpoint, authorization)
+        if pair not in configs:
+            configs.append(pair)
+    return configs
+
+
+def _mcp_config(force=False):
+    """Backward-compatible first MCP endpoint accessor."""
+    configs = _mcp_configs(force=force)
+    return configs[0] if configs else None
 
 
 class _MCPClient:
@@ -156,6 +165,23 @@ def _mcp_tools(client):
     return tools
 
 
+def _mcp_tools_from_clients(clients):
+    """Merge tools from all configured MCP servers and return name ownership."""
+    tools, owners = [], {}
+    for client in clients:
+        try:
+            client_tools = _mcp_tools(client)
+        except (WebFailure, OSError, ValueError, TypeError):
+            continue
+        for tool in client_tools:
+            name = tool['function']['name']
+            if name in owners:
+                continue
+            owners[name] = client
+            tools.append(tool)
+    return tools, owners
+
+
 def _mcp_result(result):
     if not isinstance(result, dict):
         return json.dumps(result, ensure_ascii=False)
@@ -244,7 +270,8 @@ class WebRouter:
         self._expires = 0
         self._reason = None
         self._alert = None
-        self._mcp_config = _mcp_config()
+        self._mcp_configs = _mcp_configs(force=bool(settings.get('mcp')))
+        self._mcp_config = self._mcp_configs[0] if self._mcp_configs else None
 
     def _connection(self, timeout):
         cls = http.client.HTTPSConnection if self.url.scheme=='https' else http.client.HTTPConnection
@@ -406,16 +433,17 @@ class WebRouter:
 
     def complete(self, tid, model, message, effort, notify, cancelled):
         messages = [dict(role='user', content=message)]
-        mcp = None
-        tools = []
-        if self._mcp_config:
+        mcp_clients = []
+        tool_owners = {}
+        for config in self._mcp_configs:
             try:
-                mcp = _MCPClient(*self._mcp_config)
-                tools = _mcp_tools(mcp)
-            except WebFailure:
-                raise
-            except Exception as exc:
-                raise WebFailure('web_mcp_unavailable', retry=True) from exc
+                mcp_clients.append(_MCPClient(*config))
+            except Exception:
+                continue
+        if mcp_clients:
+            tools, tool_owners = _mcp_tools_from_clients(mcp_clients)
+        else:
+            tools = []
         for _round in range(MCP_MAX_TOOL_ROUNDS + 1):
             body = dict(model=model, messages=messages, stream=True, user=tid)
             if effort and effort != 'auto':
@@ -429,7 +457,7 @@ class WebRouter:
                 if not result['content'].strip():
                     raise WebFailure('web_empty_response')
                 return {key: result[key] for key in ('content', 'reasoning_content')}
-            if mcp is None:
+            if not tool_owners:
                 raise WebFailure('web_tool_call_without_mcp')
             assistant = {'role': 'assistant', 'content': result['content'] or None, 'tool_calls': calls}
             messages.append(assistant)
@@ -438,7 +466,10 @@ class WebRouter:
                     arguments = json.loads(call['function'].get('arguments') or '{}')
                 except (TypeError, ValueError) as exc:
                     raise WebFailure('web_mcp_invalid_arguments') from exc
-                tool_result = mcp.call(call['function']['name'], arguments)
+                owner = tool_owners.get(call['function']['name'])
+                if owner is None:
+                    raise WebFailure('web_mcp_unknown_tool')
+                tool_result = owner.call(call['function']['name'], arguments)
                 messages.append({
                     'role': 'tool',
                     'tool_call_id': call.get('id') or f'web-mcp-{_round}',
