@@ -279,6 +279,9 @@ class ACPPoolRouter:
         })
 
     def _effective_default_node(self) -> str | None:
+        forced = os.environ.get("GEMINI_BRIDGE_TASK_NODE", "").strip()
+        if forced and self.config.node_by_id(forced) is not None:
+            return forced
         if self.config.default_node_from_cli:
             if self.config.default_node and self.config.node_by_id(self.config.default_node) is not None:
                 return self.config.default_node
