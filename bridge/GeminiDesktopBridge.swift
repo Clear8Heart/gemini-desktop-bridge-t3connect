@@ -248,6 +248,13 @@ final class Gemini {
     }
 
     func openGemini(inBackground: Bool) throws {
+        if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID)
+            .first(where: { !$0.isTerminated }) {
+            if !inBackground {
+                _ = existing.activate(options: [.activateIgnoringOtherApps])
+            }
+            return
+        }
         if !inBackground { try requireForeground("在前台打开 Gemini") }
         // LaunchServices can transiently return OSStatus -600 while Gemini is
         // already starting. Treat an existing live process as progress and let

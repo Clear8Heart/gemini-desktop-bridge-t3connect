@@ -1259,6 +1259,14 @@ def restart_gemini(pid, launcher="native", app_path=GEMINI_APP_PATH, *, reason="
                 check=False, capture_output=True, timeout=15,
             )
         return
+    desktop_service = f"{domain}/local.gemini-desktop.app"
+    desktop_plist = Path.home() / "Library/LaunchAgents/local.gemini-desktop.app.plist"
+    if desktop_plist.is_file():
+        subprocess.run(
+            ["/bin/launchctl", "kickstart", desktop_service],
+            check=False, capture_output=True, timeout=15,
+        )
+        return
     subprocess.run(["/usr/bin/open", "-g", "-a", app_path], check=False, timeout=10)
 
 

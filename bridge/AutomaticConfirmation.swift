@@ -1737,6 +1737,35 @@ final class AutomaticConfirmation {
         return true
     }
 
+    private func selectGeminiApplication(_ apps: [NSRunningApplication], target: AgentDisplayTarget?) -> NSRunningApplication? {
+        guard apps.count > 1, let target else { return apps.first }
+        let main = CGDisplayBounds(CGMainDisplayID())
+        for app in apps {
+            let root = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(root, usesNativeLauncher ? 1.5 : 0.8)
+            var rawWindows: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(root, "AXWindows" as CFString, &rawWindows) == .success,
+                  let windows = rawWindows as? [AXUIElement] else { continue }
+            for window in windows {
+                guard let frame = Self.axWindowFrame(window) else { continue }
+                let center = CGPoint(x: frame.midX, y: frame.midY)
+                if main.contains(center) && !target.frame.contains(center) {
+                    return app
+                }
+            }
+        }
+        return apps.first
+    }
+
+    private static func windowOnAnyActiveDisplay(_ frame: CGRect) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var ids = Array(repeating: CGDirectDisplayID(0), count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return false }
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        return ids.contains { CGDisplayBounds($0).contains(center) }
+    }
+
     @discardableResult
     func scanCycle(priority: Int32, suppressIdlePark: Bool = false, parkDirective: WindowParkDirective? = nil) -> SidebarSnapshot {
         let entryUptime = ProcessInfo.processInfo.systemUptime
@@ -1757,7 +1786,7 @@ final class AutomaticConfirmation {
         }
         let display = agentDisplay
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: geminiID)
-        guard let app = apps.first else {
+        guard let app = selectGeminiApplication(apps, target: agentDisplay?.target) else {
             if let display, let target = display.target {
                 display.report(target, "等待 Gemini 启动", onDisplay: false, safeToRemove: true)
             }
@@ -1838,7 +1867,7 @@ final class AutomaticConfirmation {
             return .transientSkip
         }
         if windows.isEmpty {
-            if apps.count == 1, let display, let target = display.target {
+            if let display, let target = display.target {
                 display.report(target, "等待 Gemini 窗口", onDisplay: false, safeToRemove: !app.isActive)
             }
             pendingSwitch = nil
@@ -1880,14 +1909,14 @@ final class AutomaticConfirmation {
                 break
             }
             guard let outline = sidebar(in: window) else {
-                if apps.count == 1, let display, let target = display.target,
+                if let display, let target = display.target,
                    isCompactGeminiWindow(window) {
                     updateVirtualDisplayPin(for: window, app: app, root: root, display: display, target: target)
                 }
                 allWindowsFullyInspected = false
                 continue
             }
-            if apps.count == 1, windows.count == 1, let display, let target = display.target {
+            if windows.count == 1, let display, let target = display.target {
                 updateVirtualDisplayPin(for: window, app: app, root: root, display: display, target: target)
             }
             sawSidebar = true
@@ -2112,10 +2141,11 @@ final class AutomaticConfirmation {
             }
         }
         let onVirtual = windowOnDisplay(windowFrame: frame, displayFrame: target.frame)
+        let onKnownDisplay = Self.windowOnAnyActiveDisplay(frame)
         if lastDisplayWindow != window { displayPlacement.wasOnDisplay = false }
         lastDisplayWindow = window
         let move = displayPlacement.shouldMove(to: target, onVirtual: onVirtual,
-            onMain: windowOnDisplay(windowFrame: frame, displayFrame: main),
+            onMain: windowOnDisplay(windowFrame: frame, displayFrame: main) || !onKnownDisplay,
             active: active, now: now, yieldSeconds: rules.virtualDisplayYieldSeconds)
         if target.returning && !onVirtual {
             return display.report(target, "已停止自动移入虚拟屏", onDisplay: false, safeToRemove: !active)

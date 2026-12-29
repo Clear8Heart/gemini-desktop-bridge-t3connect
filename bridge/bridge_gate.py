@@ -394,11 +394,19 @@ def wake_display_and_app(bundle_id: str = "com.google.GeminiMacOS", *, timeout: 
     locked = is_screen_locked()
     opened = False
     if not locked and (cancelled is None or not cancelled.is_set()):
+        service = f"gui/{os.getuid()}/local.gemini-desktop.app"
+        service_plist = os.path.expanduser("~/Library/LaunchAgents/local.gemini-desktop.app.plist")
         try:
-            proc = subprocess.run(
-                ["/usr/bin/open", "-b", bundle_id],
-                check=False, capture_output=True, text=True, timeout=timeout,
-            )
+            if os.path.isfile(service_plist):
+                proc = subprocess.run(
+                    ["/bin/launchctl", "kickstart", service],
+                    check=False, capture_output=True, text=True, timeout=timeout,
+                )
+            else:
+                proc = subprocess.run(
+                    ["/usr/bin/open", "-b", bundle_id],
+                    check=False, capture_output=True, text=True, timeout=timeout,
+                )
             opened = proc.returncode == 0
         except Exception:
             pass
