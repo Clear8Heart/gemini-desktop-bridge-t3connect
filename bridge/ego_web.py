@@ -10,6 +10,7 @@ import os
 import subprocess
 import threading
 import re
+import time
 
 from web_errors import WebFailure
 
@@ -151,8 +152,10 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
             raise WebFailure(detail, retry=True)
         return result
 
-    def complete(self, tid, model, message, effort, notify, cancelled):
+    def complete(self, tid, model, message, effort, notify, cancelled, timeout_seconds=None):
         timeout = int(os.getenv("DESKTOP_ACP_EGO_TIMEOUT", "240"))
+        if timeout_seconds is not None:
+            timeout = min(timeout, max(1, int(timeout_seconds)))
         if cancelled():
             raise WebFailure("web_cancelled")
         result = self._run(self._script(model, message, effort, timeout * 1000), timeout + 20)
@@ -171,28 +174,36 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
                 "browser_model": result.get("model") or ""}
 
     def complete_with_mcp(self, tid, model, message, effort, notify, cancelled, tools, owners):
+        deadline = time.monotonic() + int(os.getenv("DESKTOP_ACP_EGO_MCP_TIMEOUT", "600"))
         messages = [{'role': 'user', 'content': message}]
         call_counts = {}
         while True:
+            if cancelled():
+                raise WebFailure("web_cancelled")
+            if time.monotonic() >= deadline:
+                raise WebFailure("web_mcp_tool_loop_timeout", retry=True)
             definitions = json.dumps(tools, ensure_ascii=False, separators=(',', ':'))
+            try:
+                from api_web import MCP_CONTEXT_MAX_BYTES, _compact_mcp_messages
+                compacted_messages = _compact_mcp_messages(
+                    messages,
+                    max_bytes=max(
+                        16 * 1024,
+                        MCP_CONTEXT_MAX_BYTES - len(definitions.encode('utf-8')) - 64 * 1024,
+                    ),
+                )
+            except (ImportError, ValueError, TypeError):
+                compacted_messages = messages
             transcript = []
-            for item in messages:
+            for item in compacted_messages:
                 role = item.get('role')
                 content = str(item.get('content') or '')
-                if role == 'tool' and len(content) > 262144:
-                    content = content[:262144] + '\n[tool result truncated by Bridge]'
                 if role == 'user':
                     transcript.append('User:\n' + content)
                 elif role == 'assistant':
                     transcript.append('Assistant:\n' + content)
                 elif role == 'tool':
                     transcript.append('Tool result (' + str(item.get('name') or '') + '):\n' + content)
-            while len('\n\n'.join(transcript).encode('utf-8')) > 768 * 1024:
-                old = next((i for i, item in enumerate(messages) if item.get('role') == 'tool'), None)
-                if old is None:
-                    break
-                messages[old]['content'] = '[older tool result compacted]'
-                transcript[old] = 'Tool result (' + str(messages[old].get('name') or '') + '):\n[older tool result compacted]'
             prompt = (
                 '[System instruction] You have access to the following tools. '
                 'When a tool is needed, reply with exactly one fenced block in this format and no other prose.\n'
@@ -200,7 +211,10 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
                 'Available tools:\n' + definitions + '\n\n' + '\n\n'.join(transcript) +
                 '\n\nContinue the task from the transcript. Do not repeat a successful identical call.'
             )
-            result = self.complete(tid, model, prompt, effort, notify, cancelled)
+            result = self.complete(
+                tid, model, prompt, effort, notify, cancelled,
+                timeout_seconds=max(1, int(deadline - time.monotonic())),
+            )
             content = result['content']
             match = re.search(r'```tool_call\s*\n?(\{.*?\})\s*```', content, re.S)
             if not match:
@@ -214,14 +228,18 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
             owner = owners.get(name)
             if owner is None:
                 raise WebFailure('web_mcp_unknown_tool')
+            if cancelled():
+                raise WebFailure("web_cancelled")
+            if time.monotonic() >= deadline:
+                raise WebFailure("web_mcp_tool_loop_timeout", retry=True)
             call_key = json.dumps({'name': name, 'arguments': arguments}, ensure_ascii=False, sort_keys=True, default=str)
-            call_counts[call_key] = call_counts.get(call_key, 0) + 1
-            if call_counts[call_key] > 2:
+            if call_key in call_counts:
                 tool_result = {
                     'isError': True,
                     'content': [{'type': 'text', 'text': 'Repeated identical tool call detected. Use the existing result and continue with a different action.'}],
                 }
             else:
+                call_counts[call_key] = True
                 tool_result = owner.call_with_retry(name, arguments)
             messages.append({'role': 'assistant', 'content': content})
             messages.append({'role': 'tool', 'name': name,

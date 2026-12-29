@@ -129,17 +129,23 @@ class _MCPClient:
         self.authorization = authorization
         self.session = None
         self._next_id = 0
-        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._request_lock = threading.Lock()
         self._active_connection = None
+        self._cancelled = threading.Event()
 
     def _connection(self, timeout=15):
         cls = http.client.HTTPSConnection if self.url.scheme == 'https' else http.client.HTTPConnection
         return cls(self.url.hostname, self.url.port, timeout=timeout)
 
     def _request(self, method, params=None, *, notification=False):
-        with self._lock:
-            self._next_id += 1
-            ident = self._next_id
+        with self._request_lock:
+            if self._cancelled.is_set():
+                raise WebFailure('web_cancelled')
+            with self._state_lock:
+                self._next_id += 1
+                ident = self._next_id
+                session = self.session
             body = {'jsonrpc': '2.0', 'method': method}
             if not notification:
                 body['id'] = ident
@@ -151,15 +157,20 @@ class _MCPClient:
                 'Accept': 'application/json, text/event-stream',
                 'MCP-Protocol-Version': MCP_PROTOCOL_VERSION,
             }
-            if self.session:
-                headers['Mcp-Session-Id'] = self.session
+            if session:
+                headers['Mcp-Session-Id'] = session
+            path = self.url.path or '/mcp'
+            if self.url.query:
+                path += '?' + self.url.query
             conn = self._connection()
+            with self._state_lock:
+                self._active_connection = conn
             try:
-                with self._lock:
-                    self._active_connection = conn
-                conn.request('POST', self.url.path or '/mcp', json.dumps(body).encode(), headers)
+                conn.request('POST', path, json.dumps(body).encode(), headers)
                 response = conn.getresponse()
                 raw = response.read(MAX_BYTES + 1)
+                if self._cancelled.is_set():
+                    raise WebFailure('web_cancelled')
                 if response.status not in (200, 202):
                     raise WebFailure('web_mcp_http_' + str(response.status), retry=response.status >= 500)
                 if len(raw) > MAX_BYTES:
@@ -179,35 +190,30 @@ class _MCPClient:
                     raise WebFailure('web_mcp_' + str(result['error'].get('code', 'error')))
                 if not notification and result.get('id') != ident:
                     raise WebFailure('web_mcp_response_mismatch')
-                if not self.session:
-                    self.session = response.getheader('Mcp-Session-Id')
+                with self._state_lock:
+                    if not self.session:
+                        self.session = response.getheader('Mcp-Session-Id')
                 return result.get('result') or {}
             except WebFailure:
                 raise
             except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError) as exc:
+                if self._cancelled.is_set():
+                    raise WebFailure('web_cancelled') from exc
                 raise WebFailure('web_mcp_unreachable', retry=True) from exc
             finally:
-                with self._lock:
+                with self._state_lock:
                     if self._active_connection is conn:
                         self._active_connection = None
-                conn.close()
+                with contextlib.suppress(OSError):
+                    conn.close()
 
     def cancel(self):
-        with self._lock:
+        self._cancelled.set()
+        with self._state_lock:
             conn = self._active_connection
         if conn is not None:
             with contextlib.suppress(OSError):
                 conn.close()
-
-        self._request('initialize', {
-            'protocolVersion': MCP_PROTOCOL_VERSION,
-            'capabilities': {},
-            'clientInfo': {'name': 'gemini-desktop-bridge-web', 'version': '0.3'},
-        })
-        self._request('notifications/initialized', notification=True)
-        result = self._request('tools/list')
-        tools = result.get('tools') if isinstance(result, dict) else []
-        return [tool for tool in tools if isinstance(tool, dict) and isinstance(tool.get('name'), str)][:MCP_MAX_TOOLS]
 
     def tools(self):
         self._request('initialize', {
@@ -253,13 +259,15 @@ def _mcp_result(result):
 
 
 def _mcp_tools_from_clients(clients):
-    """Merge tools from all configured MCP servers and return name ownership."""
+    """Merge tools from all configured MCP servers and fail closed on discovery errors."""
     tools, owners = [], {}
     for client in clients:
         try:
             client_tools = _mcp_tools(client)
-        except (WebFailure, OSError, ValueError, TypeError):
-            continue
+        except WebFailure as exc:
+            raise WebFailure('web_mcp_discovery_failed', retry=exc.retry) from exc
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise WebFailure('web_mcp_discovery_failed', retry=True) from exc
         for tool in client_tools:
             name = tool['function']['name']
             if name in owners:
@@ -269,34 +277,54 @@ def _mcp_tools_from_clients(clients):
     return tools, owners
 
 
-def _compact_mcp_messages(messages):
-    """Keep long-running MCP sessions within a usable upstream context budget."""
+def _compact_mcp_messages(messages, max_bytes=MCP_CONTEXT_MAX_BYTES):
+    """Keep MCP messages within a byte budget and always make finite progress."""
     compacted = [dict(item) for item in messages]
+    max_bytes = max(1024, int(max_bytes))
+
+    def size():
+        return len(json.dumps(compacted, ensure_ascii=False, default=str).encode('utf-8'))
+
     for item in compacted:
         if item.get('role') != 'tool' or not isinstance(item.get('content'), str):
             continue
-        if len(item['content'].encode('utf-8')) > MCP_TOOL_RESULT_MAX_BYTES:
-            raw = item['content'].encode('utf-8')[:MCP_TOOL_RESULT_MAX_BYTES]
-            item['content'] = raw.decode('utf-8', 'ignore') + '\n[tool result truncated by Bridge]'
-    def size():
-        return len(json.dumps(compacted, ensure_ascii=False, default=str).encode('utf-8'))
-    while size() > MCP_CONTEXT_MAX_BYTES:
-        candidate = next((item for item in compacted
-                          if item.get('role') in {'tool', 'assistant'}
-                          and isinstance(item.get('content'), str)
-                          and item['content'] not in {'[older tool result compacted]', '[older context compacted]'}), None)
-        if candidate is None:
+        raw = item['content'].encode('utf-8')
+        if len(raw) > MCP_TOOL_RESULT_MAX_BYTES:
+            item['content'] = raw[:MCP_TOOL_RESULT_MAX_BYTES].decode('utf-8', 'ignore') + \
+                '\n[tool result truncated by Bridge]'
+
+    while size() > max_bytes:
+        candidates = [
+            item for item in compacted
+            if item.get('role') in {'tool', 'assistant'}
+            and isinstance(item.get('content'), str)
+            and item['content'] not in {'[older context compacted]', '[context truncated by Bridge]'}
+        ]
+        if not candidates:
             break
-        candidate['content'] = '[older context compacted]'
-    while size() > MCP_CONTEXT_MAX_BYTES:
+        candidate = max(candidates, key=lambda item: len(item['content'].encode('utf-8')))
+        old = candidate['content'].encode('utf-8')
+        overflow = size() - max_bytes
+        keep = max(0, len(old) - overflow - 64)
+        replacement = old[:keep].decode('utf-8', 'ignore') + '\n[older context compacted]'
+        if len(replacement.encode('utf-8')) >= len(old):
+            replacement = ''
+        candidate['content'] = replacement
+
+    while size() > max_bytes:
         candidates = [item for item in compacted if isinstance(item.get('content'), str)]
         if not candidates:
             break
         candidate = max(candidates, key=lambda item: len(item['content'].encode('utf-8')))
-        raw = candidate['content'].encode('utf-8')
-        overflow = size() - MCP_CONTEXT_MAX_BYTES
-        keep = max(0, len(raw) - overflow - 64)
-        candidate['content'] = raw[:keep].decode('utf-8', 'ignore') + '\n[context truncated by Bridge]'
+        old = candidate['content'].encode('utf-8')
+        overflow = size() - max_bytes
+        keep = max(0, len(old) - overflow - 32)
+        replacement = old[:keep].decode('utf-8', 'ignore') + '\n[context truncated by Bridge]' if keep else ''
+        if len(replacement.encode('utf-8')) >= len(old):
+            replacement = ''
+        if replacement == candidate['content']:
+            break
+        candidate['content'] = replacement
     return compacted
 
 
@@ -516,21 +544,20 @@ class WebRouter:
         return None
 
     def cancel(self, tid):
+        with self._lock:
+            clients = tuple(self._active_mcp_clients)
+            sock = self._active.get(tid)
+        for client in clients:
+            client.cancel()
         if self.primary == EGO and self._ego:
             self._ego.cancel(tid)
-            return
-        with self._lock:
-            for client in tuple(self._active_mcp_clients):
-                client.cancel()
-            self._active_mcp_clients.clear()
-            sock = self._active.get(tid)
-            if sock:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
-    def _complete_request(self, tid, body, notify, cancelled):
+    def _complete_request(self, tid, body, notify, cancelled, deadline=None):
         conn = self._connection(3)
         output = {'content': [], 'reasoning_content': []}
         tool_calls = {}
@@ -539,7 +566,10 @@ class WebRouter:
         try:
             conn.connect()
             connected = True
-            conn.sock.settimeout(180)
+            remaining = 180
+            if deadline is not None:
+                remaining = max(0.1, min(remaining, deadline - time.monotonic()))
+            conn.sock.settimeout(remaining)
             with self._lock:
                 self._active[tid] = conn.sock
             if cancelled():
@@ -594,96 +624,123 @@ class WebRouter:
             conn.close()
 
     def complete(self, tid, model, message, effort, notify, cancelled, wire_model=None):
-        if self.primary == EGO:
-            mcp_clients = []
+        mcp_clients = []
+        try:
             for config in self._mcp_configs:
                 try:
                     mcp_clients.append(_MCPClient(*config))
-                except Exception:
-                    continue
+                except (OSError, ValueError, TypeError):
+                    raise WebFailure('web_mcp_discovery_failed', retry=True)
             if mcp_clients:
                 with self._lock:
                     self._active_mcp_clients.update(mcp_clients)
-                tools, owners = _mcp_tools_from_clients(mcp_clients)
-                return self._ego.complete_with_mcp(
-                    tid, model, message, effort, notify, cancelled, tools, owners,
-                )
-            return self._ego.complete(tid, model, message, effort, notify, cancelled)
-        messages = [dict(role='user', content=message)]
-        mcp_clients = []
-        tool_owners = {}
-        call_counts = {}
-        for config in self._mcp_configs:
-            try:
-                mcp_clients.append(_MCPClient(*config))
-            except Exception:
-                continue
-        if mcp_clients:
-            with self._lock:
-                self._active_mcp_clients.update(mcp_clients)
-            tools, tool_owners = _mcp_tools_from_clients(mcp_clients)
-        else:
+
+            if self.primary == EGO:
+                if mcp_clients:
+                    tools, owners = _mcp_tools_from_clients(mcp_clients)
+                    return self._ego.complete_with_mcp(
+                        tid, model, message, effort, notify, cancelled, tools, owners,
+                    )
+                return self._ego.complete(tid, model, message, effort, notify, cancelled)
+
+            messages = [dict(role='user', content=message)]
+            tool_owners = {}
             tools = []
-        while True:
-            body = dict(model=wire_model or UPSTREAM_MODELS.get(model, model),
-                        messages=_compact_mcp_messages(messages), stream=True, user=tid)
-            if effort and effort != 'auto':
-                body['reasoning_effort'] = effort
-            if tools:
-                body['tools'] = tools
-                body['tool_choice'] = 'auto'
-            result = self._complete_request(tid, body, notify, cancelled)
-            calls = result.get('tool_calls') or []
-            if not calls:
-                if not result['content'].strip():
-                    raise WebFailure('web_empty_response')
-                return {key: result[key] for key in ('content', 'reasoning_content')}
-            if not tool_owners:
-                raise WebFailure('web_tool_call_without_mcp')
-            assistant = {'role': 'assistant', 'content': result['content'] or None, 'tool_calls': calls}
-            messages.append(assistant)
-            pending_calls = []
-            for call in calls:
-                try:
-                    arguments = json.loads(call['function'].get('arguments') or '{}')
-                except (TypeError, ValueError) as exc:
-                    raise WebFailure('web_mcp_invalid_arguments') from exc
-                call_key = json.dumps({
-                    'name': call['function'].get('name'),
-                    'arguments': arguments,
-                }, ensure_ascii=False, sort_keys=True, default=str)
-                call_counts[call_key] = call_counts.get(call_key, 0) + 1
-                owner = tool_owners.get(call['function']['name'])
-                if owner is None:
-                    raise WebFailure('web_mcp_unknown_tool')
-                if call_counts[call_key] > 2:
-                    pending_calls.append((call, {
-                        'isError': True,
-                        'content': [{
-                            'type': 'text',
-                            'text': 'Repeated identical tool call detected. Use the existing result and continue with a different action.',
-                        }],
-                    }))
-                else:
-                    pending_calls.append((call, (owner, arguments)))
-            executable = [(call, target) for call, target in pending_calls if isinstance(target, tuple)]
-            results = {}
-            if executable:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(MCP_PARALLEL_TOOL_CALLS, len(executable)),
-                    thread_name_prefix='gemini-mcp',
-                ) as executor:
-                    futures = {
-                        executor.submit(owner.call_with_retry, call['function']['name'], arguments): call
-                        for call, (owner, arguments) in executable
-                    }
-                    for future in concurrent.futures.as_completed(futures):
-                        results[id(futures[future])] = future.result()
-            for call, target in pending_calls:
-                tool_result = target if isinstance(target, dict) else results[id(call)]
-                messages.append({
-                    'role': 'tool',
-                    'tool_call_id': call.get('id') or f'web-mcp-{len(messages)}',
-                    'name': call['function']['name'],
-                    'content': _mcp_result(tool_result),
-                })
+            deadline = None
+            if mcp_clients:
+                tools, tool_owners = _mcp_tools_from_clients(mcp_clients)
+                deadline = time.monotonic() + max(
+                    1.0, float(os.getenv('DESKTOP_ACP_WEB_MCP_TIMEOUT', '600')),
+                )
+            seen_calls = set()
+            while True:
+                if cancelled():
+                    raise WebFailure('web_cancelled')
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise WebFailure('web_mcp_tool_loop_timeout', retry=True)
+                body = dict(
+                    model=wire_model or UPSTREAM_MODELS.get(model, model),
+                    messages=_compact_mcp_messages(
+                        messages,
+                        max_bytes=max(
+                            16 * 1024,
+                            MCP_CONTEXT_MAX_BYTES - len(json.dumps(tools, ensure_ascii=False).encode('utf-8')) - 64 * 1024,
+                        ),
+                    ),
+                    stream=True,
+                    user=tid,
+                )
+                if effort and effort != 'auto':
+                    body['reasoning_effort'] = effort
+                if tools:
+                    body['tools'] = tools
+                    body['tool_choice'] = 'auto'
+                result = self._complete_request(tid, body, notify, cancelled, deadline)
+                calls = result.get('tool_calls') or []
+                if not calls:
+                    if not result['content'].strip():
+                        raise WebFailure('web_empty_response')
+                    return {key: result[key] for key in ('content', 'reasoning_content')}
+                if not tool_owners:
+                    raise WebFailure('web_tool_call_without_mcp')
+                assistant = {
+                    'role': 'assistant',
+                    'content': result['content'] or None,
+                    'tool_calls': calls,
+                }
+                messages.append(assistant)
+                pending_calls = []
+                for call in calls:
+                    try:
+                        arguments = json.loads(call['function'].get('arguments') or '{}')
+                    except (TypeError, ValueError) as exc:
+                        raise WebFailure('web_mcp_invalid_arguments') from exc
+                    call_key = json.dumps({
+                        'name': call['function'].get('name'),
+                        'arguments': arguments,
+                    }, ensure_ascii=False, sort_keys=True, default=str)
+                    owner = tool_owners.get(call['function']['name'])
+                    if owner is None:
+                        raise WebFailure('web_mcp_unknown_tool')
+                    if call_key in seen_calls:
+                        target = {
+                            'isError': True,
+                            'content': [{
+                                'type': 'text',
+                                'text': 'Repeated identical tool call detected. Use the existing result and continue with a different action.',
+                            }],
+                        }
+                    else:
+                        seen_calls.add(call_key)
+                        target = (owner, arguments)
+                    pending_calls.append((call, target))
+                executable = [
+                    (call, target) for call, target in pending_calls
+                    if isinstance(target, tuple)
+                ]
+                results = {}
+                if executable:
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(MCP_PARALLEL_TOOL_CALLS, len(executable)),
+                        thread_name_prefix='gemini-mcp',
+                    ) as executor:
+                        futures = {
+                            executor.submit(owner.call_with_retry, call['function']['name'], arguments): call
+                            for call, (owner, arguments) in executable
+                        }
+                        for future in concurrent.futures.as_completed(futures):
+                            if cancelled():
+                                raise WebFailure('web_cancelled')
+                            results[id(futures[future])] = future.result()
+                for call, target in pending_calls:
+                    tool_result = target if isinstance(target, dict) else results[id(call)]
+                    messages.append({
+                        'role': 'tool',
+                        'tool_call_id': call.get('id') or f'web-mcp-{len(messages)}',
+                        'name': call['function']['name'],
+                        'content': _mcp_result(tool_result),
+                    })
+        finally:
+            if mcp_clients:
+                with self._lock:
+                    self._active_mcp_clients.difference_update(mcp_clients)
