@@ -638,7 +638,13 @@ class RemoteTunnel:
                         if command:
                             self.task_id = command[1]
         elif method in {"session/cancel", "session/close"}:
-            if self.inflight_prompt and self.inflight_prompt[1] == params.get("sessionId"):
+            if method == "session/close":
+                with self.lock:
+                    if self.active_session_id == params.get("sessionId"):
+                        self.active_session_id = None
+                        self.loaded_session_request = None
+                        self.inflight_prompt = None
+            elif self.inflight_prompt and self.inflight_prompt[1] == params.get("sessionId"):
                 self.cancelled = True
         if method and method != "session/prompt" and "id" in request:
             startup = method in ("initialize", "session/new")

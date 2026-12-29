@@ -2649,6 +2649,26 @@ class ACPPoolRouter:
             threading.Thread(target=self._run_guarded, args=(req_id, work), daemon=True).start()
             return
 
+        if method == "session/close":
+            session_id = params.get("sessionId")
+            node_id = self.session_nodes.get(session_id) if isinstance(session_id, str) else None
+            if node_id:
+                with contextlib.suppress(PoolError, OSError, ValueError):
+                    self._get_worker(node_id).send(request, track_client_id=False)
+            if isinstance(session_id, str):
+                with self.lock:
+                    self.session_nodes.pop(session_id, None)
+                    self.session_bindings.pop(session_id, None)
+                    self.session_failover_aliases.pop(session_id, None)
+                    self.session_preferred_nodes.pop(session_id, None)
+                    self.session_config_options.pop(session_id, None)
+                    self.session_init_params.pop(session_id, None)
+                    self.session_non_env_configs.pop(session_id, None)
+                    self.session_leases.pop(session_id, None)
+            if req_id is not None:
+                _send_json({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            return
+
         if method == "session/new":
             def work():
                 thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None

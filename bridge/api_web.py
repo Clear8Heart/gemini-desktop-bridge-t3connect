@@ -200,20 +200,9 @@ class _MCPClient:
         return self._request('tools/call', {'name': name, 'arguments': arguments or {}})
 
     def call_with_retry(self, name, arguments, retries=2):
-        for attempt in range(retries + 1):
-            try:
-                return self.call(name, arguments)
-            except WebFailure as exc:
-                retryable = exc.code in {
-                    'web_mcp_http_429', 'web_mcp_http_500', 'web_mcp_http_502',
-                    'web_mcp_http_503', 'web_mcp_http_504', 'web_mcp_unreachable',
-                    'web_mcp_response_mismatch',
-                }
-                if not retryable or attempt >= retries:
-                    raise
-                self.session = None
-                time.sleep(0.25 * (2 ** attempt))
-                self.tools()
+        # tools/call may have executed remotely before a response was lost. Replaying
+        # it is unsafe for writes, commands, deletes, and submissions.
+        return self.call(name, arguments)
 
 
 def _mcp_tools(client):
@@ -269,12 +258,16 @@ def _compact_mcp_messages(messages):
         return len(json.dumps(compacted, ensure_ascii=False, default=str).encode('utf-8'))
     while size() > MCP_CONTEXT_MAX_BYTES:
         candidate = next((item for item in compacted
-                          if item.get('role') == 'tool'
+                          if item.get('role') in {'tool', 'assistant'}
                           and isinstance(item.get('content'), str)
-                          and item['content'] != '[older tool result compacted]'), None)
+                          and item['content'] not in {'[older tool result compacted]', '[older context compacted]'}), None)
         if candidate is None:
             break
-        candidate['content'] = '[older tool result compacted]'
+        candidate['content'] = '[older context compacted]'
+    if size() > MCP_CONTEXT_MAX_BYTES:
+        raw = json.dumps(compacted, ensure_ascii=False, default=str).encode('utf-8')
+        raw = raw[:MCP_CONTEXT_MAX_BYTES]
+        compacted = [{'role': 'user', 'content': raw.decode('utf-8', 'ignore') + '\n[context truncated by Bridge]'}]
     return compacted
 
 
