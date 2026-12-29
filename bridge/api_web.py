@@ -17,6 +17,7 @@ from api_scheduler import normalize_model_name
 import model_identity
 
 WEB = 'web2api_gemini'
+EGO = 'ego_browser_gemini'
 AX = 'macos_gemini'
 MAX_BYTES = 8 * 1024 * 1024
 LEVELS = ('minimal','low','medium','high','max')
@@ -346,11 +347,12 @@ class WebRouter:
                 or url.username is not None or url.query or url.fragment):
             raise ValueError('A local Web Bridge endpoint is required')
         self.url = url
-        self.primary = os.getenv('DESKTOP_ACP_DRIVER',settings.get('name',WEB))
+        browser_enabled = os.getenv('DESKTOP_ACP_EGO_BROWSER', '').lower() in {'1', 'true', 'yes', 'on'}
+        self.primary = EGO if browser_enabled else os.getenv('DESKTOP_ACP_DRIVER',settings.get('name',WEB))
         fallback = os.getenv('DESKTOP_ACP_FALLBACK_DRIVER',settings.get('fallback',AX))
-        if self.primary not in (WEB,AX) or fallback not in ('','off','none',None,AX):
+        if self.primary not in (WEB, EGO, AX) or fallback not in ('','off','none',None,AX):
             raise ValueError('Unsupported Bridge driver')
-        self.fallback = fallback == AX
+        self.fallback = fallback == AX and self.primary != EGO
         self.default = os.getenv('DESKTOP_ACP_WEB2API_MODEL',settings.get('model','gemini-neon-task'))
         self.effort = os.getenv('DESKTOP_ACP_WEB2API_EFFORT',settings.get('effort'))
         if self.effort and self.effort not in LEVELS:
@@ -361,6 +363,10 @@ class WebRouter:
         self._expires = 0
         self._reason = None
         self._alert = None
+        self._ego = None
+        if self.primary == EGO:
+            from ego_web import EgoBrowserDriver
+            self._ego = EgoBrowserDriver()
         self._mcp_configs = _mcp_configs(force=bool(settings.get('mcp')))
         self._mcp_config = self._mcp_configs[0] if self._mcp_configs else None
 
@@ -386,13 +392,18 @@ class WebRouter:
 
     def health(self):
         with self._lock:
-            return dict(driver=self.primary,fallback_driver=AX if self.primary==WEB and self.fallback else None,
+            return dict(driver=self.primary,
+                        fallback_driver=AX if self.primary in (WEB, EGO) and self.fallback else None,
                         last_fallback_alert=self._alert)
 
     def ready(self, native):
         models = self.models()
-        use_ax = self.primary==AX or self.fallback and not models
-        active = WEB if models else AX if use_ax and native['ready'] else None
+        if self.primary == EGO:
+            use_ax = self.fallback and not models
+            active = EGO if models else AX if use_ax and native['ready'] else None
+        else:
+            use_ax = self.primary==AX or self.fallback and not models
+            active = WEB if models else AX if use_ax and native['ready'] else None
         with self._lock:
             reason = self._reason
         return dict(native,ready=bool(active),active_driver=active,primary_driver=self.primary,
@@ -400,6 +411,17 @@ class WebRouter:
                     primary_block_reason=reason,cookie_alert=reason=='web_auth_unavailable',**self.health())
 
     def models(self):
+        if self.primary == EGO:
+            if not self._ego or not self._ego.available():
+                self._block('web_browser_unreachable')
+                return []
+            self._models = [
+                {'id': task_id, 'wire_id': task_id, 'object': 'model',
+                 'owned_by': EGO, 'efforts': ['low', 'medium', 'high']}
+                for task_id in ('gemini-helium-task', 'gemini-neon-task', 'gemini-carbon-task')
+            ]
+            self._reason = None
+            return self._models
         if self.primary!=WEB:
             return []
         with self._lock:
@@ -476,6 +498,9 @@ class WebRouter:
         return None
 
     def cancel(self, tid):
+        if self.primary == EGO and self._ego:
+            self._ego.cancel(tid)
+            return
         with self._lock:
             sock = self._active.get(tid)
             if sock:
@@ -548,6 +573,19 @@ class WebRouter:
             conn.close()
 
     def complete(self, tid, model, message, effort, notify, cancelled, wire_model=None):
+        if self.primary == EGO:
+            mcp_clients = []
+            for config in self._mcp_configs:
+                try:
+                    mcp_clients.append(_MCPClient(*config))
+                except Exception:
+                    continue
+            if mcp_clients:
+                tools, owners = _mcp_tools_from_clients(mcp_clients)
+                return self._ego.complete_with_mcp(
+                    tid, model, message, effort, notify, cancelled, tools, owners,
+                )
+            return self._ego.complete(tid, model, message, effort, notify, cancelled)
         messages = [dict(role='user', content=message)]
         mcp_clients = []
         tool_owners = {}
