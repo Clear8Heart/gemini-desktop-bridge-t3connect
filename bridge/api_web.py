@@ -1,6 +1,7 @@
 """Loopback Task driver for unbound Chat Completions. No browser state is read."""
 from __future__ import annotations
 
+import concurrent.futures
 import http.client
 import json
 import logging
@@ -21,6 +22,7 @@ MAX_BYTES = 8 * 1024 * 1024
 LEVELS = ('minimal','low','medium','high','max')
 MCP_PROTOCOL_VERSION = '2025-06-18'
 MCP_MAX_TOOLS = 256
+MCP_PARALLEL_TOOL_CALLS = 8
 MCP_TOOL_RESULT_MAX_BYTES = 256 * 1024
 MCP_CONTEXT_MAX_BYTES = 768 * 1024
 UPSTREAM_MODELS = {
@@ -200,6 +202,22 @@ class _MCPClient:
 
     def call(self, name, arguments):
         return self._request('tools/call', {'name': name, 'arguments': arguments or {}})
+
+    def call_with_retry(self, name, arguments, retries=2):
+        for attempt in range(retries + 1):
+            try:
+                return self.call(name, arguments)
+            except WebFailure as exc:
+                retryable = exc.code in {
+                    'web_mcp_http_429', 'web_mcp_http_500', 'web_mcp_http_502',
+                    'web_mcp_http_503', 'web_mcp_http_504', 'web_mcp_unreachable',
+                    'web_mcp_response_mismatch',
+                }
+                if not retryable or attempt >= retries:
+                    raise
+                self.session = None
+                time.sleep(0.25 * (2 ** attempt))
+                self.tools()
 
 
 def _mcp_tools(client):
@@ -561,6 +579,7 @@ class WebRouter:
                 raise WebFailure('web_tool_call_without_mcp')
             assistant = {'role': 'assistant', 'content': result['content'] or None, 'tool_calls': calls}
             messages.append(assistant)
+            pending_calls = []
             for call in calls:
                 try:
                     arguments = json.loads(call['function'].get('arguments') or '{}')
@@ -575,15 +594,30 @@ class WebRouter:
                 if owner is None:
                     raise WebFailure('web_mcp_unknown_tool')
                 if call_counts[call_key] > 2:
-                    tool_result = {
+                    pending_calls.append((call, {
                         'isError': True,
                         'content': [{
                             'type': 'text',
                             'text': 'Repeated identical tool call detected. Use the existing result and continue with a different action.',
                         }],
-                    }
+                    }))
                 else:
-                    tool_result = owner.call(call['function']['name'], arguments)
+                    pending_calls.append((call, (owner, arguments)))
+            executable = [(call, target) for call, target in pending_calls if isinstance(target, tuple)]
+            results = {}
+            if executable:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(MCP_PARALLEL_TOOL_CALLS, len(executable)),
+                    thread_name_prefix='gemini-mcp',
+                ) as executor:
+                    futures = {
+                        executor.submit(owner.call_with_retry, call['function']['name'], arguments): call
+                        for call, (owner, arguments) in executable
+                    }
+                    for future in concurrent.futures.as_completed(futures):
+                        results[id(futures[future])] = future.result()
+            for call, target in pending_calls:
+                tool_result = target if isinstance(target, dict) else results[id(call)]
                 messages.append({
                     'role': 'tool',
                     'tool_call_id': call.get('id') or f'web-mcp-{len(messages)}',
