@@ -87,10 +87,7 @@ def _mcp_configs(force=False):
             current_thread = os.getenv('T3CODE_THREAD_ID', '').strip()
             sessions = saved.get('sessions') if isinstance(saved.get('sessions'), list) else []
             matching = [s for s in sessions if isinstance(s, dict) and str(s.get('thread_id') or '') == current_thread]
-            if matching:
-                saved_items = matching
-            elif current_thread:
-                saved_items = []
+            saved_items = matching if current_thread else []
         for saved in saved_items:
             if not isinstance(saved, dict):
                 continue

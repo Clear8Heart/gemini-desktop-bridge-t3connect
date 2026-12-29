@@ -79,8 +79,8 @@ function parseLegacy(body) {{
 
 const task = await getSpace();
 const page = task.page("p1");
-const app = await page.fetch("https://gemini.google.com/app", {{timeout: 20000}});
-if (!app.ok) throw new Error("app_http_" + app.status);
+await page.goto("https://gemini.google.com/app", {waitUntil: "domcontentloaded", timeout: 20000});
+const app = {ok: true, status: 200, body: await page.evaluate(() => document.documentElement.outerHTML)};
 const html = app.body;
 const cookie = await page.evaluate(() => document.cookie);
 const sapisid = (cookie.match(/(?:^|; )SAPISID=([^;]+)/) || [])[1] || "";
