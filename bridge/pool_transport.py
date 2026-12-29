@@ -792,6 +792,8 @@ class PoolWorker:
                 self.router._handle_worker_message(self.node.id, msg)
         finally:
             with self.lock:
+                if self.proc is not proc:
+                    return
                 self.alive = False
                 self._initializing = False
                 if not self._init_done.is_set():

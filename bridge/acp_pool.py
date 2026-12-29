@@ -2652,11 +2652,29 @@ class ACPPoolRouter:
         if method == "session/close":
             session_id = params.get("sessionId")
             node_id = self.session_nodes.get(session_id) if isinstance(session_id, str) else None
+            forwarded = request
             if node_id:
+                node_cfg = self.config.node_by_id(node_id)
+                if node_cfg is not None:
+                    forwarded = self._prepare_request_for_node(node_cfg, request)
                 with contextlib.suppress(PoolError, OSError, ValueError):
-                    self._get_worker(node_id).send(request, track_client_id=False)
+                    self._get_worker(node_id).send(forwarded, track_client_id=False)
             if isinstance(session_id, str):
                 with self.lock:
+                    def _keep_session_state(value):
+                        if isinstance(value, dict):
+                            return value.get('session_id') != session_id
+                        if isinstance(value, (tuple, list)) and len(value) > 1:
+                            return value[1] != session_id
+                        return True
+                    self.inflight_prompts = {k: v for k, v in self.inflight_prompts.items()
+                                            if _keep_session_state(v)}
+                    self.inflight_goal_meta = {k: v for k, v in self.inflight_goal_meta.items()
+                                               if _keep_session_state(v)}
+                    self.inflight_failover_meta = {k: v for k, v in self.inflight_failover_meta.items()
+                                                   if _keep_session_state(v)}
+                    self._active_tool_calls.pop(session_id, None)
+                    lease = self.session_leases.pop(session_id, None)
                     self.session_nodes.pop(session_id, None)
                     self.session_bindings.pop(session_id, None)
                     self.session_failover_aliases.pop(session_id, None)
@@ -2664,7 +2682,9 @@ class ACPPoolRouter:
                     self.session_config_options.pop(session_id, None)
                     self.session_init_params.pop(session_id, None)
                     self.session_non_env_configs.pop(session_id, None)
-                    self.session_leases.pop(session_id, None)
+                if lease:
+                    self.state.release_lease(lease)
+                self._config_sync.invalidate_session(session_id)
             if req_id is not None:
                 _send_json({"jsonrpc": "2.0", "id": req_id, "result": {}})
             return
