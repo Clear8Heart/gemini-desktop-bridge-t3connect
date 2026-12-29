@@ -11,7 +11,7 @@ import subprocess
 import threading
 import re
 
-from api_web import WebFailure
+from web_errors import WebFailure
 
 EGO_BIN = os.getenv("DESKTOP_ACP_EGO_BIN", os.path.expanduser("~/.local/bin/ego-browser"))
 EGO_SPACE = os.getenv("DESKTOP_ACP_EGO_SPACE", "gemini-desktop-bridge")
@@ -133,7 +133,9 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
             proc.communicate()
             raise WebFailure("web_browser_timeout", retry=True) from exc
         finally:
-            self._process = None
+            with self._lock:
+                if self._process is proc:
+                    self._process = None
         result = None
         for line in reversed(stdout.splitlines()):
             if line.startswith("__GWB_RESULT__"):
@@ -151,10 +153,9 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
 
     def complete(self, tid, model, message, effort, notify, cancelled):
         timeout = int(os.getenv("DESKTOP_ACP_EGO_TIMEOUT", "240"))
-        with self._lock:
-            if cancelled():
-                raise WebFailure("web_cancelled")
-            result = self._run(self._script(model, message, effort, timeout * 1000), timeout + 20)
+        if cancelled():
+            raise WebFailure("web_cancelled")
+        result = self._run(self._script(model, message, effort, timeout * 1000), timeout + 20)
         if cancelled():
             raise WebFailure("web_cancelled")
         content = str(result.get("content") or "").strip()

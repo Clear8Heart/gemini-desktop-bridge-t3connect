@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from api_scheduler import normalize_model_name
 import model_identity
+from web_errors import WebFailure
 
 WEB = 'web2api_gemini'
 EGO = 'ego_browser_gemini'
@@ -53,12 +54,6 @@ def _backend_task_id(model):
         if any(name in raw for name in names):
             return f'gemini-{TIER_TASK_NAMES[tier]}-task'
     return None
-
-
-class WebFailure(Exception):
-    def __init__(self, code, *, retry=False):
-        super().__init__(code)
-        self.code, self.retry = code, retry
 
 
 def _mcp_configs(force=False):
@@ -221,16 +216,7 @@ class _MCPClient:
                 self.tools()
 
 
-def _mcp_result(result):
-    if not isinstance(result, dict):
-        return json.dumps(result, ensure_ascii=False, default=str)
-    payload = result.get('structuredContent')
-    if payload is None:
-        payload = result.get('content', result)
-    return json.dumps(payload, ensure_ascii=False, default=str)[:MCP_TOOL_RESULT_MAX_BYTES]
-
-
-
+def _mcp_tools(client):
     tools = []
     for item in client.tools():
         schema = item.get('inputSchema') or {'type': 'object', 'properties': {}}
@@ -242,6 +228,15 @@ def _mcp_result(result):
             'parameters': schema,
         }})
     return tools
+
+
+def _mcp_result(result):
+    if not isinstance(result, dict):
+        return json.dumps(result, ensure_ascii=False, default=str)
+    payload = result.get('structuredContent')
+    if payload is None:
+        payload = result.get('content', result)
+    return json.dumps(payload, ensure_ascii=False, default=str)[:MCP_TOOL_RESULT_MAX_BYTES]
 
 
 def _mcp_tools_from_clients(clients):
