@@ -30,7 +30,8 @@ class WebFailure(Exception):
 
 def _mcp_config():
     """Load the persisted MCP endpoint without putting credentials in prompts or logs."""
-    if os.getenv('DESKTOP_ACP_WEB_MCP_ENABLED', '').lower() not in {'1', 'true', 'yes', 'on'}:
+    enabled = os.getenv('DESKTOP_ACP_WEB_MCP_ENABLED', '').lower()
+    if enabled in {'0', 'false', 'no', 'off'}:
         return None
     endpoint = os.getenv('DESKTOP_ACP_WEB_MCP_URL', '').strip()
     authorization = os.getenv('DESKTOP_ACP_WEB_MCP_AUTH', '').strip()
