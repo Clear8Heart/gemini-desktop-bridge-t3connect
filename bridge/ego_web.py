@@ -175,7 +175,16 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
             timeout = min(timeout, max(1, int(timeout_seconds)))
         if cancelled():
             raise WebFailure("web_cancelled")
-        result = self._run(self._script(model, message, effort, timeout * 1000), timeout + 20)
+        result = None
+        for attempt in range(2):
+            try:
+                result = self._run(self._script(model, message, effort, timeout * 1000), timeout + 20)
+                break
+            except WebFailure as exc:
+                if exc.code != "web_browser_unreachable" or attempt:
+                    raise
+        if result is None:
+            raise WebFailure("web_browser_unreachable", retry=True)
         if cancelled():
             raise WebFailure("web_cancelled")
         content = str(result.get("content") or "").strip()

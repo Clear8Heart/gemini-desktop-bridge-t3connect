@@ -742,6 +742,15 @@ def node_status(*, with_bindings=False, find_session=None):
         admission_block = block_reason
 
     runtime_kind = _detect_runtime_kind()
+    web_driver = None
+    web_ready = False
+    if os.getenv("DESKTOP_ACP_EGO_BROWSER", "").lower() in {"1", "true", "yes", "on"}:
+        try:
+            web_router = WebRouter({"fallback": "off", "mcp": False})
+            web_driver = getattr(web_router, "primary", None)
+            web_ready = web_driver == "ego_browser_gemini" and bool(web_router.models())
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+            web_ready = False
     send_window_busy = _probe_lock_busy(("send-window.lock", "send-priority.lock", "stop-priority.lock"))
     locks_busy = send_window_busy or _probe_lock_busy(("helper.lock",))
     one_active_busy = False
@@ -963,6 +972,8 @@ def node_status(*, with_bindings=False, find_session=None):
         "hostname": os.uname().nodename,
         "timestamp": now,
         "runtime_kind": runtime_kind,
+        "web_driver": web_driver,
+        "web_ready": web_ready,
         "daemon_alive": daemon_alive,
         "allow_enabled": allow_enabled,
         "block_reason": block_reason,
@@ -3859,7 +3870,11 @@ class Agent(acp_sync.SyncMixin):
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": _with_goal_badge("Waiting for the Gemini Desktop window"), "status": "pending"})
             requested_effort = args.get("effort") or "low"
-            mcp_intent = any(marker in str(args.get("message") or "") for marker in (
+            raw_user_prompt = "\n".join(
+                part.get("text", "") for part in (parts or [])
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            )
+            mcp_intent = any(marker in raw_user_prompt for marker in (
                 "Cloud Terminal MCP", "T3 Code MCP", "t3_thread_read", "delegate_task", "task_status",
                 "start_process", "sh.exec", "tools/call", "tools/list",
             ))

@@ -296,6 +296,43 @@ class ACPPoolRouter:
             return self.config.default_node
         return None
 
+    def _task_effort_node(self, effort: str | None) -> str | None:
+        value = str(effort or "").strip().lower()
+        forced = os.environ.get("GEMINI_BRIDGE_TASK_NODE", "").strip()
+        if value in {"medium", "high", "max"}:
+            if forced and self.config.node_by_id(forced) is not None:
+                return forced
+            if self.config.node_by_id("lamac") is not None:
+                return "lamac"
+            return None
+        if value in {"default", "minimal", "low"}:
+            if self.config.node_by_id("deemac") is not None:
+                return "deemac"
+        return None
+
+    def _remember_effort_preference(self, session_id: str, effort: str | None) -> None:
+        target = self._task_effort_node(effort)
+        if not session_id or not target:
+            return
+        thread_id = os.environ.get("T3CODE_THREAD_ID", "").strip() or None
+        with self.lock:
+            self.session_preferred_nodes[session_id] = target
+            current_node = self.session_nodes.get(session_id)
+            known_bid = self.session_bindings.get(session_id) or self.session_failover_aliases.get(session_id)
+        keys = _sticky_keys_for(session_id, binding_id=known_bid, thread_id=thread_id)
+        sticky = self.state.lookup_sticky(keys)
+        current_node = current_node or (sticky or {}).get("node_id")
+        if current_node:
+            self.state.record_sticky(
+                keys,
+                current_node,
+                binding_id=known_bid or (sticky or {}).get("binding_id"),
+                conversation_id=(sticky or {}).get("conversation_id"),
+                robin_conversation_id=(sticky or {}).get("robin_conversation_id"),
+                title=(sticky or {}).get("title"),
+                preferred_node=target,
+            )
+
     def _session_preferred_node(self, session_id: str | None, *, sticky: dict | None = None) -> str | None:
         if not session_id:
             return None
@@ -2159,7 +2196,8 @@ class ACPPoolRouter:
                 degraded=degraded,
             )
             probes[preferred_node] = pref_probe
-            if (pref_probe.get("ready") or pref_live_fallback) and preferred_node not in degraded:
+            preferred_web_ready = bool(pref_probe.get("web_ready")) and preferred_node == os.environ.get("GEMINI_BRIDGE_TASK_NODE", "").strip()
+            if (pref_probe.get("ready") or preferred_web_ready or pref_live_fallback) and preferred_node not in degraded:
                 if pref_live_fallback:
                     _pool_log(
                         f"route {session_id} -> {preferred_node} "
@@ -2830,6 +2868,8 @@ class ACPPoolRouter:
             if req_id is not None:
                 _send_error(req_id, "Invalid params: missing sessionId", -32602)
             return
+        if method == "session/set_config_option" and params.get("configId") == "effort":
+            self._remember_effort_preference(session_id, params.get("value"))
 
         # Fast-path control plane for session/cancel and _session/steer:
         # bypass session_lock & failover probes so interrupt-restart and mid-flight steer arrive immediately.

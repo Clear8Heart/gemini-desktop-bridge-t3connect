@@ -270,6 +270,8 @@ def remote_command(options):
             env_id = ""
     if env_id:
         values.append(shlex.quote("T3CODE_ENVIRONMENT_ID=" + env_id))
+    for key, value in sorted((getattr(options, "extra_env", {}) or {}).items()):
+        values.append(shlex.quote(f"{key}={value}"))
     env_node = os.environ.get("GEMINI_BRIDGE_TASK_NODE", "").strip()
     if not env_node and str(options.remote_acp).endswith("acp_pool.py"):
         env_node = "lamac"

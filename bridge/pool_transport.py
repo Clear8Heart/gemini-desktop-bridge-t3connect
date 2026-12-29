@@ -63,16 +63,24 @@ def _ssh_exec_args(node: NodeConfig, remote_cmd: str, *, connect_timeout: int = 
     return args
 
 
+def _node_extra_env(node: NodeConfig) -> dict[str, str]:
+    env = dict(node.extra_env)
+    if node.id == "lamac":
+        env.setdefault("DESKTOP_ACP_EGO_BROWSER", "1")
+    return env
+
+
 def _acp_cli_command(node: NodeConfig, cli_args: list[str], *, connect_timeout: int = 5) -> list[str]:
     if node.is_local:
         return [remote_acp.local_interpreter(node.remote_python), "-B", node.local_acp_path(), *cli_args]
-    parts = [
-        "/usr/bin/env",
-        "PYTHONUNBUFFERED=1",
-        remote_acp.remote_interpreter(node.remote_python), "-B",
-        remote_acp.shell_path(node.remote_acp),
-        *(remote_acp.shlex.quote(arg) for arg in cli_args),
-    ]
+    parts = ["/usr/bin/env"]
+    parts.extend(
+        remote_acp.shlex.quote(f"{key}={value}")
+        for key, value in _node_extra_env(node).items()
+    )
+    parts.extend(["PYTHONUNBUFFERED=1", remote_acp.remote_interpreter(node.remote_python), "-B",
+                  remote_acp.shell_path(node.remote_acp),
+                  *(remote_acp.shlex.quote(arg) for arg in cli_args)])
     return _ssh_exec_args(node, " ".join(parts), connect_timeout=connect_timeout)
 
 
@@ -87,6 +95,7 @@ def _acp_worker_command(node: NodeConfig) -> list[str]:
         ssh=node.ssh,
         port=node.port,
         identity=node.identity,
+        extra_env=_node_extra_env(node),
     )
     opts.host = remote_acp.choose_host(opts, host_spec)
     return remote_acp.ssh_arguments(opts)
@@ -656,7 +665,7 @@ class PoolWorker:
             else:
                 cmd = _acp_worker_command(self.node)
                 env = os.environ.copy()
-                env.update(self.node.extra_env)
+                env.update(_node_extra_env(self.node))
                 proc = self.popen(
                     cmd,
                     stdin=subprocess.PIPE,
