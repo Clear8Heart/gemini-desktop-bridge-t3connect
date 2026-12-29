@@ -191,7 +191,7 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
             )
             result = self.complete(tid, model, prompt, effort, notify, cancelled)
             content = result['content']
-            match = re.search(r'```tool_call\\s*\\n?(\\{.*?\\})\\s*```', content, re.S)
+            match = re.search(r'```tool_call\s*\n?(\{.*?\})\s*```', content, re.S)
             if not match:
                 return result
             try:
@@ -208,7 +208,7 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
             messages.append({'role': 'tool', 'name': name,
                              'content': json.dumps(tool_result, ensure_ascii=False, default=str)})
 
-
+    def cancel(self, _tid):
         with self._lock:
             if self._process is not None:
                 try:

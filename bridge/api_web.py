@@ -221,7 +221,16 @@ class _MCPClient:
                 self.tools()
 
 
-def _mcp_tools(client):
+def _mcp_result(result):
+    if not isinstance(result, dict):
+        return json.dumps(result, ensure_ascii=False, default=str)
+    payload = result.get('structuredContent')
+    if payload is None:
+        payload = result.get('content', result)
+    return json.dumps(payload, ensure_ascii=False, default=str)[:MCP_TOOL_RESULT_MAX_BYTES]
+
+
+
     tools = []
     for item in client.tools():
         schema = item.get('inputSchema') or {'type': 'object', 'properties': {}}
