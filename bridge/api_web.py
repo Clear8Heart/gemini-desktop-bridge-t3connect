@@ -208,6 +208,17 @@ class _MCPClient:
         tools = result.get('tools') if isinstance(result, dict) else []
         return [tool for tool in tools if isinstance(tool, dict) and isinstance(tool.get('name'), str)][:MCP_MAX_TOOLS]
 
+    def tools(self):
+        self._request('initialize', {
+            'protocolVersion': MCP_PROTOCOL_VERSION,
+            'capabilities': {},
+            'clientInfo': {'name': 'gemini-desktop-bridge-web', 'version': '0.3'},
+        })
+        self._request('notifications/initialized', notification=True)
+        result = self._request('tools/list')
+        tools = result.get('tools') if isinstance(result, dict) else []
+        return [tool for tool in tools if isinstance(tool, dict) and isinstance(tool.get('name'), str)][:MCP_MAX_TOOLS]
+
     def call(self, name, arguments):
         return self._request('tools/call', {'name': name, 'arguments': arguments or {}})
 
