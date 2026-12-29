@@ -2225,6 +2225,7 @@ class Agent(acp_sync.SyncMixin):
     def submit_tool_followup(self, session, args, cancelled, tool):
         deadline = time.monotonic() + UI_QUEUE_SECONDS
         busy_deadline = time.monotonic() + BUSY_RETRY_SECONDS
+        pending_deadline = time.monotonic() + server.MAX_TRACKING_SECONDS
         while True:
             try:
                 result = server.call("gemini_submit_task", args, cancelled=cancelled)
@@ -2234,9 +2235,11 @@ class Agent(acp_sync.SyncMixin):
                         raise server.BridgeBusy(
                             result.get("detail") or "Gemini is still tracking another task."
                         )
+                    if time.monotonic() >= pending_deadline:
+                        raise ValueError("Previous Gemini task did not finish before the tracking deadline.")
                     if not self.wait_for_previous_turn(
                         session, tool, pending,
-                        time.monotonic() + server.MAX_TRACKING_SECONDS, cancelled,
+                        min(pending_deadline, time.monotonic() + server.MAX_TRACKING_SECONDS), cancelled,
                     ):
                         raise ValueError("Gemini tool follow-up cancelled.")
                     continue
@@ -4012,12 +4015,20 @@ class Agent(acp_sync.SyncMixin):
                             waiting_for_binding = True
                         raise server.BridgeBusy(result["detail"])
                     if binding and result.get("code") == server.BOUND_TASK_PENDING:
+                        if time.monotonic() >= prior_turn_deadline:
+                            self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
+                                                  "title": _with_goal_badge("Previous Gemini task tracking timed out")})
+                            return ("failed", binding, None)
                         if not self.wait_for_previous_turn(
                             session, tool, result["active_task_id"], prior_turn_deadline, cancelled
                         ):
                             self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
                                                   "title": _with_goal_badge("Gemini submission cancelled")})
                             return ("cancelled", binding, None)
+                        if time.monotonic() >= prior_turn_deadline:
+                            self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
+                                                  "title": _with_goal_badge("Previous Gemini task tracking timed out")})
+                            return ("failed", binding, None)
                         deadline = time.monotonic() + UI_QUEUE_SECONDS
                         self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "pending",
                                               "title": _with_goal_badge("Waiting for the Gemini Desktop window")})
