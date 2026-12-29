@@ -53,17 +53,27 @@ def _mcp_configs(force=False):
                 saved = json.load(fh)
         except (OSError, ValueError, TypeError):
             continue
-        if not isinstance(saved, dict):
-            continue
-        endpoint = str(saved.get('endpoint') or '').strip()
-        authorization = str(saved.get('authorization') or '').strip()
-        parsed = urlsplit(endpoint)
-        if (parsed.scheme not in ('http', 'https') or not parsed.hostname
-                or parsed.username or parsed.password or not authorization.startswith('Bearer ')):
-            continue
-        pair = (endpoint, authorization)
-        if pair not in configs:
-            configs.append(pair)
+        saved_items = [saved] if isinstance(saved, dict) else []
+        if path.endswith('t3-acp-mcp.json') and isinstance(saved, dict):
+            current_thread = os.getenv('T3CODE_THREAD_ID', '').strip()
+            sessions = saved.get('sessions') if isinstance(saved.get('sessions'), list) else []
+            matching = [s for s in sessions if isinstance(s, dict) and str(s.get('thread_id') or '') == current_thread]
+            if matching:
+                saved_items = matching
+            elif current_thread:
+                saved_items = []
+        for saved in saved_items:
+            if not isinstance(saved, dict):
+                continue
+            endpoint = str(saved.get('endpoint') or '').strip()
+            authorization = str(saved.get('authorization') or '').strip()
+            parsed = urlsplit(endpoint)
+            if (parsed.scheme not in ('http', 'https') or not parsed.hostname
+                    or parsed.username or parsed.password or not authorization.startswith('Bearer ')):
+                continue
+            pair = (endpoint, authorization)
+            if pair not in configs:
+                configs.append(pair)
     return configs
 
 
