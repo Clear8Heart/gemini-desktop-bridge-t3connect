@@ -3858,11 +3858,10 @@ class Agent(acp_sync.SyncMixin):
             requested_effort = args.get("effort") or "low"
             web_eligible = (
                 not handoff_mode and not goal_mode and not steer_mode
-                and not binding
                 and requested_effort != "low"
                 and args.get("mode", "task") == "task" and not args.get("files")
             )
-            if binding and not handoff_mode and not self.preflight_reconcile(
+            if binding and not web_eligible and not handoff_mode and not self.preflight_reconcile(
                 session, binding, tool, prior_turn_deadline, cancelled, skip_unsynced_replay=effective_steer
             ):
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "failed",
@@ -3904,7 +3903,10 @@ class Agent(acp_sync.SyncMixin):
                 })
             if web_eligible:
                 web = WebRouter({"fallback": "off"})
-                request = {"model": args.get("model"), "effort": requested_effort,
+                web_model = args.get("model")
+                if isinstance(web_model, str) and web_model and not web_model.startswith("gemini-"):
+                    web_model = model_identity.model_slug(web_model)
+                request = {"model": web_model, "effort": requested_effort,
                            "parts": [{"type": "text", "text": args.get("message", "")}],
                            "web_chat": True}
                 selected = None
@@ -3963,7 +3965,7 @@ class Agent(acp_sync.SyncMixin):
                 elif reply.startswith(streamed) and len(reply) > len(streamed):
                     self.text(session, "assistant", reply[len(streamed):])
                 self.update(session, {"sessionUpdate": "tool_call_update", **tool, "status": "completed"})
-                return ("completed", None, reply)
+                return ("completed", binding, reply)
             while True:
                 try:
                     if rehome_acp_session:

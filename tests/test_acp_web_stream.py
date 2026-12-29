@@ -29,7 +29,7 @@ class DummyAgent(acp.Agent):
 
 
 class TestAcpWebStream(unittest.TestCase):
-    def _run_turn(self, fake_complete, effort="high"):
+    def _run_turn(self, fake_complete, effort="high", binding=None):
         agent = DummyAgent(effort=effort)
 
         class FakeWebRouter:
@@ -44,8 +44,19 @@ class TestAcpWebStream(unittest.TestCase):
 
         with mock.patch.object(acp, "WebRouter", FakeWebRouter):
             return agent, agent._execute_prompt_turn(
-                "s1", [], "hello", {}, None, "p1", None, threading.Event()
+                "s1", [], "hello", {}, binding, "p1", None, threading.Event()
             )
+
+    def test_bound_high_uses_web_task_and_preserves_native_binding(self):
+        def fake_complete(notify):
+            notify({"content": "MCP result"})
+            return {"content": "MCP result", "reasoning_content": ""}
+
+        agent, (status, binding, reply) = self._run_turn(fake_complete, binding="gemini-bound")
+        self.assertEqual(status, "completed")
+        self.assertEqual(binding, "gemini-bound")
+        self.assertEqual(reply, "MCP result")
+        self.assertIn("Web Bridge Task", [e.get("title") for e in agent.events if e.get("sessionUpdate") == "tool_call_update"])
 
     def test_streams_thought_and_content_incrementally_without_duplication(self):
         def fake_complete(notify):

@@ -249,21 +249,52 @@ final class Gemini {
 
     func openGemini(inBackground: Bool) throws {
         if !inBackground { try requireForeground("在前台打开 Gemini") }
-        let launch = Process()
-        launch.executableURL = usesNativeLauncher ? nativeLauncher : URL(fileURLWithPath: "/usr/bin/open")
-        launch.arguments = usesNativeLauncher ? (inBackground ? ["--background"] : []) : (inBackground ? ["-g"] : []) + ["-b", geminiID]
-        try launch.run()
-        let exitDeadline = Date().timeIntervalSince1970 + 15.0
-        while launch.isRunning {
-            if Date().timeIntervalSince1970 >= exitDeadline {
-                launch.terminate()
-                throw BridgeError("launch_failed", "The launcher timed out while opening Gemini Desktop.")
+        // LaunchServices can transiently return OSStatus -600 while Gemini is
+        // already starting. Treat an existing live process as progress and let
+        // the caller's window wait finish recovery instead of failing the task.
+        let maxAttempts = 3
+        var lastStatus = 1
+        for attempt in 0..<maxAttempts {
+            let launch = Process()
+            launch.executableURL = usesNativeLauncher ? nativeLauncher : URL(fileURLWithPath: "/usr/bin/open")
+            launch.arguments = usesNativeLauncher ? (inBackground ? ["--background"] : []) : (inBackground ? ["-g"] : []) + ["-b", geminiID]
+            do {
+                try launch.run()
+            } catch {
+                lastStatus = 1
+                if attempt + 1 < maxAttempts {
+                    Thread.sleep(forTimeInterval: 0.4 * Double(attempt + 1))
+                    continue
+                }
+                throw BridgeError("launch_failed", "The launcher could not start Gemini Desktop.")
             }
-            Thread.sleep(forTimeInterval: 0.05)
+            let exitDeadline = Date().timeIntervalSince1970 + 15.0
+            while launch.isRunning {
+                if Date().timeIntervalSince1970 >= exitDeadline {
+                    launch.terminate()
+                    lastStatus = 1
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if !launch.isRunning {
+                lastStatus = Int(launch.terminationStatus)
+                if lastStatus == 0 { return }
+            }
+
+            // A non-zero LaunchServices result, especially -600, can race the
+            // app launch. A live process is sufficient evidence to continue to
+            // wait for its AX window. This avoids killing a healthy app or
+            // escalating to foreground input during strict mode.
+            if NSRunningApplication.runningApplications(withBundleIdentifier: geminiID)
+                .contains(where: { !$0.isTerminated }) {
+                return
+            }
+            if attempt + 1 < maxAttempts {
+                Thread.sleep(forTimeInterval: 0.4 * Double(attempt + 1))
+            }
         }
-        guard launch.terminationStatus == 0 else {
-            throw BridgeError("launch_failed", "The launcher could not open Gemini Desktop.")
-        }
+        throw BridgeError("launch_failed", "The launcher could not open Gemini Desktop (status=\(lastStatus)).")
     }
 
     func restartGeminiForRecovery(in main: AXUIElement, conversationID: String) throws {
