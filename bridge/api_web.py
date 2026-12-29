@@ -20,6 +20,12 @@ LEVELS = ('minimal','low','medium','high','max')
 MCP_PROTOCOL_VERSION = '2025-06-18'
 MCP_MAX_TOOLS = 256
 MCP_MAX_TOOL_ROUNDS = 8
+UPSTREAM_MODELS = {
+    'gemini-helium-task': 'gemini-4-hydrogen-thinking',
+    'gemini-neon-task': 'gemini-4-neon-thinking',
+    'gemini-carbon-task': 'gemini-4-argon-thinking',
+}
+UPSTREAM_TO_TASK = {value: key for key, value in UPSTREAM_MODELS.items()}
 
 
 class WebFailure(Exception):
@@ -291,7 +297,7 @@ class WebRouter:
         headers = {'Content-Type':'application/json'}
         key = os.getenv('DESKTOP_ACP_WEB2API_API_KEY')
         if key:
-            headers['Authorization'] = 'Bearer '+key
+            headers['Authorization'] = 'Bearer ' + key
         return headers
 
     def _block(self, reason):
@@ -330,11 +336,18 @@ class WebRouter:
                 with conn.getresponse() as response:
                     _check_response(response)
                     data = json.loads(response.read(512*1024))['data']
-                tasks = [m for m in data if isinstance(m,dict) and
-                         re.fullmatch(r'gemini-[a-z0-9.-]+-task',str(m.get('id','')))]
+                tasks = []
+                for m in data:
+                    if not isinstance(m, dict):
+                        continue
+                    upstream_id = str(m.get('id') or '')
+                    task_id = UPSTREAM_TO_TASK.get(upstream_id)
+                    if not task_id and upstream_id.endswith('-task'):
+                        task_id = upstream_id
+                    if task_id and m.get('available_account_count', 1) > 0:
+                        tasks.append(dict(m, id=task_id))
                 self._models = [dict(id=m['id'],object='model',owned_by=WEB,
-                                     efforts=[v for v in (m.get('thinking_levels') or m.get('efforts') or []) if v in LEVELS])
-                                for m in tasks if m.get('available_account_count',1)>0]
+                                     efforts=['low', 'medium', 'high']) for m in tasks]
                 if not self._models:
                     raise WebFailure('web_auth_unavailable' if tasks else 'web_no_task_models')
                 self._reason = None
@@ -455,7 +468,7 @@ class WebRouter:
         else:
             tools = []
         for _round in range(MCP_MAX_TOOL_ROUNDS + 1):
-            body = dict(model=model, messages=messages, stream=True, user=tid)
+            body = dict(model=UPSTREAM_MODELS.get(model, model), messages=messages, stream=True, user=tid)
             if effort and effort != 'auto':
                 body['reasoning_effort'] = effort
             if tools:
