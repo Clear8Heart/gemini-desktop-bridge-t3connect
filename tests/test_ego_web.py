@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
-from api_web import _mcp_result, _mcp_tools
+from api_web import _MCPClient, _mcp_result, _mcp_tools
 from ego_web import EgoBrowserDriver
 
 
@@ -14,12 +14,21 @@ class EgoWebTest(unittest.TestCase):
         result = _mcp_result({"structuredContent": {"ok": True}})
         self.assertEqual(json.loads(result), {"ok": True})
 
+    def test_mcp_client_initializes_request_counter(self):
+        client = _MCPClient("http://127.0.0.1:1", "Bearer test")
+        self.assertEqual(client._next_id, 0)
+        self.assertTrue(hasattr(client, "tools"))
+
     def test_mcp_tools_is_defined_and_converts_client_tools(self):
         client = Mock()
-        client.tools.return_value = [{"name": "probe", "description": "probe", "inputSchema": {"type": "object"}}]
+        client.tools.return_value = [{
+            "name": "probe",
+            "description": "probe",
+            "inputSchema": {"type": "object"},
+        }]
         self.assertEqual(_mcp_tools(client)[0]["function"]["name"], "probe")
 
-
+    def test_driver_exposes_cancellation(self):
         driver = EgoBrowserDriver()
         self.assertTrue(callable(driver.cancel))
         driver.cancel("test")

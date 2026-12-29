@@ -128,6 +128,7 @@ class _MCPClient:
         self.url = urlsplit(endpoint)
         self.authorization = authorization
         self.session = None
+        self._next_id = 0
         self._lock = threading.Lock()
         self._active_connection = None
 
