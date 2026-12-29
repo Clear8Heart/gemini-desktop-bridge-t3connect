@@ -283,15 +283,6 @@ def _compact_mcp_messages(messages):
     return compacted
 
 
-
-    if not isinstance(result, dict):
-        return json.dumps(result, ensure_ascii=False)
-    payload = result.get('structuredContent')
-    if payload is None:
-        payload = result.get('content', result)
-    return json.dumps(payload, ensure_ascii=False, default=str)[:MCP_TOOL_RESULT_MAX_BYTES]
-
-
 def normalize_suffix(body):
     model = body.get('model')
     if not isinstance(model,str):
@@ -426,7 +417,7 @@ class WebRouter:
                 return []
             self._models = [
                 {'id': task_id, 'wire_id': task_id, 'object': 'model',
-                 'owned_by': EGO, 'efforts': ['low', 'medium', 'high']}
+                 'owned_by': EGO, 'efforts': ['minimal', 'low', 'medium', 'high', 'max']}
                 for task_id in ('gemini-helium-task', 'gemini-neon-task', 'gemini-carbon-task')
             ]
             self._reason = None
@@ -469,7 +460,7 @@ class WebRouter:
                     if task_id not in chosen or score > chosen[task_id][0]:
                         chosen[task_id] = (score, item)
                 self._models = [dict(item, object='model', owned_by=WEB,
-                                     efforts=['low', 'medium', 'high'])
+                                     efforts=['minimal', 'low', 'medium', 'high', 'max'])
                                 for _, item in sorted(chosen.values(), key=lambda pair: pair[1]['id'])]
                 if not self._models:
                     raise WebFailure('web_auth_unavailable' if tasks else 'web_no_task_models')

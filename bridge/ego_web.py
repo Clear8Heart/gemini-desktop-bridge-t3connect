@@ -171,17 +171,27 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
 
     def complete_with_mcp(self, tid, model, message, effort, notify, cancelled, tools, owners):
         messages = [{'role': 'user', 'content': message}]
+        call_counts = {}
         while True:
             definitions = json.dumps(tools, ensure_ascii=False, separators=(',', ':'))
             transcript = []
             for item in messages:
                 role = item.get('role')
+                content = str(item.get('content') or '')
+                if role == 'tool' and len(content) > 262144:
+                    content = content[:262144] + '\n[tool result truncated by Bridge]'
                 if role == 'user':
-                    transcript.append('User:\n' + str(item.get('content') or ''))
+                    transcript.append('User:\n' + content)
                 elif role == 'assistant':
-                    transcript.append('Assistant:\n' + str(item.get('content') or ''))
+                    transcript.append('Assistant:\n' + content)
                 elif role == 'tool':
-                    transcript.append('Tool result (' + str(item.get('name') or '') + '):\n' + str(item.get('content') or ''))
+                    transcript.append('Tool result (' + str(item.get('name') or '') + '):\n' + content)
+            while len('\n\n'.join(transcript).encode('utf-8')) > 768 * 1024:
+                old = next((i for i, item in enumerate(messages) if item.get('role') == 'tool'), None)
+                if old is None:
+                    break
+                messages[old]['content'] = '[older tool result compacted]'
+                transcript[old] = 'Tool result (' + str(messages[old].get('name') or '') + '):\n[older tool result compacted]'
             prompt = (
                 '[System instruction] You have access to the following tools. '
                 'When a tool is needed, reply with exactly one fenced block in this format and no other prose.\n'
@@ -203,7 +213,15 @@ console.log("__GWB_RESULT__" + JSON.stringify({{...parsed, requestedThink: THINK
             owner = owners.get(name)
             if owner is None:
                 raise WebFailure('web_mcp_unknown_tool')
-            tool_result = owner.call_with_retry(name, arguments)
+            call_key = json.dumps({'name': name, 'arguments': arguments}, ensure_ascii=False, sort_keys=True, default=str)
+            call_counts[call_key] = call_counts.get(call_key, 0) + 1
+            if call_counts[call_key] > 2:
+                tool_result = {
+                    'isError': True,
+                    'content': [{'type': 'text', 'text': 'Repeated identical tool call detected. Use the existing result and continue with a different action.'}],
+                }
+            else:
+                tool_result = owner.call_with_retry(name, arguments)
             messages.append({'role': 'assistant', 'content': content})
             messages.append({'role': 'tool', 'name': name,
                              'content': json.dumps(tool_result, ensure_ascii=False, default=str)})

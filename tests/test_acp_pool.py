@@ -336,7 +336,31 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                 self.assertEqual(workers_by_node["lamac"].behavior.get("elicitation_reply", {}).get("id"), "elicit-lamac-1")
                 router.shutdown()
 
-    def test_signed_out_node_rejects_new_work_but_does_not_lose_bound_history(self):
+    def test_forced_task_node_overrides_old_sticky_for_new_session(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"GEMINI_BRIDGE_TASK_NODE": "lamac"}, clear=False):
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            store.record_sticky(["thread:old"], "win-mac", preferred_node="win-mac")
+            probes = {
+                "win-mac": {"node_id": "win-mac", "reachable": True, "ready": True, "idle": True},
+                "lamac": {"node_id": "lamac", "reachable": True, "ready": True, "idle": True},
+            }
+            router = acp_pool.ACPPoolRouter(
+                cfg, state_store=store, probe_fn=lambda node, **kwargs: dict(probes[node.id])
+            )
+            try:
+                self.assertEqual(
+                    router._allocate_new_session_node("win-mac", sticky_node_id="win-mac")[0],
+                    "lamac",
+                )
+                self.assertEqual(
+                    router._allocate_new_session_node("win-mac", sticky_node_id="win-mac", preserve_binding=True)[0],
+                    "win-mac",
+                )
+            finally:
+                router.shutdown()
+
+
         with tempfile.TemporaryDirectory() as folder:
             cfg = self._make_config(folder)
             store = acp_pool.PoolStateStore(cfg.state_db)

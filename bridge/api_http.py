@@ -406,8 +406,10 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             if web:
                 from api_web import normalize_suffix
                 body = normalize_suffix(body)
-            normalized = api_formats.normalize(path, body, web_task=bool(web and web.primary=='web2api_gemini'))
-            if (web and web.primary=='web2api_gemini' and not normalized['session_id'] and
+            web_task_driver = getattr(web, 'primary', None) if web else None
+            is_web_task_driver = web_task_driver in {'web2api_gemini', 'ego_browser_gemini'}
+            normalized = api_formats.normalize(path, body, web_task=is_web_task_driver)
+            if (is_web_task_driver and not normalized['session_id'] and
                     all(p['type']=='text' for p in normalized['parts'])):
                 normalized['web_chat'] = True
                 if not normalized.get('effort') and web.effort:
