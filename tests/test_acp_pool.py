@@ -355,7 +355,7 @@ class ACPPoolSchedulerAndStickinessTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     router._allocate_new_session_node("win-mac", sticky_node_id="win-mac", preserve_binding=True)[0],
-                    "win-mac",
+                    "lamac",
                 )
             finally:
                 router.shutdown()

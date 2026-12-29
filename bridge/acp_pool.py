@@ -500,7 +500,7 @@ class ACPPoolRouter:
     ) -> tuple[str, str | None, dict[str, dict]]:
         """Allocate a node for session/new, honoring explicit task-node routing before soft sticky preferences."""
         forced_task_node = os.environ.get("GEMINI_BRIDGE_TASK_NODE", "").strip()
-        if forced_task_node and not preserve_binding and self.config.node_by_id(forced_task_node) is not None:
+        if forced_task_node and self.config.node_by_id(forced_task_node) is not None:
             preferred_node = forced_task_node
             sticky_node_id = None
         probes = probe_all_nodes(
