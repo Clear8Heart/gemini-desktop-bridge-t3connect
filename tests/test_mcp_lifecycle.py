@@ -1,14 +1,18 @@
 import json
+import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bridge"))
 
-from api_web import _MCPClient, _compact_mcp_messages, _mcp_tools_from_clients  # noqa: E402
+from unittest.mock import Mock
+
+from api_web import _MCPClient, _compact_mcp_messages, _mcp_configs, _mcp_tools_from_clients
 from ego_web import EgoBrowserDriver  # noqa: E402
 from web_errors import WebFailure  # noqa: E402
 
@@ -110,7 +114,27 @@ class MCPClientLifecycleTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "web_mcp_discovery_failed")
         self.assertTrue(caught.exception.retry)
 
-    def test_compaction_makes_progress_when_wrapper_exceeds_budget(self):
+    def test_t3_config_requires_a_matching_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t3-acp-mcp.json"
+            path.write_text(json.dumps({
+                "endpoint": "http://127.0.0.1:3773/mcp",
+                "authorization": "Bearer stale",
+                "sessions": [{"thread_id": "other-thread", "endpoint": "http://127.0.0.1:3773/mcp", "authorization": "Bearer stale"}],
+            }))
+            with mock.patch.dict(os.environ, {
+                "DESKTOP_ACP_WEB_MCP_ENABLED": "1",
+                "DESKTOP_ACP_WEB_MCP_CONFIG": str(path),
+                "DESKTOP_ACP_WEB_MCP_URL": "",
+                "DESKTOP_ACP_WEB_MCP_AUTH": "",
+            }, clear=False):
+                configs = _mcp_configs(force=True)
+                self.assertFalse(any("3773" in endpoint for endpoint, _ in configs))
+                with mock.patch.dict(os.environ, {"T3CODE_THREAD_ID": "other-thread"}, clear=False):
+                    configs = _mcp_configs(force=True)
+                    self.assertTrue(any("3773" in endpoint for endpoint, _ in configs))
+
+
         messages = [{"role": "user", "content": "x" * 10000}]
         started = time.monotonic()
         compacted = _compact_mcp_messages(messages, max_bytes=1024)

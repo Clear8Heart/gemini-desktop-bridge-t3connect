@@ -33,7 +33,12 @@ class EgoWebTest(unittest.TestCase):
         self.assertTrue(callable(driver.cancel))
         driver.cancel("test")
 
-    def test_browser_tool_loop_parses_fenced_tool_call(self):
+    def test_ego_script_recovers_navigation_disconnects(self):
+        script = EgoBrowserDriver()._script("gemini-neon-task", "hello", "high", 1000)
+        self.assertIn("page.goto(\"https://gemini.google.com/app\"", script)
+        self.assertIn("page.reload", script)
+
+
         driver = EgoBrowserDriver()
         responses = iter([
             {"content": '```tool_call\n{"name":"probe","arguments":{"value":1}}\n```',
