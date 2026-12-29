@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from api_scheduler import normalize_model_name
+import model_identity
 
 WEB = 'web2api_gemini'
 AX = 'macos_gemini'
@@ -26,7 +27,28 @@ UPSTREAM_MODELS = {
     'gemini-neon-task': 'gemini-4-neon-thinking',
     'gemini-carbon-task': 'gemini-4-argon-thinking',
 }
-UPSTREAM_TO_TASK = {value: key for key, value in UPSTREAM_MODELS.items()}
+TIER_TASK_NAMES = {'fast': 'helium', 'deep': 'neon', 'complex': 'carbon'}
+DESKTOP_TO_TASK = {
+    model_id: f'gemini-{TIER_TASK_NAMES[tier]}-task'
+    for tier, (model_id, _label) in model_identity.TIERS.items()
+}
+
+
+def _backend_task_id(model):
+    """Derive the public task tier from a backend model catalog row."""
+    if not isinstance(model, dict):
+        return None
+    raw = ' '.join(str(model.get(key) or '') for key in ('id', 'display_name', 'label', 'description')).casefold()
+    if raw.endswith('-task'):
+        for tier, name in TIER_TASK_NAMES.items():
+            if name in raw or tier in raw:
+                return f'gemini-{name}-task'
+    for tier, names in (("fast", ("helium", "hydrogen")),
+                        ("deep", ("neon",)),
+                        ("complex", ("carbon", "argon"))):
+        if any(name in raw for name in names):
+            return f'gemini-{TIER_TASK_NAMES[tier]}-task'
+    return None
 
 
 class WebFailure(Exception):
@@ -352,12 +374,12 @@ class WebRouter:
                 for m in data:
                     if not isinstance(m, dict):
                         continue
+                    task_id = _backend_task_id(m)
+                    if not task_id:
+                        continue
                     upstream_id = str(m.get('id') or '')
-                    task_id = UPSTREAM_TO_TASK.get(upstream_id)
-                    if not task_id and upstream_id.endswith('-task'):
-                        task_id = upstream_id
-                    if task_id and m.get('available_account_count', 1) > 0:
-                        tasks.append(dict(m, id=task_id, wire_id=upstream_id))
+                    if m.get('available_account_count', 1) > 0:
+                        tasks.append(dict(m, id=task_id, wire_id=upstream_id or task_id))
                 self._models = [dict(id=m['id'], wire_id=m.get('wire_id', m['id']), object='model', owned_by=WEB,
                                      efforts=['low', 'medium', 'high']) for m in tasks]
                 if not self._models:
@@ -386,6 +408,7 @@ class WebRouter:
         if not request.get('web_chat') or request.get('session_id') or any(p['type']!='text' for p in request['parts']):
             return None
         asked = normalize_model_name(request.get('model') or 'gemini-auto')
+        asked = DESKTOP_TO_TASK.get(asked, asked)
         if asked=='gemini-auto':
             asked = normalize_model_name(self.default.removesuffix('-task'))
         for row in self.models():
