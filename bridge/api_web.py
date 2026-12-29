@@ -9,6 +9,7 @@ import re
 import socket
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from api_scheduler import normalize_model_name
@@ -89,7 +90,17 @@ def _mcp_config(force=False):
     return configs[0] if configs else None
 
 
-class _MCPClient:
+def _web_api_key():
+    key = os.getenv('DESKTOP_ACP_WEB2API_API_KEY', '').strip()
+    if key:
+        return key
+    path = Path.home() / 'Library/Application Support/Gemini Desktop Bridge/web2api-api-key'
+    try:
+        return path.read_text(encoding='utf-8').strip()
+    except OSError:
+        return ''
+
+
     def __init__(self, endpoint, authorization):
         self.url = urlsplit(endpoint)
         self.authorization = authorization
@@ -295,7 +306,7 @@ class WebRouter:
 
     def _headers(self):
         headers = {'Content-Type':'application/json'}
-        key = os.getenv('DESKTOP_ACP_WEB2API_API_KEY')
+        key = _web_api_key()
         if key:
             headers['Authorization'] = 'Bearer ' + key
         return headers
