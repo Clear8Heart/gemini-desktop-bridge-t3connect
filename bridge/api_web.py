@@ -21,7 +21,6 @@ MAX_BYTES = 8 * 1024 * 1024
 LEVELS = ('minimal','low','medium','high','max')
 MCP_PROTOCOL_VERSION = '2025-06-18'
 MCP_MAX_TOOLS = 256
-MCP_MAX_TOOL_ROUNDS = 8
 UPSTREAM_MODELS = {
     'gemini-helium-task': 'gemini-4-hydrogen-thinking',
     'gemini-neon-task': 'gemini-4-neon-thinking',
@@ -510,6 +509,7 @@ class WebRouter:
         messages = [dict(role='user', content=message)]
         mcp_clients = []
         tool_owners = {}
+        call_counts = {}
         for config in self._mcp_configs:
             try:
                 mcp_clients.append(_MCPClient(*config))
@@ -519,7 +519,7 @@ class WebRouter:
             tools, tool_owners = _mcp_tools_from_clients(mcp_clients)
         else:
             tools = []
-        for _round in range(MCP_MAX_TOOL_ROUNDS + 1):
+        while True:
             body = dict(model=wire_model or UPSTREAM_MODELS.get(model, model), messages=messages, stream=True, user=tid)
             if effort and effort != 'auto':
                 body['reasoning_effort'] = effort
@@ -541,14 +541,27 @@ class WebRouter:
                     arguments = json.loads(call['function'].get('arguments') or '{}')
                 except (TypeError, ValueError) as exc:
                     raise WebFailure('web_mcp_invalid_arguments') from exc
+                call_key = json.dumps({
+                    'name': call['function'].get('name'),
+                    'arguments': arguments,
+                }, ensure_ascii=False, sort_keys=True, default=str)
+                call_counts[call_key] = call_counts.get(call_key, 0) + 1
                 owner = tool_owners.get(call['function']['name'])
                 if owner is None:
                     raise WebFailure('web_mcp_unknown_tool')
-                tool_result = owner.call(call['function']['name'], arguments)
+                if call_counts[call_key] > 2:
+                    tool_result = {
+                        'isError': True,
+                        'content': [{
+                            'type': 'text',
+                            'text': 'Repeated identical tool call detected. Use the existing result and continue with a different action.',
+                        }],
+                    }
+                else:
+                    tool_result = owner.call(call['function']['name'], arguments)
                 messages.append({
                     'role': 'tool',
-                    'tool_call_id': call.get('id') or f'web-mcp-{_round}',
+                    'tool_call_id': call.get('id') or f'web-mcp-{len(messages)}',
                     'name': call['function']['name'],
                     'content': _mcp_result(tool_result),
                 })
-        raise WebFailure('web_mcp_tool_round_limit')
