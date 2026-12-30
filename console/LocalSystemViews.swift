@@ -649,18 +649,13 @@ private struct ImageTransportSettings: View {
 
 struct SettingsPageView: View {
     @ObservedObject var store: Store
-    @Binding var appearance: String
 
     private var releases: ReleaseInfo? { store.consoleData?.releases }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ConsoleCard("外观与菜单栏") {
-                Picker("外观", selection: $appearance) {
-                    Text("跟随系统").tag("system")
-                    Text("浅色").tag("light")
-                    Text("深色").tag("dark")
-                }.pickerStyle(.segmented)
+            ConsoleCard("菜单栏与刷新") {
+                KeyValueRow("界面外观", "跟随 macOS 系统设置")
 
                 Picker("自动刷新间隔", selection: $store.interval) {
                     ForEach([10, 20, 60, 120], id: \.self) { seconds in

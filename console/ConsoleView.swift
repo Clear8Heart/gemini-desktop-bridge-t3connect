@@ -3,7 +3,6 @@ import SwiftUI
 
 struct ConsoleView: View {
     @ObservedObject var store: Store
-    @AppStorage("bridge_console_appearance") var appearance = "system"
     @State private var restartTarget = ""
     @State private var showingRestartAlert = false
     @State private var showTerminalLog = false
@@ -170,7 +169,7 @@ struct ConsoleView: View {
         case .diagnostics:
             DiagnosticsPageView(store: store)
         case .settings:
-            SettingsPageView(store: store, appearance: $appearance)
+            SettingsPageView(store: store)
         }
     }
 
@@ -262,7 +261,6 @@ struct ConsoleView: View {
         }
         .frame(minWidth: 920, idealWidth: 1100, minHeight: 600, idealHeight: 700)
         .background(Color(nsColor: .windowBackgroundColor))
-        .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
         .alert("重启" + (restartTarget == "desktop" ? "桌面助手" : "终端 MCP") + "？", isPresented: $showingRestartAlert) {
             Button("取消", role: .cancel) {}
             Button("重启", role: .destructive) { store.refresh(restartTarget) }
