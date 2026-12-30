@@ -310,6 +310,26 @@ class ACPPoolRouter:
                 return "deemac"
         return None
 
+    def _session_effort(self, session_id: str) -> str | None:
+        with self.lock:
+            value = (self.session_non_env_configs.get(session_id) or {}).get("effort")
+            if isinstance(value, str) and value:
+                return value
+            for option in self.session_config_options.get(session_id) or []:
+                if isinstance(option, dict) and option.get("id") == "effort":
+                    current = option.get("currentValue")
+                    if isinstance(current, str) and current:
+                        return current
+        return None
+
+    @staticmethod
+    def _prompt_has_mcp_intent(params: dict) -> bool:
+        text = _extract_prompt_text_only(params)
+        return any(marker in text for marker in (
+            "Cloud Terminal MCP", "T3 Code MCP", "t3_thread_read", "delegate_task", "task_status",
+            "start_process", "sh.exec", "tools/call", "tools/list",
+        ))
+
     def _remember_effort_preference(self, session_id: str, effort: str | None) -> None:
         target = self._task_effort_node(effort)
         if not session_id or not target:
@@ -2870,6 +2890,12 @@ class ACPPoolRouter:
             return
         if method == "session/set_config_option" and params.get("configId") == "effort":
             self._remember_effort_preference(session_id, params.get("value"))
+        elif method == "session/prompt":
+            effort = self._session_effort(session_id)
+            if effort in {"medium", "high", "max"}:
+                self._remember_effort_preference(session_id, effort)
+            elif effort in {"default", "minimal", "low"} and self._prompt_has_mcp_intent(params):
+                self._remember_effort_preference(session_id, "medium")
 
         # Fast-path control plane for session/cancel and _session/steer:
         # bypass session_lock & failover probes so interrupt-restart and mid-flight steer arrive immediately.
