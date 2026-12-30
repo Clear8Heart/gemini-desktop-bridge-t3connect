@@ -527,6 +527,24 @@ class WebRouter:
         with self._lock:
             return self._reason or ('web_no_task_models' if not self._models else None)
 
+    def selection_reason(self, request):
+        """Explain why a Web request cannot be selected."""
+        if not request.get("web_chat") or request.get("session_id") or any(p["type"] != "text" for p in request["parts"]):
+            return "request_ineligible"
+        asked = normalize_model_name(request.get("model") or "gemini-auto")
+        asked = DESKTOP_TO_TASK.get(asked, asked)
+        model_seen = False
+        effort = request.get("effort")
+        for row in self.models():
+            if asked not in (row["id"], row["id"].removesuffix("-task")):
+                continue
+            model_seen = True
+            if effort in (None, "auto", *row["efforts"]):
+                return None
+        if not model_seen:
+            return "web_model_unavailable"
+        return "web_effort_unavailable"
+
     def select(self, request):
         if not request.get('web_chat') or request.get('session_id') or any(p['type']!='text' for p in request['parts']):
             return None

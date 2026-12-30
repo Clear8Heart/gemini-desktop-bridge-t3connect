@@ -37,7 +37,7 @@ class TestAcpWebStream(unittest.TestCase):
                 self.cfg = cfg
 
             def select(self, req):
-                return {"id": "gemini-neon-task", "efforts": ["low", "medium", "high"]}
+                return {"id": "gemini-helium-task", "efforts": ["low", "medium", "high"]}
 
             def complete(self, tid, model, message, effort, notify, cancelled):
                 return fake_complete(notify)
@@ -46,6 +46,18 @@ class TestAcpWebStream(unittest.TestCase):
             return agent, agent._execute_prompt_turn(
                 "s1", [], "hello", {}, binding, "p1", None, threading.Event()
             )
+
+    def test_t3_context_does_not_trigger_web_mcp_routing(self):
+        wrapped = (
+            "<t3_code_instructions>\n"
+            "<context>t3_thread_read({threadId: 'old'})</context>\n"
+            "<user_request>\n"
+            "npx skills@latest add s1dashu/ip-as-logo-skill\n"
+            "</user_request>\n"
+            "</t3_code_instructions>"
+        )
+        self.assertFalse(acp._prompt_has_mcp_intent([{"type": "text", "text": wrapped}]))
+        self.assertTrue(acp._prompt_has_mcp_intent([{"type": "text", "text": "Use T3 Code MCP to inspect the project"}]))
 
     def test_bound_high_uses_web_task_and_preserves_native_binding(self):
         def fake_complete(notify):

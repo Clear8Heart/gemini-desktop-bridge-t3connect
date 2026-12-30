@@ -103,6 +103,26 @@ class WebTest(unittest.TestCase):
         self.assertEqual(self.backend.calls[0]['reasoning_effort'],'high')
         self.assertEqual(self.device.requests,[])
 
+    def test_web_selection_reports_model_and_effort_separately(self):
+        self.assertEqual(
+            self.web.selection_reason({
+                "model": "gemini-helium-task",
+                "effort": "low",
+                "parts": [{"type": "text", "text": "hi"}],
+                "web_chat": True,
+            }),
+            "web_model_unavailable",
+        )
+        self.assertEqual(
+            self.web.selection_reason({
+                "model": "gemini-neon-task",
+                "effort": "ultra",
+                "parts": [{"type": "text", "text": "hi"}],
+                "web_chat": True,
+            }),
+            "web_effort_unavailable",
+        )
+
     def test_stream_and_midstream_cut_never_replay(self):
         status,driver,frames = self.call(stream=True,model='gemini-neon-task(low)')
         self.assertEqual((status,driver),(200,'web2api_gemini'))

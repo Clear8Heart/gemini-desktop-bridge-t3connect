@@ -2216,7 +2216,7 @@ class ACPPoolRouter:
                 degraded=degraded,
             )
             probes[preferred_node] = pref_probe
-            preferred_web_ready = bool(pref_probe.get("web_ready")) and preferred_node == os.environ.get("GEMINI_BRIDGE_TASK_NODE", "").strip()
+            preferred_web_ready = bool(pref_probe.get("web_ready"))
             if (pref_probe.get("ready") or preferred_web_ready or pref_live_fallback) and preferred_node not in degraded:
                 if pref_live_fallback:
                     _pool_log(

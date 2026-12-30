@@ -371,6 +371,28 @@ user_prompt = acp_context.user_prompt
 split_handoff = acp_context.split_handoff
 
 
+_MCP_INTENT_MARKERS = (
+    "Cloud Terminal MCP", "T3 Code MCP", "t3_thread_read", "delegate_task", "task_status",
+    "start_process", "sh.exec", "tools/call", "tools/list",
+)
+
+
+def _prompt_has_mcp_intent(parts):
+    """Detect MCP requests from actual user text, excluding T3 wrappers and context chips."""
+    if not isinstance(parts, list):
+        return False
+    texts = [
+        unwrap_t3_prompt(part["text"])
+        for part in parts
+        if isinstance(part, dict)
+        and part.get("type") == "text"
+        and isinstance(part.get("text"), str)
+        and not part["text"].startswith("<runtime_info>In case you're asked: you are running in T3 Code")
+    ]
+    clean = user_prompt("\n".join(texts)).strip()
+    return bool(clean) and any(marker in clean for marker in _MCP_INTENT_MARKERS)
+
+
 def t3_userdata():
     root = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
     return root / "userdata"
@@ -3870,14 +3892,7 @@ class Agent(acp_sync.SyncMixin):
             self.update(session, {"sessionUpdate": "tool_call", **tool,
                                   "title": _with_goal_badge("Waiting for the Gemini Desktop window"), "status": "pending"})
             requested_effort = args.get("effort") or "low"
-            raw_user_prompt = "\n".join(
-                part.get("text", "") for part in (parts or [])
-                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
-            )
-            mcp_intent = any(marker in raw_user_prompt for marker in (
-                "Cloud Terminal MCP", "T3 Code MCP", "t3_thread_read", "delegate_task", "task_status",
-                "start_process", "sh.exec", "tools/call", "tools/list",
-            ))
+            mcp_intent = _prompt_has_mcp_intent(parts)
             web_eligible = (
                 not handoff_mode and not goal_mode and not steer_mode
                 and (requested_effort != "low" or mcp_intent)
@@ -3965,7 +3980,14 @@ class Agent(acp_sync.SyncMixin):
                         raise RuntimeError(
                             f"Web Bridge temporarily unavailable ({reason}). Please retry after automatic recovery."
                         )
-                    raise RuntimeError(f"Web Task does not provide the requested thinking level: {requested_effort}.")
+                    selection_reason = getattr(web, "selection_reason", lambda _request: None)(request)
+                    if selection_reason == "web_model_unavailable":
+                        raise RuntimeError(
+                            f"Web Task model is unavailable on this node: {web_model or 'auto'}."
+                        )
+                    if selection_reason == "web_effort_unavailable":
+                        raise RuntimeError(f"Web Task does not provide the requested thinking level: {requested_effort}.")
+                    raise RuntimeError(f"Web Task cannot select model or thinking level: {web_model or 'auto'} / {requested_effort}.")
                 expected_web_model = str(web_model or "").removesuffix("-task")
                 expected_web_model = {
                     model_identity.TIERS["fast"][0]: "gemini-helium",

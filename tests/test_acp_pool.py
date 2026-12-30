@@ -789,6 +789,29 @@ class ACPPoolTargetEnvironmentTest(unittest.TestCase):
             sync_on_complete=False,
         )
 
+    def test_web_ready_preferred_node_survives_native_window_block(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = self._make_config(folder)
+            store = acp_pool.PoolStateStore(cfg.state_db)
+            probes = {
+                "win-mac": {
+                    "node_id": "win-mac", "reachable": True, "ready": True,
+                    "idle": True, "load_score": 0,
+                },
+                "lamac": {
+                    "node_id": "lamac", "reachable": True, "ready": False,
+                    "web_ready": True, "block_reason": "window_not_ready",
+                    "idle": True, "load_score": 0,
+                },
+            }
+            router = acp_pool.ACPPoolRouter(
+                cfg,
+                state_store=store,
+                probe_fn=lambda node, **_kw: dict(probes[node.id]),
+            )
+            router.session_preferred_nodes["s1"] = "lamac"
+            self.assertEqual(router.resolve_session_node("s1"), "lamac")
+
     def test_pool_config_labels_default_node_and_resolve_target(self):
         with tempfile.TemporaryDirectory() as folder:
             cfg_file = Path(folder) / "pool.json"
