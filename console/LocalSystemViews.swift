@@ -472,30 +472,49 @@ private struct DesktopControlSettings: View {
     }
 
     private var displayControls: some View {
-        HStack {
-            Toggle("启用虚拟屏", isOn: Binding(get: { display.enabled }, set: { enabled in
-                var updated = display
-                updated.enabled = enabled
-                updated.returnToMain = false
-                saveDisplay(updated)
-            }))
-            Picker("分辨率", selection: Binding(get: { display.resolution }, set: { resolution in
-                var updated = display
-                updated.resolution = resolution
-                saveDisplay(updated)
-            })) {
-                let presets = DesktopPreferences.Resolution.presets
-                ForEach(presets, id: \.self) { size in Text(size.label).tag(size) }
-                if !presets.contains(display.resolution) {
-                    Text(display.resolution.label).tag(display.resolution)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                Toggle("启用虚拟屏", isOn: Binding(get: { display.enabled }, set: { enabled in
+                    var updated = display
+                    updated.enabled = enabled
+                    updated.returnToMain = false
+                    saveDisplay(updated)
+                }))
+                .toggleStyle(.switch)
+                Spacer()
+                StatusPill(
+                    text: display.enabled ? (display.returnToMain ? "正在回主屏" : "自动管理") : "已停用",
+                    tone: display.enabled ? (display.returnToMain ? .warn : .ok) : .neutral
+                )
+            }
+            HStack(spacing: 12) {
+                Picker("分辨率", selection: Binding(get: { display.resolution }, set: { resolution in
+                    var updated = display
+                    updated.resolution = resolution
+                    saveDisplay(updated)
+                })) {
+                    let presets = DesktopPreferences.Resolution.presets
+                    ForEach(presets, id: \.self) { size in Text(size.label).tag(size) }
+                    if !presets.contains(display.resolution) {
+                        Text(display.resolution.label).tag(display.resolution)
+                    }
                 }
-            }.frame(maxWidth: 200).disabled(!display.enabled)
-            Spacer()
-            Button(display.returnToMain ? "送回虚拟屏" : "临时拉回主屏") {
-                var updated = display
-                updated.returnToMain.toggle()
-                saveDisplay(updated)
-            }.disabled(!display.enabled)
+                .frame(maxWidth: 220)
+                .disabled(!display.enabled)
+                Spacer()
+                Button(display.returnToMain ? "送回虚拟屏" : "临时拉回主屏") {
+                    var updated = display
+                    updated.returnToMain.toggle()
+                    saveDisplay(updated)
+                }
+                .disabled(!display.enabled)
+            }
+            Text(display.enabled
+                 ? "Gemini 空闲时自动放入独立显示器。关闭开关会先把窗口移回主屏，再释放虚拟屏。"
+                 : "虚拟屏已停用。重新打开开关后，Bridge 会在下一次检查时创建新的虚拟屏。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -518,22 +537,37 @@ private struct DesktopControlSettings: View {
             }
             ConsoleCard("虚拟屏", subtitle: "本机 Gemini 窗口") {
                 if invalidDisplay {
-                    HStack {
-                        Text("无法读取虚拟屏配置").foregroundColor(.orange)
-                        Button("恢复默认设置") { saveDisplay(.init()) }
+                    ConsoleInset {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            Text("无法读取虚拟屏配置").foregroundStyle(.orange)
+                            Spacer()
+                            Button("恢复默认设置") { saveDisplay(.init()) }
+                        }
                     }
                 } else {
                     displayControls
                 }
+                Divider()
                 if let status = displayStatus {
-                    KeyValueRow("助手最近状态", status.state)
-                    if status.displayID != 0 {
-                        KeyValueRow("虚拟屏 ID \(status.displayID)", status.onDisplay ? "Gemini 在虚拟屏上" : "Gemini 未在虚拟屏上")
+                    HStack(spacing: 8) {
+                        Image(systemName: status.onDisplay ? "checkmark.circle.fill" : "display")
+                            .foregroundStyle(status.onDisplay ? Color.green : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(status.state).fontWeight(.medium)
+                            if status.displayID != 0 {
+                                Text("显示器 ID \(status.displayID)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        StatusPill(text: status.onDisplay ? "窗口已归位" : "等待窗口", tone: status.onDisplay ? .ok : .neutral)
                     }
                 } else {
                     KeyValueRow("助手最近状态", "等待桌面助手上报")
                 }
-                if !displayError.isEmpty { Text(displayError).foregroundColor(.orange) }
+                if !displayError.isEmpty { Text(displayError).foregroundStyle(.orange) }
             }
         }
         .onAppear { reload() }

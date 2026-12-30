@@ -36,26 +36,28 @@ struct ConsoleView: View {
             store.page = tab
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: tab.icon).frame(width: 17)
+                Image(systemName: tab.icon)
+                    .symbolVariant(selected ? .fill : .none)
+                    .frame(width: 18)
                 Text(tab.rawValue)
-                    .font(.callout)
+                    .font(.body)
                     .fontWeight(selected ? .semibold : .regular)
-                Spacer()
+                Spacer(minLength: 4)
                 if count > 0 {
                     Text(String(count))
-                        .font(.caption2)
+                        .font(.caption)
                         .monospacedDigit()
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(selected ? Color.accentColor : .secondary)
                 }
             }
-            .padding(.horizontal, 9)
-            .frame(height: 30)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 32)
             .contentShape(Rectangle())
             .background(
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(selected ? Color.accentColor.opacity(0.15) : Color.clear)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
             )
-            .foregroundColor(selected ? Color.accentColor : Color.primary)
+            .foregroundStyle(selected ? Color.accentColor : Color.primary)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -66,23 +68,26 @@ struct ConsoleView: View {
         let host = local?.host ?? store.consoleData?.releases.localHost ?? "本机"
         let arch = local?.arch ?? store.consoleData?.releases.arch ?? "…"
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(nsImage: NSImage(named: "Otter") ?? NSApp.applicationIconImage)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 28, height: 28)
+                    .frame(width: 30, height: 30)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Gemini Bridge").font(.system(size: 14, weight: .semibold))
-                    Text("控制台 0.3").font(.caption2).foregroundColor(.secondary)
+                    Text("Gemini Bridge")
+                        .font(.headline)
+                    Text("运行控制台")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 6)
+            .padding(.horizontal, 6)
+            .padding(.bottom, 8)
             .help("小水獭 · Gemini Bridge")
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     ForEach(NavSection.allCases) { section in
                         DisclosureGroup(isExpanded: isExpandedBinding(section)) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -90,29 +95,39 @@ struct ConsoleView: View {
                                     tabButton(tab)
                                 }
                             }
-                            .padding(.top, 3)
+                            .padding(.top, 4)
                         } label: {
                             Text(section.rawValue)
                                 .font(.caption)
                                 .fontWeight(.semibold)
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
+                                .textCase(.uppercase)
                         }
                     }
                 }
-                .padding(.trailing, 4)
+                .padding(.trailing, 2)
             }
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: host).font(.callout).fontWeight(.medium)
-                Text(verbatim: "v\(version) · \(arch)").font(.caption).foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(store.healthy ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text(verbatim: host)
+                        .font(.callout)
+                        .fontWeight(.medium)
+                }
+                Text("v\(version) · \(arch)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 6)
         }
         .padding(12)
-        .frame(width: 210)
-        .background(Color.primary.opacity(0.035))
+        .frame(width: 224)
+        .background(Color(nsColor: .underPageBackgroundColor))
     }
 
     @ViewBuilder
@@ -164,9 +179,25 @@ struct ConsoleView: View {
             sidebar
             Divider()
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Text(store.page.rawValue).font(.title2).bold()
+                HStack(alignment: .center, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(store.page.rawValue)
+                            .font(.title2.weight(.semibold))
+                        Text(store.page.subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
+                    if let local {
+                        HStack(spacing: 7) {
+                            Circle()
+                                .fill(store.healthy ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Text(local.host)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if store.busy { ProgressView().controlSize(.small) }
                     Button("本机体检") {
                         store.page = .diagnostics
@@ -182,41 +213,51 @@ struct ConsoleView: View {
                     .keyboardShortcut("r")
                     .disabled(store.busy)
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 14)
+                .background(Color(nsColor: .windowBackgroundColor))
 
                 Divider()
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 22) {
                         if !store.error.isEmpty {
-                            Label(store.error, systemImage: "exclamationmark.triangle")
-                                .foregroundColor(.orange)
-                                .textSelection(.enabled)
+                            ConsoleInset {
+                                Label(store.error, systemImage: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .textSelection(.enabled)
+                            }
                         }
                         if !store.consoleDataError.isEmpty {
-                            Label("只读数据采集提示：\(store.consoleDataError)", systemImage: "info.circle")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                            ConsoleInset {
+                                Label("只读数据采集提示：\(store.consoleDataError)", systemImage: "info.circle")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         selectedPage
                     }
-                    .padding(20)
+                    .padding(24)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .id(store.page)
 
                 Divider()
 
-                HStack {
-                    Text(store.message)
+                HStack(spacing: 8) {
+                    Image(systemName: store.healthy ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(store.healthy ? Color.green : Color.orange)
+                    Text(store.message.isEmpty ? "状态已同步" : store.message)
+                        .lineLimit(1)
                     Spacer()
-                    Text(local.map { "最近采样  \($0.time)" } ?? "等待采样").monospacedDigit()
+                    Text(local.map { "最近采样  \($0.time)" } ?? "等待采样")
+                        .monospacedDigit()
                 }
                 .font(.caption)
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 18)
-                .frame(height: 30)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 20)
+                .frame(height: 34)
+                .background(Color(nsColor: .windowBackgroundColor))
             }
         }
         .frame(minWidth: 920, idealWidth: 1100, minHeight: 600, idealHeight: 700)

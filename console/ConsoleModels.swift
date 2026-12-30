@@ -61,6 +61,27 @@ enum Page: String, CaseIterable, Identifiable {
         case .settings: return "gearshape"
         }
     }
+
+    var subtitle: String {
+        switch self {
+        case .overview: return "运行状态与最近活动"
+        case .tasks: return "查看、筛选和接管任务"
+        case .superagent: return "多步骤任务与子任务"
+        case .apiService: return "本机 API 与客户端接入"
+        case .models: return "模型目录与能力"
+        case .requests: return "请求元数据与结果"
+        case .usage: return "调用量、延迟与配额"
+        case .nodes: return "节点健康度与管理"
+        case .scheduling: return "路由、租约与接单策略"
+        case .accounts: return "账号组与额度"
+        case .desktop: return "Gemini 窗口与桌面助手"
+        case .terminal: return "Terminal MCP 连接与日志"
+        case .files: return "共享目录与产物"
+        case .permissions: return "辅助功能与文件访问"
+        case .diagnostics: return "体检报告与故障线索"
+        case .settings: return "桌面助手与控制台偏好"
+        }
+    }
 }
 
 // MARK: - Console Data Bundle (from bridge/console_data.py)
@@ -761,22 +782,49 @@ struct ConsoleCard<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title).font(.headline)
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
                 if let subtitle = subtitle, !subtitle.isEmpty {
-                    Text(subtitle).font(.caption).foregroundColor(.secondary)
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
-                Spacer()
             }
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 12) {
                 content()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: 11).fill(Color.primary.opacity(0.035)))
-            .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.primary.opacity(0.09)))
+            .padding(16)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.5)
+            )
         }
+    }
+}
+
+struct ConsoleInset<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        content()
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .underPageBackgroundColor))
+            )
     }
 }
 
